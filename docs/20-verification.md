@@ -2492,7 +2492,7 @@ references include=false -> main.sqi call only
 [
   {
     "name": "helper",
-    "kind": 12,
+    "kind": 3,
     "containerName": "lib.sqi",
     "location": { "uri": "file:///tmp/workspace/lib.sqi", "range": ... }
   }
