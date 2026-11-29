@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (26 crates)
-total tests: 418
+total tests: 424
 ```
 
 Coverage includes:
@@ -79,6 +79,7 @@ Coverage includes:
 - generic impl dynamic-dispatch targets with per-instantiation vtable
   specialization;
 - LSP hover types and signature help from checked typed HIR;
+- stable LSP semantic tokens for the full document;
 - async task spawn on a work-stealing pool, join/result propagation,
   cooperative cancellation, global shutdown, task async drop and thread-local
   effect handler isolation;
@@ -1426,8 +1427,8 @@ verifies the changed document is formatted on the next request, observes a
 
 `scripts/check.sh` adds an LSP capability smoke test: it sends `initialize` and
 `exit` over framed stdio and verifies `documentFormattingProvider`,
-`codeActionProvider`, `completionProvider`, `renameProvider` and
-`signatureHelpProvider` are advertised.
+`codeActionProvider`, `completionProvider`, `renameProvider`,
+`signatureHelpProvider` and `semanticTokensProvider` are advertised.
 
 Limitations:
 
@@ -1926,6 +1927,68 @@ signature help does not resolve cross-file imports or methods selected through
 generic specialization; semantic tokens and completion resolve remain future
 work.
 
+## 4aa. LSP semantic tokens
+
+`initialize` advertises a fixed, append-only legend:
+
+```json
+"semanticTokensProvider": {
+  "legend": {
+    "tokenTypes": ["namespace", "type", "struct", "enum", "interface",
+                   "typeParameter", "parameter", "variable", "property",
+                   "enumMember", "event", "function", "method", "macro",
+                   "keyword", "modifier", "comment", "string", "number",
+                   "regexp", "operator", "decorator"],
+    "tokenModifiers": ["declaration", "definition", "readonly", "static",
+                       "deprecated", "async", "mutable"]
+  },
+  "full": true
+}
+```
+
+`textDocument/semanticTokens/full` returns LSP relative-delta data:
+
+```text
+[deltaLine, deltaStartCharacter, length, tokenType, tokenModifierBits] ...
+```
+
+Classification:
+
+- AST symbol index classifies identifiers as struct, enum, interface,
+  type, parameter, variable, property, enumMember, function or method;
+- declaration tokens get `declaration|definition`;
+- consts get `readonly`;
+- keywords, literals, operators and comments use the stable legend;
+- comments are scanned from raw source (the lexer skips regular comments);
+- multi-line block comments are split into one token per line because LSP
+  semantic tokens cannot cross a line;
+- columns are UTF-16 and relative deltas are computed over sorted tokens.
+
+Evidence:
+
+```text
+$ cargo test -p saqima-lsp --quiet
+running 29 tests
+.............................
+test result: ok. 29 passed
+```
+
+New coverage:
+
+- `semantic_tokens_classify_the_document`
+- `semantic_tokens_survive_incomplete_source_and_multiline_comments`
+- `json_rpc_semantic_tokens_full`
+- `legend_is_stable_and_unique`
+- `classifies_declarations_references_and_comments`
+- `splits_multiline_comments_without_crossing_lines`
+
+The JSON-RPC test checks the advertised legend and a non-empty `data` array.
+`scripts/check.sh` verifies `semanticTokensProvider`.
+
+Limitations: classification is document-local and name-based; it does not
+provide type-directed member tokens or a workspace index, and only the `full`
+request is implemented (no range, delta or refresh events yet).
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -2029,7 +2092,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 26 workspace crates
-~42,600 lines of Rust
+~43,200 lines of Rust
 ```
 
 ## 7. What this does not prove

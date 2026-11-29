@@ -81,6 +81,11 @@ never block on a full project build.
 - `textDocument/signatureHelp` walks typed call expressions, returns the
   signature label and active argument (receiver parameters are skipped for
   methods; `(` and `,` are advertised triggers).
+- `textDocument/semanticTokens/full` emits document-local semantic tokens with
+  a fixed legend. Declarations use `declaration`/`definition` modifiers; known
+  symbol references are classified as struct/enum/interface/function/method/
+  property/enumMember/parameter/variable; literals, keywords, operators and
+  comments are included. Multi-line comments are split per line.
 - `read_message` / `write_message` implement `Content-Length` framing.
 - `initialize` advertises `definitionProvider`, `completionProvider`,
   `renameProvider` (`prepareProvider`) and the formatting/code-action
@@ -287,7 +292,8 @@ status it can poll.
 | definition / completion / rename | implemented (document-local AST index) |
 | formatting (`textDocument/formatting`) | implemented |
 | lint quick fixes (`textDocument/codeAction`) | implemented |
-| semantic tokens / cancellation | planned |
+| semantic tokens (`textDocument/semanticTokens/full`) | implemented |
+| cancellation | planned |
 | formatter (`saq fmt` / `saqfmt`) | implemented |
 | linter (`saq lint` / `saqlint`) | implemented (4 AST rules) |
 | test runner (`saq test` / `saqtest`) | implemented |

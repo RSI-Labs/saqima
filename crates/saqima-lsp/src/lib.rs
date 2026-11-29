@@ -15,6 +15,7 @@ use saqima_driver::{Compiler, DriverError, FunctionReuse};
 use saqima_lint::{lint_source_with, LintOptions, PARSE_ERROR};
 
 mod hover;
+mod semantic;
 mod symbols;
 use serde_json::{json, Value};
 
@@ -113,6 +114,12 @@ impl LanguageServer {
                 }))
             })
             .collect()
+    }
+
+    /// LSP semantic-token data for the entire document.
+    pub fn semantic_tokens(&self, uri: &str) -> Option<Vec<u32>> {
+        let source = self.document(uri)?;
+        Some(semantic::semantic_tokens(&source))
     }
 
     /// Hover type/signature information for the symbol at `position`.
@@ -447,6 +454,13 @@ pub fn run_loop<R: BufRead, W: Write>(
                                 "signatureHelpProvider": {
                                     "triggerCharacters": ["(", ","]
                                 },
+                                "semanticTokensProvider": {
+                                    "legend": {
+                                        "tokenTypes": semantic::TOKEN_TYPES,
+                                        "tokenModifiers": semantic::TOKEN_MODIFIERS
+                                    },
+                                    "full": true
+                                },
                                 "renameProvider": {
                                     "prepareProvider": true
                                 },
@@ -580,6 +594,20 @@ pub fn run_loop<R: BufRead, W: Write>(
                 let result = server
                     .rename(uri, line, character, new_name)
                     .unwrap_or(Value::Null);
+                send(
+                    writer,
+                    &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                )?;
+            }
+            Some("textDocument/semanticTokens/full") => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let result = match server.semantic_tokens(uri) {
+                    Some(data) => json!({ "data": data }),
+                    None => Value::Null,
+                };
                 send(
                     writer,
                     &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
@@ -722,6 +750,93 @@ mod tests {
         let line_start = before.rfind('\n').map(|index| index + 1).unwrap_or(0);
         let character = source[line_start..offset].encode_utf16().count();
         (line, character)
+    }
+
+    #[test]
+    fn semantic_tokens_classify_the_document() {
+        let server = LanguageServer::new();
+        let uri = "file:///semantic.sqi";
+        let source = "module demo;\n// note\nstruct Point { x: i32 }\nfn add(value: i32) -> i32 { value + 1 }\n";
+        server.set_document(uri, source);
+        let data = server.semantic_tokens(uri).expect("semantic tokens");
+        assert!(!data.is_empty());
+        assert_eq!(data.len() % 5, 0);
+        let types = data.chunks(5).map(|chunk| chunk[3]).collect::<Vec<_>>();
+        // struct=2, function=11, keyword=14, comment=16, number=18.
+        assert!(types.contains(&2));
+        assert!(types.contains(&11));
+        assert!(types.contains(&14));
+        assert!(types.contains(&16));
+        assert!(types.contains(&18));
+        assert_eq!(
+            server.semantic_tokens(uri).unwrap(),
+            data,
+            "semantic tokens must be deterministic"
+        );
+        assert!(server.semantic_tokens("file:///missing.sqi").is_none());
+    }
+
+    #[test]
+    fn semantic_tokens_survive_incomplete_source_and_multiline_comments() {
+        let server = LanguageServer::new();
+        server.set_document(
+            "file:///broken.sqi",
+            "module demo;\n/* first\n second */\nfn main( {",
+        );
+        let data = server.semantic_tokens("file:///broken.sqi").unwrap();
+        assert_eq!(data.len() % 5, 0);
+        assert!(!data.is_empty());
+    }
+
+    #[test]
+    fn json_rpc_semantic_tokens_full() {
+        let source = "module demo;\nstruct Point { x: i32 }\nfn main() -> i32 { 1 }\n";
+        let mut input = Vec::new();
+        write_message(
+            &mut input,
+            br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        )
+        .unwrap();
+        let open = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": "file:///semantic.sqi", "text": source } }
+        });
+        write_message(&mut input, serde_json::to_vec(&open).unwrap().as_slice()).unwrap();
+        write_message(
+            &mut input,
+            br#"{"jsonrpc":"2.0","id":2,"method":"textDocument/semanticTokens/full","params":{"textDocument":{"uri":"file:///semantic.sqi"}}}"#,
+        )
+        .unwrap();
+        write_message(
+            &mut input,
+            br#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#,
+        )
+        .unwrap();
+        write_message(
+            &mut input,
+            br#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        )
+        .unwrap();
+
+        let mut reader = std::io::Cursor::new(input);
+        let mut output = Vec::new();
+        run_loop(&LanguageServer::new(), &mut reader, &mut output).unwrap();
+        let messages = decode_messages(output);
+        let init = response(&messages, 1);
+        assert_eq!(
+            init["result"]["capabilities"]["semanticTokensProvider"]["full"],
+            true
+        );
+        assert!(
+            init["result"]["capabilities"]["semanticTokensProvider"]["legend"]["tokenTypes"]
+                .as_array()
+                .is_some_and(|types| types.iter().any(|value| value == "struct"))
+        );
+        let semantic = response(&messages, 2);
+        let data = semantic["result"]["data"].as_array().unwrap();
+        assert!(!data.is_empty());
+        assert_eq!(data.len() % 5, 0);
     }
 
     #[test]
