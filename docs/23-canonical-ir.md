@@ -1,6 +1,6 @@
 # 23 — Canonical IR
 
-Status: **v4 implemented**. Crate: `saqima-ir`.
+Status: **v5 implemented**. Crate: `saqima-ir`.
 
 ## Purpose
 
