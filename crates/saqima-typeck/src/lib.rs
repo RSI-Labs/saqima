@@ -11,7 +11,7 @@ mod hir;
 mod ty;
 
 pub use borrow::check_ownership;
-pub use checker::{check_module, collect_exports, CheckOutput, TypeChecker};
+pub use checker::{check_module, collect_exports, exports_from_program, CheckOutput, TypeChecker};
 pub use hir::*;
 pub use ty::Ty;
 

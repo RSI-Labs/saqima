@@ -223,6 +223,6 @@ the infrastructure testable before the language is complete.
 | SQLite graph | clients, leases, artifacts, deps, roots, GC, actions, workers |
 | Server | artifacts, roots, GC, actions, workers, dashboard, metrics |
 | Client | HTTP + shared action lookup + local cache |
-| Compiler | parser + type/effect/ownership checking + typed HIR |
+| Compiler | parser + type/effect/ownership checking + typed HIR; project multi-module loader/linker |
 | LLVM | textual LLVM IR + clang executable + deterministic stub |
 | LSP | diagnostics, framing and JSON-RPC dispatch |

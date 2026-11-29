@@ -46,21 +46,37 @@ feeds the build cache.
 
 ### External symbols
 
-`saqima_typeck::collect_exports` exposes:
+`saqima_typeck::collect_exports` exposes signatures, and
+`exports_from_program` additionally exposes typed bodies:
 
 - public structs and layouts;
 - public enums and payload layouts;
 - public free-function signatures, including their defining module;
+- public methods (`Type::method`) with receiver signatures;
+- public generic function bodies for cross-module monomorphization;
 - effect names.
 
 A module receives the union of its **direct** dependencies' exports. An import
 name collision is reported as `SAQ2001`. Local definitions cannot silently
 shadow an imported name.
 
-Cross-module calls are limited to **free functions**. Methods on imported
-structs are not yet exported; generic external calls are rejected with a clear
-diagnostic. External struct/enum layouts are included in the importing module's
-LLVM type definitions, and external functions are emitted as LLVM declarations.
+Cross-module calls support:
+
+- free functions;
+- public non-generic methods on imported structs, including `&self` and
+  `&mut self` receivers;
+- public generic functions, whose typed bodies are monomorphized into the
+  importing module.
+
+Generic **methods** are still rejected. A generic imported function must be
+self-contained: if its body calls a private helper of its defining module, that
+helper is not available to the importing module and the link will fail. This is
+a deliberate v0 limitation until the complete function graph is exported.
+
+External struct/enum layouts are included in the importing module's LLVM type
+definitions. External non-generic functions and methods are emitted as LLVM
+declarations; imported generic specializations are emitted in the importing
+module under an `imported_<module>_<function>__<types>` symbol.
 
 ### Code generation and linking
 
@@ -104,10 +120,12 @@ All errors carry the module/path context; the CLI exits non-zero.
 
 1. Imports are flattened by module path, not by an explicit item list.
 2. `std.*` imports are not type-checked against a stdlib.
-3. Imported methods and generic imported functions are not available.
-4. There is no separate package/interface artifact on disk yet; the project
+3. Generic imported methods are not available.
+4. Generic imported functions must have self-contained bodies (or call public
+   functions whose bodies are also exported).
+5. There is no separate package/interface artifact on disk yet; the project
    compiler keeps interfaces in memory and feeds the build cache key.
-5. Project builds are local; the Global Manager shared-cache path is currently
+6. Project builds are local; the Global Manager shared-cache path is currently
    used by single-file builds.
 
 These are the next steps for the package/module infrastructure, tracked in
@@ -119,6 +137,8 @@ These are the next steps for the package/module infrastructure, tracked in
 
 - loading and topologically ordering two modules;
 - cross-module struct and function use;
+- imported `&mut self` methods;
+- imported generic functions, including a generic calling another generic;
 - building and executing a multi-module binary (exit 42);
 - missing imports;
 - dependency cycles;

@@ -1339,7 +1339,10 @@ impl Parser {
         }
         matches!(
             (&self.token_at(1).kind, &self.token_at(2).kind),
-            (TokenKind::RBrace, _) | (TokenKind::Ident(_), TokenKind::Colon)
+            (TokenKind::RBrace, _)
+                | (TokenKind::Ident(_), TokenKind::Colon)
+                | (TokenKind::Ident(_), TokenKind::Comma)
+                | (TokenKind::Ident(_), TokenKind::RBrace)
         )
     }
 

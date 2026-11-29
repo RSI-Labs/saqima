@@ -35,6 +35,7 @@ pub fn collect_exports(module: &Module) -> (Externals, Vec<Diagnostic>) {
     let mut checker = TypeChecker::new(module.clone());
     checker.collect_definitions();
     checker.collect_functions();
+    checker.collect_methods();
     let structs = checker
         .structs
         .iter()
@@ -53,15 +54,97 @@ pub fn collect_exports(module: &Module) -> (Externals, Vec<Diagnostic>) {
         .filter(|(_, signature)| signature.is_public)
         .map(|(name, signature)| (name.clone(), signature.clone()))
         .collect();
+    let methods = checker
+        .method_defs
+        .iter()
+        .filter(|(_, (_, signature))| signature.is_public)
+        .map(|(name, (_, signature))| (name.clone(), signature.clone()))
+        .collect();
     (
         Externals {
             structs,
             enums,
             functions,
+            methods,
+            generic_functions: BTreeMap::new(),
             effects: checker.effects.clone(),
         },
         checker.diagnostics,
     )
+}
+
+/// Build an export table from a checked program, including typed generic
+/// function bodies that importers need for monomorphization.
+pub fn exports_from_program(program: &TypedProgram) -> Externals {
+    let structs = program
+        .structs
+        .iter()
+        .filter(|(_, info)| info.is_public)
+        .map(|(name, info)| (name.clone(), info.clone()))
+        .collect();
+    let enums = program
+        .enums
+        .iter()
+        .filter(|(_, info)| info.is_public)
+        .map(|(name, info)| (name.clone(), info.clone()))
+        .collect();
+    let mut functions = BTreeMap::new();
+    let mut generic_functions = BTreeMap::new();
+    for function in program.functions.values() {
+        if !function.is_public {
+            continue;
+        }
+        let signature = FnSig {
+            module: program.module.clone(),
+            name: function.name.clone(),
+            params: function
+                .params
+                .iter()
+                .map(|param| param.ty.clone())
+                .collect(),
+            ret: function.ret.clone(),
+            effects: function.effects.clone(),
+            generic_params: function.generic_params.clone(),
+            is_async: function.is_async,
+            is_public: true,
+        };
+        if function.generic_params.is_empty() {
+            functions.insert(function.name.clone(), signature);
+        } else {
+            generic_functions.insert(function.name.clone(), function.clone());
+        }
+    }
+    let mut methods = BTreeMap::new();
+    for function in program.methods.values() {
+        if !function.is_public {
+            continue;
+        }
+        methods.insert(
+            function.name.clone(),
+            FnSig {
+                module: program.module.clone(),
+                name: function.name.clone(),
+                params: function
+                    .params
+                    .iter()
+                    .map(|param| param.ty.clone())
+                    .collect(),
+                ret: function.ret.clone(),
+                effects: function.effects.clone(),
+                generic_params: function.generic_params.clone(),
+                is_async: function.is_async,
+                is_public: true,
+            },
+        );
+    }
+    Externals {
+        structs,
+        enums,
+        functions,
+        methods,
+        generic_functions,
+        effects: program.effects.clone(),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +174,7 @@ pub struct TypeChecker {
     locals: Vec<LocalInfo>,
     loop_depth: usize,
     externals: Externals,
+    external_methods: BTreeMap<String, FnSig>,
 }
 
 impl TypeChecker {
@@ -100,12 +184,32 @@ impl TypeChecker {
 
     pub fn with_externals(module: Module, externals: Externals) -> Self {
         let module_name = module.name.as_dotted_string();
+        let mut functions = externals.functions.clone();
+        for (name, function) in &externals.generic_functions {
+            functions.insert(
+                name.clone(),
+                FnSig {
+                    module: function.module.clone(),
+                    name: name.clone(),
+                    params: function
+                        .params
+                        .iter()
+                        .map(|param| param.ty.clone())
+                        .collect(),
+                    ret: function.ret.clone(),
+                    effects: function.effects.clone(),
+                    generic_params: function.generic_params.clone(),
+                    is_async: function.is_async,
+                    is_public: true,
+                },
+            );
+        }
         Self {
             module,
             module_name,
             structs: externals.structs.clone(),
             enums: externals.enums.clone(),
-            functions: externals.functions.clone(),
+            functions,
             fn_defs: BTreeMap::new(),
             method_defs: BTreeMap::new(),
             impl_type: None,
@@ -115,6 +219,7 @@ impl TypeChecker {
             scopes: Vec::new(),
             locals: Vec::new(),
             loop_depth: 0,
+            external_methods: externals.methods.clone(),
             externals,
         }
     }
@@ -169,6 +274,8 @@ impl TypeChecker {
             function_order,
             effects: self.effects,
             externals: self.externals.functions.clone(),
+            external_methods: self.external_methods.clone(),
+            external_generic_functions: self.externals.generic_functions.clone(),
         });
 
         if let Some(program) = &program {
@@ -689,6 +796,7 @@ impl TypeChecker {
             .unwrap_or_default();
 
         let typed = TypedFunction {
+            module: self.module_name.clone(),
             name: key.to_string(),
             params: function
                 .params
@@ -1364,7 +1472,18 @@ impl TypeChecker {
                 return TypedExpr::error(span);
             };
             let key = format!("{struct_name}::{}", field.name);
-            let Some((_, signature)) = self.method_defs.get(&key).cloned() else {
+            let signature = if let Some((_, signature)) = self.method_defs.get(&key) {
+                signature.clone()
+            } else if let Some(signature) = self.external_methods.get(&key).cloned() {
+                if !signature.generic_params.is_empty() {
+                    self.error(
+                        "SAQ1014",
+                        "generic imported methods are not supported yet",
+                        span,
+                    );
+                }
+                signature
+            } else {
                 self.error(
                     "SAQ1002",
                     format!("struct `{struct_name}` has no method `{}`", field.name),
@@ -1372,9 +1491,6 @@ impl TypeChecker {
                 );
                 return TypedExpr::error(span);
             };
-            if !signature.generic_params.is_empty() {
-                self.error("SAQ1014", "generic methods are not supported yet", span);
-            }
             let self_ty = signature.params.first().cloned().unwrap_or(Ty::Error);
             let receiver = match (&self_ty, &receiver.ty) {
                 (Ty::Ref { mutable, .. }, Ty::Struct(_)) => {
@@ -1439,7 +1555,7 @@ impl TypeChecker {
             self.record_effects(&signature.effects, span);
             return TypedExpr::new(
                 TypedExprKind::Call {
-                    module: self.module_name.clone(),
+                    module: signature.module.clone(),
                     function: key,
                     args: final_args,
                     type_args: Vec::new(),
@@ -1504,11 +1620,14 @@ impl TypeChecker {
                 span,
             );
         }
-        if signature.module != self.module_name && !signature.generic_params.is_empty() {
+        if signature.module != self.module_name
+            && !signature.generic_params.is_empty()
+            && !self.externals.generic_functions.contains_key(name)
+        {
             self.error(
                 "SAQ1014",
                 format!(
-                    "generic function `{name}` from module `{}` cannot be called across modules yet",
+                    "generic function `{name}` from module `{}` has no exported body",
                     signature.module
                 ),
                 span,

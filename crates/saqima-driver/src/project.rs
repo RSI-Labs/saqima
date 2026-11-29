@@ -14,7 +14,7 @@ use saqima_codegen_llvm::{emit_llvm_ir, link_llvm_ir, CodegenError, CodegenOptio
 use saqima_common::{ContentHash, Diagnostic, Span};
 use saqima_interface::ModuleInterface;
 use saqima_parser::parse_module;
-use saqima_typeck::{collect_exports, Externals, TypeChecker, TypedProgram};
+use saqima_typeck::{collect_exports, exports_from_program, Externals, TypeChecker, TypedProgram};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -201,6 +201,7 @@ impl Project {
     pub fn check(&self) -> ProjectCheck {
         let mut modules = Vec::new();
         let mut globals = Vec::new();
+        let mut exports_by_name: BTreeMap<String, Externals> = BTreeMap::new();
 
         for name in &self.order {
             let Some(module) = self.modules.get(name) else {
@@ -209,10 +210,17 @@ impl Project {
             let mut externals = Externals::default();
             let mut diagnostics = module.export_diagnostics.clone();
             for dependency in self.dependencies.get(name).into_iter().flatten() {
-                if let Some(dependency_module) = self.modules.get(dependency) {
-                    if let Err(message) = externals.merge(&dependency_module.exports) {
-                        diagnostics.push(Diagnostic::error("SAQ2001", message, Span::empty(0)));
-                    }
+                let dependency_exports = exports_by_name
+                    .get(dependency)
+                    .cloned()
+                    .or_else(|| {
+                        self.modules
+                            .get(dependency)
+                            .map(|module| module.exports.clone())
+                    })
+                    .unwrap_or_default();
+                if let Err(message) = externals.merge(&dependency_exports) {
+                    diagnostics.push(Diagnostic::error("SAQ2001", message, Span::empty(0)));
                 }
             }
 
@@ -225,6 +233,12 @@ impl Project {
             let interface_hash = module
                 .interface_hash
                 .unwrap_or_else(|| interface.interface_content_hash());
+            let exports = checked
+                .program
+                .as_ref()
+                .map(exports_from_program)
+                .unwrap_or_else(|| module.exports.clone());
+            exports_by_name.insert(name.clone(), exports);
             globals.extend(diagnostics.clone());
             modules.push(ProjectModuleCheck {
                 name: name.clone(),
@@ -405,9 +419,18 @@ mod tests {
             lib.join("math.sqi"),
             r#"
             module lib.math;
-            pub struct Pair { pub x: i32, pub y: i32 }
-            pub fn add(a: i32, b: i32) -> i32 { a + b }
-            pub fn sum(pair: Pair) -> i32 { pair.x + pair.y }
+            pub struct Counter { pub value: i32 }
+            impl Counter {
+                pub fn add(&mut self, delta: i32) -> i32 {
+                    self.value = self.value + delta;
+                    self.value
+                }
+            }
+            pub fn make(value: i32) -> Counter {
+                Counter { value }
+            }
+            pub fn identity<T>(value: T) -> T { value }
+            pub fn twice<T>(value: T) -> T { identity(value) }
             "#,
         )
         .unwrap();
@@ -417,8 +440,9 @@ mod tests {
             module app.main;
             import lib.math;
             fn main() -> i32 {
-                let pair = Pair { x: 40, y: 2 };
-                sum(pair) + add(0, 0)
+                let base = twice(40);
+                let mut counter = make(base);
+                counter.add(2)
             }
             "#,
         )
@@ -444,7 +468,15 @@ mod tests {
         let check = project.check();
         assert!(check.is_ok(), "{:?}", check.diagnostics);
         assert_eq!(check.modules.len(), 2);
-        assert!(check.module("app.main").unwrap().program.is_some());
+        let app = check
+            .module("app.main")
+            .unwrap()
+            .program
+            .as_ref()
+            .expect("app program");
+        assert!(app.external_methods.contains_key("Counter::add"));
+        assert!(app.external_generic_functions.contains_key("identity"));
+        assert!(app.external_generic_functions.contains_key("twice"));
     }
 
     #[test]

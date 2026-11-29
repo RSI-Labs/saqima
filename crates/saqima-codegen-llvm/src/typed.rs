@@ -182,7 +182,12 @@ impl<'a> Emitter<'a> {
         self.out
             .push_str("declare i32 @printf(ptr, ...)\ndeclare void @exit(i32)\n\n");
 
-        for signature in self.program.externals.values() {
+        for signature in self
+            .program
+            .externals
+            .values()
+            .chain(self.program.external_methods.values())
+        {
             if !signature.generic_params.is_empty() {
                 continue;
             }
@@ -1828,14 +1833,29 @@ impl<'a> Emitter<'a> {
 }
 
 struct FunctionResolver {
-    definitions: BTreeMap<String, TypedFunction>,
+    definitions: BTreeMap<(String, String), TypedFunction>,
     resolved: BTreeMap<String, TypedFunction>,
     queue: Vec<TypedFunction>,
+    local_module: String,
 }
 
 impl FunctionResolver {
-    fn specialize(&mut self, name: &str, type_args: &[Ty]) -> Result<String, CodegenError> {
-        let specialized_name = specialized_name(name, type_args);
+    fn specialize(
+        &mut self,
+        module: &str,
+        name: &str,
+        type_args: &[Ty],
+    ) -> Result<String, CodegenError> {
+        let specialized_name = if module == self.local_module {
+            specialized_name(name, type_args)
+        } else {
+            format!(
+                "imported_{}_{}__{}",
+                sanitize(module),
+                sanitize(name),
+                type_args.iter().map(ty_tag).collect::<Vec<_>>().join("_")
+            )
+        };
         if self.resolved.contains_key(&specialized_name)
             || self
                 .queue
@@ -1844,9 +1864,15 @@ impl FunctionResolver {
         {
             return Ok(specialized_name);
         }
-        let definition = self.definitions.get(name).cloned().ok_or_else(|| {
-            CodegenError::Unsupported(format!("generic function `{name}` is not defined"))
-        })?;
+        let definition = self
+            .definitions
+            .get(&(module.to_string(), name.to_string()))
+            .cloned()
+            .ok_or_else(|| {
+                CodegenError::Unsupported(format!(
+                    "generic function `{name}` from `{module}` is not defined"
+                ))
+            })?;
         if definition.generic_params.len() != type_args.len() {
             return Err(CodegenError::Unsupported(format!(
                 "generic function `{name}` expects {} type argument(s), found {}",
@@ -1871,21 +1897,36 @@ fn resolve_program(
 ) -> Result<BTreeMap<String, TypedFunction>, CodegenError> {
     let mut definitions = BTreeMap::new();
     for function in program.functions.values() {
-        definitions.insert(function.name.clone(), function.clone());
+        definitions.insert(
+            (program.module.clone(), function.name.clone()),
+            function.clone(),
+        );
     }
     for function in program.methods.values() {
-        definitions.insert(function.name.clone(), function.clone());
+        definitions.insert(
+            (program.module.clone(), function.name.clone()),
+            function.clone(),
+        );
+    }
+    for function in program.external_generic_functions.values() {
+        definitions.insert(
+            (function.module.clone(), function.name.clone()),
+            function.clone(),
+        );
     }
 
     let seeds: Vec<TypedFunction> = definitions
-        .values()
-        .filter(|function| function.generic_params.is_empty())
-        .cloned()
+        .iter()
+        .filter(|((module, _), function)| {
+            module == &program.module && function.generic_params.is_empty()
+        })
+        .map(|(_, function)| function.clone())
         .collect();
     let mut resolver = FunctionResolver {
         definitions,
         resolved: BTreeMap::new(),
         queue: seeds,
+        local_module: program.module.clone(),
     };
 
     while let Some(mut function) = resolver.queue.pop() {
@@ -1933,17 +1974,18 @@ fn rewrite_block(
 fn rewrite_expr(expr: &mut TypedExpr, resolver: &mut FunctionResolver) -> Result<(), CodegenError> {
     match &mut expr.kind {
         TypedExprKind::Call {
+            module,
             function,
             args,
             type_args,
-            ..
         } => {
             for arg in args {
                 rewrite_expr(arg, resolver)?;
             }
             if !type_args.is_empty() {
-                let specialized = resolver.specialize(function, type_args)?;
+                let specialized = resolver.specialize(module, function, type_args)?;
                 *function = specialized;
+                *module = resolver.local_module.clone();
                 type_args.clear();
             }
         }
@@ -2034,6 +2076,7 @@ fn substitute_function(
     let mut function = definition.clone();
     function.name = name;
     function.generic_params.clear();
+    function.module = definition.module.clone();
     function.params = definition
         .params
         .iter()

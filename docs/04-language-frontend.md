@@ -275,7 +275,7 @@ and FFI trade-offs; this is an open decision.
 
 ## Not implemented yet
 
-- imported methods and generic imported functions;
+- generic imported methods and private-helper closure for imported generics;
 - full NLL region inference and lifetime elision;
 - trait coherence, specialization and dynamic `dyn Trait` dispatch;
 - effect handlers at runtime;

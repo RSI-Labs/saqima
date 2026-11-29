@@ -93,23 +93,24 @@ source hash → interface hash → action key → LLVM IR → executable → act
 $ saq check examples/project
 project: examples/project
 modules: 2
-  lib.math  b8e9aadc0cfd5f0f5d399f89437868cd00e8396eeaf07e7a5672d32a9ec29ec2  0 diagnostic(s)
-  app.main  56edd9b1b06eae069bf15785f7ddf212e0337d37bfa2ee2d7088154fb3668b13  0 diagnostic(s)
+  lib.math  682dec837375335ca7c4dd8a76276c7f4a6d7bb6fa4c478d1b9ae7cf3bb97f8a  0 diagnostic(s)
+  app.main  eddebf405fa407629bbb9bd999cd672e1041563ab2371027365c314b73022c87  0 diagnostic(s)
 
 $ saq build examples/project --optimization release --run
 project cache: miss
 project: examples/project
 modules: 2
-  lib.math  b8e9aadc...
-  app.main  56edd9b1...
-project key: 1f50f7a7...
+  lib.math  682dec83...
+  app.main  eddebf40...
+project key: 006641ff...
 output: examples/project.out
 exit code: 42
 ```
 
-The dependency module exports a struct and free functions; the main module
-imports it, uses the struct layout, calls the functions across the LLVM
-declaration boundary, and links to one executable. See
+The dependency module exports a struct, a public `&mut self` method, and
+generic functions; the main module imports them, uses the struct layout, calls
+the method across the LLVM declaration boundary, monomorphizes the generic
+bodies locally, and links to one executable. See
 [`22-project-compiler.md`](22-project-compiler.md).
 
 ## 5. Global Manager end-to-end
@@ -222,7 +223,7 @@ all relative links resolve
 
 - full NLL region inference and lifetime elision;
 - struct/nested enum payloads and dynamic `dyn Trait` dispatch;
-- imported methods and generic imported functions;
+- generic imported methods and private helper closure for imported generics;
 - real async suspension (v0 executes async functions eagerly);
 - persistent query-database reuse across processes;
 - remote worker execution;

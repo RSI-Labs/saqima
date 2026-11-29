@@ -72,6 +72,7 @@ pub struct TypedParam {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TypedFunction {
+    pub module: String,
     pub name: String,
     pub params: Vec<TypedParam>,
     pub ret: Ty,
@@ -96,13 +97,20 @@ pub struct TypedProgram {
     /// Public functions from imported modules, used by codegen to emit
     /// declarations and by diagnostics.
     pub externals: BTreeMap<String, FnSig>,
+    /// Public methods from imported modules.
+    pub external_methods: BTreeMap<String, FnSig>,
+    /// Typed bodies of imported generic functions. They are monomorphized into
+    /// the importing module when a call site provides concrete type arguments.
+    pub external_generic_functions: BTreeMap<String, TypedFunction>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Externals {
     pub structs: BTreeMap<String, StructInfo>,
     pub enums: BTreeMap<String, EnumInfo>,
     pub functions: BTreeMap<String, FnSig>,
+    pub methods: BTreeMap<String, FnSig>,
+    pub generic_functions: BTreeMap<String, TypedFunction>,
     pub effects: BTreeSet<String>,
 }
 
@@ -111,6 +119,8 @@ impl Externals {
         self.structs.is_empty()
             && self.enums.is_empty()
             && self.functions.is_empty()
+            && self.methods.is_empty()
+            && self.generic_functions.is_empty()
             && self.effects.is_empty()
     }
 
@@ -132,6 +142,24 @@ impl Externals {
                 .is_some()
             {
                 return Err(format!("duplicate imported function `{name}`"));
+            }
+        }
+        for (name, signature) in &other.methods {
+            if self
+                .methods
+                .insert(name.clone(), signature.clone())
+                .is_some()
+            {
+                return Err(format!("duplicate imported method `{name}`"));
+            }
+        }
+        for (name, function) in &other.generic_functions {
+            if self
+                .generic_functions
+                .insert(name.clone(), function.clone())
+                .is_some()
+            {
+                return Err(format!("duplicate imported generic function `{name}`"));
             }
         }
         for effect in &other.effects {

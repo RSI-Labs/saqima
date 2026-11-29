@@ -92,7 +92,7 @@ Status values:
 | Part VI | effects/handlers | docs/04, 05 | syntax; checker/handlers planned |
 | Part VII | async/threads/tasks/processes | docs/04, 05, 10 | syntax + handle ABI; runtime planned |
 | Part VIII | control flow/patterns/defer | docs/04, crates/saqima-parser | parser done; typeck planned |
-| Part IX | modules/packages | docs/04, 09, 22 | project multi-module builds, manifest, resolver and registry done; imported methods pending |
+| Part IX | modules/packages | docs/04, 09, 22 | project multi-module builds, imported methods/generic bodies, manifest, resolver and registry done; generic imported methods pending |
 | Part X | stable ABI | docs/05 | model + compatibility checker; conformance P6 |
 | Part XI | compiler pipeline/LLVM | docs/03, crates/saqima-codegen-llvm | frontend/typeck/LLVM subset done; canonical IR/query DB planned |
 | Part XII | global artifact system | docs/06, 07 | done (v0) |

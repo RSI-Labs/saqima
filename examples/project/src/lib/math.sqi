@@ -1,14 +1,24 @@
 module lib.math;
 
-pub struct Pair {
-    pub x: i32,
-    pub y: i32,
+pub struct Counter {
+    pub value: i32,
 }
 
-pub fn add(a: i32, b: i32) -> i32 {
-    a + b
+impl Counter {
+    pub fn add(&mut self, delta: i32) -> i32 {
+        self.value = self.value + delta;
+        self.value
+    }
 }
 
-pub fn sum(pair: Pair) -> i32 {
-    pair.x + pair.y
+pub fn make(value: i32) -> Counter {
+    Counter { value }
+}
+
+pub fn identity<T>(value: T) -> T {
+    value
+}
+
+pub fn twice<T>(value: T) -> T {
+    identity(value)
 }
