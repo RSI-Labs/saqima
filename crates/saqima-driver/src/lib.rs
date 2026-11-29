@@ -30,8 +30,8 @@ use saqima_codegen_llvm::{
     DebugMap, FunctionDef,
 };
 use saqima_common::{
-    hash_canonical_json, ContentHash, Diagnostic, Span, INTERFACE_FORMAT_VERSION,
-    MODULE_ABI_VERSION, RUNTIME_ABI_VERSION,
+    hash_canonical_json, CancellationToken, ContentHash, Diagnostic, Span,
+    INTERFACE_FORMAT_VERSION, MODULE_ABI_VERSION, RUNTIME_ABI_VERSION,
 };
 use saqima_interface::{InterfaceItem, ModuleInterface};
 use saqima_ir::{CanonicalFunction, CanonicalModule};
@@ -650,6 +650,35 @@ impl Compiler {
         output
     }
 
+    /// Check with cooperative cancellation for an in-flight request.
+    ///
+    /// Returns `None` when the token is already cancelled or becomes cancelled
+    /// while checking. The caller should answer with the protocol's cancelled
+    /// error instead of partial diagnostics.
+    pub fn check_source_cancellable(
+        &self,
+        source: &str,
+        fallback_module: &str,
+        cancellation: &CancellationToken,
+    ) -> Option<CheckOutput> {
+        if cancellation.is_cancelled() {
+            return None;
+        }
+        let source_hash = ModuleInterface::source_hash(source);
+        let output = self.check_source_with_externals_uncached(
+            source,
+            fallback_module,
+            source_hash,
+            Externals::default(),
+            Some(cancellation.clone()),
+        );
+        if cancellation.is_cancelled() {
+            None
+        } else {
+            Some(output)
+        }
+    }
+
     /// Check a source module against decoded `.smi` interface externals.
     pub fn check_source_with_interface(
         &self,
@@ -674,6 +703,7 @@ impl Compiler {
                 fallback_module,
                 source_hash,
                 externals,
+                None,
             ),
             Err(message) => CheckOutput {
                 module: fallback_module.to_string(),
@@ -701,6 +731,7 @@ impl Compiler {
             fallback_module,
             source_hash,
             Externals::default(),
+            None,
         )
     }
 
@@ -710,6 +741,7 @@ impl Compiler {
         fallback_module: &str,
         source_hash: ContentHash,
         externals: Externals,
+        cancellation: Option<CancellationToken>,
     ) -> CheckOutput {
         let parsed = parse_module(source);
         if !parsed.errors.is_empty() {
@@ -745,6 +777,9 @@ impl Compiler {
             }) as Box<dyn FunctionBodyCache>
         });
         let mut checker = TypeChecker::with_externals(module, externals).with_source(source);
+        if let Some(cancellation) = cancellation {
+            checker = checker.with_cancellation(cancellation);
+        }
         if let Some(cache) = body_cache {
             checker = checker.with_body_cache(cache);
         }

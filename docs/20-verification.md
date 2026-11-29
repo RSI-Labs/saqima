@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 532
+total tests: 534
 ```
 
 Coverage includes:
@@ -90,7 +90,7 @@ Coverage includes:
   project link path;
 - trait coherence, overlap detection and the module-scoped orphan rule;
 - LSP workspace indexing, cross-file definition/references, workspace symbols
-  and pre-dispatch request cancellation;
+  and mid-request cooperative cancellation;
 - user-defined async destructors for live parameters, locals and results,
   driven on cancel, completion and executor shutdown;
 - resource-aware worker admission (capabilities/CPU/memory/sandbox) with
@@ -1491,8 +1491,8 @@ Limitations:
 
 - formatting is whole-document; incremental/range formatting is not implemented;
 - code actions only expose linter fixes, not compiler quick fixes;
-- completion, navigation, rename, semantic tokens and cancellation remain
-  planned.
+- completion, navigation, rename and semantic tokens are implemented in the
+  sections below; cancellation is mid-request cooperative.
 
 ## 4u. Test runner
 
@@ -2541,9 +2541,10 @@ dispatched yet, the next JSON-RPC response is:
 }
 ```
 
-A later request with a different ID runs normally. Because the server currently
-dispatches requests synchronously, cancellation of an already-running request
-is best-effort rather than an interrupt.
+A reader thread continues consuming framed messages while a request runs. It
+sets a per-request token; typechecking and workspace scans poll it, and the
+dispatcher returns `-32800` instead of a stale result. Pre-dispatch cancellation
+is also supported.
 
 ### Evidence
 
@@ -2559,9 +2560,9 @@ running 1 test
 test result: ok. 1 passed
 
 $ cargo test -p saqima-lsp --quiet
-running 33 tests
-.................................
-test result: ok. 33 passed
+running 35 tests
+...................................
+test result: ok. 35 passed
 ```
 
 Coverage:
@@ -2570,6 +2571,8 @@ Coverage:
 - `workspace_symbol_search_and_empty_index`
 - `json_rpc_workspace_definition_references_and_symbols`
 - `json_rpc_cancellation_skips_the_cancelled_request`
+- `workspace_scan_honors_a_preexisting_cancellation_token`
+- `json_rpc_cancellation_interrupts_a_workspace_scan`
 
 `scripts/check.sh` adds:
 
@@ -2584,7 +2587,9 @@ uncancelled request finds `helper`.
 Limitations: the workspace index is name-based and reparses files on open/change;
 it does not resolve imports or types across files, reports duplicate names in URI
 order, has no file-watcher/persistent index, and `textDocument/rename` remains
-single-document. Cancellation is checked before dispatch, not mid-request.
+single-document. Cancellation is cooperative mid-request: typecheck/workspace
++scan loops poll the request token, but a blocking operation that never polls it
++cannot be forcibly preempted.
 
 ## 4ag. User-defined async destructors
 
@@ -3459,7 +3464,7 @@ running 1 test
 test result: ok. 1 passed
 
 $ cargo test --workspace --quiet
-tests=532
+tests=534
 ```
 
 Coverage:
@@ -3579,7 +3584,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 27 workspace crates
-~53,300 lines of Rust
+~53,700 lines of Rust
 ```
 
 ## 7. What this does not prove

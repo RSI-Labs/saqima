@@ -156,7 +156,7 @@ storage stays under quota.
 - registry client and server;
 - source/interface/binary packages;
 - signatures and provenance;
-- full LSP (workspace index and cancellation are implemented; completion resolve and mid-request cancellation remain);
+- full LSP (workspace index and mid-request cancellation are implemented; completion resolve remains);
 - richer LSP actions (formatter, linter, test runner and docs generator are implemented);
 - test runner, docs and debugger integration (implemented as `saq test`, `saqdoc` and `saqdbg`);
 - workspace support.
@@ -239,5 +239,5 @@ P1–P4.
 | P2 | partial: canonical IR v9 → IR-native LLVM → clang executable, async state machines, work-stealing task runtime, DWARF/dSYM debug info, `saqdbg` and optional ThinLTO; formal ABI lowering pending |
 | P3 | partial: ActionKey, interface hash, local action cache, canonical IR, persistent check queries, function-granular value/body reuse, project-wide module/function dependency cache, cross-package graph invalidation, IR-keyed codegen cache, incremental project linking, LRU/byte-budget eviction and a persistent package metadata cache with signing/vendoring |
 | P4 | partial: leases, roots, GC, actions, worker claim/lease/heartbeat/complete, resource-aware admission (capabilities/CPU/memory/sandbox), sandboxed worker execution with retained failure logs, remote source build and dashboard; live-pressure scheduling and quota enforcement pending |
-| P5 | partial: manifest/lockfile/resolver, registry, LSP diagnostics + formatting/code actions + definition/completion/rename/hover/signature help/semantic tokens + workspace index/references/cancellation, `saqfmt`, `saqlint`, `saq test`, `saqdoc` and `saqdbg`; completion resolve and mid-request cancellation pending |
+| P5 | partial: manifest/lockfile/resolver, registry, LSP diagnostics + formatting/code actions + definition/completion/rename/hover/signature help/semantic tokens + workspace index/references and mid-request cancellation, `saqfmt`, `saqlint`, `saq test`, `saqdoc` and `saqdbg`; completion resolve pending |
 | P6 | partial: versioned `AbiHost`/minor-range admission, cross-compiler stable-boundary checks, versioned fixtures and an old-artifact/current-module link+run test; full conformance matrix, cross-version trait/effect interface reconstruction and async/effect/generic dictionary conformance pending |

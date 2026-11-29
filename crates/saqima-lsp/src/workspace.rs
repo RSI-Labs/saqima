@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use saqima_common::Span;
+use saqima_common::{CancellationToken, Span};
 
 use crate::symbols::SymbolIndex;
 
@@ -25,12 +25,15 @@ pub(crate) struct WorkspaceIndex {
 }
 
 impl WorkspaceIndex {
-    pub(crate) fn load(root: &Path) -> Self {
+    pub(crate) fn load_with_cancel(root: &Path, cancellation: Option<&CancellationToken>) -> Self {
         let mut paths = Vec::new();
-        collect_sources(root, &mut paths);
+        collect_sources(root, &mut paths, cancellation);
         paths.sort();
         let mut index = Self::default();
         for path in paths {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                break;
+            }
             let Ok(source) = std::fs::read_to_string(&path) else {
                 continue;
             };
@@ -100,8 +103,15 @@ impl WorkspaceIndex {
 
     /// Find a non-local declaration by name. The files are visited in URI
     /// order, which keeps the result stable when a name is duplicated.
-    pub(crate) fn definition(&self, name: &str) -> Option<(String, Span)> {
+    pub(crate) fn definition_with_cancel(
+        &self,
+        name: &str,
+        cancellation: Option<&CancellationToken>,
+    ) -> Option<(String, Span)> {
         for (uri, file) in &self.files {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                return None;
+            }
             let Some(index) = &file.index else {
                 continue;
             };
@@ -117,9 +127,16 @@ impl WorkspaceIndex {
     }
 
     /// All declaration spans of `name` across the workspace.
-    pub(crate) fn declarations(&self, name: &str) -> Vec<(String, Span)> {
+    pub(crate) fn declarations_with_cancel(
+        &self,
+        name: &str,
+        cancellation: Option<&CancellationToken>,
+    ) -> Vec<(String, Span)> {
         let mut declarations = Vec::new();
         for (uri, file) in &self.files {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                break;
+            }
             let Some(index) = &file.index else {
                 continue;
             };
@@ -134,9 +151,16 @@ impl WorkspaceIndex {
 
     /// All identifier occurrences of `name` across the workspace. The result
     /// includes declarations; callers can filter them with `declarations`.
-    pub(crate) fn occurrences(&self, name: &str) -> Vec<(String, Span)> {
+    pub(crate) fn occurrences_with_cancel(
+        &self,
+        name: &str,
+        cancellation: Option<&CancellationToken>,
+    ) -> Vec<(String, Span)> {
         let mut occurrences = Vec::new();
         for (uri, file) in &self.files {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                break;
+            }
             for span in crate::symbols::occurrences(&file.source, name, None) {
                 occurrences.push((uri.clone(), span));
             }
@@ -144,14 +168,24 @@ impl WorkspaceIndex {
         occurrences
     }
 
-    pub(crate) fn symbols(&self, query: &str) -> Vec<WorkspaceSymbol> {
+    pub(crate) fn symbols_with_cancel(
+        &self,
+        query: &str,
+        cancellation: Option<&CancellationToken>,
+    ) -> Vec<WorkspaceSymbol> {
         let query = query.to_lowercase();
         let mut symbols = Vec::new();
         for (uri, file) in &self.files {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                break;
+            }
             let Some(index) = &file.index else {
                 continue;
             };
             for definition in &index.defs {
+                if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                    return symbols;
+                }
                 if definition.local {
                     continue;
                 }
@@ -188,12 +222,18 @@ pub(crate) struct WorkspaceSymbol {
     pub container: String,
 }
 
-fn collect_sources(path: &Path, out: &mut Vec<PathBuf>) {
+fn collect_sources(path: &Path, out: &mut Vec<PathBuf>, cancellation: Option<&CancellationToken>) {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return;
+    }
     if path.is_dir() {
         let Ok(entries) = std::fs::read_dir(path) else {
             return;
         };
         for entry in entries.flatten() {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                return;
+            }
             let path = entry.path();
             let name = path
                 .file_name()
@@ -207,7 +247,7 @@ fn collect_sources(path: &Path, out: &mut Vec<PathBuf>) {
             {
                 continue;
             }
-            collect_sources(&path, out);
+            collect_sources(&path, out, cancellation);
         }
     } else if path.extension().and_then(|extension| extension.to_str()) == Some("sqi") {
         out.push(path.to_path_buf());

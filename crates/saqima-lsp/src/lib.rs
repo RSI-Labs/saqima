@@ -6,11 +6,12 @@
 //! and the LSP `Content-Length` framing.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
-use saqima_common::Diagnostic;
+use saqima_common::{CancellationToken, Diagnostic};
 use saqima_driver::{Compiler, DriverError, FunctionReuse};
 use saqima_lint::{lint_source_with, LintOptions, PARSE_ERROR};
 
@@ -19,6 +20,23 @@ mod semantic;
 mod symbols;
 mod workspace;
 use serde_json::{json, Value};
+
+#[derive(Debug, Default)]
+struct CancellationState {
+    pending: BTreeSet<String>,
+    active: BTreeMap<String, CancellationToken>,
+}
+
+impl CancellationState {
+    fn cancel(&mut self, id: &Value) {
+        let key = id.to_string();
+        if let Some(token) = self.active.get(&key) {
+            token.cancel();
+        } else {
+            self.pending.insert(key);
+        }
+    }
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct LanguageServer {
@@ -29,8 +47,10 @@ pub struct LanguageServer {
     /// Parsed `.sqi` files under the workspace root.
     workspace: RefCell<workspace::WorkspaceIndex>,
     workspace_root: RefCell<Option<std::path::PathBuf>>,
-    /// Request IDs cancelled before dispatch (LSP `$/cancelRequest`).
-    cancelled: RefCell<std::collections::BTreeSet<String>>,
+    /// Cancellation tokens are written by the reader thread and read by the
+    /// request dispatcher.
+    cancellations: Arc<Mutex<CancellationState>>,
+    active_token: RefCell<Option<CancellationToken>>,
 }
 
 impl LanguageServer {
@@ -40,7 +60,8 @@ impl LanguageServer {
             documents: RefCell::new(BTreeMap::new()),
             workspace: RefCell::new(workspace::WorkspaceIndex::default()),
             workspace_root: RefCell::new(None),
-            cancelled: RefCell::new(std::collections::BTreeSet::new()),
+            cancellations: Arc::new(Mutex::new(CancellationState::default())),
+            active_token: RefCell::new(None),
         }
     }
 
@@ -51,7 +72,8 @@ impl LanguageServer {
             documents: RefCell::new(BTreeMap::new()),
             workspace: RefCell::new(workspace::WorkspaceIndex::default()),
             workspace_root: RefCell::new(None),
-            cancelled: RefCell::new(std::collections::BTreeSet::new()),
+            cancellations: Arc::new(Mutex::new(CancellationState::default())),
+            active_token: RefCell::new(None),
         })
     }
 
@@ -83,8 +105,16 @@ impl LanguageServer {
 
     /// Scan a directory for `.sqi` files and build the workspace symbol index.
     pub fn set_workspace_root(&self, root: impl AsRef<Path>) {
+        self.set_workspace_root_with_cancel(root, None);
+    }
+
+    fn set_workspace_root_with_cancel(
+        &self,
+        root: impl AsRef<Path>,
+        cancellation: Option<&CancellationToken>,
+    ) {
         let root = root.as_ref().to_path_buf();
-        let index = workspace::WorkspaceIndex::load(&root);
+        let index = workspace::WorkspaceIndex::load_with_cancel(&root, cancellation);
         *self.workspace_root.borrow_mut() = Some(root);
         *self.workspace.borrow_mut() = index;
     }
@@ -93,14 +123,47 @@ impl LanguageServer {
         self.workspace.borrow().file_count()
     }
 
-    /// Mark a request as cancelled. Cancellation is checked when the request
-    /// reaches the dispatcher (the LSP client may send it before dispatch).
+    /// Mark a request as cancelled. If the request is already executing, its
+    /// token is set immediately; otherwise it is remembered until dispatch.
     pub fn cancel_request(&self, id: &Value) {
-        self.cancelled.borrow_mut().insert(id.to_string());
+        if let Ok(mut state) = self.cancellations.lock() {
+            state.cancel(id);
+        }
     }
 
-    pub(crate) fn take_cancelled(&self, id: &Value) -> bool {
-        self.cancelled.borrow_mut().remove(&id.to_string())
+    fn begin_request(&self, id: &Value) -> CancellationToken {
+        let key = id.to_string();
+        let token = CancellationToken::new();
+        if let Ok(mut state) = self.cancellations.lock() {
+            if state.pending.remove(&key) {
+                token.cancel();
+            }
+            state.active.insert(key, token.clone());
+        }
+        *self.active_token.borrow_mut() = Some(token.clone());
+        token
+    }
+
+    fn finish_request(&self, id: &Value) {
+        if let Ok(mut state) = self.cancellations.lock() {
+            state.active.remove(&id.to_string());
+        }
+        *self.active_token.borrow_mut() = None;
+    }
+
+    fn active_cancellation(&self) -> Option<CancellationToken> {
+        self.active_token.borrow().clone()
+    }
+
+    fn check_with_active_cancellation(
+        &self,
+        source: &str,
+        uri: &str,
+    ) -> Option<saqima_driver::CheckOutput> {
+        match self.active_cancellation() {
+            Some(token) => self.compiler.check_source_cancellable(source, uri, &token),
+            None => Some(self.compiler.check_source(source, uri)),
+        }
     }
 
     pub fn document(&self, uri: &str) -> Option<String> {
@@ -165,7 +228,7 @@ impl LanguageServer {
         let (name, span) = symbols::identifier_at(&source, offset)?;
         let index = symbols::SymbolIndex::build(&source)?;
         let definition = index.resolve(&name, offset)?;
-        let checked = self.compiler.check_source(&source, uri);
+        let checked = self.check_with_active_cancellation(&source, uri)?;
         let text = checked
             .typed
             .as_ref()
@@ -184,7 +247,7 @@ impl LanguageServer {
     pub fn signature_help(&self, uri: &str, line: usize, character: usize) -> Option<Value> {
         let source = self.document(uri)?;
         let offset = symbols::offset_at(&source, line, character);
-        let checked = self.compiler.check_source(&source, uri);
+        let checked = self.check_with_active_cancellation(&source, uri)?;
         let program = checked.typed.as_ref()?;
         let help = hover::signature_help(program, offset)?;
         let parameters: Vec<Value> = help
@@ -240,8 +303,16 @@ impl LanguageServer {
                 }));
             }
         }
+        let cancellation = self.active_cancellation();
+        if cancellation
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return None;
+        }
         let workspace = self.workspace.borrow();
-        let (definition_uri, definition_span) = workspace.definition(&name)?;
+        let (definition_uri, definition_span) =
+            workspace.definition_with_cancel(&name, cancellation.as_ref())?;
         let definition_source = workspace
             .source(&definition_uri)
             .map(str::to_string)
@@ -269,6 +340,13 @@ impl LanguageServer {
         let (name, _) = symbols::identifier_at(&source, offset)?;
         let local_definition = symbols::SymbolIndex::build(&source)
             .and_then(|index| index.resolve(&name, offset).cloned());
+        let cancellation = self.active_cancellation();
+        if cancellation
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return None;
+        }
         let workspace = self.workspace.borrow();
         let mut declarations = Vec::new();
         let mut occurrences = Vec::new();
@@ -282,8 +360,8 @@ impl LanguageServer {
             }
         }
         if occurrences.is_empty() {
-            declarations.extend(workspace.declarations(&name));
-            occurrences.extend(workspace.occurrences(&name));
+            declarations.extend(workspace.declarations_with_cancel(&name, cancellation.as_ref()));
+            occurrences.extend(workspace.occurrences_with_cancel(&name, cancellation.as_ref()));
             if workspace.source(uri).is_none() {
                 for span in symbols::occurrences(&source, &name, None) {
                     occurrences.push((uri.to_string(), span));
@@ -320,9 +398,16 @@ impl LanguageServer {
 
     /// Workspace symbol search over all indexed `.sqi` files.
     pub fn workspace_symbols(&self, query: &str) -> Vec<Value> {
+        let cancellation = self.active_cancellation();
+        if cancellation
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Vec::new();
+        }
         let workspace = self.workspace.borrow();
         workspace
-            .symbols(query)
+            .symbols_with_cancel(query, cancellation.as_ref())
             .into_iter()
             .filter_map(|symbol| {
                 let source = workspace.source(&symbol.uri)?;
@@ -398,7 +483,9 @@ impl LanguageServer {
     /// Compiler diagnostics plus linter warnings. Linter parse errors are
     /// omitted because the compiler already reports the syntax error.
     pub fn diagnostics(&self, uri: &str, source: &str) -> Vec<Value> {
-        let output = self.compiler.check_source(source, uri);
+        let Some(output) = self.check_with_active_cancellation(source, uri) else {
+            return Vec::new();
+        };
         let mut diagnostics: Vec<Value> = output
             .diagnostics
             .iter()
@@ -549,349 +636,347 @@ pub fn write_message<W: Write>(writer: &mut W, body: &[u8]) -> io::Result<()> {
 }
 
 /// Run the JSON-RPC loop over any reader/writer pair.
-pub fn run_loop<R: BufRead, W: Write>(
+pub fn run_loop<R: BufRead + Send, W: Write>(
     server: &LanguageServer,
     reader: &mut R,
     writer: &mut W,
 ) -> io::Result<()> {
-    while let Some(body) = read_message(reader)? {
-        let message: Value = match serde_json::from_slice(&body) {
-            Ok(message) => message,
-            Err(error) => {
-                send(
-                    writer,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "id": Value::Null,
-                        "error": { "code": -32700, "message": error.to_string() }
-                    }),
-                )?;
-                continue;
-            }
-        };
-
-        let method = message.get("method").and_then(Value::as_str);
-        let id = message.get("id").cloned();
-        if let Some(id) = &id {
-            if server.take_cancelled(id) {
-                send(
-                    writer,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": {
-                            "code": -32800,
-                            "message": "request cancelled"
+    let (sender, receiver) = std::sync::mpsc::channel::<io::Result<Vec<u8>>>();
+    let cancellations = Arc::clone(&server.cancellations);
+    std::thread::scope(|scope| {
+        scope.spawn(move || loop {
+            match read_message(reader) {
+                Ok(Some(body)) => {
+                    let cancelled_id = serde_json::from_slice::<Value>(&body)
+                        .ok()
+                        .filter(|message| {
+                            message.get("method").and_then(Value::as_str) == Some("$/cancelRequest")
+                        })
+                        .and_then(|message| message.pointer("/params/id").cloned());
+                    if let Some(id) = cancelled_id {
+                        if let Ok(mut state) = cancellations.lock() {
+                            state.cancel(&id);
                         }
-                    }),
-                )?;
-                continue;
-            }
-        }
-        match method {
-            Some("initialize") => {
-                if let Some(params) = message.get("params") {
-                    let root = params
-                        .get("rootUri")
-                        .and_then(Value::as_str)
-                        .and_then(workspace::path_for_uri)
-                        .or_else(|| {
-                            params
-                                .get("rootPath")
-                                .and_then(Value::as_str)
-                                .map(std::path::PathBuf::from)
-                        });
-                    if let Some(root) = root {
-                        server.set_workspace_root(root);
+                        continue;
+                    }
+                    if sender.send(Ok(body)).is_err() {
+                        break;
                     }
                 }
-                send(
-                    writer,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "capabilities": {
-                                "textDocumentSync": 1,
-                                "hoverProvider": true,
-                                "definitionProvider": true,
-                                "referencesProvider": true,
-                                "workspaceSymbolProvider": true,
-                                "completionProvider": {
-                                    "triggerCharacters": [".", ":"]
-                                },
-                                "signatureHelpProvider": {
-                                    "triggerCharacters": ["(", ","]
-                                },
-                                "semanticTokensProvider": {
-                                    "legend": {
-                                        "tokenTypes": semantic::TOKEN_TYPES,
-                                        "tokenModifiers": semantic::TOKEN_MODIFIERS
-                                    },
-                                    "full": true
-                                },
-                                "renameProvider": {
-                                    "prepareProvider": true
-                                },
-                                "documentFormattingProvider": true,
-                                "codeActionProvider": true
-                            },
-                            "serverInfo": {
-                                "name": "saqima-lsp",
-                                "version": env!("CARGO_PKG_VERSION")
-                            }
-                        }
-                    }),
-                )?;
-            }
-            Some("initialized") => {}
-            Some("$/cancelRequest") => {
-                if let Some(id) = message.pointer("/params/id") {
-                    server.cancel_request(id);
+                Ok(None) => break,
+                Err(error) => {
+                    let _ = sender.send(Err(error));
+                    break;
                 }
             }
-            Some("shutdown") => {
-                send(
-                    writer,
-                    &json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null }),
-                )?;
-            }
-            Some("exit") => break,
-            Some("textDocument/didOpen") => {
-                if let Some(params) = message.get("params") {
-                    let uri = params
-                        .pointer("/textDocument/uri")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    let text = params
-                        .pointer("/textDocument/text")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    server.set_document(uri, text);
-                    publish_diagnostics(server, writer, uri, text)?;
-                }
-            }
-            Some("textDocument/didChange") => {
-                if let Some(params) = message.get("params") {
-                    let uri = params
-                        .pointer("/textDocument/uri")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    let text = params
-                        .pointer("/contentChanges/0/text")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    server.set_document(uri, text);
-                    publish_diagnostics(server, writer, uri, text)?;
-                }
-            }
-            Some("textDocument/hover") => {
-                let uri = message
-                    .pointer("/params/textDocument/uri")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let (line, character) = lsp_position(&message, "/params/position");
-                let result = server.hover(uri, line, character).unwrap_or(Value::Null);
-                send(
-                    writer,
-                    &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                )?;
-            }
-            Some("textDocument/signatureHelp") => {
-                let uri = message
-                    .pointer("/params/textDocument/uri")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let (line, character) = lsp_position(&message, "/params/position");
-                let result = server
-                    .signature_help(uri, line, character)
-                    .unwrap_or(Value::Null);
-                send(
-                    writer,
-                    &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                )?;
-            }
-            Some("textDocument/definition") => {
-                let uri = message
-                    .pointer("/params/textDocument/uri")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let (line, character) = lsp_position(&message, "/params/position");
-                let result = server
-                    .definition(uri, line, character)
-                    .unwrap_or(Value::Null);
-                send(
-                    writer,
-                    &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                )?;
-            }
-            Some("textDocument/references") => {
-                let uri = message
-                    .pointer("/params/textDocument/uri")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let (line, character) = lsp_position(&message, "/params/position");
-                let include_declaration = message
-                    .pointer("/params/context/includeDeclaration")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
-                let result = match server.references(uri, line, character, include_declaration) {
-                    Some(locations) => Value::Array(locations),
-                    None => Value::Null,
-                };
-                send(
-                    writer,
-                    &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                )?;
-            }
-            Some("workspace/symbol") => {
-                let query = message
-                    .pointer("/params/query")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                send(
-                    writer,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": Value::Array(server.workspace_symbols(query)),
-                    }),
-                )?;
-            }
-            Some("textDocument/completion") => {
-                let uri = message
-                    .pointer("/params/textDocument/uri")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let (line, character) = lsp_position(&message, "/params/position");
-                let result: Vec<Value> = server.completions(uri, line, character);
-                send(
-                    writer,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": { "isIncomplete": false, "items": result }
-                    }),
-                )?;
-            }
-            Some("textDocument/prepareRename") => {
-                let uri = message
-                    .pointer("/params/textDocument/uri")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let (line, character) = lsp_position(&message, "/params/position");
-                let result = server
-                    .prepare_rename(uri, line, character)
-                    .unwrap_or(Value::Null);
-                send(
-                    writer,
-                    &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                )?;
-            }
-            Some("textDocument/rename") => {
-                let uri = message
-                    .pointer("/params/textDocument/uri")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let (line, character) = lsp_position(&message, "/params/position");
-                let new_name = message
-                    .pointer("/params/newName")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let result = server
-                    .rename(uri, line, character, new_name)
-                    .unwrap_or(Value::Null);
-                send(
-                    writer,
-                    &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                )?;
-            }
-            Some("textDocument/semanticTokens/full") => {
-                let uri = message
-                    .pointer("/params/textDocument/uri")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let result = match server.semantic_tokens(uri) {
-                    Some(data) => json!({ "data": data }),
-                    None => Value::Null,
-                };
-                send(
-                    writer,
-                    &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                )?;
-            }
-            Some("textDocument/formatting") => {
-                let uri = message
-                    .pointer("/params/textDocument/uri")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let result = match server.format_document(uri) {
-                    Some(edits) => Value::Array(edits),
-                    None => Value::Null,
-                };
-                send(
-                    writer,
-                    &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                )?;
-            }
-            Some("textDocument/codeAction") => {
-                let uri = message
-                    .pointer("/params/textDocument/uri")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                send(
-                    writer,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": Value::Array(server.code_actions(uri)),
-                    }),
-                )?;
-            }
-            Some("textDocument/didClose") => {
-                if let Some(params) = message.get("params") {
-                    let uri = params
-                        .pointer("/textDocument/uri")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    server.remove_document(uri);
+        });
+        for body in receiver {
+            let body = body?;
+            let message: Value = match serde_json::from_slice(&body) {
+                Ok(message) => message,
+                Err(error) => {
                     send(
                         writer,
                         &json!({
                             "jsonrpc": "2.0",
-                            "method": "textDocument/publishDiagnostics",
-                            "params": { "uri": uri, "diagnostics": [] }
+                            "id": Value::Null,
+                            "error": { "code": -32700, "message": error.to_string() }
                         }),
                     )?;
+                    continue;
                 }
+            };
+
+            let method = message.get("method").and_then(Value::as_str);
+            let id = message.get("id").cloned();
+            let token = id.as_ref().map(|id| server.begin_request(id));
+            if token.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                send_cancelled(writer, id.as_ref())?;
+                if let Some(id) = &id {
+                    server.finish_request(id);
+                }
+                continue;
             }
-            Some(other) => {
-                if let Some(id) = id {
-                    send(
+            match method {
+                Some("initialize") => {
+                    if let Some(params) = message.get("params") {
+                        let root = params
+                            .get("rootUri")
+                            .and_then(Value::as_str)
+                            .and_then(workspace::path_for_uri)
+                            .or_else(|| {
+                                params
+                                    .get("rootPath")
+                                    .and_then(Value::as_str)
+                                    .map(std::path::PathBuf::from)
+                            });
+                        if let Some(root) = root {
+                            server.set_workspace_root_with_cancel(root, token.as_ref());
+                        }
+                    }
+                    send_or_cancelled(
                         writer,
                         &json!({
                             "jsonrpc": "2.0",
                             "id": id,
-                            "error": {
-                                "code": -32601,
-                                "message": format!("method `{other}` is not implemented")
+                            "result": {
+                                "capabilities": {
+                                    "textDocumentSync": 1,
+                                    "hoverProvider": true,
+                                    "definitionProvider": true,
+                                    "referencesProvider": true,
+                                    "workspaceSymbolProvider": true,
+                                    "completionProvider": {
+                                        "triggerCharacters": [".", ":"]
+                                    },
+                                    "signatureHelpProvider": {
+                                        "triggerCharacters": ["(", ","]
+                                    },
+                                    "semanticTokensProvider": {
+                                        "legend": {
+                                            "tokenTypes": semantic::TOKEN_TYPES,
+                                            "tokenModifiers": semantic::TOKEN_MODIFIERS
+                                        },
+                                        "full": true
+                                    },
+                                    "renameProvider": {
+                                        "prepareProvider": true
+                                    },
+                                    "documentFormattingProvider": true,
+                                    "codeActionProvider": true
+                                },
+                                "serverInfo": {
+                                    "name": "saqima-lsp",
+                                    "version": env!("CARGO_PKG_VERSION")
+                                }
                             }
                         }),
+                        id.as_ref(),
+                        token.as_ref(),
                     )?;
                 }
+                Some("initialized") => {}
+                Some("$/cancelRequest") => {
+                    if let Some(id) = message.pointer("/params/id") {
+                        server.cancel_request(id);
+                    }
+                }
+                Some("shutdown") => {
+                    send(
+                        writer,
+                        &json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null }),
+                    )?;
+                }
+                Some("exit") => break,
+                Some("textDocument/didOpen") => {
+                    if let Some(params) = message.get("params") {
+                        let uri = params
+                            .pointer("/textDocument/uri")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let text = params
+                            .pointer("/textDocument/text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        server.set_document(uri, text);
+                        publish_diagnostics(server, writer, uri, text)?;
+                    }
+                }
+                Some("textDocument/didChange") => {
+                    if let Some(params) = message.get("params") {
+                        let uri = params
+                            .pointer("/textDocument/uri")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let text = params
+                            .pointer("/contentChanges/0/text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        server.set_document(uri, text);
+                        publish_diagnostics(server, writer, uri, text)?;
+                    }
+                }
+                Some("textDocument/hover") => {
+                    let uri = message
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let (line, character) = lsp_position(&message, "/params/position");
+                    let result = server.hover(uri, line, character).unwrap_or(Value::Null);
+                    respond(writer, id.as_ref(), result, token.as_ref())?;
+                }
+                Some("textDocument/signatureHelp") => {
+                    let uri = message
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let (line, character) = lsp_position(&message, "/params/position");
+                    let result = server
+                        .signature_help(uri, line, character)
+                        .unwrap_or(Value::Null);
+                    respond(writer, id.as_ref(), result, token.as_ref())?;
+                }
+                Some("textDocument/definition") => {
+                    let uri = message
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let (line, character) = lsp_position(&message, "/params/position");
+                    let result = server
+                        .definition(uri, line, character)
+                        .unwrap_or(Value::Null);
+                    respond(writer, id.as_ref(), result, token.as_ref())?;
+                }
+                Some("textDocument/references") => {
+                    let uri = message
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let (line, character) = lsp_position(&message, "/params/position");
+                    let include_declaration = message
+                        .pointer("/params/context/includeDeclaration")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let result = match server.references(uri, line, character, include_declaration)
+                    {
+                        Some(locations) => Value::Array(locations),
+                        None => Value::Null,
+                    };
+                    respond(writer, id.as_ref(), result, token.as_ref())?;
+                }
+                Some("workspace/symbol") => {
+                    let query = message
+                        .pointer("/params/query")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    respond(
+                        writer,
+                        id.as_ref(),
+                        Value::Array(server.workspace_symbols(query)),
+                        token.as_ref(),
+                    )?;
+                }
+                Some("textDocument/completion") => {
+                    let uri = message
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let (line, character) = lsp_position(&message, "/params/position");
+                    let result: Vec<Value> = server.completions(uri, line, character);
+                    respond(
+                        writer,
+                        id.as_ref(),
+                        json!({ "isIncomplete": false, "items": result }),
+                        token.as_ref(),
+                    )?;
+                }
+                Some("textDocument/prepareRename") => {
+                    let uri = message
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let (line, character) = lsp_position(&message, "/params/position");
+                    let result = server
+                        .prepare_rename(uri, line, character)
+                        .unwrap_or(Value::Null);
+                    respond(writer, id.as_ref(), result, token.as_ref())?;
+                }
+                Some("textDocument/rename") => {
+                    let uri = message
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let (line, character) = lsp_position(&message, "/params/position");
+                    let new_name = message
+                        .pointer("/params/newName")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let result = server
+                        .rename(uri, line, character, new_name)
+                        .unwrap_or(Value::Null);
+                    respond(writer, id.as_ref(), result, token.as_ref())?;
+                }
+                Some("textDocument/semanticTokens/full") => {
+                    let uri = message
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let result = match server.semantic_tokens(uri) {
+                        Some(data) => json!({ "data": data }),
+                        None => Value::Null,
+                    };
+                    respond(writer, id.as_ref(), result, token.as_ref())?;
+                }
+                Some("textDocument/formatting") => {
+                    let uri = message
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let result = match server.format_document(uri) {
+                        Some(edits) => Value::Array(edits),
+                        None => Value::Null,
+                    };
+                    respond(writer, id.as_ref(), result, token.as_ref())?;
+                }
+                Some("textDocument/codeAction") => {
+                    let uri = message
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    respond(
+                        writer,
+                        id.as_ref(),
+                        Value::Array(server.code_actions(uri)),
+                        token.as_ref(),
+                    )?;
+                }
+                Some("textDocument/didClose") => {
+                    if let Some(params) = message.get("params") {
+                        let uri = params
+                            .pointer("/textDocument/uri")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        server.remove_document(uri);
+                        send(
+                            writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "textDocument/publishDiagnostics",
+                                "params": { "uri": uri, "diagnostics": [] }
+                            }),
+                        )?;
+                    }
+                }
+                Some(other) => {
+                    if let Some(id) = &id {
+                        send(
+                            writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": -32601,
+                                    "message": format!("method `{other}` is not implemented")
+                                }
+                            }),
+                        )?;
+                    }
+                }
+                None => {}
             }
-            None => {}
+            if let Some(id) = &id {
+                server.finish_request(id);
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Run the language server over stdin/stdout.
 pub fn run_stdio() -> io::Result<()> {
     let server = LanguageServer::new();
-    let stdin = io::stdin();
     let stdout = io::stdout();
-    let mut reader = stdin.lock();
+    let mut reader = std::io::BufReader::new(io::stdin());
     let mut writer = stdout.lock();
     run_loop(&server, &mut reader, &mut writer)
 }
@@ -909,6 +994,51 @@ fn publish_diagnostics<W: Write>(
             "jsonrpc": "2.0",
             "method": "textDocument/publishDiagnostics",
             "params": { "uri": uri, "diagnostics": diagnostics }
+        }),
+    )
+}
+
+fn send_or_cancelled<W: Write>(
+    writer: &mut W,
+    response: &Value,
+    id: Option<&Value>,
+    token: Option<&CancellationToken>,
+) -> io::Result<()> {
+    if token.is_some_and(CancellationToken::is_cancelled) {
+        send_cancelled(writer, id)
+    } else {
+        send(writer, response)
+    }
+}
+
+fn respond<W: Write>(
+    writer: &mut W,
+    id: Option<&Value>,
+    result: Value,
+    token: Option<&CancellationToken>,
+) -> io::Result<()> {
+    send_or_cancelled(
+        writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": id.cloned().unwrap_or(Value::Null),
+            "result": result
+        }),
+        id,
+        token,
+    )
+}
+
+fn send_cancelled<W: Write>(writer: &mut W, id: Option<&Value>) -> io::Result<()> {
+    send(
+        writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": id.cloned().unwrap_or(Value::Null),
+            "error": {
+                "code": -32800,
+                "message": "request cancelled"
+            }
         }),
     )
 }
@@ -1685,6 +1815,97 @@ mod tests {
         assert!(empty
             .references("file:///standalone.sqi", 0, 0, true)
             .is_none());
+    }
+
+    #[test]
+    fn workspace_scan_honors_a_preexisting_cancellation_token() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("lib.sqi"),
+            "module lib;\npub fn helper() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let server = LanguageServer::new();
+        let token = CancellationToken::new();
+        token.cancel();
+        server.set_workspace_root_with_cancel(directory.path(), Some(&token));
+        assert_eq!(server.workspace_file_count(), 0);
+        server.set_workspace_root(directory.path());
+        assert_eq!(server.workspace_file_count(), 1);
+    }
+
+    #[test]
+    fn json_rpc_cancellation_interrupts_a_workspace_scan() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut source = String::from("module lib;\n");
+        for index in 0..3000 {
+            source.push_str(&format!(
+                "pub fn filler_{index}(value: i32) -> i32 {{ value + {index} }}\n"
+            ));
+        }
+        source.push_str("pub fn target() -> i32 { 42 }\n");
+        std::fs::write(directory.path().join("lib.sqi"), source).unwrap();
+        let root_uri = format!("file://{}", directory.path().display());
+
+        let mut input = Vec::new();
+        let initialize = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "rootUri": root_uri }
+        });
+        write_message(
+            &mut input,
+            serde_json::to_vec(&initialize).unwrap().as_slice(),
+        )
+        .unwrap();
+        let cancelled = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "workspace/symbol",
+            "params": { "query": "" }
+        });
+        write_message(
+            &mut input,
+            serde_json::to_vec(&cancelled).unwrap().as_slice(),
+        )
+        .unwrap();
+        write_message(
+            &mut input,
+            br#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":2}}"#,
+        )
+        .unwrap();
+        let searched = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "workspace/symbol",
+            "params": { "query": "target" }
+        });
+        write_message(
+            &mut input,
+            serde_json::to_vec(&searched).unwrap().as_slice(),
+        )
+        .unwrap();
+        write_message(
+            &mut input,
+            br#"{"jsonrpc":"2.0","id":4,"method":"shutdown","params":null}"#,
+        )
+        .unwrap();
+        write_message(
+            &mut input,
+            br#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        )
+        .unwrap();
+
+        let mut reader = std::io::Cursor::new(input);
+        let mut output = Vec::new();
+        run_loop(&LanguageServer::new(), &mut reader, &mut output).unwrap();
+        let messages = decode_messages(output);
+        assert_eq!(response(&messages, 2)["error"]["code"], -32800);
+        let found = response(&messages, 3)["result"]
+            .as_array()
+            .expect("workspace symbols");
+        assert!(found.iter().any(|symbol| symbol["name"] == "target"));
     }
 
     #[test]

@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use saqima_ast::*;
-use saqima_common::{hash_canonical_json, hash_str, ContentHash, Diagnostic, Span};
+use saqima_common::{
+    hash_canonical_json, hash_str, CancellationToken, ContentHash, Diagnostic, Span,
+};
 use serde::Serialize;
 
 use crate::hir::*;
@@ -247,6 +249,7 @@ pub struct TypeChecker {
     ffi_functions: BTreeMap<String, FnSig>,
     source: Option<String>,
     body_cache: Option<Box<dyn FunctionBodyCache>>,
+    cancellation: Option<CancellationToken>,
     world: BTreeMap<String, ContentHash>,
     reused_bodies: BTreeSet<String>,
     rechecked_bodies: BTreeSet<String>,
@@ -328,6 +331,7 @@ impl TypeChecker {
             externals,
             source: None,
             body_cache: None,
+            cancellation: None,
             world: BTreeMap::new(),
             reused_bodies: BTreeSet::new(),
             rechecked_bodies: BTreeSet::new(),
@@ -347,7 +351,30 @@ impl TypeChecker {
         self
     }
 
+    pub fn with_cancellation(mut self, cancellation: CancellationToken) -> Self {
+        self.cancellation = Some(cancellation);
+        self
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancellation
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    }
+
     pub fn run(mut self) -> CheckOutput {
+        if self.is_cancelled() {
+            return CheckOutput {
+                program: None,
+                diagnostics: vec![Diagnostic::error(
+                    "SAQ0000",
+                    "check cancelled",
+                    Span::empty(0),
+                )],
+                reused_bodies: self.reused_bodies,
+                rechecked_bodies: self.rechecked_bodies,
+            };
+        }
         self.collect_definitions();
         self.resolve_supertrait_closures();
         self.collect_methods();
@@ -368,6 +395,9 @@ impl TypeChecker {
             .collect();
 
         for function in &function_defs {
+            if self.is_cancelled() {
+                break;
+            }
             if function.body.is_none() {
                 continue;
             }
@@ -384,6 +414,9 @@ impl TypeChecker {
         let mut typed_methods = BTreeMap::new();
         let method_defs = self.method_defs.clone();
         for (key, (function, signature)) in method_defs {
+            if self.is_cancelled() {
+                break;
+            }
             if function.body.is_none() {
                 continue;
             }
@@ -2198,6 +2231,9 @@ impl TypeChecker {
         key: &str,
         signature: &FnSig,
     ) -> Option<TypedFunction> {
+        if self.is_cancelled() {
+            return None;
+        }
         function.body.as_ref()?;
         let cache_key = self.body_cache_key(function, key);
         if let Some(cache_key) = &cache_key {
@@ -2402,6 +2438,9 @@ impl TypeChecker {
         let mut tail: Option<Box<TypedExpr>> = None;
 
         for (index, stmt) in block.stmts.iter().enumerate() {
+            if self.is_cancelled() {
+                break;
+            }
             let is_last = index + 1 == block.stmts.len();
             match stmt {
                 Stmt::Let(definition) => {
@@ -2641,6 +2680,9 @@ impl TypeChecker {
     // -----------------------------------------------------------------
 
     fn check_expr(&mut self, expr: &Expr, expected: Option<&Ty>) -> TypedExpr {
+        if self.is_cancelled() {
+            return TypedExpr::error(expr.span());
+        }
         match expr {
             Expr::Literal(literal) => self.check_literal(literal, expected),
             Expr::Path(path) => self.check_path(path, expected),

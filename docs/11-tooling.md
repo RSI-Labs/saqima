@@ -93,10 +93,13 @@ never block on a full project build.
   symbol references are classified as struct/enum/interface/function/method/
   property/enumMember/parameter/variable; literals, keywords, operators and
   comments are included. Multi-line comments are split per line.
-- `$/cancelRequest` records a request ID; the dispatcher returns JSON-RPC
-  error `-32800` (`request cancelled`) if the request has not started yet.
-  Requests currently run synchronously, so cancellation of an in-flight
-  request is cooperative/best-effort rather than an interrupt.
+- `$/cancelRequest` sets a per-request `CancellationToken`. A reader thread
+  continues consuming framed input while a request runs, so cancellations can
+  arrive mid-request. Typechecking, checker statement/expression loops and
+  workspace scans check the token cooperatively; cancelled requests return
+  JSON-RPC error `-32800` (`request cancelled`) instead of a stale result.
+  Pre-dispatch cancellation (cancel before the request is dequeued) remains
+  supported.
 - `read_message` / `write_message` implement `Content-Length` framing.
 - `initialize` advertises `definitionProvider`, `completionProvider`,
   `renameProvider` (`prepareProvider`) and the formatting/code-action
@@ -106,8 +109,9 @@ The workspace index is filesystem/name-based, not a compiler query graph: it
 reparses files on open/change, does not resolve imports or types across files,
 and reports duplicate names in URI order. Hover and signature help require the
 document to type-check; incomplete code falls back to completion keywords but
-not typed hover. Cancellation is checked before dispatch; true mid-flight
-interruption and workspace-wide rename edits are still future work.
+not typed hover. Cancellation is cooperative mid-request: expensive typecheck and workspace
++scan loops observe the token, but a blocking operation that does not poll it
++cannot be forcibly preempted. Workspace-wide rename edits remain future work.
 
 ## Formatter (`saqfmt`)
 
@@ -340,7 +344,7 @@ status it can poll.
 | lint quick fixes (`textDocument/codeAction`) | implemented |
 | semantic tokens (`textDocument/semanticTokens/full`) | implemented |
 | workspace symbols / cross-file references | implemented |
-| cancellation (pre-dispatch `$/cancelRequest`) | implemented |
+| cancellation (mid-request `$/cancelRequest` token + workspace scan/typecheck polling) | implemented |
 | formatter (`saq fmt` / `saqfmt`) | implemented |
 | linter (`saq lint` / `saqlint`) | implemented (4 AST rules) |
 | test runner (`saq test` / `saqtest`) | implemented |

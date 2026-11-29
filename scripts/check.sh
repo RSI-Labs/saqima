@@ -159,8 +159,8 @@ ws_symbol='{"jsonrpc":"2.0","id":3,"method":"workspace/symbol","params":{"query"
 ws_exit='{"jsonrpc":"2.0","method":"exit","params":null}'
 ws_output=$({
   printf 'Content-Length: %s\r\n\r\n%s' "${#ws_init}" "$ws_init"
-  printf 'Content-Length: %s\r\n\r\n%s' "${#ws_cancel}" "$ws_cancel"
   printf 'Content-Length: %s\r\n\r\n%s' "${#ws_cancelled}" "$ws_cancelled"
+  printf 'Content-Length: %s\r\n\r\n%s' "${#ws_cancel}" "$ws_cancel"
   printf 'Content-Length: %s\r\n\r\n%s' "${#ws_symbol}" "$ws_symbol"
   printf 'Content-Length: %s\r\n\r\n%s' "${#ws_exit}" "$ws_exit"
 } | cargo run --quiet -p saqima-cli -- lsp)

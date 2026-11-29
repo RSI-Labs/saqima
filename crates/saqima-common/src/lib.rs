@@ -3,12 +3,14 @@
 //! This crate deliberately has almost no dependencies: hashes, spans,
 //! diagnostics and the independent version numbers from the specification.
 
+pub mod cancel;
 pub mod diagnostic;
 pub mod hash;
 pub mod scheduling;
 pub mod span;
 pub mod version;
 
+pub use cancel::CancellationToken;
 pub use diagnostic::{Diagnostic, Severity};
 pub use hash::{
     canonical_json, from_hex, hash_bytes, hash_canonical_json, hash_str, to_hex, ContentHash, Hash,
