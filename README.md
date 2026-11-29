@@ -35,11 +35,12 @@ Rust workspace that proves the architecture end to end:
 - Global Manager HTTP server with dashboard, Prometheus metrics, remote action/worker
   endpoints and client;
 - package manifest, lockfile and a deterministic semver resolver;
-- `saq` CLI, including `build`, `run`, `lsp`, `abi` and `package resolve`;
+- `saq` CLI, including `build`, `run`, `check`, `fmt`, `lint`, `lsp`, `abi` and `package resolve`;
 - NLL borrow checking with liveness, alias classes and storage lifetimes;
 - static trait bounds, multi-trait `&dyn A + B` dispatch, supertrait upcasting, associated-type/GAT projections and `dyn Trait<Item = ...>` bindings;
 - thread-local runtime effect handlers, one-shot and stackful cross-function/module multi-shot (`resume`);
 - async functions as resumable state machines with `spawn`/`await`/`cancel`, a work-stealing executor, global shutdown, task async drop, join/result propagation and cooperative cancellation;
+- canonical `saqfmt` formatting with comment/doc-comment preservation and a stable-rule-ID `saqlint` linter;
 - versioned canonical IR, per-function hashes and a persistent SQLite query database with per-function dependency body-check skipping, function-granular reuse, project-wide module/function dependency caches, IR-keyed codegen caching and LRU quotas;
 - project-level multi-module loading, ordering, interface hashes and linking;
 - runtime `block_on` and capability vocabulary;
@@ -111,6 +112,8 @@ crates/
   saqima-package/       manifest, lockfile and semver resolver
   saqima-registry/      package registry HTTP service and client
   saqima-cli/           `saq` command line
+  saqima-format/        canonical formatter and `saqfmt`
+  saqima-lint/          AST linter and `saqlint`
   saqima-lsp/           language-server foundation
   saqima-runtime/       executor bridge and effect capabilities
   saqima-std/           standard library facade

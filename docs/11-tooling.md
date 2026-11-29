@@ -64,31 +64,62 @@ never block on a full project build.
 - `read_message` / `write_message` implement `Content-Length` framing.
 - Full JSON-RPC dispatch is planned.
 
-## Formatter
+## Formatter (`saqfmt`)
 
-- Lossless CST is a prerequisite.
-- Idempotent: format(format(x)) == format(x).
-- Stable under comments and blank lines.
-- No semantic changes; the formatter never reorders items.
-- Configurable only in ways that do not affect semantics.
-- `saq fmt --check` for CI.
+`saqima-format` parses the same grammar as the compiler and prints a canonical
+AST. The default indentation is one space, matching the draft recommendation.
 
-## Linter
+```text
+saq fmt <file.sqi>            # print canonical source
+saq fmt --check <file.sqi>    # exit 1 if the file would change
+saq fmt --write <file.sqi>    # rewrite in place
+saq fmt --check <directory>   # check every .sqi file recursively
+```
 
-- Rule-based, with stable rule IDs.
-- Runs on typed HIR, not text.
-- Fast enough to run on save.
-- Suggested fixes are machine-applicable.
-- Rules can be enabled/disabled per project.
+Properties:
+
+- idempotent: `format(format(x)) == format(x)`;
+- no semantic changes: declarations, fields, match arms and imports keep their
+  order; the formatted source has the same canonical IR hash;
+- stable under comments: line, block and doc comments are scanned from the
+  original source and re-emitted before the next item/statement/arm. The parser
+  treats doc comments as trivia, while formatters and documentation tools can
+  still see them;
+- every accepted example reparses and keeps its IR identity in the formatter
+  test suite.
+
+v0 is AST based rather than a lossless CST. It preserves comment text but not
+original blank-line counts or exact comment indentation; comments are anchored
+at statement/item granularity. Doc-comment extraction for `saqdoc` uses the
+same lexer token stream.
+
+## Linter (`saqlint`)
+
+The linter runs on the parsed AST and reports stable rule IDs with source
+ranges. It is deliberately conservative: every v0 rule is a statement that can
+be justified without whole-program analysis.
+
+```text
+saq lint <file.sqi>
+saq lint --json <file.sqi>
+saq lint --deny <file.sqi>       # warnings become a failing exit status
+saq lint --allow unused-variable <file.sqi>
+```
 
 Initial rules:
 
-- unused imports/variables;
-- unnecessary allocation;
-- effect leakage (a pure function calling an effectful one);
-- blocking call inside async;
-- inconsistent visibility;
-- missing documentation on public items.
+| Rule | Meaning |
+|---|---|
+| `unused-variable` | a local `let`/`var` binding (not `_`-prefixed) is never read; assignment targets count as use |
+| `unused-import` | an explicitly imported item or import alias is never referenced |
+| `missing-docs` | a module-level `pub` item has no `///`/`//!` documentation comment; carries a machine-applicable insertion fix |
+| `unreachable-code` | a statement follows `return`, `break` or `continue` |
+| `parse-error` | the input cannot be parsed (severity error) |
+
+Each diagnostic serializes to `{rule, severity, message, span, fix?}`; the CLI
+adds file/line/column. `--allow` accepts a rule ID repeatedly. A project-level
+configuration file is not implemented yet, so rule selection is currently per
+invocation.
 
 ## Test runner
 
@@ -157,8 +188,8 @@ status it can poll.
 | JSON-RPC initialize / didOpen / didChange / shutdown | implemented |
 | hover / definition | stubbed (returns null) |
 | completion / rename / code actions | planned |
-| formatter | planned |
-| linter | planned |
+| formatter (`saq fmt` / `saqfmt`) | implemented |
+| linter (`saq lint` / `saqlint`) | implemented (4 AST rules) |
 | test runner | planned |
 | docs | planned |
 | debugger | planned |

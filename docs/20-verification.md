@@ -28,8 +28,8 @@ The script runs:
 ## 2. Test totals
 
 ```text
-test result: ok ... (22 crates)
-total tests: 352
+test result: ok ... (24 crates)
+total tests: 369
 ```
 
 Coverage includes:
@@ -64,6 +64,8 @@ Coverage includes:
   vtables;
 - trait-object associated-type bindings, binding compatibility checks and
   concrete GAT projections;
+- canonical formatter with comment/doc-comment preservation and a rule-based
+  linter with stable rule IDs;
 - async task spawn on a work-stealing pool, join/result propagation,
   cooperative cancellation, global shutdown, task async drop and thread-local
   effect handler isolation;
@@ -1176,6 +1178,174 @@ QUERY_SCHEMA_VERSION = 13
 Vtables do not carry binding dictionaries: bindings are erased after type
 checking, so method pointers and the fat-pointer layout are unchanged.
 
+## 4s. Formatter and linter
+
+### Canonical formatting
+
+`saqima-format` parses the compiler grammar and prints a canonical AST with
+one-space indentation. It preserves line, block and doc comments, and it never
+reorders declarations, fields, variants or match arms.
+
+```text
+$ saq fmt examples/features.sqi | head -8
+module example.features;
+
+struct Counter {
+ value: i32,
+}
+
+impl Counter {
+ fn add(&mut self, delta: i32) -> i32 {
+```
+
+`--check` is the CI mode:
+
+```text
+$ saq fmt --check examples/features.sqi
+would reformat: examples/features.sqi
+Error: format check failed
+exit=1
+
+$ cp examples/features.sqi /tmp/features.fmt.sqi
+$ saq fmt --write /tmp/features.fmt.sqi
+formatted: /tmp/features.fmt.sqi
+$ saq fmt --check /tmp/features.fmt.sqi
+formatted: /tmp/features.fmt.sqi
+exit=0
+```
+
+The formatter test suite formats every file in `examples/`, reparses it and
+checks that its canonical IR hash is unchanged:
+
+```text
+$ cargo test -p saqima-format --quiet
+running 6 tests
+......
+test result: ok. 6 passed
+
+$ cargo test -p saqima-lint --quiet
+running 8 tests
+........
+test result: ok. 8 passed
+```
+
+This includes `all_examples_keep_their_canonical_ir_hash` (17 example files),
+`formats_a_compact_module`, `formatting_is_idempotent`,
+`preserves_line_and_doc_comments`, `preserves_dyn_bindings_and_gats` and
+`rejects_invalid_source`.
+
+Comments and documentation comments are preserved:
+
+```text
+$ saq fmt /tmp/comments.sqi
+// file header
+module demo;
+
+/// A point.
+pub struct Point {
+ // x field
+ pub x: i32,
+}
+
+fn main() -> i32 {
+ // make a point
+ let point = Point { x: 42 };
+ point.x
+}
+```
+
+Formatting this file twice produces byte-identical output, and its IR hash is
+unchanged.
+
+### Linter rules
+
+`saqima-lint` reports stable rule IDs on the AST:
+
+```text
+$ saq lint /tmp/lint.sqi
+/tmp/lint.sqi:3:14: Warning[unused-import]: imported item `Unused` is never used
+/tmp/lint.sqi:5:5: Warning[missing-docs]: public item `PublicThing` is missing a documentation comment
+/tmp/lint.sqi:10:6: Warning[unused-variable]: variable `unused` is never used
+/tmp/lint.sqi:12:2: Warning[unreachable-code]: unreachable statement
+4 warning(s), 0 error(s)
+```
+
+`--deny` fails on warnings, and `--allow` suppresses a rule:
+
+```text
+$ saq lint --deny /tmp/lint.sqi
+... 4 warning(s), 0 error(s)
+Error: lint failed
+exit=1
+
+$ saq lint --deny --allow missing-docs --allow unused-import \
+      --allow unreachable-code /tmp/lint.sqi
+/tmp/lint.sqi:10:6: Warning[unused-variable]: variable `unused` is never used
+1 warning(s), 0 error(s)
+Error: lint failed
+exit=1
+```
+
+`--json` emits machine-readable diagnostics with file/line/column ranges and an
+optional fix. `missing-docs` carries an insertion fix such as:
+
+```json
+"fix": {
+  "replacement": "/// Documents `PublicThing`.\n",
+  "span": { "start": 27, "end": 27 }
+}
+```
+
+The lint rules are:
+
+- `unused-variable`;
+- `unused-import` (explicit items and aliases);
+- `missing-docs` (module-level public items);
+- `unreachable-code`;
+- `parse-error` (severity error, no rules run).
+
+Tests:
+
+- `formats_a_compact_module`
+- `formatting_is_idempotent`
+- `preserves_line_and_doc_comments`
+- `preserves_dyn_bindings_and_gats`
+- `rejects_invalid_source`
+- `all_examples_keep_their_canonical_ir_hash`
+- `reports_unused_variables_and_reachable_use`
+- `reports_unused_explicit_imports`
+- `reports_missing_public_docs_with_a_fix`
+- `accepts_documented_public_items`
+- `reports_unreachable_statements`
+- `allow_disables_a_rule`
+- `parse_errors_are_errors`
+- `line_columns_are_one_based`
+- `fmt_cli_checks_and_rewrites`
+- `lint_cli_denies_warnings_and_honors_allow`
+- `skips_doc_comments_as_trivia` (parser)
+
+`scripts/check.sh` adds:
+
+```text
+==> formatter and linter smoke test
+formatted: /tmp/saqima-check-formatted.sqi
+0 warning(s), 0 error(s)
+formatted: /tmp/saqima-check-formatted.sqi
+0 warning(s), 0 error(s)
+```
+
+### Limitations
+
+- the formatter is AST based, not a lossless CST; it preserves comment text but
+  not blank-line counts or exact comment indentation, and comments are anchored
+  at item/statement/arm granularity;
+- the linter's unused-variable analysis treats writes as uses and does not yet
+  model match-pattern bindings;
+- `unused-import` only checks explicit item imports and aliases; bare module
+  imports are resolved by module path;
+- lint configuration is per invocation; project config files, autofix mode and
+  LSP code actions are not implemented yet.
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -1278,8 +1448,8 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 ```text
 37 markdown files checked
 all relative links resolve
-22 workspace crates
-~35,100 lines of Rust
+24 workspace crates
+~37,800 lines of Rust
 ```
 
 ## 7. What this does not prove

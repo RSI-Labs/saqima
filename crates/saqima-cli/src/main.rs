@@ -21,6 +21,8 @@ use saqima_codegen_llvm::{
 use saqima_common::{hash_bytes, hash_canonical_json, ContentHash};
 use saqima_db::ClientKind;
 use saqima_driver::{Compiler, CompilerFingerprint, Project};
+use saqima_format::format_source;
+use saqima_lint::{line_column, lint_source_with, LintOptions};
 use saqima_package::{resolve_manifest, Manifest, RegistryIndex};
 use saqima_query::QueryDatabase;
 use saqima_server::ServerConfig;
@@ -101,6 +103,28 @@ enum Command {
     },
     /// Print the content hash of a file.
     Hash { path: PathBuf },
+    /// Format a source file, or check/rewrite every file in a directory.
+    Fmt {
+        path: PathBuf,
+        /// Report whether files are already formatted; exit 1 on differences.
+        #[arg(long)]
+        check: bool,
+        /// Rewrite files in place.
+        #[arg(long)]
+        write: bool,
+    },
+    /// Run the rule-based linter.
+    Lint {
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+        /// Exit non-zero when warnings are present.
+        #[arg(long)]
+        deny: bool,
+        /// Disable a rule ID; repeatable.
+        #[arg(long = "allow")]
+        allow: Vec<String>,
+    },
     /// Inspect or populate the local content-addressed cache.
     Cache {
         #[command(subcommand)]
@@ -345,6 +369,13 @@ async fn main() -> Result<()> {
         Command::Interface { path } => run_interface(&path),
         Command::Abi { path, check } => run_abi(&path, check),
         Command::Hash { path } => run_hash(&path),
+        Command::Fmt { path, check, write } => run_fmt(&path, check, write),
+        Command::Lint {
+            path,
+            json,
+            deny,
+            allow,
+        } => run_lint(&path, json, deny, &allow),
         Command::Cache { command, root } => run_cache(command, &root),
         Command::Query { command, db } => run_query(command, &db),
         Command::Server {
@@ -1391,6 +1422,135 @@ fn run_package(command: PackageCommand) -> Result<()> {
     Ok(())
 }
 
+fn source_files(path: &std::path::Path) -> Result<Vec<PathBuf>> {
+    fn collect(path: &std::path::Path, out: &mut Vec<PathBuf>) -> Result<()> {
+        let metadata = std::fs::metadata(path)
+            .with_context(|| format!("reading metadata for {}", path.display()))?;
+        if metadata.is_dir() {
+            let mut entries = std::fs::read_dir(path)
+                .with_context(|| format!("reading directory {}", path.display()))?
+                .collect::<std::io::Result<Vec<_>>>()
+                .with_context(|| format!("reading directory {}", path.display()))?;
+            entries.sort_by_key(|entry| entry.path());
+            for entry in entries {
+                collect(&entry.path(), out)?;
+            }
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("sqi") {
+            out.push(path.to_path_buf());
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    collect(path, &mut files)?;
+    if files.is_empty() {
+        anyhow::bail!("no .sqi files found at {}", path.display());
+    }
+    Ok(files)
+}
+
+fn run_fmt(path: &std::path::Path, check: bool, write: bool) -> Result<()> {
+    if check && write {
+        anyhow::bail!("--check and --write are mutually exclusive");
+    }
+    let files = source_files(path)?;
+    if path.is_dir() && !check && !write {
+        anyhow::bail!("formatting a directory requires --check or --write");
+    }
+    let mut different = false;
+    for file in &files {
+        let source =
+            std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+        let formatted = match format_source(&source) {
+            Ok(formatted) => formatted,
+            Err(error) => {
+                eprintln!("saqfmt: {}: {error}", file.display());
+                different = true;
+                continue;
+            }
+        };
+        if check {
+            if formatted == source {
+                println!("formatted: {}", file.display());
+            } else {
+                println!("would reformat: {}", file.display());
+                different = true;
+            }
+        } else if write {
+            if formatted == source {
+                println!("unchanged: {}", file.display());
+            } else {
+                std::fs::write(file, formatted)
+                    .with_context(|| format!("writing {}", file.display()))?;
+                println!("formatted: {}", file.display());
+            }
+        } else {
+            print!("{formatted}");
+        }
+    }
+    if different {
+        anyhow::bail!("format check failed");
+    }
+    Ok(())
+}
+
+fn run_lint(path: &std::path::Path, json: bool, deny: bool, allow: &[String]) -> Result<()> {
+    let files = source_files(path)?;
+    let options = LintOptions {
+        allow: allow.iter().cloned().collect(),
+    };
+    let mut diagnostics = Vec::new();
+    let mut failed = false;
+    let mut warnings = 0usize;
+    let mut errors = 0usize;
+    for file in &files {
+        let source =
+            std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+        let output = lint_source_with(&source, &options);
+        if !output.is_ok() || (deny && output.has_warnings()) {
+            failed = true;
+        }
+        for diagnostic in output.diagnostics {
+            match diagnostic.severity {
+                saqima_common::Severity::Error => errors += 1,
+                saqima_common::Severity::Warning => warnings += 1,
+                _ => {}
+            }
+            let (line, column) = line_column(&source, diagnostic.span.start);
+            let (end_line, end_column) = line_column(&source, diagnostic.span.end);
+            if json {
+                diagnostics.push(serde_json::json!({
+                    "file": file.display().to_string(),
+                    "rule": &diagnostic.rule,
+                    "severity": &diagnostic.severity,
+                    "message": &diagnostic.message,
+                    "start": { "line": line, "column": column },
+                    "end": { "line": end_line, "column": end_column },
+                    "fix": &diagnostic.fix,
+                }));
+            } else {
+                println!(
+                    "{}:{}:{}: {:?}[{}]: {}",
+                    file.display(),
+                    line,
+                    column,
+                    diagnostic.severity,
+                    diagnostic.rule,
+                    diagnostic.message
+                );
+            }
+        }
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&diagnostics)?);
+    } else {
+        println!("{warnings} warning(s), {errors} error(s)");
+    }
+    if failed {
+        anyhow::bail!("lint failed");
+    }
+    Ok(())
+}
+
 fn run_action_key(path: &PathBuf, action: ActionArg, optimization: &str) -> Result<()> {
     let compiler = Compiler::new();
     let output = compiler.check_path(path)?;
@@ -1416,6 +1576,31 @@ fn init_tracing() {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn fmt_cli_checks_and_rewrites() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("demo.sqi");
+        std::fs::write(&path, "module demo;\nfn main()->i32{1}\n").unwrap();
+
+        assert!(run_fmt(&path, true, false).is_err());
+        assert!(run_fmt(&path, false, true).is_ok());
+        assert!(run_fmt(&path, true, false).is_ok());
+        let formatted = std::fs::read_to_string(&path).unwrap();
+        assert!(formatted.contains("fn main() -> i32 {"));
+        assert!(formatted.contains(" 1\n"));
+    }
+
+    #[test]
+    fn lint_cli_denies_warnings_and_honors_allow() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("demo.sqi");
+        std::fs::write(&path, "module demo;\n\npub struct Point { pub x: i32 }\n").unwrap();
+
+        assert!(run_lint(&path, false, false, &[]).is_ok());
+        assert!(run_lint(&path, true, true, &[]).is_err());
+        assert!(run_lint(&path, false, true, &["missing-docs".to_string()]).is_ok());
+    }
 
     #[test]
     fn cli_definition_is_valid() {

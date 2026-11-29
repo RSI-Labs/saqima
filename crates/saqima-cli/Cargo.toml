@@ -19,6 +19,8 @@ saqima-codegen-llvm = { path = "../saqima-codegen-llvm" }
 saqima-common = { path = "../saqima-common" }
 saqima-db = { path = "../saqima-db" }
 saqima-driver = { path = "../saqima-driver" }
+saqima-format = { path = "../saqima-format" }
+saqima-lint = { path = "../saqima-lint" }
 saqima-lsp = { path = "../saqima-lsp" }
 saqima-package = { path = "../saqima-package" }
 saqima-query = { path = "../saqima-query" }

@@ -88,6 +88,13 @@ echo "==> async state machine smoke test"
 cargo run -p saqima-cli -- build examples/async_state.sqi --optimization release \
   --output /tmp/saqima-check-async
 
+echo "==> formatter and linter smoke test"
+cargo run -p saqima-cli -- fmt examples/features.sqi > /tmp/saqima-check-formatted.sqi
+cargo run -p saqima-cli -- fmt --check /tmp/saqima-check-formatted.sqi
+cargo run -p saqima-cli -- lint examples/features.sqi
+cargo run -p saqima-format --bin saqfmt -- --check /tmp/saqima-check-formatted.sqi
+cargo run -p saqima-lint --bin saqlint -- examples/features.sqi
+
 echo "==> canonical IR smoke test"
 cargo run -p saqima-cli -- ir examples/hello.sqi
 

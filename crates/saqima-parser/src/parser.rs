@@ -81,6 +81,12 @@ pub struct Parser {
 
 impl Parser {
     pub fn new(tokens: Vec<Token>) -> Self {
+        // Documentation comments are preserved by the lexer for tooling and
+        // formatters, but they are trivia for the parser.
+        let tokens = tokens
+            .into_iter()
+            .filter(|token| !matches!(token.kind, TokenKind::DocComment(_)))
+            .collect();
         Self {
             tokens,
             pos: 0,
@@ -2175,4 +2181,26 @@ fn parses_dyn_associated_bindings_and_generic_associated_types() {
         })
         .expect("gat alias");
     assert_eq!(alias.generics.len(), 1);
+}
+
+#[test]
+fn skips_doc_comments_as_trivia() {
+    let source = r#"
+        /// Module item documentation.
+        module demo;
+        /// A documented struct.
+        struct Point {
+            /// The x coordinate.
+            pub x: i32,
+        }
+        fn main() -> i32 {
+            /// Local documentation.
+            let point = Point { x: 42 };
+            point.x
+        }
+    "#;
+    let output = parse_module(source);
+    assert!(output.errors.is_empty(), "{:?}", output.errors);
+    let module = output.module.expect("module");
+    assert_eq!(module.items.len(), 2);
 }

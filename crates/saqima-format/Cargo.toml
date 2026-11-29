@@ -1,0 +1,22 @@
+[package]
+name = "saqima-format"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "saqima_format"
+path = "src/lib.rs"
+
+[[bin]]
+name = "saqfmt"
+path = "src/main.rs"
+
+[dependencies]
+saqima-ast = { path = "../saqima-ast" }
+saqima-common = { path = "../saqima-common" }
+saqima-parser = { path = "../saqima-parser" }
+thiserror.workspace = true
+
+[dev-dependencies]
+saqima-driver = { path = "../saqima-driver" }

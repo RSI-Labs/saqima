@@ -954,6 +954,8 @@ dependencies = [
  "saqima-common",
  "saqima-db",
  "saqima-driver",
+ "saqima-format",
+ "saqima-lint",
  "saqima-lsp",
  "saqima-package",
  "saqima-query",
@@ -1039,6 +1041,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "saqima-format"
+version = "0.1.0"
+dependencies = [
+ "saqima-ast",
+ "saqima-common",
+ "saqima-driver",
+ "saqima-parser",
+ "thiserror",
+]
+
+[[package]]
 name = "saqima-interface"
 version = "0.1.0"
 dependencies = [
@@ -1067,6 +1080,18 @@ name = "saqima-lexer"
 version = "0.1.0"
 dependencies = [
  "saqima-common",
+ "thiserror",
+]
+
+[[package]]
+name = "saqima-lint"
+version = "0.1.0"
+dependencies = [
+ "saqima-ast",
+ "saqima-common",
+ "saqima-parser",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 

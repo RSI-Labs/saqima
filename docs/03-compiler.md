@@ -148,6 +148,8 @@ the changed interface; even then, B's own `InterfaceHash` may remain unchanged.
 | `saqima-ast` | syntax tree | done |
 | `saqima-parser` | parser | done |
 | `saqima-interface` | `.smi` model + interface hash | done |
+| `saqima-format` | canonical formatter + `saqfmt` binary | done (AST + comment trivia) |
+| `saqima-lint` | AST linter + `saqlint` binary | done (4 rules + parse errors) |
 | `saqima-abi` | ABI descriptors + compatibility | done |
 | `saqima-driver` | check/interface/ABI/action-key driver, project module/function incremental cache | done |
 | `saqima-build` | action keys, actions, queue | done |

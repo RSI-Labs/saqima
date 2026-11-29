@@ -84,7 +84,8 @@ without querying mutable registry metadata.
 
 ## CLI
 
-The v0 CLI is `saq`.
+The v0 CLI is `saq`. Formatter and linter libraries also ship as the
+standalone `saqfmt` and `saqlint` binaries.
 
 ```text
 saq check <path> [--json] [--query-db <db>] [--functions]
@@ -98,6 +99,8 @@ saq run <path> [--optimization] [--query-db <db>] [-- program args]
 saq interface <path>
 saq abi <path> [--check]
 saq hash <path>
+saq fmt <path> [--check|--write]
+saq lint <path> [--json] [--deny] [--allow RULE]
 saq cache put <file>
 saq cache get <hash> <output>
 saq cache path <hash>
@@ -154,6 +157,10 @@ checked function lists.
 
 ```bash
 saq check examples/hello.sqi
+saq fmt examples/features.sqi
+saq fmt --check examples/features.sqi
+saq lint examples/features.sqi
+saq lint --json --deny examples/features.sqi
 saq build examples/hello.sqi --optimization release --run
 saq build examples/project --optimization release --run
 saq check examples/project

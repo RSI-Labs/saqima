@@ -19,7 +19,7 @@ Do not attempt all three at once.
 
 Delivered:
 
-- Rust workspace with 22 crates;
+- Rust workspace with 24 crates;
 - lexer, parser, AST for the 0.1 subset;
 - name/type/effect/ownership checking, methods, static traits and generics;
 - project-level multi-module loading, ordering, interfaces and linking;
@@ -157,7 +157,7 @@ storage stays under quota.
 - source/interface/binary packages;
 - signatures and provenance;
 - full LSP (completion, navigation, rename, code actions);
-- formatter, linter, test runner, docs;
+- test runner, docs and richer LSP actions (canonical formatter and AST linter are implemented);
 - debugger integration;
 - workspace support.
 
@@ -215,7 +215,7 @@ P1–P4.
 4. LTO (correctness first).
 5. Windows.
 6. Multi-shot effects.
-7. Formatter/linter (LSP diagnostics first).
+7. LSP formatting/code actions (CLI `saqfmt`/`saqlint` already exist).
 8. Registry (path/git dependencies first).
 
 ## v1 acceptance
@@ -239,5 +239,5 @@ P1–P4.
 | P2 | partial: canonical IR v8 → IR-native LLVM → clang executable, async state machines and work-stealing task runtime; debug info, ThinLTO and formal ABI lowering pending |
 | P3 | partial: ActionKey, interface hash, local action cache, canonical IR, persistent check queries, function-granular value/body reuse, project-wide module/function dependency cache, IR-keyed codegen cache and LRU/byte-budget eviction; cross-package graph and incremental linking pending |
 | P4 | partial: leases, roots, GC, actions, worker claim/lease/heartbeat/complete, remote source build, dashboard; resource-aware scheduling and sandboxing pending |
-| P5 | partial: manifest/lockfile/resolver and LSP diagnostics; registry, formatter, linter pending |
+| P5 | partial: manifest/lockfile/resolver, registry, LSP diagnostics, `saqfmt` formatter and `saqlint` linter; LSP formatting/code actions, test runner and docs generator pending |
 | P6 | design + compatibility checker; conformance matrix and cross-version artifacts pending |
