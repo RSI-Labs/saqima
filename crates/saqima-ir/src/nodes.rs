@@ -33,6 +33,7 @@ pub struct IrProgram {
     pub external_generic_methods: BTreeMap<String, IrFunction>,
     pub external_function_bodies: BTreeMap<String, IrFunction>,
     pub external_method_bodies: BTreeMap<String, IrFunction>,
+    pub ffi_functions: BTreeMap<String, FnSig>,
     pub trait_impls: BTreeSet<String>,
     pub trait_methods: BTreeMap<String, BTreeMap<String, FnSig>>,
     pub traits: BTreeSet<String>,
@@ -277,6 +278,7 @@ impl From<&TypedProgram> for IrProgram {
                 .iter()
                 .map(|(name, function)| (name.clone(), IrFunction::from(function)))
                 .collect(),
+            ffi_functions: program.ffi_functions.clone(),
             trait_impls: program.trait_impls.clone(),
             trait_methods: program.trait_methods.clone(),
             traits: program.traits.clone(),

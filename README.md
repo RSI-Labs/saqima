@@ -105,7 +105,7 @@ crates/
   saqima-server/        Global Manager HTTP server
   saqima-client/        Global Manager client + local offline cache
   saqima-driver/        compiler frontend driver
-  saqima-ir/            canonical IR v5: metadata + structured IrProgram
+  saqima-ir/            canonical IR v6: metadata + structured IrProgram
   saqima-query/         persistent query database
   saqima-codegen-llvm/  canonical IR -> LLVM IR -> object/executable via clang
   saqima-package/       manifest, lockfile and semver resolver
@@ -131,7 +131,7 @@ Agent / CLI / LSP
        |            Scheduler / Workers      CAS (content-addressed)
        |                 |
        v                 v
-  Compiler frontend -> canonical IR v5 (IrProgram) -> IR-native LLVM -> object -> linker
+  Compiler frontend -> canonical IR v6 (IrProgram) -> IR-native LLVM -> object -> linker
 ```
 
 The critical invariant is that **cache identity is derived from a complete

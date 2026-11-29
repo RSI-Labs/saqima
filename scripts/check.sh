@@ -64,6 +64,10 @@ cargo run -p saqima-cli -- build /tmp/saqima-check-modules-project \
   --optimization release --root /tmp/saqima-check-modules-root \
   --output /tmp/saqima-check-modules-bin
 
+echo "==> C FFI smoke test"
+cargo run -p saqima-cli -- build examples/ffi.sqi --optimization release \
+  --output /tmp/saqima-check-ffi
+
 echo "==> async task spawn smoke test"
 cargo run -p saqima-cli -- build examples/tasks.sqi --optimization release \
   --output /tmp/saqima-check-tasks

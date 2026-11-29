@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (22 crates)
-total tests: 317
+total tests: 325
 ```
 
 Coverage includes:
@@ -46,7 +46,7 @@ Coverage includes:
 - project-level module loading, ordering, interface hashes, external symbols,
   imported methods/generic functions/generic methods, private-helper closure
   and cross-module linking;
-- canonical IR v5 serialization/hashing with a structured, span-free
+- canonical IR v6 serialization/hashing with a structured, span-free
   `IrProgram`, per-function IR hashes and a persistent query database shared by
   the driver and language server;
 - IR-native LLVM lowering: the backend consumes `CanonicalModule.program`,
@@ -59,6 +59,7 @@ Coverage includes:
 - per-module project IR/object caches and cached-object linking;
 - remote worker registration/lease, action claim/heartbeat/complete, source
   action execution and remote artifact fetch;
+- C FFI declarations, ABI-safe type checking, raw symbol calls and linking;
 - async task spawn on a work-stealing pool, join/result propagation,
   cooperative cancellation, global shutdown, task async drop and thread-local
   effect handler isolation;
@@ -102,7 +103,7 @@ interface object: 96ade09585d781dc6ba8c4401c31b788e3ec60b6678a543c029de05734d709
 action key: 49b637a4958d778b9925334a2e25d2c6fd08344556c09b44cea442e12938ca98
 backend: llvm (clang)
 cache: miss
-ir hash: 5642497c47f08ed69a29ff245e524b14ab29e907e38cc2c5156f8367abcc576d
+ir hash: 98ef156445a6f83768c024330598ecb45e21d236f9955368fe30b41915824fa9
 output: examples/hello
 exit code: 42
 ```
@@ -202,7 +203,7 @@ exit code: 42
 ```text
 $ saq run examples/dyn.sqi
 backend: llvm (clang)
-ir hash: 88b9aa1efb4759d0f31f014917a03c598ec4a701d05aec90c1bf82907b842ec8
+ir hash: 71ed95b840ecc393f38ad0e8ef27933c0bbf6fd7582384e46e9730e797c68842
 output: examples/dyn
 exit code: 42
 ```
@@ -225,7 +226,7 @@ effect, propagates both effects through `combined`, and installs both handlers:
 ```text
 $ saq run examples/effects.sqi
 backend: llvm (clang)
-ir hash: d37846ba4423348ab7d28a3f6b8fd9208599e453bf451a2b292dc04ca9f7513f
+ir hash: f5f2a8228f191ef58040a6040460603c4d193104e43464baab7882a6758887ef
 output: examples/effects
 exit code: 42
 ```
@@ -255,7 +256,7 @@ Cross-module effects are covered by `examples/project`: the library declares
 ```text
 $ saq run examples/async_state.sqi
 backend: llvm (clang)
-ir hash: a6251aae8f8ed54e1413eac1498be02e85f85110b02eada6e133b7c5291a6abd
+ir hash: 66e5944a6c839b9ada979ead5304fb3bb0186279417039d886f37b54892c8d71
 output: examples/async_state
 exit code: 42
 ```
@@ -275,21 +276,21 @@ project links the state machine.
 `saq ir examples/hello.sqi` prints the versioned canonical IR:
 
 ```text
-saqima-ir v5
+saqima-ir v6
 module example.hello
 ...
-ir hash: 0e98fab288b10db28d10ac01966afb360b86144b00e1e2c2de69da852b2941c9
+ir hash: 0bf40442434cf55c46068b2658e7b59b63e7911c90f3e6a3829150235b034a7e
 ```
 
 The persistent query database memoizes checks across processes:
 
 ```text
 $ saq check examples/hello.sqi --query-db /tmp/saq-query.db
-canonical ir: v5 0e98fab2...
+canonical ir: v6 0bf40442...
 query cache: hits=0 misses=1 entries=3
 
 $ saq check examples/hello.sqi --query-db /tmp/saq-query.db
-canonical ir: v5 0e98fab2...
+canonical ir: v6 0bf40442...
 query cache: hits=1 misses=0 entries=3
 
 $ saq check /tmp/changed.sqi --query-db /tmp/saq-query.db
@@ -307,14 +308,14 @@ $ saq build examples/hello.sqi --root /tmp/root-b --query-db /tmp/q.db
 codegen cache: hit (hits=1 misses=0)
 
 $ saq query stats --db /tmp/q.db
-queries: entries=4 bytes=15617 hits=2
-  check: entries=1 bytes=5830 hits=1
-  codegen: entries=1 bytes=8335 hits=1
+queries: entries=4 bytes=12506 hits=2
+  check: entries=1 bytes=5868 hits=1
+  codegen: entries=1 bytes=5186 hits=1
   function-body: entries=2 bytes=1452 hits=0
 
 $ saq query evict --db /tmp/q.db --max-entries 2
 evicted: 2
-remaining: entries=2 bytes=14165
+remaining: entries=2 bytes=11054
 
 $ saq ir examples/hello.sqi --functions
 add b2fcc8cf915014aa5ecbbb593c625d126a899b20479045495d19f564e9a20fc9
@@ -352,8 +353,8 @@ function bodies: skipped=2 checked=1
   invalidated changing
 
 $ saq query stats --db /tmp/fn.db
-queries: entries=11 bytes=14320 hits=10
-  check: entries=2 bytes=10736 hits=1
+queries: entries=11 bytes=14396 hits=10
+  check: entries=2 bytes=10812 hits=1
   function: entries=4 bytes=967 hits=5
   function-body: entries=4 bytes=2297 hits=2
   function-index: entries=1 bytes=320 hits=2
@@ -371,8 +372,8 @@ function bodies: skipped=1 checked=2
   checked typecheck: base, caller
 
 $ saq query stats --db /tmp/deps.db
-queries: entries=12 bytes=14170 hits=4
-  check: entries=2 bytes=10436 hits=0
+queries: entries=12 bytes=14246 hits=4
+  check: entries=2 bytes=10512 hits=0
   function: entries=5 bytes=1193 hits=1
   function-body: entries=4 bytes=2220 hits=2
   function-index: entries=1 bytes=321 hits=1
@@ -402,13 +403,13 @@ module to `CanonicalModule` and emit from `program`. The legacy
 
 ```text
 $ saq ir examples/hello.sqi
-saqima-ir v5
+saqima-ir v6
 module example.hello
 ...
-ir hash: 0e98fab288b10db28d10ac01966afb360b86144b00e1e2c2de69da852b2941c9
+ir hash: 0bf40442434cf55c46068b2658e7b59b63e7911c90f3e6a3829150235b034a7e
 
 $ saq build examples/hello.sqi --optimization release --query-db /tmp/q.db
-canonical ir: v5 0e98fab2...
+canonical ir: v6 0bf40442...
 codegen cache: miss (hits=0 misses=1)
 backend: llvm (clang)
 ```
@@ -436,7 +437,7 @@ through `&dyn Left + Right`, and upcasts to `&dyn Left`:
 
 ```text
 $ saq run examples/dyn_multi.sqi
-ir hash: 5d1efc57a18b88709fd0cfe889e18bfaa37ff4e382d4ea89c45b0b6ed243f970
+ir hash: d49b737628fafec312838a91915a3e8582143a77a6509d98ea27bce694c124f0
 output: examples/dyn_multi
 exit code: 42
 ```
@@ -450,7 +451,7 @@ call scans the header for its trait. Ambiguous methods report `SAQ1025`.
 
 ```text
 $ saq run examples/associated.sqi
-ir hash: e9d4601e2966519ff6571036f8ad97976e01d774518ec4bf912cc939b7d0e5c8
+ir hash: 8af3984723ef7f1fbd4092ef69e976768dc019cdde618328ebfbd5913b882123
 output: examples/associated
 exit code: 42
 ```
@@ -468,7 +469,7 @@ results:
 
 ```text
 $ saq run examples/tasks.sqi
-ir hash: c322c2bc2aa1142653fdea4cd14be1a99d6ed58d07cc0e7660c4a3341bc3cf9c
+ir hash: b275c94407562b1f8b9934698eed440d74e6fcbdd87c1e978d873fa51e93a750
 output: examples/tasks
 exit code: 42
 ```
@@ -502,7 +503,7 @@ spawns two effectful tasks while the main thread has a different handler:
 
 ```text
 $ saq run examples/tasks_effects.sqi
-ir hash: 73d413f555cc7a08328145b049f87e844c01731f425819bdcd2b5c9b2295f300
+ir hash: da7f8cd9effc318365721dc19bc159180965314a0ced7b30acb1e798a1186f99
 output: examples/tasks_effects
 exit code: 6
 ```
@@ -522,7 +523,7 @@ the continuation twice:
 
 ```text
 $ saq run examples/multishot.sqi
-ir hash: 2de515d2f5d6545cd1fb381b276adc47972069db77fc3a6d83944148427960c3
+ir hash: 959d5b0ae34bbef904f9728c154e002d1b8a831b080de1b0dad0af24aac2f25b
 output: examples/multishot
 exit code: 30
 ```
@@ -614,9 +615,9 @@ Query database:
 
 ```text
 $ saq query stats --db /tmp/proj-inc.db
-queries: entries=9 bytes=9455 hits=6
+queries: entries=9 bytes=9531 hits=6
   function-body: entries=5 bytes=1987 hits=1
-  project-check: entries=4 bytes=7468 hits=5
+  project-check: entries=4 bytes=7544 hits=5
 ```
 
 A public signature change invalidates the importer module and only the
@@ -892,6 +893,61 @@ $ saq run examples/tasks_effects.sqi
 exit code: 6
 ```
 
+## 4p. C FFI declarations and calls
+
+A C function is declared in Saqima and called through the raw symbol:
+
+```rust
+module demo.ffi;
+
+#[ffi(C)]
+extern "C" fn abs(value: i32) -> i32;
+
+fn main() -> i32 {
+    abs(-42)
+}
+```
+
+Build and run:
+
+```text
+$ saq build examples/ffi.sqi --optimization release \
+      --root /tmp/ffi-root --output /tmp/ffi-bin --emit-ir
+canonical ir: v6 a5cd1e72...
+ir hash: cdaae212...
+output: /tmp/ffi-bin
+
+$ /tmp/ffi-bin; echo $?
+42
+```
+
+Generated LLVM IR contains the C declaration and an unmangled call:
+
+```llvm
+declare i32 @abs(i32)
+...
+%t1 = call i32 @abs(i32 %t0)
+```
+
+The same declaration works inside a project module. The project test
+`builds_and_runs_cross_module_c_ffi` puts `abs` and `distance` in `lib.ffi`,
+imports them from `app.main`, links and exits 42.
+
+Negative type checks (`SAQ1029`) cover:
+
+- `bool` parameter;
+- struct return;
+- `String`/aggregate/array/128-bit types;
+- generic, async or effectful C declarations;
+- C ABI definitions with a Saqima body;
+- an ABI other than `"C"`.
+
+Parser coverage: `parses_extern_c_declarations`. `scripts/check.sh` adds a C FFI
+build smoke test using `examples/ffi.sqi`.
+
+Not implemented yet: C header parsing, variadics, callbacks/function pointers,
+custom link libraries, C-exported Saqima definitions and ownership contracts.
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -995,7 +1051,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 22 workspace crates
-~33,500 lines of Rust
+~33,800 lines of Rust
 ```
 
 ## 7. What this does not prove

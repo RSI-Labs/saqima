@@ -1595,6 +1595,36 @@ mod tests {
     }
 
     #[test]
+    fn builds_and_runs_cross_module_c_ffi() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            r#"
+            module lib.ffi;
+            #[ffi(C)]
+            extern "C" fn abs(value: i32) -> i32;
+            pub fn distance(value: i32) -> i32 { abs(value) }
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import lib.ffi;
+            fn main() -> i32 { distance(-42) }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
     fn builds_and_runs_cross_module_multishot() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(

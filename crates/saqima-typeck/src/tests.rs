@@ -1702,3 +1702,67 @@ fn rejects_multishot_operation_with_too_many_parameters() {
         "SAQ1028",
     );
 }
+
+#[test]
+fn checks_c_ffi_declaration_and_call() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        #[ffi(C)]
+        extern "C" fn abs(value: i32) -> i32;
+        fn main() -> i32 { abs(-42) }
+        "#,
+    );
+    assert!(program.ffi_functions.contains_key("abs"));
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}
+
+#[test]
+fn rejects_c_ffi_unsafe_parameter_type() {
+    assert_error(
+        r#"
+        module demo;
+        extern "C" fn consume(value: bool) -> i32;
+        fn main() -> i32 { consume(true) }
+        "#,
+        "SAQ1029",
+    );
+}
+
+#[test]
+fn rejects_c_ffi_struct_return_type() {
+    assert_error(
+        r#"
+        module demo;
+        struct Payload { value: i32 }
+        extern "C" fn make() -> Payload;
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1029",
+    );
+}
+
+#[test]
+fn rejects_c_ffi_definition_body() {
+    assert_error(
+        r#"
+        module demo;
+        #[ffi(C)]
+        pub extern "C" fn add(a: i32, b: i32) -> i32 { a + b }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1029",
+    );
+}
+
+#[test]
+fn rejects_unknown_foreign_abi() {
+    assert_error(
+        r#"
+        module demo;
+        extern "Rust" fn call(value: i32) -> i32;
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1029",
+    );
+}

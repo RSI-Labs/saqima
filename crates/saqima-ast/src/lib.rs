@@ -191,6 +191,10 @@ pub struct FnDef {
     pub name: Ident,
     pub vis: Visibility,
     pub is_async: bool,
+    /// Explicit foreign ABI, for example `"C"` from `extern "C"` or
+    /// `#[ffi(C)]`. `None` is the internal Saqima ABI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abi: Option<String>,
     #[serde(default)]
     pub is_unsafe: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

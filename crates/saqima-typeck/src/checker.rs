@@ -225,6 +225,7 @@ pub struct TypeChecker {
     loop_depth: usize,
     externals: Externals,
     external_methods: BTreeMap<String, FnSig>,
+    ffi_functions: BTreeMap<String, FnSig>,
     source: Option<String>,
     body_cache: Option<Box<dyn FunctionBodyCache>>,
     world: BTreeMap<String, ContentHash>,
@@ -294,6 +295,7 @@ impl TypeChecker {
             locals: Vec::new(),
             loop_depth: 0,
             external_methods: externals.methods.clone(),
+            ffi_functions: BTreeMap::new(),
             externals,
             source: None,
             body_cache: None,
@@ -373,6 +375,7 @@ impl TypeChecker {
             external_generic_methods: self.externals.generic_methods.clone(),
             external_function_bodies: BTreeMap::new(),
             external_method_bodies: BTreeMap::new(),
+            ffi_functions: self.ffi_functions.clone(),
             trait_impls: self.trait_impls.clone(),
             trait_methods: self.trait_methods.clone(),
             traits: self.traits.clone(),
@@ -687,7 +690,7 @@ impl TypeChecker {
                 effects.insert(name);
             }
 
-            let signature = FnSig {
+            let mut signature = FnSig {
                 module: self.module_name.clone(),
                 name: function.name.name.clone(),
                 params: param_tys,
@@ -698,6 +701,90 @@ impl TypeChecker {
                 is_async: function.is_async,
                 is_public: function.vis == Visibility::Public,
             };
+
+            if let Some(abi) = &function.abi {
+                if abi != "C" {
+                    self.error(
+                        "SAQ1029",
+                        format!("unsupported foreign ABI `{abi}`; only `C` is supported"),
+                        function.name.span,
+                    );
+                }
+                if function.body.is_some() {
+                    self.error(
+                        "SAQ1029",
+                        "C ABI function definitions are not supported; declare the function with `extern \"C\" fn ...;`",
+                        function.span,
+                    );
+                }
+                if function.is_async {
+                    self.error("SAQ1029", "C ABI functions cannot be async", function.span);
+                }
+                if !signature.generic_params.is_empty() {
+                    self.error(
+                        "SAQ1029",
+                        "C ABI functions cannot be generic",
+                        function.span,
+                    );
+                }
+                if !signature.effects.is_empty() {
+                    self.error(
+                        "SAQ1029",
+                        "C ABI functions cannot declare effects",
+                        function.span,
+                    );
+                }
+                if function
+                    .params
+                    .iter()
+                    .any(|param| param.is_self || param.is_mut)
+                {
+                    self.error(
+                        "SAQ1029",
+                        "C ABI functions cannot take self or mutable parameters",
+                        function.span,
+                    );
+                }
+                for (param, ty) in function.params.iter().zip(&signature.params) {
+                    if !ffi_type_ok(ty) {
+                        self.error(
+                            "SAQ1029",
+                            format!(
+                                "type `{}` is not C ABI safe for parameter `{}`",
+                                ty.display(),
+                                param.name.name
+                            ),
+                            param.span,
+                        );
+                    }
+                }
+                if !ffi_return_ok(&signature.ret) {
+                    self.error(
+                        "SAQ1029",
+                        format!(
+                            "type `{}` is not C ABI safe as a return type",
+                            signature.ret.display()
+                        ),
+                        function.span,
+                    );
+                }
+                signature.module = "__c".to_string();
+                self.ffi_functions
+                    .insert(function.name.name.clone(), signature.clone());
+                if self
+                    .functions
+                    .insert(function.name.name.clone(), signature)
+                    .is_some()
+                {
+                    self.error(
+                        "SAQ1002",
+                        format!("duplicate function `{}`", function.name.name),
+                        function.name.span,
+                    );
+                }
+                continue;
+            }
+
             if self
                 .functions
                 .insert(function.name.name.clone(), signature)
@@ -5100,6 +5187,30 @@ fn unify_pattern(param: &Ty, arg: &Ty, substitution: &mut BTreeMap<String, Ty>) 
         }
         _ => {}
     }
+}
+
+fn ffi_type_ok(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::I8
+            | Ty::I16
+            | Ty::I32
+            | Ty::I64
+            | Ty::U8
+            | Ty::U16
+            | Ty::U32
+            | Ty::U64
+            | Ty::Usize
+            | Ty::Isize
+            | Ty::F32
+            | Ty::F64
+            | Ty::Ptr { .. }
+            | Ty::Ref { .. }
+    )
+}
+
+fn ffi_return_ok(ty: &Ty) -> bool {
+    *ty == Ty::Unit || ffi_type_ok(ty)
 }
 
 fn builtin_signature(name: &str) -> Option<FnSig> {

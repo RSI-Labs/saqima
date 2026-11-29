@@ -244,12 +244,33 @@ EffectContext
 
 ## FFI
 
-- C ABI is mandatory.
-- Only ABI-safe types cross a C boundary.
-- Complex values use opaque handles or explicit conversion functions.
-- Foreign functions have explicit safety and ownership contracts.
-- C headers are parsed into FFI declarations; system frameworks and shared
-  libraries are supported.
+v0 supports C ABI **declarations** and calls:
+
+```rust
+#[ffi(C)]
+extern "C" fn abs(value: i32) -> i32;
+
+fn main() -> i32 { abs(-42) }
+```
+
+The parser accepts `extern "C" fn name(...) -> T;` and `#[ffi(C)]`. The
+checker validates the ABI and type surface before codegen:
+
+- only `C` is accepted (`SAQ1029` for other ABIs);
+- no generics, async, effects, `self` or mutable parameters;
+- parameters and return values must be C ABI safe: 8/16/32/64-bit integers,
+  `usize`/`isize`, `f32`/`f64`, raw pointers and references;
+- `bool`, `char`, `String`, arrays, structs, enums and 128-bit integers are
+  rejected (`SAQ1029`).
+
+Codegen emits `declare <ret> @name(<params>)` and calls the raw unmangled C
+symbol. The system linker (through clang) resolves libc and other linked
+libraries; the `abs` test exercises this path. C ABI definitions with a Saqima
+body are rejected for now: declare the function and provide it from C.
+
+Not implemented yet: C header parsing, variadics, callbacks/function pointers,
+custom `--link` libraries, C-exported Saqima definitions, ownership/safety
+contracts and the `unsafe` boundary.
 
 ## Compatibility and versioning
 

@@ -157,6 +157,10 @@ pub struct TypedProgram {
     pub external_function_bodies: BTreeMap<String, TypedFunction>,
     /// Complete external method bodies available to codegen.
     pub external_method_bodies: BTreeMap<String, TypedFunction>,
+    /// C ABI declarations used by this module. Calls use the `__c` module
+    /// sentinel and the raw C symbol name.
+    #[serde(default)]
+    pub ffi_functions: BTreeMap<String, FnSig>,
     /// Local trait implementation keys (`Trait|SelfType`).
     pub trait_impls: BTreeSet<String>,
     /// Trait method signatures, keyed by trait then method.

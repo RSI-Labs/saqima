@@ -33,7 +33,7 @@ and compile to a native executable. It is the contract behind
 | closures/lambdas | parsed as function types | pending | pending | |
 | slices/tuples | parsed | pending | pending | |
 | `dyn Trait` | yes | object safety, multi-trait coercion/upcast | yes | `&dyn A + B`, subset upcasting, header vtables |
-| contracts/FFI/unsafe | parsed | pending | pending | |
+| contracts/FFI/unsafe | parsed | C ABI declarations + safety checks | `extern "C"`/`#[ffi(C)]`, raw symbol calls | unsafe blocks and C exports pending |
 
 ## Example
 

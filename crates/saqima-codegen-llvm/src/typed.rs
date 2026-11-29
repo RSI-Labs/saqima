@@ -386,6 +386,21 @@ impl<'a> Emitter<'a> {
                     .push_str(&format!("declare {ret} @{symbol}({params})\n"));
             }
         }
+        for (name, signature) in &self.program.ffi_functions {
+            let params = signature
+                .params
+                .iter()
+                .map(ffi_llvm_ty)
+                .collect::<Result<Vec<_>, _>>()?
+                .join(", ");
+            let ret = if signature.ret == Ty::Unit {
+                "void".to_string()
+            } else {
+                ffi_llvm_ty(&signature.ret)?
+            };
+            self.out
+                .push_str(&format!("declare {ret} @{name}({params})\n"));
+        }
         self.out.push('\n');
         self.emit_effect_runtime();
         self.emit_task_runtime();
@@ -5096,7 +5111,27 @@ fn generic_type_key(name: &str, args: &[Ty]) -> String {
 }
 
 fn symbol(module: &str, function: &str) -> String {
-    format!("saq_{}_{}", sanitize(module), sanitize(function))
+    if module == "__c" {
+        function.to_string()
+    } else {
+        format!("saq_{}_{}", sanitize(module), sanitize(function))
+    }
+}
+
+fn ffi_llvm_ty(ty: &Ty) -> Result<String, CodegenError> {
+    match ty {
+        Ty::I8 | Ty::U8 => Ok("i8".to_string()),
+        Ty::I16 | Ty::U16 => Ok("i16".to_string()),
+        Ty::I32 | Ty::U32 => Ok("i32".to_string()),
+        Ty::I64 | Ty::U64 | Ty::Usize | Ty::Isize => Ok("i64".to_string()),
+        Ty::F32 => Ok("float".to_string()),
+        Ty::F64 => Ok("double".to_string()),
+        Ty::Ptr { .. } | Ty::Ref { .. } => Ok("ptr".to_string()),
+        other => Err(CodegenError::Unsupported(format!(
+            "type `{}` is not C ABI safe",
+            other.display()
+        ))),
+    }
 }
 
 fn sanitize(value: &str) -> String {
@@ -5652,6 +5687,17 @@ mod tests {
                 let user = User { id: 42 };
                 read(&user)
             }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn compiles_c_ffi_abs() {
+        let (code, _) = run(r#"
+            module demo;
+            #[ffi(C)]
+            extern "C" fn abs(value: i32) -> i32;
+            fn main() -> i32 { abs(-42) }
             "#);
         assert_eq!(code, 42);
     }

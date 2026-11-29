@@ -1,0 +1,8 @@
+module example.ffi;
+
+#[ffi(C)]
+extern "C" fn abs(value: i32) -> i32;
+
+fn main() -> i32 {
+    abs(-42)
+}

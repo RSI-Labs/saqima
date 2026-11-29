@@ -1,6 +1,6 @@
 # 23 — Canonical IR
 
-Status: **v5 implemented**. Crate: `saqima-ir`.
+Status: **v6 implemented**. Crate: `saqima-ir`.
 
 ## Purpose
 
@@ -32,7 +32,7 @@ debugging.
 `saq ir examples/hello.sqi` prints:
 
 ```text
-saqima-ir v5
+saqima-ir v6
 module example.hello
 
 struct Point {
@@ -49,7 +49,7 @@ fn main() -> i32 {
   example.hello::add(40, 2)
 }
 
-ir hash: 0e98fab288b10db28d10ac01966afb360b86144b00e1e2c2de69da852b2941c9
+ir hash: 0bf40442434cf55c46068b2658e7b59b63e7911c90f3e6a3829150235b034a7e
 ```
 
 The body text uses stable local IDs (`%v0`, `%v1`, ...), canonical type names
@@ -141,4 +141,5 @@ layer keyed by body hashes and per-function dependency maps; see
 - structured `IrProgram` JSON roundtrip;
 - IR-native emission and execution;
 - canonical multi-module linking;
-- associated-type metadata in the structured program.
+- associated-type metadata in the structured program;
+- C FFI declarations in `program.ffi_functions`.

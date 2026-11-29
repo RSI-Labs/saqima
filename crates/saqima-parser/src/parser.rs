@@ -107,7 +107,20 @@ impl Parser {
             let vis = self.parse_visibility();
             let is_async = self.eat(&TokenKind::Async);
             let is_unsafe = self.eat(&TokenKind::Unsafe);
-            items.push(self.parse_item_after_modifiers(attrs, vis, is_async, is_unsafe)?);
+            let extern_abi = if matches!(self.peek_kind(), TokenKind::Ident(name) if name == "extern")
+            {
+                Some(self.parse_extern_abi()?)
+            } else {
+                None
+            };
+            let mut item = self.parse_item_after_modifiers(attrs, vis, is_async, is_unsafe)?;
+            if let Some(abi) = extern_abi {
+                match &mut item {
+                    Item::Fn(function) => function.abi = Some(abi),
+                    _ => return self.error("`extern` is only valid on function declarations"),
+                }
+            }
+            items.push(item);
         }
 
         let end = self.peek().span.end;
@@ -279,6 +292,21 @@ impl Parser {
     // ---------------------------------------------------------------------
     // Attributes, visibility, paths
     // ---------------------------------------------------------------------
+
+    fn parse_extern_abi(&mut self) -> Result<String, ParseError> {
+        self.bump(); // `extern` is lexed as an identifier.
+        let token = self.bump();
+        match token.kind {
+            TokenKind::Str(abi) => Ok(abi),
+            other => Err(ParseError::new(
+                format!(
+                    "expected a string ABI after `extern`, found {}",
+                    other.describe()
+                ),
+                token.span,
+            )),
+        }
+    }
 
     fn parse_attributes(&mut self) -> Result<Vec<Attribute>, ParseError> {
         let mut attrs = Vec::new();
@@ -749,6 +777,10 @@ impl Parser {
         is_unsafe: bool,
     ) -> Result<FnDef, ParseError> {
         let start = self.expect(&TokenKind::Fn)?.span.start;
+        let abi = attrs
+            .iter()
+            .find(|attribute| attribute.name == "ffi")
+            .and_then(|attribute| attribute.args.first().cloned());
         let name = self.expect_ident()?;
         let generics = self.parse_generics()?;
 
@@ -800,6 +832,7 @@ impl Parser {
             name,
             vis,
             is_async,
+            abi,
             is_unsafe,
             generics,
             params,
@@ -2035,4 +2068,31 @@ mod tests {
             other => panic!("expected addition, got {other:?}"),
         }
     }
+}
+
+#[test]
+fn parses_extern_c_declarations() {
+    let source = r#"
+        module demo;
+        #[ffi(C)]
+        extern "C" fn abs(value: i32) -> i32;
+        extern "C" fn write(fd: i32, ptr: *const u8, len: usize) -> i64;
+        fn main() -> i32 { abs(-1) }
+    "#;
+    let output = parse_module(source);
+    assert!(output.errors.is_empty(), "{:?}", output.errors);
+    let module = output.module.expect("module");
+    let functions: Vec<_> = module
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Fn(function) => Some(function),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(functions.len(), 3);
+    assert_eq!(functions[0].abi.as_deref(), Some("C"));
+    assert!(functions[0].body.is_none());
+    assert_eq!(functions[1].abi.as_deref(), Some("C"));
+    assert!(functions[2].abi.is_none());
 }

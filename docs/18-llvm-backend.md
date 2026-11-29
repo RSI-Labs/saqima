@@ -210,6 +210,31 @@ cancel, joined). The runtime definitions are emitted once per executable.
 `CodegenOptions.task_runtime` mirrors `effect_runtime`; project builds enable it
 only in the module containing `main`.
 
+## C FFI
+
+A C declaration in canonical IR is:
+
+```text
+ffi_functions:
+  "abs" -> FnSig { params: [i32], ret: i32 }
+```
+
+Codegen emits a raw declaration, using the C ABI type mapping:
+
+```llvm
+declare i32 @abs(i32)
+```
+
+Calls are emitted as `call i32 @abs(i32 %arg)`. `symbol()` special-cases the
+`__c` module sentinel to avoid Saqima name mangling. The checker has already
+restricted the signature to ABI-safe scalars and pointers, so the backend does
+not need to lower structs, enums, `String` or `bool` across the boundary.
+
+The final clang/link step resolves the symbol against libc or any library the
+caller links. The current CLI has no custom `-l`/framework flag, and C ABI
+definitions with a Saqima body are rejected; declarations plus calls are the
+supported v0 surface.
+
 ## Effects
 
 - Capability checks lower to calls into the runtime's effect context.
@@ -305,7 +330,7 @@ The IR-native tests live in `crates/saqima-codegen-llvm/src/typed.rs`.
 
 | Milestone | Deliverable | Exit |
 |---|---|---|
-| P2a | canonical IR | serialized IR roundtrips; golden tests — done (v5) |
+| P2a | canonical IR | serialized IR roundtrips; golden tests — done (v6) |
 | P2b | LLVM hello world | `add` emits a valid object — done |
 | P2c | control flow and aggregates | if/match/loops/structs work — done |
 | P2d | calls and linking | two modules link and run — done |
@@ -327,13 +352,13 @@ The IR-native tests live in `crates/saqima-codegen-llvm/src/typed.rs`.
 
 - backend trait, options, target fields: implemented;
 - deterministic stub backend: implemented and tested;
-- canonical IR v5 with structured `IrProgram`: implemented, serialized and
+- canonical IR v6 with structured `IrProgram`: implemented, serialized and
   consumed directly by the LLVM emitter;
 - IR-native lowering for scalars, structs, enums (including struct/generic
   payloads and byte-buffer layouts), arrays, control flow, methods, traits,
   generics, multi-trait dyn/upcasting, associated-type projections, effects,
-  async state machines, spawned tasks/threads/cancellation, matches, `?` and
-  builtins: implemented and tested through the IR path;
+  async state machines, work-stealing spawned tasks/cancellation, C FFI calls,
+  matches, `?` and builtins: implemented and tested through the IR path;
 - object/executable emission and multi-module linking through `clang -x ir`:
   implemented and tested;
 - frontend → interface → ActionKey → canonical IR → LLVM IR → executable: wired
