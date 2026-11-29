@@ -29,14 +29,15 @@ The script runs:
 
 ```text
 test result: ok ... (20 crates)
-total tests: 162
+total tests: 187
 ```
 
 Coverage includes:
 
 - lexer tokens, comments, strings, lifetimes, operators;
 - parser items, expressions, generics, patterns, loops, error spans;
-- name resolution, type checking, effects, moves and block-scoped borrows;
+- name resolution, type checking, effects, NLL liveness/move/storage and
+  definite-initialization checks;
 - structs, generic structs/enums, struct/nested generic enum payloads, arrays,
   `for`, inherent and generic methods, generic receivers, static trait dispatch,
   trait-bound solving/dispatch, generic inference and the `?` operator;
@@ -117,6 +118,60 @@ struct-payload and generic enum variants, dispatches a trait-bound call to the
 concrete impl, monomorphizes the generic bodies locally, and links to one
 executable. See
 [`22-project-compiler.md`](22-project-compiler.md).
+
+## 4c. NLL borrow checking
+
+NLL accepts a borrow that ends at its last use:
+
+```text
+$ saq check /tmp/nll_if_ok.sqi
+diagnostics: none
+```
+
+and rejects an assignment while the borrow is still live:
+
+```text
+$ saq check /tmp/nll_if_bad.sqi
+Error[SAQ1013]: cannot assign to `x` while it is borrowed
+```
+
+A borrow created inside a loop ends after the loop:
+
+```text
+$ saq check /tmp/nll_loop_ok.sqi
+diagnostics: none
+```
+
+but an assignment inside the loop is rejected when the borrow is used after it:
+
+```text
+$ saq check /tmp/nll_loop.sqi
+Error[SAQ1013]: cannot assign to `x` while it is borrowed
+```
+
+Returning a local reference is a lifetime error, while returning a parameter
+reference is accepted:
+
+```text
+$ saq check /tmp/nll_return_held.sqi
+Error[SAQ1020]: cannot return a reference to local `x`
+```
+
+Disjoint field borrows are accepted; overlapping ones conflict:
+
+```text
+$ saq check /tmp/nll_fields_ok.sqi
+diagnostics: none
+$ saq check /tmp/nll_fields_bad.sqi
+Error[SAQ1013]: cannot immutably borrow `p.0` while it is mutably borrowed
+```
+
+`examples/borrows.sqi` exercises the accepted cases end to end:
+
+```text
+$ saq run examples/borrows.sqi
+exit code: 42
+```
 
 ## 5. Global Manager end-to-end
 
@@ -221,12 +276,13 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 35 markdown files checked
 all relative links resolve
 20 workspace crates
-~20,400 lines of Rust
+~21,900 lines of Rust
 ```
 
 ## 7. What this does not prove
 
-- full NLL region inference and lifetime elision;
+- explicit lifetime parameters/labels, higher-ranked lifetimes and two-phase
+  borrows;
 - nested enum payloads, associated types and dynamic `dyn Trait` dispatch;
 - real async suspension (v0 executes async functions eagerly);
 - persistent query-database reuse across processes;

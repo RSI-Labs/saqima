@@ -32,7 +32,7 @@ The first checker implementation lives in `saqima-typeck` and covers:
 - inherent methods and static trait-impl methods, including generic receivers;
 - generic functions with inference, monomorphization and trait-bound solving;
 - effect propagation with public-signature enforcement;
-- move checking and a conservative, block-scoped borrow checker;
+- NLL move/borrow checking with liveness, alias classes and storage lifetimes;
 - `if`, `while`, `loop`, `match`, `break`, `continue` and `return`.
 
 Code generation through LLVM covers the executable subset (scalars, structs,
@@ -277,7 +277,7 @@ and FFI trade-offs; this is an open decision.
 ## Not implemented yet
 
 - nested enum payloads and associated types;
-- full NLL region inference and lifetime elision;
+- explicit lifetime parameters, higher-ranked lifetimes and two-phase borrows;
 - trait coherence, specialization and dynamic `dyn Trait` dispatch;
 - effect handlers at runtime;
 - struct/nested enum payloads in codegen;

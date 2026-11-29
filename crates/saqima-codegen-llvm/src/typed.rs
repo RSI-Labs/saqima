@@ -3339,6 +3339,21 @@ mod tests {
     }
 
     #[test]
+    fn compiles_nll_borrow_reuse() {
+        let (code, _) = run(r#"
+            module demo;
+            fn main() -> i32 {
+                var x = 1;
+                let r = &mut x;
+                *r = 2;
+                x = 3;
+                x
+            }
+            "#);
+        assert_eq!(code, 3);
+    }
+
+    #[test]
     fn compiles_trait_bound_dispatch() {
         let (code, _) = run(r#"
             module demo;

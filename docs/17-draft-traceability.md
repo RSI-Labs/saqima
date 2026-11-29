@@ -88,7 +88,7 @@ Status values:
 | Part II | lexical/syntax | crates/saqima-lexer/parser | done for 0.1 subset |
 | Part III | structs/enums/traits/generics | docs/04, crates/saqima-ast/parser | AST/parser done; typeck planned |
 | Part IV | functions/closures | docs/04 | parser done; semantics planned |
-| Part V | ownership/lifetimes/unsafe | docs/04 | syntax; borrowck planned |
+| Part V | ownership/lifetimes/unsafe | docs/04, 19 | NLL borrow/storage lifetimes implemented; explicit lifetime syntax, drop glue and unsafe checking pending |
 | Part VI | effects/handlers | docs/04, 05 | syntax; checker/handlers planned |
 | Part VII | async/threads/tasks/processes | docs/04, 05, 10 | syntax + handle ABI; runtime planned |
 | Part VIII | control flow/patterns/defer | docs/04, crates/saqima-parser | parser done; typeck planned |
@@ -103,7 +103,7 @@ Status values:
 | Part XVII | diagnostics/LSP/agent interface | docs/03, 11, crates/saqima-lsp | diagnostics + JSON-RPC done; navigation stubs |
 | Part XVIII | runtime/platform | docs/10, crates/saqima-runtime | block_on done |
 | Part XIX | versioning | docs/05, crates/saqima-common | constants done |
-| Part XX | testing/conformance | docs/13 | 162 tests; full conformance suites planned |
+| Part XX | testing/conformance | docs/13 | 187 tests; full conformance suites planned |
 | Part XXI | example program | examples/hello.sqi | subset done |
 | Part XXII | roadmap | docs/14 | done |
 | Part XXIII | decisions/deferred | docs/16 | done |

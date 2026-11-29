@@ -233,6 +233,8 @@ fn rejects_moving_a_borrowed_value() {
             let x = "hello";
             let r = &x;
             let y = x;
+            let z = r;
+            let _ = z;
             0
         }
         "#,
@@ -249,7 +251,9 @@ fn rejects_mutable_borrow_while_shared_borrow_is_live() {
             var x = 1;
             let a = &x;
             let b = &mut x;
-            0
+            let c = *a;
+            let d = *b;
+            c + d
         }
         "#,
         "SAQ1013",
@@ -622,4 +626,418 @@ fn generic_impls_cover_concrete_instantiations() {
         "#,
     );
     assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}
+
+#[test]
+fn nll_allows_borrow_to_end_before_assignment() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            var x = 1;
+            let r = &mut x;
+            *r = 2;
+            x = 3;
+            x
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}
+
+#[test]
+fn nll_allows_new_borrow_after_last_use() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            var x = 1;
+            let a = &x;
+            let y = *a;
+            let b = &mut x;
+            *b = y + 1;
+            x
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}
+
+#[test]
+fn nll_rejects_assignment_while_borrow_is_live() {
+    assert_error(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            var x = 1;
+            let r = &x;
+            x = 2;
+            let y = *r;
+            y
+        }
+        "#,
+        "SAQ1013",
+    );
+}
+
+#[test]
+fn nll_rejects_two_mutable_borrows_that_are_both_live() {
+    assert_error(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            var x = 1;
+            let a = &mut x;
+            let b = &mut x;
+            *a = 1;
+            *b = 2;
+            0
+        }
+        "#,
+        "SAQ1013",
+    );
+}
+
+#[test]
+fn nll_rejects_borrowing_a_moved_value() {
+    assert_error(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            let x = "hello";
+            let y = x;
+            let r = &x;
+            let z = r;
+            let _ = z;
+            0
+        }
+        "#,
+        "SAQ1013",
+    );
+}
+
+#[test]
+fn nll_rejects_returning_a_reference_to_a_local() {
+    assert_error(
+        r#"
+        module demo;
+        fn bad() -> &i32 {
+            let x = 1;
+            &x
+        }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1020",
+    );
+}
+
+#[test]
+fn nll_allows_returning_a_parameter_reference() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        fn id(x: &i32) -> &i32 { x }
+        fn main() -> i32 { 0 }
+        "#,
+    );
+    assert_eq!(
+        program.functions["id"].ret,
+        Ty::Ref {
+            mutable: false,
+            inner: Box::new(Ty::I32),
+        }
+    );
+}
+
+#[test]
+fn nll_rejects_reference_outliving_inner_block() {
+    assert_error(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            var x = 1;
+            var r = &x;
+            {
+                let y = 2;
+                r = &y;
+            }
+            *r
+        }
+        "#,
+        "SAQ1020",
+    );
+}
+
+#[test]
+fn nll_allows_disjoint_field_borrows() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        struct Pair { a: i32, b: i32 }
+        fn main() -> i32 {
+            var pair = Pair { a: 1, b: 2 };
+            let a = &mut pair.a;
+            let b = &pair.b;
+            *a = 3;
+            *b
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}
+
+#[test]
+fn nll_rejects_overlapping_field_borrows() {
+    assert_error(
+        r#"
+        module demo;
+        struct Pair { a: i32, b: i32 }
+        fn main() -> i32 {
+            var pair = Pair { a: 1, b: 2 };
+            let a = &mut pair.a;
+            let b = &pair.a;
+            *a = 3;
+            *b
+        }
+        "#,
+        "SAQ1013",
+    );
+}
+
+#[test]
+fn nll_ends_a_loop_local_borrow_after_the_loop() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            var x = 1;
+            var i = 0;
+            while i < 1 {
+                let r = &x;
+                i = i + *r;
+            }
+            x = 3;
+            x
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}
+
+#[test]
+fn nll_rejects_assignment_in_a_loop_while_the_borrow_is_live() {
+    assert_error(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            var x = 1;
+            let r = &x;
+            var i = 0;
+            while i < 1 {
+                x = 2;
+                i = i + 1;
+            }
+            let y = *r;
+            y
+        }
+        "#,
+        "SAQ1013",
+    );
+}
+
+#[test]
+fn nll_reference_alias_extends_the_loan() {
+    assert_error(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            var x = 1;
+            let r = &x;
+            let s = r;
+            x = 2;
+            let y = *s;
+            y
+        }
+        "#,
+        "SAQ1013",
+    );
+}
+
+#[test]
+fn nll_reference_alias_ends_at_the_last_use() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            var x = 1;
+            let r = &x;
+            let s = r;
+            let y = *s;
+            x = 2;
+            x
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}
+
+#[test]
+fn nll_rejects_returning_a_reference_held_by_a_binding() {
+    assert_error(
+        r#"
+        module demo;
+        fn bad() -> &i32 {
+            let x = 1;
+            let r = &x;
+            r
+        }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1020",
+    );
+}
+
+#[test]
+fn nll_allows_a_borrow_used_inside_an_inner_block() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            var x = 1;
+            var r = &x;
+            {
+                let y = 2;
+                r = &y;
+                let z = *r;
+                x = z;
+            }
+            x
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}
+
+#[test]
+fn nll_rejects_returning_a_reference_to_a_value_parameter() {
+    assert_error(
+        r#"
+        module demo;
+        fn bad(x: i32) -> &i32 { &x }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1020",
+    );
+}
+
+#[test]
+fn nll_allows_returning_a_reborrow_of_a_parameter_reference() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        struct Pair { a: i32, b: i32 }
+        fn get(pair: &Pair) -> &i32 { &pair.a }
+        fn main() -> i32 { 0 }
+        "#,
+    );
+    assert_eq!(
+        program.functions["get"].ret,
+        Ty::Ref {
+            mutable: false,
+            inner: Box::new(Ty::I32),
+        }
+    );
+}
+
+#[test]
+fn nll_rejects_returning_a_reborrow_of_a_local_reference() {
+    assert_error(
+        r#"
+        module demo;
+        fn bad() -> &i32 {
+            let x = 1;
+            let r = &x;
+            &*r
+        }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1020",
+    );
+}
+
+#[test]
+fn nll_rejects_returning_a_reference_to_a_temporary_reborrow() {
+    assert_error(
+        r#"
+        module demo;
+        fn bad() -> &i32 {
+            let x = 1;
+            &*&x
+        }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1020",
+    );
+}
+
+#[test]
+fn nll_rejects_use_of_uninitialized_local() {
+    assert_error(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            let x: i32;
+            x
+        }
+        "#,
+        "SAQ1021",
+    );
+}
+
+#[test]
+fn nll_allows_use_after_assignment() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            var x: i32;
+            x = 1;
+            x
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}
+
+#[test]
+fn nll_rejects_conditionally_initialized_local() {
+    assert_error(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            var x: i32;
+            if 1 > 0 {
+                x = 1;
+            }
+            x
+        }
+        "#,
+        "SAQ1021",
+    );
+}
+
+#[test]
+fn nll_rejects_borrow_of_uninitialized_local() {
+    assert_error(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            let x: i32;
+            let r = &x;
+            let _ = r;
+            0
+        }
+        "#,
+        "SAQ1021",
+    );
 }

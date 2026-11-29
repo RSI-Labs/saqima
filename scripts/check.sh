@@ -27,6 +27,10 @@ echo "==> feature build smoke test"
 cargo run -p saqima-cli -- build examples/features.sqi --optimization release \
   --output /tmp/saqima-check-features
 
+echo "==> NLL borrow smoke test"
+cargo run -p saqima-cli -- build examples/borrows.sqi --optimization release \
+  --output /tmp/saqima-check-borrows
+
 echo "==> multi-module project check"
 cargo run -p saqima-cli -- check examples/project
 

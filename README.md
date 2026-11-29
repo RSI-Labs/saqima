@@ -21,8 +21,8 @@ usable for small native programs today; the remaining spec surface is tracked in
 Rust workspace that proves the architecture end to end:
 
 - lexer, parser and AST for the 0.1 syntax subset;
-- name resolution, type checking, effect checking and a conservative ownership
-  checker (`saqima-typeck`);
+- name resolution, type checking, effect checking and NLL ownership/borrow
+  checking (`saqima-typeck`);
 - structs, enums, traits (static dispatch), inherent methods, generics with
   monomorphization, `if`/`while`/`loop`/`match`, casts and print/exit builtins;
 - textual LLVM IR lowering and native executable generation through `clang`;
@@ -36,6 +36,7 @@ Rust workspace that proves the architecture end to end:
   endpoints and client;
 - package manifest, lockfile and a deterministic semver resolver;
 - `saq` CLI, including `build`, `run`, `lsp`, `abi` and `package resolve`;
+- NLL borrow checking with liveness, alias classes and storage lifetimes;
 - project-level multi-module loading, ordering, interface hashes and linking;
 - runtime `block_on` and capability vocabulary;
 - LSP diagnostics and JSON-RPC framing.

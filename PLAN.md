@@ -77,7 +77,7 @@ Implemented now:
 
 - `saqima-lexer`, `saqima-parser`, `saqima-ast`;
 - `saqima-typeck` with name resolution, type checking, effect checking and a
-  conservative ownership/borrow checker;
+  NLL ownership/borrow checker with storage lifetimes;
 - structs, enums, inherent methods, static trait dispatch, generics with
   monomorphization, loops, match, casts and print/exit builtins;
 - `saqima-interface` with canonical interface hashing;
@@ -98,7 +98,7 @@ Implemented now:
 - `saqima-runtime` (`block_on`, capabilities) and `saqima-lsp` JSON-RPC loop.
 
 Not implemented yet: canonical IR serialization, a persistent query database,
-real async state-machine suspension, dynamic `dyn Trait` dispatch, full NLL
+real async state-machine suspension, dynamic `dyn Trait` dispatch, explicit lifetimes
 region inference, HTTP registry service, remote worker execution, formatter and
 linter.
 
@@ -145,7 +145,7 @@ flowchart LR
 | Phase | Deliverable | Status |
 |---|---|---|
 | P0 | walking skeleton | done |
-| P1 | language core | partial: name/type/effect/ownership checking, traits (static), generics, methods; full NLL pending |
+| P1 | language core | partial: name/type/effect checking, NLL borrow/storage lifetimes, static traits, generics, methods; explicit lifetimes pending |
 | P2 | native codegen | partial: typed HIR → LLVM IR → clang executable; canonical IR, debug info, formal ABI lowering pending |
 | P3 | incremental compiler | partial: ActionKey + local action cache + interface/impl split; persistent query DB pending |
 | P4 | multi-agent cache | partial: server/client, leases, roots, GC, actions, workers, dashboard; remote execution pending |

@@ -9,5 +9,6 @@
 .DS_Store
 /examples/*.ll
 /examples/*.out
+/examples/borrows
 /examples/features
 /examples/hello

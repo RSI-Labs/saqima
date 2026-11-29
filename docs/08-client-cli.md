@@ -109,7 +109,7 @@ saq version
 ```
 
 In v0, `check` performs parsing, interface extraction, type/effect checking and
-the conservative move/borrow pass (see [`19-checker.md`](19-checker.md)).
+the NLL move/borrow/storage pass (see [`19-checker.md`](19-checker.md)).
 `build` lowers typed HIR to LLVM IR and invokes `clang`; `--backend stub` keeps
 the deterministic stub path for cache experiments. Async functions are executed
 eagerly in v0; `await` is the identity at the codegen boundary. `--server`

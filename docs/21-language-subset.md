@@ -29,7 +29,7 @@ and compile to a native executable. It is the contract behind
 | print/exit builtins | yes | yes | yes | `print_i32`, `println_i32`, `print_str`, `println_str`, `print_bool`, `print_f64`, `exit` |
 | assertion builtins | yes | yes | yes | `assert`, `assert_eq_i32`, `panic` |
 | `async fn` / `await` | yes | yes | eager | no suspension/state machine yet |
-| references/pointers | yes | yes | partial | borrow checking is block-scoped |
+| references/pointers | yes | NLL liveness | partial | inferred regions; no explicit lifetime syntax yet |
 | closures/lambdas | parsed as function types | pending | pending | |
 | slices/tuples | parsed | pending | pending | |
 | `dyn Trait` | parsed | pending | pending | |
@@ -56,9 +56,15 @@ saq run examples/features.sqi
 - Scalars, references, pointers and arrays of Copy elements are Copy.
 - Structs and enums are Copy only if all fields are Copy.
 - `String` is a pointer value and is not Copy; moving it is checked.
-- The borrow checker is conservative: borrows held by a named reference live to
-  the end of the enclosing block; temporary borrows expire at the end of the
+- The borrow checker is NLL-based: a loan is live while its reference holder is
+  live (last use), not until the end of the block. Moves, assignments and
+  overlapping mutable borrows conflict with live loans; disjoint struct fields
+  may be borrowed independently. Temporary borrows expire at the end of the
   statement.
+- Storage lifetimes are checked: returning a reference to a local, or using an
+  outer reference after its inner-block referent dies, is rejected.
+- Locals must be initialized on every path before they are read or borrowed;
+  conditional initialization is rejected (`SAQ1021`).
 
 ### Enums
 
@@ -102,7 +108,7 @@ saq run examples/features.sqi
 ## Known gaps
 
 1. Nested enum payloads, associated types, and `std.*` type checking.
-2. Full NLL borrow checking and lifetime elision.
+2. Explicit lifetime parameters, higher-ranked lifetimes and two-phase borrows.
 3. Dynamic trait objects and trait coherence.
 4. Struct/nested enum payloads in codegen.
 5. Real async state machines and runtime.

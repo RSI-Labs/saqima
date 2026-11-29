@@ -119,37 +119,85 @@ Implementation:
 
 ## 4. Ownership and borrow checking
 
-### MIR
+The ownership checker is a non-lexical-lifetime (NLL) analysis over a small
+per-function event CFG. It replaces the earlier block-scoped checker.
 
-Lower typed HIR to MIR with:
+### Event CFG
 
-- basic blocks;
-- explicit `Move`, `Borrow`, `BorrowMut`, `Copy`;
-- `StorageLive` / `StorageDead`;
-- `Drop` and `DropAndReplace`;
-- calls, returns, switches;
-- source spans on every statement.
+Each typed function is lowered to a CFG whose nodes are ownership events:
 
-### Borrow checker
+- `Use(local)` / `Move(local)`;
+- `Def(local, copy_from)` for `let` and for assignments to reference locals;
+- borrow creation (`&place`, `&mut place`);
+- `Assign(place)` and `StorageDead(local)`;
+- `Return { returned, direct }`;
+- `EndStmt` for temporaries.
 
-1. Compute liveness and initialization.
-2. Build the borrow graph: loans, activations, kills, uses.
-3. Run a dataflow analysis for conflicting loans:
-   - shared loans may coexist;
-   - mutable loans are exclusive;
-   - a loan may not outlive its owner.
-4. Check moves: use-after-move, move-out-of-borrow, partial moves.
-5. Check drop: no drop of a moved value; drop order is deterministic.
-6. Check lifetimes: region constraints, NLL-style liveness, explicit lifetimes
-   where required.
+The CFG includes branches (`if`, `match`) and loop back-edges. Every node
+carries a source span and a statement id.
+
+### Analyses
+
+1. **Backward liveness of reference locals.** `LiveIn = (LiveOut - Def) ∪ Use`,
+   solved to a fixed point over the CFG. This is the NLL region of a loan: a
+   borrow is live where its holder is live, not until the end of the block.
+2. **Alias classes.** `let s = r;` between reference locals unions their liveness,
+   so copying a reference extends the loan through the copy.
+3. **Forward maybe-moved.** A may-analysis over moves, definitions, assignments
+   and storage deaths. A move where the value may already be moved is a
+   use-after-move.
+4. **Forward definitely-alive storage.** A must-analysis with intersection at
+   merges. Parameters start alive; `let` makes a local alive; `StorageDead`
+   removes it. This is the storage lifetime used for dangling-reference checks.
+5. **Forward definitely-initialized locals.** A must-analysis that tracks
+   `let` initializers and assignments. Reading, moving or borrowing a local
+   that is not initialized on every path reports `SAQ1021`.
+6. **Loan liveness.** A holder loan is live after creation while its holder's
+   alias class is live and before an overwrite of the holder. Temporary loans
+   are live only inside their statement.
+
+### Checks
+
+- two loans that overlap may coexist only if both are shared; mutable overlaps
+  report `SAQ1013`;
+- moving or assigning a place while a loan on it is live reports `SAQ1013`;
+- borrowing a moved place reports `SAQ1013`;
+- `use of moved value` reports `SAQ1013`;
+- using or borrowing a possibly-uninitialized local reports `SAQ1021`;
+- returning or using a reference after its referent's storage is dead reports
+  `SAQ1020`.
+
+Struct fields are tracked as places: `&mut p.a` and `&p.b` do not conflict,
+while `&mut p.a` and `&p.a` do. Array indices are conservatively treated as the
+whole array.
+
+### Lifetimes
+
+The source language does not yet have explicit lifetime parameters or labels.
+Regions are inferred:
+
+- a reference may not outlive the storage of its referent;
+- returning a reference to a parameter is allowed;
+- returning a reference to a local, or storing a borrow of an inner-block local
+  in an outer reference and using it later, is rejected with `SAQ1020`;
+- a borrow in a block tail that points at a block local is rejected through the
+  same storage rule.
 
 ### Diagnostics
 
-Each borrow error includes:
+Each borrow error includes a stable code, the conflicting place and a source
+span. The current implementation reports the first conflict at a creation,
+assignment or move site; richer notes and fix-its are planned.
 
-- the conflicting borrows with their spans;
-- the owner and the use that violates the rule;
-- a suggested fix (shorten the borrow, clone, restructure).
+### Approximations
+
+- explicit lifetime syntax, higher-ranked lifetimes and lifetime bounds are not
+  part of the 0.1 grammar yet;
+- alias classes cover direct reference copies (`let s = r`), not references
+  projected through aggregates;
+- kill points for holder loans are computed in node order; exotic CFG joins may
+  keep a loan live slightly longer than necessary (conservative);
+- two-phase borrows, drop glue and async drop are not modeled yet.
 
 ## 5. Async checking
 
@@ -200,6 +248,6 @@ Each borrow error includes:
   traits, generics and the executable expression subset.
 - Effects: implemented as declared/inferred sets with public enforcement;
   runtime handlers are pending.
-- Borrow checking: implemented as move checking plus block-scoped borrows;
-  full NLL region inference is pending.
+- Borrow checking: implemented as NLL liveness, move/maybe-moved and
+  storage-lifetime analysis; explicit lifetime syntax is pending.
 - Query database: pending (P3); the current checker runs per module.
