@@ -1101,7 +1101,20 @@ impl Formatter {
                     .bindings
                     .iter()
                     .map(|binding| {
-                        format!("{} = {}", binding.name.name, self.format_type(&binding.ty))
+                        let mut name = binding.name.name.clone();
+                        if !binding.args.is_empty() {
+                            name.push('<');
+                            name.push_str(
+                                &binding
+                                    .args
+                                    .iter()
+                                    .map(|arg| self.format_type(arg))
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                            );
+                            name.push('>');
+                        }
+                        format!("{name} = {}", self.format_type(&binding.ty))
                     })
                     .collect::<Vec<_>>()
                     .join(", "),
@@ -1336,10 +1349,10 @@ mod tests {
                 type Output<T> = T;
                 fn get(&self) -> Self::Item { self.value }
             }
-            fn read(value: &dyn Container<Item = i32, Output = i32>) -> i32 { value.get() }
+            fn read(value: &dyn Container<Item = i32, Output<bool> = i32>) -> i32 { value.get() }
         "#;
         let formatted = canonical(source);
-        assert!(formatted.contains("dyn Container<Item = i32, Output = i32>"));
+        assert!(formatted.contains("dyn Container<Item = i32, Output<bool> = i32>"));
         assert!(formatted.contains("type Output<T>;"));
         assert!(formatted.contains("type Output<T> = T;"));
         assert_eq!(formatted, canonical(&formatted));

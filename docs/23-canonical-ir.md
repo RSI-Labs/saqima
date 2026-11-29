@@ -1,6 +1,6 @@
 # 23 — Canonical IR
 
-Status: **v8 implemented**. Crate: `saqima-ir`.
+Status: **v9 implemented**. Crate: `saqima-ir`.
 
 ## Purpose
 
@@ -32,7 +32,7 @@ debugging.
 `saq ir examples/hello.sqi` prints:
 
 ```text
-saqima-ir v8
+saqima-ir v9
 module example.hello
 
 struct Point {
@@ -49,7 +49,7 @@ fn main() -> i32 {
   example.hello::add(40, 2)
 }
 
-ir hash: dd8ed4edbbf4dba54d1906af0389095ca86e0cedfacb812a5004cf57620446c5
+ir hash: 9fc3019cb54c2c0985274af68ef5531d23cdedd2fbda20940005aa5cbc2a0d00
 ```
 
 The body text uses stable local IDs (`%v0`, `%v1`, ...), canonical type names
@@ -64,7 +64,7 @@ ir_hash  = BLAKE3(ir_bytes)
 ```
 
 The version is part of the serialized value, so any format change must bump
-`CANONICAL_IR_VERSION` (currently `8`). Source formatting, comments and
+`CANONICAL_IR_VERSION` (currently `9`). Source formatting, comments and
 non-semantic whitespace do not affect IR. A body change does.
 
 `CanonicalModule::from_typed` is deterministic; `to_json` / `from_json` and
@@ -145,4 +145,6 @@ layer keyed by body hashes and per-function dependency maps; see
 - C FFI declarations in `program.ffi_functions`;
 - transitive supertrait closures in `program.trait_supertraits`;
 - GAT parameters in `program.trait_assoc_type_params`, and generic associated
-  type templates in `assoc_impls[*].templates`.
+  type templates in `assoc_impls[*].templates`;
+- `Ty::Dyn.bindings` values are `DynBinding { args, ty }`, preserving GAT
+  arguments in canonical IR.

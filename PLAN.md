@@ -66,7 +66,7 @@ The skeleton covers the whole loop:
 source -> lexer -> parser -> typeck/effects/ownership -> .smi + ABI
                                               |
                                               v
-                                    canonical IR v8 -> LLVM IR -> clang
+                                    canonical IR v9 -> LLVM IR -> clang
                                               |
                                               v
                                     ActionKey -> local action cache
@@ -92,7 +92,7 @@ Implemented now:
 - `saqima-server` with register/heartbeat/artifact/root/GC/action/worker/stats
   endpoints, a dashboard and Prometheus metrics;
 - `saqima-client` with HTTP client, shared action lookup and offline local cache;
-- `saqima-ir` canonical IR v8 with a structured, span-free `IrProgram`;
+- `saqima-ir` canonical IR v9 with a structured, span-free `IrProgram`;
 - `saqima-query` persistent SQLite query database;
 - `saqima-codegen-llvm` lowering canonical IR to LLVM IR and executables via
   `clang`;
@@ -148,8 +148,8 @@ flowchart LR
 | Phase | Deliverable | Status |
 |---|---|---|
 | P0 | walking skeleton | done |
-| P1 | language core | partial: name/type/effect checking, NLL lifetimes, static/dynamic traits (`dyn A + B`, upcasting), associated types, thread-local runtime effects, generics, async state machines and work-stealing tasks; explicit lifetimes, generic associated types in trait objects, aggregate continuation values and answer-type polymorphism pending |
-| P2 | native codegen | partial: canonical IR v8 → IR-native LLVM → clang executable, work-stealing async runtime; debug info, ThinLTO and formal ABI lowering pending |
+| P1 | language core | partial: name/type/effect checking, NLL lifetimes, static/dynamic traits (`dyn A + B`, upcasting), associated types, thread-local runtime effects, generics, async state machines and work-stealing tasks; explicit lifetimes, aggregate continuation values and answer-type polymorphism pending |
+| P2 | native codegen | partial: canonical IR v9 → IR-native LLVM → clang executable, work-stealing async runtime; debug info, ThinLTO and formal ABI lowering pending |
 | P3 | incremental compiler | partial: ActionKey, interface split, canonical IR, persistent check queries, function-granular value/body reuse, project-wide module/function dependency cache, cross-package graph invalidation, IR-keyed codegen cache and LRU/byte quotas; incremental linking and persistent package cache pending |
 | P4 | multi-agent cache | partial: server/client, leases, roots, GC, actions, worker claim/lease/heartbeat/complete, remote source build, dashboard; resource-aware scheduling and sandboxing pending |
 | P5 | packages and tools | partial: manifest/lockfile/resolver, registry, LSP diagnostics + formatting/code actions + definition/completion/rename/hover/signature help/semantic tokens, canonical formatter, AST linter, test runner and docs generator; workspace index/cancellation pending |

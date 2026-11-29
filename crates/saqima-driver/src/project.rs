@@ -1595,6 +1595,48 @@ mod tests {
     }
 
     #[test]
+    fn builds_and_runs_cross_module_gat_trait_object() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            r#"
+            module lib.gat;
+            pub trait Factory {
+                type Output<T>;
+                fn get(&self) -> Self::Output<i32>;
+            }
+            pub struct IntFactory {}
+            impl Factory for IntFactory {
+                type Output<T> = T;
+                fn get(&self) -> Self::Output<i32> { 42 }
+            }
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import lib.gat;
+            fn read(value: &dyn Factory<Output<i32> = i32>) -> i32 {
+                value.get()
+            }
+            fn main() -> i32 {
+                let factory = IntFactory {};
+                read(&factory)
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
     fn builds_and_runs_cross_module_generic_impl_dyn_target() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(

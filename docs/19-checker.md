@@ -214,9 +214,9 @@ A trait is object safe when every method:
 - does not mention `Self` in parameters or the return type.
 
 Supertraits are checked recursively for object safety. Associated types are
-allowed when every one is bound on the trait object; generic associated types
-(GATs) cannot appear in a trait object (`SAQ1022`). Unknown traits report
-`SAQ1019`.
+allowed when the required bindings are present; GATs use explicit generic
+arguments in the binding (for example `Output<i32> = i32`). Unknown traits
+report `SAQ1019`.
 
 ### Coercion and upcasting
 
@@ -340,10 +340,15 @@ trait declaration (`SAQ1026`).
 
 ### Trait-object associated-type bindings
 
-A trait object binds associated types in angle brackets:
+A trait object binds associated types in angle brackets. Non-generic bindings use
+`Item = i32`; GAT bindings provide concrete type arguments before `=`:
 
 ```rust
 fn read(value: &dyn Container<Item = i32>) -> i32 {
+    value.get()
+}
+
+fn read_factory(value: &dyn Factory<Output<i32> = i32>) -> i32 {
     value.get()
 }
 ```
@@ -352,27 +357,30 @@ Rules:
 
 - every non-generic associated type in the trait's expanded supertrait closure
   must be bound (`SAQ1026`);
+- every GAT projection used by an object-safe method signature must be bound
+  with matching argument count (`SAQ1004`/`SAQ1026`);
 - a binding must name an associated type of the trait or one of its supertraits,
-  and each association may be bound once (`SAQ1026`);
-- a GAT cannot be bound on a trait object (`SAQ1022`);
-- coercing `&Concrete` to `&dyn Trait<...>` checks the concrete impl's binding;
-  a mismatch reports `SAQ1025`, a missing impl binding reports `SAQ1026`;
+  and each association instantiation may be bound once (`SAQ1026`);
+- coercing `&Concrete` to `&dyn Trait<...>` checks the concrete impl's GAT
+  template; a mismatch reports `SAQ1025`, a missing impl binding reports
+  `SAQ1026`;
 - a `dyn` -> `dyn` upcast checks that every target binding exists in the source
   with a compatible type (`SAQ1025`/`SAQ1026`).
 
 `Ty::Dyn { traits, bindings }` stores canonical keys such as
-`Container::Item`. A dynamic method call substitutes `Self::Item` in the
-selected trait method signature with the object's binding, so the call's
-arguments and result are statically typed without a runtime dictionary.
+`Container::Item` and `Factory::Output<i32>`; `DynBinding` carries the GAT
+arguments and resolved type. A dynamic method call substitutes
+`Self::Item`/`Self::Output<i32>` in the selected trait method signature with the
+object's binding, so the call's arguments and result are statically typed
+without a runtime dictionary.
 
 Bindings are type-erased in the vtable: method pointers are the same
 monomorphized functions and no runtime type information is added. The binding
 exists only in the static type and in the method signature substitution.
 
-Associated types and GATs are supported for static dispatch and generic bounds.
-A derived trait may refer to a supertrait association as `Self::Out`; the
-expanded closure resolves the declaring trait. Trait objects support
-non-generic bindings; GATs cannot be used through `dyn`.
+Associated types and GATs are supported for static dispatch, generic bounds and
+bounded trait objects. A derived trait may refer to a supertrait association as
+`Self::Out`; the expanded closure resolves the declaring trait.
 
 ### Generic impls as dynamic-dispatch targets
 
@@ -395,7 +403,6 @@ dependency, so cross-module vtables link correctly.
 
 ### Current limitations
 
-- generic associated types cannot be used in trait objects;
 - generic impl methods are monomorphized for each concrete receiver type when
   building a vtable; method generics beyond the impl/receiver parameters are
   still rejected by object safety;
@@ -868,4 +875,4 @@ executor_shutdown()  explicit shutdown, returns dropped states
 - Borrow checking: implemented as NLL liveness, move/maybe-moved and
   storage-lifetime analysis; explicit lifetime syntax is pending.
 - Query database: persistent SQLite check memoization, per-function dependency hashing with skipped body checks, function-granular canonical value reuse, IR-keyed codegen caching and LRU/byte quotas; project-wide module/function dependency cache (P3); cross-package graph invalidation implemented; persistent package cache pending.
-- Type system: static/dynamic traits, supertrait upcasting, associated types, GAT projection, `dyn Trait<Item = ...>` bindings and generic impl dynamic-dispatch targets are implemented; GAT trait objects are pending.
+- Type system: static/dynamic traits, supertrait upcasting, associated types, GAT projection, `dyn Trait<Item = ...>` bindings, bounded GAT trait objects and generic impl dynamic-dispatch targets are implemented.

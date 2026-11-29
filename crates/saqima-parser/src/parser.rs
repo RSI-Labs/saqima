@@ -1185,11 +1185,23 @@ impl Parser {
                     if self.eat(&TokenKind::Lt) {
                         loop {
                             let name = self.expect_ident()?;
+                            let mut args = Vec::new();
+                            if self.eat(&TokenKind::Lt) {
+                                loop {
+                                    args.push(self.parse_type()?);
+                                    if self.eat(&TokenKind::Comma) {
+                                        continue;
+                                    }
+                                    self.expect(&TokenKind::Gt)?;
+                                    break;
+                                }
+                            }
                             self.expect(&TokenKind::Eq)?;
                             let ty = self.parse_type()?;
                             end = ty.span().end;
                             bindings.push(AssocBinding {
                                 name,
+                                args,
                                 ty,
                                 span: Span::new(start, end),
                             });
@@ -2203,4 +2215,35 @@ fn skips_doc_comments_as_trivia() {
     assert!(output.errors.is_empty(), "{:?}", output.errors);
     let module = output.module.expect("module");
     assert_eq!(module.items.len(), 2);
+}
+
+#[test]
+fn parses_gat_bindings_on_trait_objects() {
+    let source = r#"
+        module demo;
+        trait Factory {
+            type Output<T>;
+            fn get(&self) -> Self::Output<i32>;
+        }
+        fn read(value: &dyn Factory<Output<i32> = i32>) -> i32 { value.get() }
+    "#;
+    let output = parse_module(source);
+    assert!(output.errors.is_empty(), "{:?}", output.errors);
+    let module = output.module.expect("module");
+    let function = module
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Item::Fn(function) if function.name.name == "read" => Some(function),
+            _ => None,
+        })
+        .expect("read");
+    let Type::Ref { inner, .. } = &function.params[0].ty else {
+        panic!("expected reference");
+    };
+    let Type::Dyn { bounds, .. } = inner.as_ref() else {
+        panic!("expected dyn");
+    };
+    assert_eq!(bounds[0].bindings[0].name.name, "Output");
+    assert_eq!(bounds[0].bindings[0].args.len(), 1);
 }

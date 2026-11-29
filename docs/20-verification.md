@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (26 crates)
-total tests: 424
+total tests: 432
 ```
 
 Coverage includes:
@@ -46,7 +46,7 @@ Coverage includes:
 - project-level module loading, ordering, interface hashes, external symbols,
   imported methods/generic functions/generic methods, private-helper closure
   and cross-module linking;
-- canonical IR v8 serialization/hashing with a structured, span-free
+- canonical IR v9 serialization/hashing with a structured, span-free
   `IrProgram`, per-function IR hashes and a persistent query database shared by
   the driver and language server;
 - IR-native LLVM lowering: the backend consumes `CanonicalModule.program`,
@@ -80,6 +80,8 @@ Coverage includes:
   specialization;
 - LSP hover types and signature help from checked typed HIR;
 - stable LSP semantic tokens for the full document;
+- bounded GAT trait objects with `Output<i32> = i32` bindings and supertrait
+  upcasting;
 - async task spawn on a work-stealing pool, join/result propagation,
   cooperative cancellation, global shutdown, task async drop and thread-local
   effect handler isolation;
@@ -123,7 +125,7 @@ interface object: 96ade09585d781dc6ba8c4401c31b788e3ec60b6678a543c029de05734d709
 action key: 49b637a4958d778b9925334a2e25d2c6fd08344556c09b44cea442e12938ca98
 backend: llvm (clang)
 cache: miss
-ir hash: 37096edbadd4e77fdb7ec8e484b615f4c86016346c3d6ef158d4ccd7fefc897d
+ir hash: 18fd4aab3c34772f9dbfe20c6609397bbc55372077c424cd9e31ceb4f2ff30e6
 output: examples/hello
 exit code: 42
 ```
@@ -223,7 +225,7 @@ exit code: 42
 ```text
 $ saq run examples/dyn.sqi
 backend: llvm (clang)
-ir hash: bc2c109ed553289eef45f6018694a1922a37f9f3e5cc22e49a9b04319cf65c1c
+ir hash: 4837ad61bfa192f904484df4e12953a4a181c0e02f1cdddbe15faadb99ddba41
 output: examples/dyn
 exit code: 42
 ```
@@ -246,7 +248,7 @@ effect, propagates both effects through `combined`, and installs both handlers:
 ```text
 $ saq run examples/effects.sqi
 backend: llvm (clang)
-ir hash: 4908cb946d031e7e52afb1a48138a1f014f930e52d316cce1a3b7b4e3cd69e99
+ir hash: 42728a5d64eccd08ae82cc53022dafe209694e271f9264072e32ae9d3a26a010
 output: examples/effects
 exit code: 42
 ```
@@ -276,7 +278,7 @@ Cross-module effects are covered by `examples/project`: the library declares
 ```text
 $ saq run examples/async_state.sqi
 backend: llvm (clang)
-ir hash: 956d8aa284749a1b5e79a1480a095b7caeb4cff2a75c325bb6dbed76af705ec4
+ir hash: 38704a9990743c9af7ecbe1c02c4d8073fef873d307f01b58cbab8b6ff3a3911
 output: examples/async_state
 exit code: 42
 ```
@@ -296,21 +298,21 @@ project links the state machine.
 `saq ir examples/hello.sqi` prints the versioned canonical IR:
 
 ```text
-saqima-ir v8
+saqima-ir v9
 module example.hello
 ...
-ir hash: dd8ed4edbbf4dba54d1906af0389095ca86e0cedfacb812a5004cf57620446c5
+ir hash: 9fc3019cb54c2c0985274af68ef5531d23cdedd2fbda20940005aa5cbc2a0d00
 ```
 
 The persistent query database memoizes checks across processes:
 
 ```text
 $ saq check examples/hello.sqi --query-db /tmp/saq-query.db
-canonical ir: v8 dd8ed4ed...
+canonical ir: v9 9fc3019c...
 query cache: hits=0 misses=1 entries=3
 
 $ saq check examples/hello.sqi --query-db /tmp/saq-query.db
-canonical ir: v8 dd8ed4ed...
+canonical ir: v9 9fc3019c...
 query cache: hits=1 misses=0 entries=3
 
 $ saq check /tmp/changed.sqi --query-db /tmp/saq-query.db
@@ -423,13 +425,13 @@ module to `CanonicalModule` and emit from `program`. The legacy
 
 ```text
 $ saq ir examples/hello.sqi
-saqima-ir v8
+saqima-ir v9
 module example.hello
 ...
-ir hash: dd8ed4edbbf4dba54d1906af0389095ca86e0cedfacb812a5004cf57620446c5
+ir hash: 9fc3019cb54c2c0985274af68ef5531d23cdedd2fbda20940005aa5cbc2a0d00
 
 $ saq build examples/hello.sqi --optimization release --query-db /tmp/q.db
-canonical ir: v8 dd8ed4ed...
+canonical ir: v9 9fc3019c...
 codegen cache: miss (hits=0 misses=1)
 backend: llvm (clang)
 ```
@@ -457,7 +459,7 @@ through `&dyn Left + Right`, and upcasts to `&dyn Left`:
 
 ```text
 $ saq run examples/dyn_multi.sqi
-ir hash: 4d745518b4a96f14482b253b979fa25a805c1bf7c64bce75a9556c0cf612ca7b
+ir hash: 0ba70dba9b3754274168c0e558bda228085c0e763f2c3834706cd0ade7a49c9d
 output: examples/dyn_multi
 exit code: 42
 ```
@@ -471,7 +473,7 @@ call scans the header for its trait. Ambiguous methods report `SAQ1025`.
 
 ```text
 $ saq run examples/associated.sqi
-ir hash: 75f786f2d9c76e1ce35d7d3ede66c3d42c324600d84137963c12304f40db777f
+ir hash: 24d8729f3e0edbc2f1f4c25bc5933f6f3d12212389fa340356cd5c28c73917e5
 output: examples/associated
 exit code: 42
 ```
@@ -488,7 +490,7 @@ results:
 
 ```text
 $ saq run examples/tasks.sqi
-ir hash: 889c6e90ce73baecaa3ea76e2cbd0715687ce20c03436cec7b26019ba1e502de
+ir hash: e9c7f806efe1e5239daf7b702945506d993c6bf46ae6dcfaba7a985cf6b5b442
 output: examples/tasks
 exit code: 42
 ```
@@ -522,7 +524,7 @@ spawns two effectful tasks while the main thread has a different handler:
 
 ```text
 $ saq run examples/tasks_effects.sqi
-ir hash: bdd0e50d3345f6c76b82dbc2d641d8e758cd4efeb99eb478dcddc9d36c2c5531
+ir hash: 816148b23a8688141660aba611e5ac9964df18473b03aa5bb1e3e1901a8194d5
 output: examples/tasks_effects
 exit code: 6
 ```
@@ -542,7 +544,7 @@ the continuation twice:
 
 ```text
 $ saq run examples/multishot.sqi
-ir hash: 5b9483cd8ab881f0ff069b31d67e13f86439a016a0f82c306de0822b6fe3263a
+ir hash: b9ada11fbd158a062b4501b0ae7f3c5fc182ee54c1027a26d609668b0b8fa0da
 output: examples/multishot
 exit code: 30
 ```
@@ -932,7 +934,7 @@ Build and run:
 ```text
 $ saq build examples/ffi.sqi --optimization release \
       --root /tmp/ffi-root --output /tmp/ffi-bin --emit-ir
-canonical ir: v8 c2b4fa1d...
+canonical ir: v9 cec16658...
 ir hash: cdaae212...
 output: /tmp/ffi-bin
 
@@ -1185,8 +1187,8 @@ provides it, and the upcast checks binding compatibility. The codegen test
 New IR/query metadata:
 
 ```text
-CANONICAL_IR_VERSION = 8   (program.trait_assoc_type_params)
-QUERY_SCHEMA_VERSION = 13
+CANONICAL_IR_VERSION = 9   (DynBinding / GAT trait objects)
+QUERY_SCHEMA_VERSION = 14
 ```
 
 Vtables do not carry binding dictionaries: bindings are erased after type
@@ -1989,6 +1991,79 @@ Limitations: classification is document-local and name-based; it does not
 provide type-directed member tokens or a workspace index, and only the `full`
 request is implemented (no range, delta or refresh events yet).
 
+## 4ab. Bounded GAT trait objects
+
+A GAT can participate in a trait object when each projection used by an
+object-safe method is bound with explicit arguments:
+
+```rust
+trait Factory {
+    type Output<T>;
+    fn get(&self) -> Self::Output<i32>;
+}
+
+fn read(value: &dyn Factory<Output<i32> = i32>) -> i32 {
+    value.get()
+}
+```
+
+The parser accepts `Output<i32> = i32`; the checker stores:
+
+```text
+Ty::Dyn {
+  traits: {Factory},
+  bindings: {
+    "Factory::Output<i32>": DynBinding { args: [i32], ty: i32 }
+  }
+}
+```
+
+Rules:
+
+- GAT binding arity is checked (`SAQ1004`);
+- every GAT projection used by an object-safe trait method must be bound
+  (`SAQ1026`);
+- concrete coercion checks the impl template (`SAQ1025`/`SAQ1026`);
+- `dyn` -> `dyn` upcasts compare full binding keys and types;
+- dynamic method substitution replaces `Self::Output<i32>` with the object
+  binding;
+- the vtable remains type-erased; no runtime GAT dictionary is added.
+
+Evidence:
+
+```text
+$ cargo test -p saqima-typeck --quiet gat_
+running 5 tests
+.....
+test result: ok. 5 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet gat_trait_object
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-driver --quiet cross_module_gat_trait_object
+running 1 test
+.
+test result: ok. 1 passed
+```
+
+Coverage includes bounded GAT objects, missing/arity/mismatch negatives, GAT
+supertrait upcasting, and a cross-module project where `lib` declares the GAT
+trait and `app` uses the bound trait object.
+
+The canonical IR and query schema changed with `DynBinding`:
+
+```text
+CANONICAL_IR_VERSION = 9
+QUERY_SCHEMA_VERSION = 14
+```
+
+Limitations: a GAT projection whose type arguments mention method-generic
+parameters still requires a generic method, which remains non-object-safe;
+bindings are not a runtime dictionary, and GAT trait objects are monomorphized
+per bound argument.
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -2092,7 +2167,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 26 workspace crates
-~43,200 lines of Rust
+~43,500 lines of Rust
 ```
 
 ## 7. What this does not prove

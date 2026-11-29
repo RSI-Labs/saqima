@@ -235,6 +235,9 @@ pub struct DynBound {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AssocBinding {
     pub name: Ident,
+    /// Generic arguments for a GAT binding (`dyn Factory<Output<i32> = i32>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<Type>,
     pub ty: Type,
     pub span: Span,
 }

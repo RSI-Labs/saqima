@@ -13,7 +13,7 @@ mod ty;
 pub use borrow::check_ownership;
 pub use checker::{check_module, collect_exports, exports_from_program, CheckOutput, TypeChecker};
 pub use hir::*;
-pub use ty::Ty;
+pub use ty::{DynBinding, Ty};
 
 #[cfg(test)]
 mod tests;

@@ -79,7 +79,20 @@ pub fn format_type(ty: &Type) -> String {
                                 .bindings
                                 .iter()
                                 .map(|binding| {
-                                    format!("{} = {}", binding.name.name, format_type(&binding.ty))
+                                    let mut name = binding.name.name.clone();
+                                    if !binding.args.is_empty() {
+                                        name.push('<');
+                                        name.push_str(
+                                            &binding
+                                                .args
+                                                .iter()
+                                                .map(format_type)
+                                                .collect::<Vec<_>>()
+                                                .join(", "),
+                                        );
+                                        name.push('>');
+                                    }
+                                    format!("{name} = {}", format_type(&binding.ty))
                                 })
                                 .collect::<Vec<_>>()
                                 .join(", "),

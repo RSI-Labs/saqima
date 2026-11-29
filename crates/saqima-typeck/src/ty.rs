@@ -4,6 +4,13 @@ use serde::{Deserialize, Serialize};
 
 /// A resolved Saqima type.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DynBinding {
+    /// GAT arguments; empty for a non-generic associated type.
+    pub args: Vec<Ty>,
+    pub ty: Ty,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Ty {
     Unit,
     Bool,
@@ -30,7 +37,7 @@ pub enum Ty {
     Generic(String, Vec<Ty>),
     Dyn {
         traits: BTreeSet<String>,
-        bindings: BTreeMap<String, Ty>,
+        bindings: BTreeMap<String, DynBinding>,
     },
     Task(Box<Ty>),
     Ref {
@@ -150,12 +157,12 @@ impl Ty {
                         let prefix = format!("{trait_name}::");
                         let mut associated = bindings
                             .iter()
-                            .filter_map(|(key, ty)| {
+                            .filter_map(|(key, binding)| {
                                 key.strip_prefix(&prefix).map(|name| {
                                     if counts.get(name).copied().unwrap_or(0) > 1 {
-                                        format!("{trait_name}::{name} = {}", ty.display())
+                                        format!("{trait_name}::{name} = {}", binding.ty.display())
                                     } else {
-                                        format!("{name} = {}", ty.display())
+                                        format!("{name} = {}", binding.ty.display())
                                     }
                                 })
                             })

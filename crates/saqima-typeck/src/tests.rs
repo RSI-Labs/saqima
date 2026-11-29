@@ -1950,18 +1950,85 @@ fn rejects_mismatched_dyn_associated_type_binding() {
 }
 
 #[test]
-fn rejects_generic_associated_type_in_dyn() {
+fn checks_bounded_gat_trait_object() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        trait Factory {
+            type Output<T>;
+            fn get(&self) -> Self::Output<i32>;
+        }
+        struct IntFactory {}
+        impl Factory for IntFactory {
+            type Output<T> = T;
+            fn get(&self) -> Self::Output<i32> { 42 }
+        }
+        fn read(value: &dyn Factory<Output<i32> = i32>) -> i32 {
+            value.get()
+        }
+        fn main() -> i32 {
+            let factory = IntFactory {};
+            read(&factory)
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}
+
+#[test]
+fn rejects_unbound_gat_trait_object() {
     assert_error(
         r#"
         module demo;
-        trait Container {
-            type Item<T>;
-            fn get(&self) -> i32;
+        trait Factory {
+            type Output<T>;
+            fn get(&self) -> Self::Output<i32>;
         }
-        fn read(value: &dyn Container) -> i32 { value.get() }
+        fn read(value: &dyn Factory) -> i32 { value.get() }
         fn main() -> i32 { 0 }
         "#,
-        "SAQ1022",
+        "SAQ1026",
+    );
+}
+
+#[test]
+fn rejects_gat_dyn_binding_arity() {
+    assert_error(
+        r#"
+        module demo;
+        trait Factory {
+            type Output<T>;
+            fn get(&self) -> Self::Output<i32>;
+        }
+        fn read(value: &dyn Factory<Output = i32>) -> i32 { value.get() }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1004",
+    );
+}
+
+#[test]
+fn rejects_mismatched_gat_dyn_binding() {
+    assert_error(
+        r#"
+        module demo;
+        trait Factory {
+            type Output<T>;
+            fn get(&self) -> Self::Output<i32>;
+        }
+        struct IntFactory {}
+        impl Factory for IntFactory {
+            type Output<T> = T;
+            fn get(&self) -> Self::Output<i32> { 42 }
+        }
+        fn read(value: &dyn Factory<Output<i32> = i64>) -> i64 { value.get() as i64 }
+        fn main() -> i32 {
+            let factory = IntFactory {};
+            let _ = read(&factory);
+            0
+        }
+        "#,
+        "SAQ1025",
     );
 }
 
@@ -2169,4 +2236,37 @@ fn rejects_generic_type_without_a_dyn_impl() {
         "#,
         "SAQ1018",
     );
+}
+
+#[test]
+fn checks_gat_trait_object_supertrait_upcast() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        trait Base {
+            type Out<T>;
+            fn base(&self) -> Self::Out<i32>;
+        }
+        trait Derived: Base {
+            fn derived(&self) -> i32;
+        }
+        struct Value { a: i32 }
+        impl Base for Value {
+            type Out<T> = T;
+            fn base(&self) -> Self::Out<i32> { self.a }
+        }
+        impl Derived for Value {
+            fn derived(&self) -> i32 { 2 }
+        }
+        fn read(value: &dyn Derived<Out<i32> = i32>) -> i32 {
+            let base: &dyn Base<Out<i32> = i32> = value;
+            base.base() + value.derived()
+        }
+        fn main() -> i32 {
+            let value = Value { a: 40 };
+            read(&value)
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
 }

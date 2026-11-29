@@ -86,7 +86,7 @@ Status values:
 | P9 | artifact reuse | docs/06, 07 | CAS + refs done |
 | P10 | agent-friendly APIs | docs/11 | JSON API partial |
 | Part II | lexical/syntax | crates/saqima-lexer/parser | done for 0.1 subset |
-| Part III | structs/enums/traits/generics | docs/04, 19, 22 | static/dynamic traits (`dyn A + B`, upcasting), generics, trait bounds, associated-type/GAT projections, `dyn Trait<Item = ...>` bindings and generic-impl dyn targets done; GAT trait objects pending |
+| Part III | structs/enums/traits/generics | docs/04, 19, 22 | static/dynamic traits (`dyn A + B`, upcasting), generics, trait bounds, associated-type/GAT projections, `dyn Trait<Item = ...>` bindings, generic-impl dyn targets and bounded GAT trait objects done; trait coherence pending |
 | Part IV | functions/closures | docs/04 | parser done; semantics planned |
 | Part V | ownership/lifetimes/unsafe | docs/04, 19 | NLL borrow/storage lifetimes implemented; explicit lifetime syntax, drop glue and unsafe checking pending |
 | Part VI | effects/handlers | docs/04, 05, 19, 22 | effect checking, propagation, masking, thread-local handler stack and stackful cross-function/module multi-shot done; aggregate answers, escaping continuations and a stable cross-version protocol pending |
@@ -94,7 +94,7 @@ Status values:
 | Part VIII | control flow/patterns/defer | docs/04, crates/saqima-parser | parser done; typeck planned |
 | Part IX | modules/packages | docs/04, 09, 22 | project multi-module builds, generic structs/enums/methods and receivers, trait bounds, enum struct payloads, imported bodies, private helper closure, manifest, resolver and registry done |
 | Part X | stable ABI | docs/05 | model + compatibility checker; conformance P6 |
-| Part XI | compiler pipeline/LLVM | docs/03, 18, 23, crates/saqima-codegen-llvm | canonical IR v8 and IR-native LLVM backend done; debug info, ThinLTO and formal ABI pending |
+| Part XI | compiler pipeline/LLVM | docs/03, 18, 23, crates/saqima-codegen-llvm | canonical IR v9 and IR-native LLVM backend done; debug info, ThinLTO and formal ABI pending |
 | Part XII | global artifact system | docs/06, 07, 24 | CAS/reference graph and persistent query DB done |
 | Part XIII | standard library | docs/10, crates/saqima-std | facade |
 | Part XIV | contracts/verification/security | docs/04, 12 | deferred |
@@ -103,7 +103,7 @@ Status values:
 | Part XVII | diagnostics/LSP/agent interface | docs/03, 11, crates/saqima-lsp | diagnostics, JSON-RPC, formatting, lint quick fixes, document-local definition/completion/rename, hover/signature help and semantic tokens done; workspace index/cancellation pending |
 | Part XVIII | runtime/platform | docs/10, crates/saqima-runtime | block_on done |
 | Part XIX | versioning | docs/05, crates/saqima-common | constants done |
-| Part XX | testing/conformance | docs/13 | 424 tests; full conformance suites planned |
+| Part XX | testing/conformance | docs/13 | 432 tests; full conformance suites planned |
 | Part XXI | example program | examples/hello.sqi | subset done |
 | Part XXII | roadmap | docs/14 | done |
 | Part XXIII | decisions/deferred | docs/16 | done |

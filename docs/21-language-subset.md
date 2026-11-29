@@ -93,7 +93,8 @@ saq run examples/features.sqi
   through impls, templates and monomorphization.
 - Trait objects bind non-generic associated types (`dyn Container<Item = i32>`);
   bindings are checked during coercion and substituted into dynamic method
-  signatures. GATs cannot be used through `dyn`.
+  signatures. GATs use explicit bounded projections such as
+  `dyn Factory<Output<i32> = i32>`.
 - Trait-bound method dispatch (`value.method()` inside `fn f<T: Trait>`) is
   monomorphized to the concrete impl.
 
@@ -125,7 +126,7 @@ saq run examples/features.sqi
 
 1. Nested enum payloads and `std.*` type checking.
 2. Explicit lifetime parameters, higher-ranked lifetimes and two-phase borrows.
-3. Generic associated types in trait objects and trait coherence.
+3. Trait coherence.
 4. Nested enum payloads in codegen.
 5. Structured-concurrency scopes, `Send` checking and user-defined async destructors; answer-type polymorphism, escaping continuations and aggregate continuation values.
 6. Incremental linking and a fully independent canonical IR type system.

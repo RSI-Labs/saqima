@@ -5,7 +5,7 @@ use saqima_common::{hash_canonical_json, hash_str, ContentHash, Diagnostic, Span
 use serde::Serialize;
 
 use crate::hir::*;
-use crate::Ty;
+use crate::{DynBinding, Ty};
 
 #[derive(Debug, Clone)]
 pub struct CheckOutput {
@@ -1519,7 +1519,7 @@ impl TypeChecker {
                     return Ty::Error;
                 }
                 let mut trait_names = std::collections::BTreeSet::new();
-                let mut bindings: BTreeMap<String, Ty> = BTreeMap::new();
+                let mut bindings: BTreeMap<String, DynBinding> = BTreeMap::new();
                 for bound in bounds {
                     let trait_name = bound.path.as_string();
                     if !self.traits.contains(&trait_name) {
@@ -1582,20 +1582,39 @@ impl TypeChecker {
                             .and_then(|params| params.get(&binding.name.name))
                             .cloned()
                             .unwrap_or_default();
-                        if !params.is_empty() {
+                        let args = binding
+                            .args
+                            .iter()
+                            .map(|arg| self.resolve_type(arg, &[]))
+                            .collect::<Vec<_>>();
+                        if params.len() != args.len() {
                             self.error(
-                                "SAQ1022",
+                                "SAQ1004",
                                 format!(
-                                    "generic associated type `{owner}::{}` cannot be bound on a trait object",
-                                    binding.name.name
+                                    "associated type `{owner}::{}` expects {} generic argument(s), found {}",
+                                    binding.name.name,
+                                    params.len(),
+                                    args.len()
                                 ),
                                 binding.span,
                             );
                             continue;
                         }
+                        let assoc_text = if args.is_empty() {
+                            binding.name.name.clone()
+                        } else {
+                            format!(
+                                "{}<{}>",
+                                binding.name.name,
+                                args.iter().map(Ty::display).collect::<Vec<_>>().join(", ")
+                            )
+                        };
+                        let key = format!("{owner}::{assoc_text}");
                         let ty = self.resolve_type(&binding.ty, &[]);
-                        let key = format!("{owner}::{}", binding.name.name);
-                        if bindings.insert(key.clone(), ty).is_some() {
+                        if bindings
+                            .insert(key.clone(), DynBinding { args, ty })
+                            .is_some()
+                        {
                             self.error(
                                 "SAQ1026",
                                 format!("duplicate associated type binding `{key}`"),
@@ -1618,13 +1637,6 @@ impl TypeChecker {
                         .unwrap_or_default();
                     for name in names {
                         if params.get(&name).is_some_and(|params| !params.is_empty()) {
-                            self.error(
-                                "SAQ1022",
-                                format!(
-                                    "generic associated type `{trait_name}::{name}` cannot be used in a trait object"
-                                ),
-                                *span,
-                            );
                             continue;
                         }
                         let key = format!("{trait_name}::{name}");
@@ -1641,6 +1653,34 @@ impl TypeChecker {
                                 ),
                                 *span,
                             );
+                        }
+                    }
+                    // GATs are bounded by the concrete projections that the
+                    // trait's object-safe method signatures actually use.
+                    if let Some(methods) = self.trait_methods.get(trait_name) {
+                        let mut projections = BTreeSet::new();
+                        for signature in methods.values() {
+                            for ty in &signature.params {
+                                collect_self_gat_projections(ty, &mut projections);
+                            }
+                            collect_self_gat_projections(&signature.ret, &mut projections);
+                        }
+                        for projection in projections {
+                            let key = format!("{trait_name}::{projection}");
+                            if !bindings.contains_key(&key) {
+                                self.error(
+                                    "SAQ1026",
+                                    format!(
+                                        "trait object `dyn {}` must bind generic associated type `{key}`",
+                                        trait_names
+                                            .iter()
+                                            .cloned()
+                                            .collect::<Vec<_>>()
+                                            .join(" + ")
+                                    ),
+                                    *span,
+                                );
+                            }
                         }
                     }
                 }
@@ -3093,11 +3133,11 @@ impl TypeChecker {
                             *assoc_counts.entry(assoc).or_insert(0) += 1;
                         }
                     }
-                    for (key, ty) in bindings {
-                        substitution.insert(key.clone(), ty.clone());
+                    for (key, binding) in bindings {
+                        substitution.insert(key.clone(), binding.ty.clone());
                         if let Some((_, assoc)) = key.split_once("::") {
                             if assoc_counts.get(assoc).copied() == Some(1) {
-                                substitution.insert(format!("Self::{assoc}"), ty.clone());
+                                substitution.insert(format!("Self::{assoc}"), binding.ty.clone());
                             }
                         }
                     }
@@ -4636,15 +4676,16 @@ impl TypeChecker {
                         } => {
                             let source_traits = self.expanded_traits(source_traits);
                             if expected_traits.is_subset(&source_traits) {
-                                for (key, expected_ty) in expected_bindings {
+                                for (key, expected_binding) in expected_bindings {
                                     match source_bindings.get(key) {
-                                        Some(actual) if compatible(expected_ty, actual) => {}
+                                        Some(actual)
+                                            if compatible(&expected_binding.ty, &actual.ty) => {}
                                         Some(actual) => self.error(
                                             "SAQ1025",
                                             format!(
                                                 "upcast binding for `{key}` expects `{}`, found `{}`",
-                                                expected_ty.display(),
-                                                actual.display()
+                                                expected_binding.ty.display(),
+                                                actual.ty.display()
                                             ),
                                             value.span,
                                         ),
@@ -4688,17 +4729,24 @@ impl TypeChecker {
                                 })
                                 .collect();
                             if missing.is_empty() {
-                                for (key, expected_ty) in expected_bindings {
+                                for (key, expected_binding) in expected_bindings {
                                     let Some((trait_name, assoc)) = key.split_once("::") else {
                                         continue;
                                     };
-                                    match self.lookup_assoc_for(trait_name, concrete, assoc) {
-                                        Some(actual) if compatible(expected_ty, &actual) => {}
+                                    let assoc_name = assoc.split('<').next().unwrap_or(assoc);
+                                    match self.lookup_assoc_for(
+                                        trait_name,
+                                        concrete,
+                                        assoc_name,
+                                        &expected_binding.args,
+                                    ) {
+                                        Some(actual)
+                                            if compatible(&expected_binding.ty, &actual) => {}
                                         Some(actual) => self.error(
                                             "SAQ1025",
                                             format!(
                                                 "binding `{key}` expects `{}`, but `{}` defines `{}`",
-                                                expected_ty.display(),
+                                                expected_binding.ty.display(),
                                                 concrete.display(),
                                                 actual.display()
                                             ),
@@ -4755,7 +4803,13 @@ impl TypeChecker {
         value
     }
 
-    fn lookup_assoc_for(&self, trait_name: &str, self_ty: &Ty, assoc: &str) -> Option<Ty> {
+    fn lookup_assoc_for(
+        &self,
+        trait_name: &str,
+        self_ty: &Ty,
+        assoc: &str,
+        args: &[Ty],
+    ) -> Option<Ty> {
         let head = match self_ty {
             Ty::Generic(name, _) => Some(name.as_str()),
             _ => None,
@@ -4776,10 +4830,16 @@ impl TypeChecker {
                 continue;
             }
             if let Some(ty) = binding.types.get(assoc) {
-                return Some(substitute(ty, &substitution));
+                if args.is_empty() {
+                    return Some(substitute(ty, &substitution));
+                }
             }
             if let Some(template) = binding.templates.get(assoc) {
-                if template.params.is_empty() {
+                if template.params.len() == args.len() {
+                    let mut substitution = substitution.clone();
+                    for (param, arg) in template.params.iter().zip(args) {
+                        substitution.insert(param.clone(), arg.clone());
+                    }
                     return Some(substitute(&template.ty, &substitution));
                 }
             }
@@ -4961,6 +5021,38 @@ impl TypeChecker {
     }
 }
 
+fn collect_self_gat_projections(ty: &Ty, out: &mut BTreeSet<String>) {
+    match ty {
+        Ty::Param(name) => {
+            if let Some(projection) = name.strip_prefix("Self::") {
+                if projection.contains('<') {
+                    out.insert(projection.to_string());
+                }
+            }
+        }
+        Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } | Ty::Array(inner, _) | Ty::Task(inner) => {
+            collect_self_gat_projections(inner, out);
+        }
+        Ty::Fn { params, ret } => {
+            for param in params {
+                collect_self_gat_projections(param, out);
+            }
+            collect_self_gat_projections(ret, out);
+        }
+        Ty::Generic(_, args) => {
+            for arg in args {
+                collect_self_gat_projections(arg, out);
+            }
+        }
+        Ty::Dyn { bindings, .. } => {
+            for binding in bindings.values() {
+                collect_self_gat_projections(&binding.ty, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn contains_self(ty: &Ty) -> bool {
     match ty {
         Ty::Param(name) => name == "Self",
@@ -5041,8 +5133,11 @@ impl DependencyKeys {
                 for name in traits {
                     self.add_trait(name);
                 }
-                for ty in bindings.values() {
-                    self.add_ty(ty);
+                for binding in bindings.values() {
+                    self.add_ty(&binding.ty);
+                    for arg in &binding.args {
+                        self.add_ty(arg);
+                    }
                 }
             }
             Ty::Unit

@@ -4929,7 +4929,7 @@ fn ty_tag(ty: &Ty) -> String {
                 .join("_");
             let bindings = bindings
                 .iter()
-                .map(|(name, ty)| format!("{}_{}", sanitize(name), ty_tag(ty)))
+                .map(|(name, binding)| format!("{}_{}", sanitize(name), ty_tag(&binding.ty)))
                 .collect::<Vec<_>>()
                 .join("_");
             if bindings.is_empty() {
@@ -5852,6 +5852,61 @@ mod tests {
                     false => 0,
                 };
                 read_i(&number) + extra
+            }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn compiles_gat_trait_object_supertrait_upcast() {
+        let (code, _) = run(r#"
+            module demo;
+            trait Base {
+                type Out<T>;
+                fn base(&self) -> Self::Out<i32>;
+            }
+            trait Derived: Base {
+                fn derived(&self) -> i32;
+            }
+            struct Value { a: i32 }
+            impl Base for Value {
+                type Out<T> = T;
+                fn base(&self) -> Self::Out<i32> { self.a }
+            }
+            impl Derived for Value {
+                fn derived(&self) -> i32 { 2 }
+            }
+            fn read(value: &dyn Derived<Out<i32> = i32>) -> i32 {
+                let base: &dyn Base<Out<i32> = i32> = value;
+                base.base() + value.derived()
+            }
+            fn main() -> i32 {
+                let value = Value { a: 40 };
+                read(&value)
+            }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn compiles_bounded_gat_trait_object() {
+        let (code, _) = run(r#"
+            module demo;
+            trait Factory {
+                type Output<T>;
+                fn get(&self) -> Self::Output<i32>;
+            }
+            struct IntFactory {}
+            impl Factory for IntFactory {
+                type Output<T> = T;
+                fn get(&self) -> Self::Output<i32> { 42 }
+            }
+            fn read(value: &dyn Factory<Output<i32> = i32>) -> i32 {
+                value.get()
+            }
+            fn main() -> i32 {
+                let factory = IntFactory {};
+                read(&factory)
             }
             "#);
         assert_eq!(code, 42);
