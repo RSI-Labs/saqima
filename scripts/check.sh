@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Reproducible verification for the Saqima v0 workspace.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+echo "==> formatting"
+cargo fmt --all -- --check
+
+echo "==> clippy"
+cargo clippy --workspace --all-targets -- -D warnings
+
+echo "==> tests"
+cargo test --workspace
+
+echo "==> compiler smoke test"
+cargo run -p saqima-cli -- check examples/hello.sqi
+
+echo "==> build smoke test"
+cargo run -p saqima-cli -- build examples/hello.sqi --optimization release \
+  --output /tmp/saqima-check-hello
+
+echo "==> async/effect check smoke test"
+cargo run -p saqima-cli -- check examples/async.sqi
+
+echo "==> feature build smoke test"
+cargo run -p saqima-cli -- build examples/features.sqi --optimization release \
+  --output /tmp/saqima-check-features
+
+echo "==> ABI smoke test"
+cargo run -p saqima-cli -- abi examples/hello.sqi --check
+
+echo "==> package manifest smoke test"
+cargo run -p saqima-cli -- package check examples/saqima.toml
+
+echo "==> package resolve smoke test"
+cargo run -p saqima-cli -- package resolve examples/saqima.toml \
+  --registry examples/registry.toml --output /tmp/saqima-check.lock
+
+echo "==> action key smoke test"
+cargo run -p saqima-cli -- action-key examples/hello.sqi --optimization release
+
+echo "OK"

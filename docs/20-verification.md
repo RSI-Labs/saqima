@@ -1,0 +1,204 @@
+# 20 — Verification Log
+
+**Recorded:** 2026-11-28  
+**Host:** macOS 26.5, arm64  
+**Toolchain:** rustc 1.94.0 (stable), cargo 1.94.0
+
+This is a reproducible snapshot of the v0 workspace. It is not a substitute for
+CI; it is the evidence that the current plan is grounded in working code.
+
+## 1. Full check
+
+```bash
+./scripts/check.sh
+```
+
+Result: **exit 0**.
+
+The script runs:
+
+- `cargo fmt --all -- --check`
+- `cargo clippy --workspace --all-targets -- -D warnings`
+- `cargo test --workspace`
+- `saq check examples/hello.sqi`
+- `saq build examples/hello.sqi --optimization release`
+- `saq package check examples/saqima.toml`
+- `saq action-key examples/hello.sqi --optimization release`
+
+## 2. Test totals
+
+```text
+test result: ok ... (20 crates)
+total tests: 140
+```
+
+Coverage includes:
+
+- lexer tokens, comments, strings, lifetimes, operators;
+- parser items, expressions, generics, patterns, loops, error spans;
+- name resolution, type checking, effects, moves and block-scoped borrows;
+- structs, payload enums, arrays, `for`, inherent methods, static trait
+  dispatch, generic inference and the `?` operator;
+- typed HIR → LLVM IR → executable compilation and execution;
+- interface extraction and interface hashing;
+- ABI compatibility checks;
+- ActionKey sensitivity and order independence;
+- local action cache hits and misses;
+- CAS roundtrip, dedup, wrong-hash rejection;
+- SQLite clients, leases, roots, reachability, cost ordering, trash/purge,
+  actions and workers;
+- server register/heartbeat/artifact/root/GC/action/worker/dashboard/metrics
+  endpoints;
+- client local cache and protocol mock;
+- package manifest/lockfile/semver, registry resolution and registry HTTP service;
+- driver check/interface/codegen-unit/action-key;
+- LSP diagnostics, framing and JSON-RPC dispatch;
+- runtime `block_on` and capabilities.
+
+## 3. Compiler smoke test
+
+```text
+$ saq check examples/hello.sqi
+module: example.hello
+source hash: 05d47ddeaa3896e3af0ec3c8b421b5b5811c3933799d63af5b1471f3bdff6844
+interface hash: 96ade09585d781dc6ba8c4401c31b788e3ec60b6678a543c029de05734d7092c
+diagnostics: none
+```
+
+## 4. End-to-end LLVM build
+
+```text
+$ saq build examples/hello.sqi --optimization release --run
+module: example.hello
+source hash: 05d47ddeaa3896e3af0ec3c8b421b5b5811c3933799d63af5b1471f3bdff6844
+interface hash: 96ade09585d781dc6ba8c4401c31b788e3ec60b6678a543c029de05734d7092c
+interface object: 96ade09585d781dc6ba8c4401c31b788e3ec60b6678a543c029de05734d7092c
+action key: 49b637a4958d778b9925334a2e25d2c6fd08344556c09b44cea442e12938ca98
+backend: llvm (clang)
+cache: miss
+ir hash: a37d80751c474d85a58fc39e75054c0d17f36ba3cccf1427319982868e7a0652
+output: examples/hello
+exit code: 42
+```
+
+A second invocation with the same action key prints `cache: hit` and restores
+the executable without invoking clang. The full identity chain is wired:
+source hash → interface hash → action key → LLVM IR → executable → action cache.
+
+## 5. Global Manager end-to-end
+
+Server started with:
+
+```bash
+saq server --bind 127.0.0.1:17878 \
+  --db /tmp/saqima/manager.db \
+  --cas /tmp/saqima/cas
+```
+
+Transcript (abridged):
+
+```text
+GET /health
+{"module_abi_version":1,"runtime_abi_version":1,"service":"saqima-global-manager","status":"ok","version":"0.1.0"}
+
+POST /v1/clients
+{"client_id":"baf39a60-...","lease_expires_at":1795931274}
+
+POST /v1/clients/{id}/heartbeat
+{"lease_expires_at":1795931274}
+
+PUT /v1/artifacts/76ab...?kind=source&recompute_cost_ms=7
+{"content_hash":"76ab...","size":289}
+
+GET /v1/artifacts/76ab.../meta
+{"id":"source:76ab...","kind":"source","size":289,"state":"ready","recompute_cost_ms":7,...}
+
+GET /v1/artifacts/76ab...
+<289 bytes>  -> FETCH_OK (cmp with source)
+
+POST /v1/roots  {"kind":"pin",...}
+{"root_id":"012de764-...","expires_at":0}
+
+POST /v1/gc  {"apply":true}
+{"candidates":0,"trashed":0,...}
+
+DELETE /v1/roots/{id}
+{"removed":true}
+
+POST /v1/gc  {"apply":true,"purge_trash":false}
+{"candidates":1,"trashed":1,...}
+
+GET /v1/stats
+{"clients":1,"active_leases":1,"artifacts":1,"trash_artifacts":1,"roots":0,...}
+```
+
+This proves the core loop:
+
+1. a client registers and receives a lease;
+2. an artifact is published and hash-verified;
+3. a pin root protects it from GC;
+4. removing the root makes it collectable;
+5. GC moves it to trash without deleting it immediately.
+
+### Shared compiler cache
+
+With the server running:
+
+```text
+$ saq build examples/hello.sqi --root cacheA --server http://127.0.0.1:17879 \
+      --output hello1 --run
+server cache: miss
+cache: miss
+server artifact: binary:5cba7366...
+server root: a1d534a6...
+exit code: 42
+
+$ saq build examples/hello.sqi --root cacheB --server http://127.0.0.1:17879 \
+      --output hello2 --run
+server cache: hit (5cba7366...)
+exit code: 42
+```
+
+The second build uses a different local cache root, so the hit can only come
+from the Global Manager. This is the "build once, share everywhere" loop.
+
+Package resolution is also end-to-end:
+
+```text
+$ saq package resolve examples/saqima.toml \
+      --registry examples/registry.toml --output /tmp/saqima.lock
+resolved 3 package(s)
+  core 1.0.0
+  math 1.2.0
+  network 2.0.0
+```
+
+The registry service is runnable and publishable:
+
+```text
+$ saq registry --index examples/registry.toml --bind 127.0.0.1:17881
+GET /health -> {"service":"saqima-registry","status":"ok"}
+GET /v1/packages/math/1.2.0 -> {name:"math",version:"1.2.0",...}
+POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
+```
+
+## 6. Link and documentation checks
+
+```text
+34 markdown files checked
+all relative links resolve
+20 workspace crates
+~18,000 lines of Rust
+```
+
+## 7. What this does not prove
+
+- full NLL region inference and lifetime elision;
+- payload-enum code generation and dynamic `dyn Trait` dispatch;
+- real async suspension (v0 executes async functions eagerly);
+- persistent query-database reuse across processes;
+- remote worker execution and an HTTP registry service;
+- cross-compiler-version ABI conformance.
+
+Those are tracked in [`14-roadmap.md`](14-roadmap.md) and
+[`16-open-decisions.md`](16-open-decisions.md).

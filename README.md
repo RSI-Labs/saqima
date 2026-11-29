@@ -1,0 +1,148 @@
+# Saqima
+
+**Saqima** is a statically typed systems language, compiler, language server and
+global build infrastructure designed for a world where many agents work on the
+same codebase at once.
+
+The project has two halves that share one thesis:
+
+1. **A language with a stable module boundary.** Structs and methods, no
+   classes; explicit effects; ownership; native async; a stable ABI for the
+   small surface that crosses module/repo/compiler boundaries.
+2. **A build cache with a memory.** Content-addressed artifacts, reference-aware
+   retention, leases, pins and cost-aware garbage collection, so a thousand
+   agents can share one build infrastructure without filling the disk.
+
+## Status
+
+**v0.1 — working compiler subset + full build infrastructure.** The language is
+usable for small native programs today; the remaining spec surface is tracked in
+[`docs/14-roadmap.md`](docs/14-roadmap.md). The repository contains a compiling
+Rust workspace that proves the architecture end to end:
+
+- lexer, parser and AST for the 0.1 syntax subset;
+- name resolution, type checking, effect checking and a conservative ownership
+  checker (`saqima-typeck`);
+- structs, enums, traits (static dispatch), inherent methods, generics with
+  monomorphization, `if`/`while`/`loop`/`match`, casts and print/exit builtins;
+- textual LLVM IR lowering and native executable generation through `clang`;
+- immutable `.smi` module interfaces and interface hashing;
+- stable ABI descriptors and compatibility checking;
+- complete `ActionKey` construction, a local action cache and in-flight
+  deduplication;
+- local content-addressed store (CAS);
+- SQLite reference graph with leases, pins, reachability and cost-aware GC;
+- Global Manager HTTP server with dashboard, Prometheus metrics, action/worker
+  endpoints and client;
+- package manifest, lockfile and a deterministic semver resolver;
+- `saq` CLI, including `build`, `run`, `lsp`, `abi` and `package resolve`;
+- runtime `block_on` and capability vocabulary;
+- LSP diagnostics and JSON-RPC framing.
+
+The full plan is in [`PLAN.md`](PLAN.md) and [`docs/`](docs/README.md).
+The original design drafts live in [`draft/`](draft/).
+
+## Quick start
+
+```bash
+./scripts/check.sh          # fmt + clippy + tests + smoke tests
+```
+
+Or run the pieces individually:
+
+```bash
+cargo test --workspace
+cargo run -p saqima-cli -- check examples/hello.sqi
+cargo run -p saqima-cli -- build examples/hello.sqi --run
+cargo run -p saqima-cli -- abi examples/hello.sqi --check
+cargo run -p saqima-cli -- action-key examples/hello.sqi --optimization release
+cargo run -p saqima-cli -- package check examples/saqima.toml
+cargo run -p saqima-cli -- package resolve examples/saqima.toml --registry examples/registry.toml --output /tmp/saqima.lock
+```
+
+Run the Global Manager and register a workspace:
+
+```bash
+cargo run -p saqima-cli -- server --db /tmp/saqima/manager.db --cas /tmp/saqima/cas
+cargo run -p saqima-cli -- client register --server http://127.0.0.1:7878 --path .
+cargo run -p saqima-cli -- build examples/hello.sqi --server http://127.0.0.1:7878 --run
+```
+
+The second build from a different local cache root hits the shared server cache
+and runs the published binary. The dashboard is at `http://127.0.0.1:7878/`, and
+Prometheus metrics are at `/metrics`.
+
+Inspect the local CAS:
+
+```bash
+HASH=$(cargo run -p saqima-cli -- cache put examples/hello.sqi)
+cargo run -p saqima-cli -- cache path "$HASH"
+cargo run -p saqima-cli -- cache get "$HASH" /tmp/hello.copy.sqi
+```
+
+## Repository layout
+
+```text
+crates/
+  saqima-common/        hashes, spans, diagnostics, independent versions
+  saqima-lexer/         tokenizer
+  saqima-ast/           syntax tree
+  saqima-parser/        recursive-descent parser
+  saqima-typeck/        name/type/effect/ownership checking
+  saqima-interface/     immutable .smi interface and interface hash
+  saqima-abi/           stable ABI descriptors and compatibility checks
+  saqima-build/         ActionKey, build actions, single-flight queue
+  saqima-cas/           local content-addressed store
+  saqima-db/            SQLite reference graph, leases, roots, GC
+  saqima-server/        Global Manager HTTP server
+  saqima-client/        Global Manager client + local offline cache
+  saqima-driver/        compiler frontend driver
+  saqima-codegen-llvm/  typed HIR -> LLVM IR -> object/executable via clang
+  saqima-package/       manifest, lockfile and semver resolver
+  saqima-registry/      package registry HTTP service and client
+  saqima-cli/           `saq` command line
+  saqima-lsp/           language-server foundation
+  saqima-runtime/       executor bridge and effect capabilities
+  saqima-std/           standard library facade
+docs/                   architecture, ABI, cache, server, roadmap
+draft/                  original language and product drafts
+examples/               sample source and manifest
+```
+
+## Design in one page
+
+```text
+Agent / CLI / LSP
+       |
+       v
+  Client SDK  --->  Global Manager  --->  SQLite reference graph
+       |                 |                      |
+       |                 v                      v
+       |            Scheduler / Workers      CAS (content-addressed)
+       |                 |
+       v                 v
+  Compiler frontend -> canonical IR -> LLVM -> object -> linker
+```
+
+The critical invariant is that **cache identity is derived from a complete
+input closure**, not from a file path or a compiler version string. A second
+invariant is that **build artifacts are rebuildable and evictable**, while
+**source packages and client registrations have their own lifecycles**. The
+reference graph is reconciled from manifests and filesystem state; client
+reports are hints, not truth.
+
+## Documentation
+
+- [`PLAN.md`](PLAN.md) — executive plan and milestones
+- [`docs/README.md`](docs/README.md) — documentation index and reading order
+- [`docs/05-abi.md`](docs/05-abi.md) — stable module ABI, async ABI, generics
+- [`docs/06-build-cache.md`](docs/06-build-cache.md) — ActionKey, CAS, incrementality
+- [`docs/07-global-manager.md`](docs/07-global-manager.md) — leases, GC, reconciliation
+- [`docs/14-roadmap.md`](docs/14-roadmap.md) — phased delivery plan
+- [`docs/18-llvm-backend.md`](docs/18-llvm-backend.md) — LLVM backend plan
+- [`docs/19-checker.md`](docs/19-checker.md) — checker design
+- [`docs/21-language-subset.md`](docs/21-language-subset.md) — exact executable subset
+
+## License
+
+MIT OR Apache-2.0.

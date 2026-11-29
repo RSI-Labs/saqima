@@ -1,0 +1,16 @@
+[package]
+name = "example"
+version = "0.1.0"
+edition = "1"
+description = "Saqima walking-skeleton example"
+
+[dependencies]
+math = "1.0"
+network = { version = "2.0", features = ["tls"] }
+
+[build]
+optimization = "debug"
+target = "native"
+
+[abi]
+minimum = "1.0"

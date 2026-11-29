@@ -1,0 +1,58 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/saqima-common",
+    "crates/saqima-lexer",
+    "crates/saqima-ast",
+    "crates/saqima-parser",
+    "crates/saqima-typeck",
+    "crates/saqima-interface",
+    "crates/saqima-abi",
+    "crates/saqima-cas",
+    "crates/saqima-build",
+    "crates/saqima-db",
+    "crates/saqima-server",
+    "crates/saqima-client",
+    "crates/saqima-driver",
+    "crates/saqima-codegen-llvm",
+    "crates/saqima-package",
+    "crates/saqima-registry",
+    "crates/saqima-cli",
+    "crates/saqima-lsp",
+    "crates/saqima-runtime",
+    "crates/saqima-std",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/saqima-lang/saqima"
+rust-version = "1.85"
+
+[workspace.dependencies]
+anyhow = "1.0"
+axum = "0.8"
+blake3 = "1.8"
+clap = { version = "4.6", features = ["derive", "env"] }
+http-body-util = "0.1"
+rusqlite = { version = "0.43", features = ["bundled"] }
+semver = { version = "1.0", features = ["serde"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.20"
+thiserror = "2.0"
+tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync"] }
+toml = "0.9"
+tower = { version = "0.5", features = ["util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = { version = "2.12", features = ["json"] }
+uuid = { version = "1.18", features = ["v4", "serde"] }
+
+[profile.dev]
+debug = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

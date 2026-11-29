@@ -1,0 +1,106 @@
+# 21 — Executable Language Subset
+
+This is the exact language surface that the current compiler can parse, check
+and compile to a native executable. It is the contract behind
+`examples/features.sqi` and the codegen test suite.
+
+## Feature matrix
+
+| Feature | Parse | Type/effect/ownership | LLVM codegen | Notes |
+|---|---|---|---|---|
+| `module`, `import` | yes | module-local | n/a | cross-module resolution pending |
+| `struct` + fields | yes | yes | yes | named fields; tuple structs parse |
+| `enum` + unit variants | yes | yes | yes | |
+| `enum` + scalar payloads | yes | yes | yes | one or more scalar/pointer fields; `{i32, [N x i64]}` layout |
+| `fn` / `pub fn` | yes | yes | yes | free functions |
+| `impl` inherent methods | yes | yes | yes | `self`, `&self`, `&mut self` |
+| `impl Trait for Type` | yes | static dispatch | yes | methods are statically dispatched by receiver type |
+| `trait` declarations | yes | collected, not checked for coherence | n/a | dynamic dispatch pending |
+| generics | yes | inference + monomorphization | yes | scalar/struct/array type arguments; no bounds solving |
+| `effect` + `!{...}` | yes | declared/inferred, public enforcement | metadata only | runtime handlers pending |
+| `let` / `var` | yes | yes | yes | local inference |
+| `if` / `else` | yes | yes | yes | |
+| `while` / `loop` | yes | yes | yes | `break` / `continue` |
+| `for x in array` | yes | yes | yes | arrays only; range/iterator protocol pending |
+| `match` | yes | yes | yes | ints, bools, unit enum variants, scalar payload bindings |
+| arrays `[T; N]` | yes | yes | yes | constant length; indexing |
+| `?` on `Ok`/`Err` | yes | yes | yes | user-defined Result-like enums |
+| casts | yes | numeric | yes | int/float conversions |
+| print/exit builtins | yes | yes | yes | `print_i32`, `println_i32`, `print_str`, `println_str`, `print_bool`, `print_f64`, `exit` |
+| assertion builtins | yes | yes | yes | `assert`, `assert_eq_i32`, `panic` |
+| `async fn` / `await` | yes | yes | eager | no suspension/state machine yet |
+| references/pointers | yes | yes | partial | borrow checking is block-scoped |
+| closures/lambdas | parsed as function types | pending | pending | |
+| slices/tuples | parsed | pending | pending | |
+| `dyn Trait` | parsed | pending | pending | |
+| contracts/FFI/unsafe | parsed | pending | pending | |
+
+## Example
+
+[`examples/features.sqi`](../examples/features.sqi) combines:
+
+- a struct with an inherent `&mut self` method;
+- an enum with an `Ok(i32)` / `Err(i32)` payload;
+- a `Result`-returning function and the `?` operator;
+- an array, a `for` loop, `if`/`else` and `match`.
+
+```bash
+saq run examples/features.sqi
+# exit code: 42
+```
+
+## Semantics worth knowing
+
+### Copy and move
+
+- Scalars, references, pointers and arrays of Copy elements are Copy.
+- Structs and enums are Copy only if all fields are Copy.
+- `String` is a pointer value and is not Copy; moving it is checked.
+- The borrow checker is conservative: borrows held by a named reference live to
+  the end of the enclosing block; temporary borrows expire at the end of the
+  statement.
+
+### Enums
+
+- Scalar/pointer payloads are stored in an `i64` slot array.
+- The tag is a variant index.
+- Payload pattern bindings are supported; nested/struct payload patterns are
+  not yet lowered.
+- This is enough for `Option`- and `Result`-shaped enums, not for arbitrary
+  recursive data.
+
+### Generics
+
+- Generic functions are monomorphized per concrete call.
+- Type parameters are inferred from argument types; explicit type arguments in
+  call position are supported by the parser.
+- Generic structs/enums and trait-bound solving are not yet implemented.
+
+### Effects
+
+- Public functions must declare every effect their body uses.
+- Private functions infer their effects, and callers see the inferred set.
+- Effect metadata is emitted into `.smi` and the ABI descriptor.
+- Runtime handler dispatch is not implemented; effects are a checking contract
+  in v0.
+
+### Async
+
+- Async functions are type-checked with `await` and effects.
+- Codegen executes them eagerly: `await` is the identity on an already evaluated
+  call. There is no task scheduler or suspension.
+- The async operation ABI (`poll`/`cancel`/`destroy`) is specified in
+  [`05-abi.md`](05-abi.md) and will replace the eager lowering.
+
+## Known gaps
+
+1. Cross-module name resolution and multi-file builds.
+2. Full NLL borrow checking and lifetime elision.
+3. Dynamic trait objects and trait coherence.
+4. Struct/nested enum payloads in codegen.
+5. Real async state machines and runtime.
+6. Canonical IR serialization and a persistent query database.
+7. Formatter, linter and completion/rename in the LSP.
+8. HTTP registry and remote workers.
+
+The roadmap in [`14-roadmap.md`](14-roadmap.md) tracks these.

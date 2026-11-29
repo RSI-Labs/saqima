@@ -1,0 +1,191 @@
+# 08 — Client and CLI
+
+## Client modes
+
+The draft's three modes are really two questions:
+
+1. Can the server read the client's filesystem?
+2. Can the server reach the client?
+
+| Mode | Filesystem access | Transport | Typical case |
+|---|---|---|---|
+| **native** | yes, same machine | loopback HTTP / Unix socket | developer laptop |
+| **local docker** | via explicit mounts | host network / bridge | sandboxed agent |
+| **remote** | no | outbound HTTP/2 or WebSocket | remote CI / agent fleet |
+
+The mode is a capability negotiation, not a hard-coded enum in the protocol.
+The client declares:
+
+```text
+ClientCapabilities
+  same_host: bool
+  mounted_paths: [(host_path, client_path)]
+  inbound_endpoint: optional
+  outbound_only: bool
+  sandbox: none | docker | nsjail | seatbelt
+```
+
+This avoids the draft's requirement that a remote client expose an inbound
+port. Remote clients are outbound-only by default.
+
+## Registration
+
+```http
+POST /v1/clients
+Content-Type: application/json
+
+{
+  "kind": "native",
+  "endpoint": null,
+  "root_path": "/Users/me/src/project"
+}
+```
+
+Response:
+
+```json
+{
+  "client_id": "5e1d...",
+  "lease_expires_at": 1770000000
+}
+```
+
+The client must register before publishing artifacts or roots. A client can
+register multiple repos; each repo has its own root path and manifest.
+
+## Heartbeat and lease
+
+- Default lease TTL: 1 hour.
+- Heartbeat interval: TTL / 3.
+- Missed heartbeat: client becomes `suspect`.
+- Lease expiry: roots released; artifacts become collectable after the normal
+  grace period.
+- A client can explicitly delete itself to release roots immediately.
+
+The lease is the client's promise: "I am still using these roots." It is not a
+promise that the artifacts are still on disk; the server verifies that through
+the artifact index and, for native clients, filesystem reconciliation.
+
+## Local cache and offline mode
+
+The client maintains a local CAS (`.saqima/cache`). It is a cache, not a source
+of truth.
+
+Offline behavior:
+
+1. resolve dependencies from the lockfile;
+2. check the local CAS for every required digest;
+3. if all present, build offline;
+4. if a digest is missing, fail with a clear "offline and missing artifact"
+   error, unless the user allows compilation from source.
+
+The lockfile must contain enough digests to reproduce the dependency graph
+without querying mutable registry metadata.
+
+## CLI
+
+The v0 CLI is `saq`.
+
+```text
+saq check <path> [--json]
+saq build <path> [--optimization] [--backend llvm|stub] [--output]
+                 [--emit-ir] [--run] [--server URL] [--root DIR]
+saq run <path> [--optimization] [-- program args]
+saq interface <path>
+saq abi <path> [--check]
+saq hash <path>
+saq cache put <file>
+saq cache get <hash> <output>
+saq cache path <hash>
+saq server [--bind] [--db] [--cas] [--lease-ttl] [--gc-grace]
+saq client register [--server] [--path] [--kind] [--endpoint]
+saq client heartbeat [--server] [--client-id]
+saq registry [--index registry.toml] [--bind 127.0.0.1:7879]
+saq lsp
+saq package check <manifest>
+saq package resolve <manifest> --registry <registry.toml> [--output]
+saq action-key <path> [--action] [--optimization]
+saq version
+```
+
+In v0, `check` performs parsing, interface extraction, type/effect checking and
+the conservative move/borrow pass (see [`19-checker.md`](19-checker.md)).
+`build` lowers typed HIR to LLVM IR and invokes `clang`; `--backend stub` keeps
+the deterministic stub path for cache experiments. Async functions are executed
+eagerly in v0; `await` is the identity at the codegen boundary. `--server`
+enables shared action lookup and publication through the Global Manager.
+
+### Output conventions
+
+- Human output goes to stdout; diagnostics go to stderr in a future revision.
+- `--json` prints a stable machine-readable object.
+- Exit code 0: success.
+- Exit code 1: user error (parse/type error, missing file, invalid manifest).
+- Exit code 2: internal error (future).
+- Exit code 3: cache/network unavailable but build could proceed locally
+  (future).
+
+### Examples
+
+```bash
+saq check examples/hello.sqi
+saq build examples/hello.sqi --optimization release --run
+saq abi examples/hello.sqi --check
+saq check examples/hello.sqi --json
+saq action-key examples/hello.sqi --optimization release
+saq cache put examples/hello.sqi
+saq package check examples/saqima.toml
+saq package resolve examples/saqima.toml --registry examples/registry.toml
+saq build examples/hello.sqi --server http://127.0.0.1:7878 --run
+```
+
+## Configuration
+
+Project configuration lives in `saqima.toml` (see
+[`09-package-manager.md`](09-package-manager.md)).
+
+Client configuration can live in:
+
+- environment variables (`SAQ_SERVER`, `SAQ_CACHE_DIR`, `SAQ_LOG`);
+- a user config file (`~/.config/saqima/client.toml`);
+- CLI flags (highest priority).
+
+Never put credentials in the project manifest.
+
+## Agent integration
+
+An agent should:
+
+1. register a repo with a lease;
+2. ask for the action key of the module/function it wants;
+3. check artifact availability;
+4. build only if missing;
+5. publish results;
+6. keep the lease alive while the workspace exists;
+7. release the client on cleanup.
+
+The client API is a library (`saqima-client`), so an agent can embed it without
+shelling out to the CLI. The CLI is a thin layer over the same library.
+
+## Security
+
+- The client never sends the full environment; only an allowlist hash.
+- Secrets are never written to the manifest or cache metadata.
+- Remote endpoints require TLS and a capability token (v1).
+- The client verifies every downloaded object against its digest.
+- The client refuses to publish an object whose hash does not match the key.
+
+## Implementation status
+
+| Feature | v0 |
+|---|---|
+| HTTP register/heartbeat | implemented |
+| shared action lookup + publish | implemented |
+| local CAS + local action cache | implemented |
+| `build --server` shared cache | implemented |
+| CLI commands | implemented |
+| offline lockfile resolution | partial (resolver and lockfile exist; build does not consume them yet) |
+| heartbeat loop | planned (manual heartbeat only) |
+| capability negotiation | planned |
+| TLS/auth | planned |
+| agent SDK | planned |

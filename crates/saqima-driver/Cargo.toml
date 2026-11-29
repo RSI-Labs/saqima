@@ -1,0 +1,21 @@
+[package]
+name = "saqima-driver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+saqima-abi = { path = "../saqima-abi" }
+saqima-ast = { path = "../saqima-ast" }
+saqima-build = { path = "../saqima-build" }
+saqima-codegen-llvm = { path = "../saqima-codegen-llvm" }
+saqima-common = { path = "../saqima-common" }
+saqima-interface = { path = "../saqima-interface" }
+saqima-lexer = { path = "../saqima-lexer" }
+saqima-parser = { path = "../saqima-parser" }
+saqima-typeck = { path = "../saqima-typeck" }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,44 @@
+module example.features;
+
+struct Counter {
+    value: i32,
+}
+
+impl Counter {
+    fn add(&mut self, delta: i32) -> i32 {
+        self.value = self.value + delta;
+        self.value
+    }
+}
+
+enum Res {
+    Ok(i32),
+    Err(i32),
+}
+
+fn safe_div(a: i32, b: i32) -> Res {
+    if b == 0 {
+        Res::Err(1)
+    } else {
+        Res::Ok(a / b)
+    }
+}
+
+fn compute() -> Res {
+    let values = [10, 12, 18];
+    var sum = 0;
+    for value in values {
+        sum = sum + value;
+    }
+    let result = safe_div(sum, 1)?;
+    Res::Ok(result)
+}
+
+fn main() -> i32 {
+    var counter = Counter { value: 0 };
+    counter.add(2);
+    match compute() {
+        Res::Ok(value) => value + counter.value,
+        Res::Err(error) => error,
+    }
+}

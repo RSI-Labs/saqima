@@ -1,0 +1,426 @@
+# 15 — Data Model and API
+
+This document describes the v0 SQLite schema and the HTTP API implemented in
+`saqima-db` and `saqima-server`.
+
+## Schema
+
+```sql
+CREATE TABLE schema_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE clients (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,              -- native | local_docker | remote
+    endpoint TEXT,
+    root_path TEXT NOT NULL,
+    state TEXT NOT NULL,             -- active | suspect | offline
+    created_at INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL
+);
+
+CREATE TABLE leases (
+    client_id TEXT PRIMARY KEY REFERENCES clients(id) ON DELETE CASCADE,
+    expires_at INTEGER NOT NULL,
+    last_heartbeat INTEGER NOT NULL
+);
+
+CREATE TABLE repos (
+    id TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    vcs_commit TEXT,
+    manifest_hash TEXT
+);
+
+CREATE TABLE artifacts (
+    id TEXT PRIMARY KEY,             -- "<kind>:<content_hash>"
+    content_hash TEXT NOT NULL,
+    kind TEXT NOT NULL,              -- source | interface | object | binary | ...
+    size INTEGER NOT NULL,
+    action_key TEXT,
+    state TEXT NOT NULL,             -- ready | trash
+    created_at INTEGER NOT NULL,
+    last_used INTEGER NOT NULL,
+    recompute_cost_ms INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(kind, content_hash)
+);
+
+CREATE TABLE artifact_deps (
+    from_artifact TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
+    to_artifact TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
+    PRIMARY KEY(from_artifact, to_artifact)
+);
+
+CREATE TABLE roots (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,              -- lease | pin | repo
+    owner_id TEXT NOT NULL,
+    artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL      -- 0 = never
+);
+
+CREATE TABLE build_actions (
+    action_key TEXT PRIMARY KEY,
+    state TEXT NOT NULL,             -- queued | running | done | failed
+    worker_id TEXT,
+    created_at INTEGER NOT NULL,
+    started_at INTEGER,
+    finished_at INTEGER,
+    waiters INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE workers (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    endpoint TEXT NOT NULL,
+    capabilities TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'idle',
+    created_at INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL
+);
+```
+
+Indexes cover content hash, artifact state, root artifact/owner/expiry, reverse
+dependency edges and action state.
+
+## State machines
+
+### Client
+
+```text
+register -> active
+heartbeat -> active
+missed heartbeat -> suspect
+lease expires -> offline (roots released)
+explicit delete -> offline (roots released)
+```
+
+### Artifact
+
+```text
+put -> ready
+GC candidate -> trash
+grace expires -> purged (row + CAS object removed)
+pin/access -> ready (restored before purge)
+```
+
+### Root
+
+```text
+lease: created with expires_at > 0
+pin:   created with expires_at = 0
+repo:  created with expires_at = 0, removed when the repo is deleted
+```
+
+### Build action
+
+```text
+queued -> running -> done
+                  \-> failed -> retry -> queued
+```
+
+## Reachability query
+
+```sql
+WITH RECURSIVE reachable(id) AS (
+    SELECT artifact_id FROM roots
+    WHERE expires_at = 0 OR expires_at > :now
+    UNION
+    SELECT d.to_artifact
+    FROM artifact_deps d
+    JOIN reachable r ON d.from_artifact = r.id
+)
+SELECT * FROM artifacts
+WHERE state = 'ready' AND id NOT IN (SELECT id FROM reachable)
+ORDER BY recompute_cost_ms ASC, last_used ASC, size DESC;
+```
+
+## HTTP API
+
+Base URL: `http://127.0.0.1:7878` by default.
+
+### Health
+
+```http
+GET /health
+```
+
+```json
+{
+  "status": "ok",
+  "service": "saqima-global-manager",
+  "version": "0.1.0",
+  "module_abi_version": 1,
+  "runtime_abi_version": 1
+}
+```
+
+### Stats
+
+```http
+GET /v1/stats
+```
+
+```json
+{
+  "clients": 3,
+  "active_leases": 3,
+  "artifacts": 42,
+  "trash_artifacts": 2,
+  "roots": 7,
+  "pending_actions": 0,
+  "total_bytes": 1048576
+}
+```
+
+### Register client
+
+```http
+POST /v1/clients
+Content-Type: application/json
+
+{
+  "kind": "native",
+  "endpoint": null,
+  "root_path": "/Users/me/src/project"
+}
+```
+
+`201 Created`:
+
+```json
+{
+  "client_id": "5e1d...",
+  "lease_expires_at": 1770000000
+}
+```
+
+### Heartbeat
+
+```http
+POST /v1/clients/{id}/heartbeat
+```
+
+```json
+{ "lease_expires_at": 1770003600 }
+```
+
+### Remove client
+
+```http
+DELETE /v1/clients/{id}
+```
+
+```json
+{ "roots_released": 3 }
+```
+
+### Publish artifact
+
+```http
+PUT /v1/artifacts/{hash}?kind=object&recompute_cost_ms=1200
+Content-Type: application/octet-stream
+
+<bytes>
+```
+
+The path hash must equal BLAKE3(body). `201 Created`:
+
+```json
+{
+  "content_hash": "...",
+  "size": 12345
+}
+```
+
+### Fetch artifact
+
+```http
+GET /v1/artifacts/{hash}
+```
+
+Returns raw bytes.
+
+### Artifact metadata
+
+```http
+GET /v1/artifacts/{hash}/meta
+```
+
+```json
+{
+  "id": "object:...",
+  "content_hash": "...",
+  "kind": "object",
+  "size": 12345,
+  "action_key": null,
+  "state": "ready",
+  "created_at": 1760000000,
+  "last_used": 1760000000,
+  "recompute_cost_ms": 1200
+}
+```
+
+### Add root
+
+```http
+POST /v1/roots
+Content-Type: application/json
+
+{
+  "kind": "pin",
+  "owner_id": "user",
+  "artifact_id": "object:...",
+  "ttl_secs": null
+}
+```
+
+`201 Created`:
+
+```json
+{
+  "root_id": "…",
+  "expires_at": 0
+}
+```
+
+`pin` roots never expire. `lease` and `repo` roots use `ttl_secs` or the server
+default.
+
+### Remove root
+
+```http
+DELETE /v1/roots/{id}
+```
+
+```json
+{ "removed": true }
+```
+
+### Artifact by action key
+
+```http
+GET /v1/artifacts/by-action/{action_key}?kind=binary
+```
+
+Returns the ready artifact produced by that action. This is how a second agent
+with a different local cache gets a shared build.
+
+### Actions
+
+```http
+POST /v1/actions          {"action_key":"..."}
+GET  /v1/actions/{key}
+GET  /v1/actions?limit=50
+POST /v1/actions/{key}/start     {"worker_id":"..."}
+POST /v1/actions/{key}/complete
+```
+
+Queueing the same action key twice returns `"outcome":"deduplicated"`; the
+`waiters` count is visible on the action record.
+
+### Workers
+
+```http
+POST /v1/workers          {"kind":"local","endpoint":"...","capabilities":["arm64"]}
+GET  /v1/workers
+POST /v1/workers/{id}/heartbeat
+```
+
+### Reconciliation
+
+```http
+POST /v1/reconcile
+{"suspect_clients":0,"expired_leases":0}
+```
+
+Marks stale clients as `suspect` and releases expired lease roots.
+
+### Dashboard and metrics
+
+```http
+GET /            # read-only HTML dashboard
+GET /metrics     # Prometheus text format
+```
+
+### Run GC
+
+```http
+POST /v1/gc
+Content-Type: application/json
+
+{
+  "apply": true,
+  "purge_trash": true
+}
+```
+
+```json
+{
+  "candidates": 4,
+  "trashed": 4,
+  "purged": 2,
+  "reclaimed_bytes": 1048576,
+  "purged_objects": 2
+}
+```
+
+## Error format
+
+```json
+{
+  "error": {
+    "code": "hash_mismatch",
+    "message": "path hash … does not match body hash …"
+  }
+}
+```
+
+Codes:
+
+| HTTP | Code | Meaning |
+|---|---|---|
+| 400 | `invalid_hash` | malformed hex digest |
+| 400 | `hash_mismatch` | body does not match path |
+| 400 | `invalid_root_path` | empty root path |
+| 404 | `client_not_found` | unknown client |
+| 404 | `artifact_not_found` | unknown artifact |
+| 500 | `internal` | database/CAS failure |
+
+## Versioning and migrations
+
+- The schema version lives in `schema_meta`.
+- Migrations are forward-only and idempotent.
+- A server refuses to start on a schema newer than it understands.
+- API versions are in the path (`/v1`).
+- Artifact/interface versions are in the payload, independently.
+
+## Consistency
+
+- SQLite WAL gives readers a consistent snapshot.
+- Writes use transactions for multi-row invariants (client + lease, purge).
+- CAS writes are atomic before the DB row is inserted.
+- A crash between CAS write and DB insert leaves an orphan object; the
+  reconciler can adopt or delete it.
+- A crash between DB insert and root creation leaves an artifact that GC will
+  collect; that is safe because artifacts are rebuildable.
+
+## Future protocol
+
+The v0 REST API is intentionally small. The long-term protocol maps to REAPI:
+
+| Saqima | REAPI |
+|---|---|
+| `ActionKey` | Action digest |
+| CAS | ContentAddressableStorage |
+| build action | Execute |
+| worker | Execution platform |
+| artifact metadata | ActionResult |
+
+Adopting the REAPI vocabulary later avoids inventing a distributed build
+protocol from scratch. The reference graph and leases remain Saqima-specific
+extensions.

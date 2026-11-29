@@ -1,0 +1,9 @@
+[package]
+name = "saqima-lexer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+saqima-common = { path = "../saqima-common" }
+thiserror.workspace = true

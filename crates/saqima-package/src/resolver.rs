@@ -1,0 +1,290 @@
+use std::collections::BTreeMap;
+
+use semver::{Version, VersionReq};
+use serde::{Deserialize, Serialize};
+
+use crate::{DependencySpec, LockedPackage, Lockfile, Manifest, PackageError};
+
+/// A minimal, deterministic registry index used by `saq package resolve`.
+///
+/// The real registry will expose the same data over HTTP. Keeping the resolver
+/// independent from the transport makes it testable and usable offline.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistryIndex {
+    #[serde(default, rename = "package")]
+    pub packages: Vec<RegistryPackage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistryPackage {
+    pub name: String,
+    pub version: String,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dependencies: BTreeMap<String, String>,
+}
+
+impl RegistryIndex {
+    pub fn parse(value: &str) -> Result<Self, PackageError> {
+        let index: Self = toml::from_str(value)?;
+        index.validate()?;
+        Ok(index)
+    }
+
+    pub fn validate(&self) -> Result<(), PackageError> {
+        for package in &self.packages {
+            Version::parse(&package.version)
+                .map_err(|_| PackageError::InvalidVersion(package.version.clone()))?;
+            for requirement in package.dependencies.values() {
+                VersionReq::parse(requirement)
+                    .map_err(|_| PackageError::InvalidRequirement(requirement.clone()))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn candidates(&self, name: &str, requirement: &VersionReq) -> Vec<&RegistryPackage> {
+        let mut candidates: Vec<_> = self
+            .packages
+            .iter()
+            .filter(|package| package.name == name)
+            .filter(|package| {
+                Version::parse(&package.version)
+                    .map(|version| requirement.matches(&version))
+                    .unwrap_or(false)
+            })
+            .collect();
+        candidates.sort_by(|a, b| {
+            let a = Version::parse(&a.version).unwrap_or_else(|_| Version::new(0, 0, 0));
+            let b = Version::parse(&b.version).unwrap_or_else(|_| Version::new(0, 0, 0));
+            b.cmp(&a)
+        });
+        candidates
+    }
+
+    pub fn package(&self, name: &str, version: &str) -> Option<&RegistryPackage> {
+        self.packages
+            .iter()
+            .find(|package| package.name == name && package.version == version)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Requirement {
+    name: String,
+    requirement: VersionReq,
+}
+
+/// Resolve a manifest against a registry index and return a lockfile.
+pub fn resolve_manifest(
+    manifest: &Manifest,
+    registry: &RegistryIndex,
+) -> Result<Lockfile, PackageError> {
+    let mut pending = Vec::new();
+    for (name, dependency) in &manifest.dependencies {
+        pending.push(requirement_from_spec(name, dependency)?);
+    }
+
+    let mut selected = BTreeMap::new();
+    if !solve(registry, &mut pending, &mut selected)? {
+        return Err(PackageError::Unsatisfiable(
+            "dependency constraints cannot be satisfied".to_string(),
+        ));
+    }
+
+    let mut packages = Vec::new();
+    for (name, version) in &selected {
+        let package = registry.package(name, version).ok_or_else(|| {
+            PackageError::Invalid(format!("resolved package `{name} {version}` is missing"))
+        })?;
+        let dependencies = package
+            .dependencies
+            .keys()
+            .filter_map(|dependency| {
+                selected
+                    .get(dependency)
+                    .map(|version| (dependency.clone(), version.clone()))
+            })
+            .collect();
+        packages.push(LockedPackage {
+            name: name.clone(),
+            version: version.clone(),
+            source: package.source.clone(),
+            checksum: package.checksum.clone(),
+            dependencies,
+        });
+    }
+    packages.sort_by(|a, b| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
+
+    Ok(Lockfile {
+        version: 1,
+        packages,
+    })
+}
+
+fn requirement_from_spec(
+    name: &str,
+    dependency: &DependencySpec,
+) -> Result<Requirement, PackageError> {
+    let requirement = dependency.requirement().ok_or_else(|| {
+        PackageError::Invalid(format!(
+            "dependency `{name}` has no version requirement; path/git resolution is not implemented"
+        ))
+    })?;
+    Ok(Requirement {
+        name: name.to_string(),
+        requirement: VersionReq::parse(requirement)
+            .map_err(|_| PackageError::InvalidRequirement(requirement.to_string()))?,
+    })
+}
+
+fn solve(
+    registry: &RegistryIndex,
+    pending: &mut Vec<Requirement>,
+    selected: &mut BTreeMap<String, String>,
+) -> Result<bool, PackageError> {
+    let Some(requirement) = pending.pop() else {
+        return Ok(true);
+    };
+
+    if let Some(version) = selected.get(&requirement.name) {
+        let parsed =
+            Version::parse(version).map_err(|_| PackageError::InvalidVersion(version.clone()))?;
+        if requirement.requirement.matches(&parsed) {
+            return solve(registry, pending, selected);
+        }
+        return Ok(false);
+    }
+
+    let candidates = registry.candidates(&requirement.name, &requirement.requirement);
+    if candidates.is_empty() {
+        return Ok(false);
+    }
+
+    for candidate in candidates {
+        let version = candidate.version.clone();
+        selected.insert(requirement.name.clone(), version.clone());
+
+        let checkpoint = pending.len();
+        for (name, requirement) in &candidate.dependencies {
+            pending.push(Requirement {
+                name: name.clone(),
+                requirement: VersionReq::parse(requirement)
+                    .map_err(|_| PackageError::InvalidRequirement(requirement.clone()))?,
+            });
+        }
+
+        if solve(registry, pending, selected)? {
+            return Ok(true);
+        }
+
+        selected.remove(&requirement.name);
+        pending.truncate(checkpoint);
+    }
+
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REGISTRY: &str = r#"
+        [[package]]
+        name = "core"
+        version = "1.0.0"
+        source = "registry+https://packages.saqima.dev"
+        checksum = "core-1"
+
+        [[package]]
+        name = "core"
+        version = "2.0.0"
+        source = "registry+https://packages.saqima.dev"
+        checksum = "core-2"
+
+        [[package]]
+        name = "math"
+        version = "1.2.0"
+        source = "registry+https://packages.saqima.dev"
+        checksum = "math-1"
+        dependencies = { core = "^1.0" }
+
+        [[package]]
+        name = "math"
+        version = "2.0.0"
+        source = "registry+https://packages.saqima.dev"
+        checksum = "math-2"
+        dependencies = { core = "^2.0" }
+
+        [[package]]
+        name = "app"
+        version = "0.1.0"
+        source = "registry+https://packages.saqima.dev"
+        dependencies = { math = "^1.0" }
+    "#;
+
+    fn registry() -> RegistryIndex {
+        RegistryIndex::parse(REGISTRY).unwrap()
+    }
+
+    fn manifest(dependencies: &str) -> Manifest {
+        Manifest::parse(&format!(
+            r#"
+            [package]
+            name = "root"
+            version = "0.1.0"
+
+            [dependencies]
+            {dependencies}
+            "#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn resolves_a_single_dependency() {
+        let lockfile = resolve_manifest(&manifest("core = \"^1.0\""), &registry()).unwrap();
+        assert_eq!(lockfile.packages.len(), 1);
+        assert_eq!(lockfile.packages[0].name, "core");
+        assert_eq!(lockfile.packages[0].version, "1.0.0");
+    }
+
+    #[test]
+    fn resolves_transitive_dependencies() {
+        let lockfile = resolve_manifest(&manifest("math = \"^1.0\""), &registry()).unwrap();
+        assert_eq!(lockfile.packages.len(), 2);
+        assert_eq!(lockfile.checksum_for("math", "1.2.0"), Some("math-1"));
+        assert_eq!(lockfile.checksum_for("core", "1.0.0"), Some("core-1"));
+    }
+
+    #[test]
+    fn picks_the_highest_compatible_version() {
+        let lockfile = resolve_manifest(&manifest("math = \"*\""), &registry()).unwrap();
+        let math = lockfile
+            .packages
+            .iter()
+            .find(|package| package.name == "math")
+            .unwrap();
+        let core = lockfile
+            .packages
+            .iter()
+            .find(|package| package.name == "core")
+            .unwrap();
+        assert_eq!(math.version, "2.0.0");
+        assert_eq!(core.version, "2.0.0");
+    }
+
+    #[test]
+    fn rejects_unsatisfiable_constraints() {
+        let error = resolve_manifest(&manifest("math = \"^1.0\"\ncore = \"^2.0\""), &registry());
+        assert!(matches!(error, Err(PackageError::Unsatisfiable(_))));
+    }
+
+    #[test]
+    fn rejects_path_dependencies_without_versions() {
+        let manifest = manifest("local = { path = \"../local\" }");
+        assert!(resolve_manifest(&manifest, &registry()).is_err());
+    }
+}

@@ -1,0 +1,202 @@
+# 13 — Testing and Conformance
+
+## Principle
+
+A cache bug is worse than a compiler bug: it silently returns the wrong binary.
+Testing therefore prioritizes **identity and correctness** over features.
+
+## Test pyramid
+
+```text
+                 /\
+                /  \        agent-scale simulation (100/1000 agents)
+               /----\       chaos: kill -9, partition, disk full
+              /      \      ABI conformance matrix
+             /--------\     cache correctness / reproducibility
+            /          \    integration: CLI, server, CAS
+           /------------\   unit + property + snapshot
+```
+
+### Unit tests
+
+- Every crate has unit tests.
+- Parser: snapshot tests for each construct, negative tests for diagnostics.
+- Interface: private changes never change the hash; public changes always do.
+- ActionKey: every semantic field changes the digest; order independence.
+- CAS: roundtrip, dedup, atomicity, wrong-hash rejection.
+- DB: leases, roots, reachability, cost ordering, trash/purge.
+
+### Property tests
+
+- Random token streams never panic the lexer/parser.
+- Random action keys: adding a semantic input always changes the digest.
+- Random DAGs: reachability from roots is monotonic under added edges.
+- CAS: `put` then `get` returns identical bytes for random payloads.
+
+### Snapshot tests
+
+- `.smi` JSON for representative modules.
+- Diagnostics for each error code.
+- CLI JSON output.
+
+## Cache correctness suite
+
+This is the most important suite in the project.
+
+### Random build graphs
+
+Generate a DAG of modules with random public/private changes. For each edit:
+
+1. compute the expected invalidated set from the interface/implementation
+   hash rules;
+2. run the incremental build;
+3. assert the actual rebuilt set equals the expected set;
+4. assert the output binary is identical to a clean build.
+
+### Crash injection
+
+- kill the server between CAS write and DB commit;
+- kill a worker mid-object;
+- crash the client after publish but before root creation;
+- corrupt a CAS object;
+- full disk during write.
+
+Assertions:
+
+- no partial object is visible;
+- no artifact is served for a key it does not match;
+- recovery converges to a consistent state;
+- no reachable artifact is deleted.
+
+### Reproducibility
+
+- Build the same action twice in different directories and on different
+  machines with the same toolchain.
+- Compare bytes.
+- If bytes differ, fail and report the first differing section.
+- Debug info paths and timestamps are the usual culprits.
+
+### GC correctness
+
+- root protects a transitive dependency chain;
+- expired root makes the chain collectable;
+- pin protects an unreachable artifact;
+- trash is reversible;
+- purge removes bytes and DB rows;
+- a client release removes only its roots;
+- a lease expiry never deletes a pinned artifact.
+
+## ABI conformance
+
+The matrix:
+
+| Dimension | Values |
+|---|---|
+| compiler | at least two versions |
+| target | linux-x86_64, linux-aarch64, macos-aarch64, macos-x86_64 |
+| optimization | debug, release |
+| module build | independent, same workspace |
+| language | C interop, native |
+
+Each cell tests:
+
+- primitive size/align;
+- struct offsets/padding;
+- enum discriminants;
+- function calls with all stable types;
+- ownership transfer and destruction;
+- error status propagation;
+- async poll/cancel/destroy;
+- effect handler invocation;
+- generic dictionary/shim;
+- rejection of incompatible artifacts.
+
+The test compiles a producer module and a consumer module separately, links
+them, runs them, and compares the result to a reference.
+
+## Chaos and operations tests
+
+- server restart under load;
+- network partition longer than a heartbeat interval;
+- clock skew;
+- DB lock contention;
+- CAS directory permission errors;
+- quota exceeded;
+- worker draining during a build;
+- 100 clients registering/releasing in a loop.
+
+## Performance benchmarks
+
+Track regressions in CI:
+
+- lexer/parser throughput (MB/s);
+- type check latency on a synthetic 10k-line project;
+- incremental edit latency;
+- single-file codegen time;
+- link time;
+- CAS put/get throughput;
+- artifact dedup ratio;
+- GC pause and reclaim rate;
+- server request latency at 1/10/100 concurrent clients;
+- memory usage per client.
+
+Benchmarks are stored as JSON with a rolling baseline. A regression above 10%
+fails the PR unless explicitly acknowledged.
+
+## Agent-scale simulation
+
+Simulate agents with:
+
+- N worktrees of one repo;
+- random edits to disjoint files;
+- random build/check/test commands;
+- random client disconnects;
+- a shared Global Manager.
+
+Measure:
+
+- duplicate builds;
+- cache hit rate;
+- bytes stored per repo;
+- p50/p95 build latency;
+- GC behavior;
+- server CPU/memory.
+
+Target: 100 agents on one machine, design path to 1000.
+
+## CI pipeline
+
+```text
+fmt -> clippy -> unit tests -> integration tests -> cache correctness
+    -> reproducibility -> ABI matrix -> benchmarks -> chaos (nightly)
+```
+
+Release gates:
+
+1. all tests pass;
+2. no stale-artifact repro;
+3. reproducibility passes on two machines;
+4. ABI matrix passes for the frozen subset;
+5. benchmark regression within budget;
+6. security review for new boundary code.
+
+## Current v0 evidence
+
+```bash
+cargo test --workspace
+```
+
+The workspace includes 140 tests across 20 crates, covering lexer, parser,
+type/effect/ownership checking, LLVM compilation and execution, interface
+hashing, ABI compatibility, ActionKey sensitivity, action-cache hits,
+CAS, SQLite reachability/GC, server endpoints and dashboard/metrics, client
+cache, package resolution, LSP JSON-RPC and the runtime bridge.
+
+## Not yet implemented
+
+- full NLL region-inference conformance;
+- payload-enum and dynamic-trait codegen tests;
+- the full cross-version ABI matrix;
+- chaos suite;
+- agent-scale simulator;
+- benchmark CI.

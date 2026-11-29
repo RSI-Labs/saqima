@@ -1,0 +1,17 @@
+module example.hello;
+
+import std.io;
+
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+}
+
+pub fn add(a: i32, b: i32) -> i32 {
+    let result = a + b;
+    result
+}
+
+fn main() -> i32 {
+    add(40, 2)
+}

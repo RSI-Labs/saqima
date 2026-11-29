@@ -1,0 +1,17 @@
+[package]
+name = "saqima-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+saqima-cas = { path = "../saqima-cas" }
+saqima-common = { path = "../saqima-common" }
+saqima-db = { path = "../saqima-db" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

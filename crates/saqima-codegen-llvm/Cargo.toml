@@ -1,0 +1,17 @@
+[package]
+name = "saqima-codegen-llvm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+saqima-ast = { path = "../saqima-ast" }
+saqima-common = { path = "../saqima-common" }
+saqima-typeck = { path = "../saqima-typeck" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+saqima-parser = { path = "../saqima-parser" }
+tempfile.workspace = true

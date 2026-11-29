@@ -1,0 +1,298 @@
+# 04 — Language Frontend
+
+## What v0 implements
+
+The current frontend is a real lexer, parser and interface extractor for the
+core of the 0.1 syntax:
+
+- `module a.b.c;` and `import a.b;` / `import a.b::{X, y};`
+- `pub` visibility
+- `struct` with named or tuple fields
+- `enum` with unit, tuple and struct variants
+- `fn`, `async fn`, `unsafe fn`, generics and where clauses
+- `trait`, `impl Trait for Type`, association types
+- `effect` declarations with method signatures
+- `let` / `var`, `return`, `break`, `continue`
+- expressions: literals, paths, calls, field access, indexing, binary/unary
+  operators, `if`/`else`, `match`, blocks, struct initialization, `await`, `?`
+- attributes such as `#[repr(frozen)]` and `#[ffi(C)]`
+- function effects: `!{Network, FileSystem}`
+
+The parser is a hand-written recursive-descent parser with one token of
+lookahead and precedence climbing for expressions. It is deliberately boring:
+predictable performance, good error spans, no parser generator dependency.
+
+The first checker implementation lives in `saqima-typeck` and covers:
+
+- module-local name resolution and duplicate detection;
+- primitive, struct, enum, reference, pointer and function types;
+- local type inference and numeric literal defaults;
+- struct initialization, field access and mutation;
+- inherent methods and static trait-impl methods;
+- generic functions with inference and monomorphization;
+- effect propagation with public-signature enforcement;
+- move checking and a conservative, block-scoped borrow checker;
+- `if`, `while`, `loop`, `match`, `break`, `continue` and `return`.
+
+Code generation through LLVM covers the executable subset (scalars, structs,
+unit and scalar-payload enums, arrays and indexing, `for`/`while`/`loop`,
+methods, static traits, generics, matches, the `?` operator and the print/exit
+builtins). Dynamic trait objects, full async suspension and struct/nested enum
+payloads are still on the roadmap.
+
+## AST design
+
+The AST is in `saqima-ast`. Every meaningful node has a byte `Span`.
+
+```rust
+pub struct Module {
+    pub name: Path,
+    pub imports: Vec<Import>,
+    pub items: Vec<Item>,
+    pub span: Span,
+}
+```
+
+Design decisions:
+
+- **Nominal structs, no classes.** Methods live in `impl` blocks.
+- **Enums are the sum type.** `Option` and `Result` are library types, not
+  compiler magic.
+- **Paths carry generic arguments.** `Vec<T>` is `Path { segments, args }`.
+- **Effects are part of the function signature.** They are stored separately
+  from the return type so they can enter the interface hash.
+- **Async is a modifier.** It is semantic, not syntax sugar; the ABI treats it
+  as a distinct function type.
+- **Attributes are a small key/value list.** Layout and FFI attributes are
+  interpreted by the interface extractor.
+
+### Future: lossless CST
+
+The current AST is sufficient for the compiler but not for a formatter that
+preserves comments and formatting. The long-term plan is a lossless concrete
+syntax tree (rowan-style) with the same spans, and an AST layer on top. The
+lexer already preserves doc comments; the parser does not yet retain ordinary
+comments.
+
+## Name resolution
+
+Planned for P1:
+
+1. Build the module graph from `module` declarations and imports.
+2. Resolve type names, value names, trait names and effect names.
+3. Enforce explicit imports. No implicit module discovery.
+4. Detect cycles in module initialization.
+5. Produce stable symbol IDs for the query database and interface hashes.
+
+Name resolution is also where visibility is enforced: private items must never
+leak into `.smi`.
+
+## Type system
+
+### Core
+
+- Static, strong, nominal.
+- Primitive integers with explicit widths, floats, `bool`, `char`, `String`,
+  `str`, `byte`, `()`, `!`.
+- Structs, enums, tuples, arrays, slices, references, raw pointers, function
+  types, trait objects.
+- Type inference for local expressions and generic arguments.
+- No implicit numeric coercions except explicitly defined literals.
+
+### Traits
+
+Traits provide interface-based polymorphism:
+
+```rust
+trait Display {
+    fn display(&self) -> String;
+}
+```
+
+Rules to specify:
+
+- coherence: at most one impl of a trait for a type;
+- orphan rule: an impl must be in the crate that owns the trait or the type;
+- associated types and constants;
+- default methods;
+- object safety for `dyn Trait`;
+- specialization: not in v1, or only behind an explicit feature.
+
+### Generics
+
+The draft specifies hybrid compilation. The plan keeps that:
+
+- **Monomorphization** for internal code and performance-sensitive instances.
+- **Dictionary passing** at stable module boundaries and for shared generics.
+- **Shape-based specialization** as a later optimization.
+
+The boundary rule is simple: a generic that crosses a stable boundary must
+either have a concrete exported shim or use dictionary passing. The compiler
+must never require downstream code to re-instantiate an upstream generic for a
+stable ABI to work.
+
+### Inference
+
+Start with a straightforward unification-based checker (HM-style) constrained
+to the language's explicit signatures. Do not attempt full global inference:
+public signatures are explicit, local inference is best-effort, and error
+messages must include the expected type.
+
+## Effects
+
+### Syntax
+
+```rust
+effect Network {
+    fn get(url: String) -> Result<Response, NetworkError>;
+}
+
+fn fetch(url: String) -> Result<Data, Error> !{Network} { ... }
+```
+
+### Semantics
+
+- Public functions declare effects explicitly.
+- Private functions may infer them.
+- Calling an effectful function requires the caller to declare or handle the
+  effect.
+- Effect signatures are part of `InterfaceHash`.
+- Handlers are lexically scoped and have a defined lifetime.
+- v1 supports capability-style effects and one-shot handlers. Multi-shot
+  continuations are a later extension.
+
+### Open questions
+
+- Is `async` an effect? The frontend treats it as a separate modifier, but the
+  ABI treats it as an effect-like capability.
+- Are effects row-polymorphic? v1 says no: explicit sets, no inference across
+  module boundaries.
+- How do effects interact with `Drop`, cancellation and panics? Every public
+  effect signature must define cancellation behavior.
+- How are handlers represented at the ABI boundary? See
+  [`05-abi.md`](05-abi.md).
+
+## Ownership
+
+### Rules
+
+- Each owned value has one logical owner.
+- Moving transfers ownership; the source is no longer usable.
+- Immutable borrows may alias; mutable borrows are exclusive.
+- References may not outlive their owners.
+- Destruction is deterministic and runs at scope exit, including on early
+  return and unwinding (if unwinding is enabled).
+- `unsafe` is explicit and visible in metadata.
+
+### Implementation plan
+
+- Lower typed HIR to MIR with explicit moves, borrows, drops and StorageLive /
+  StorageDead markers.
+- Run a non-lexical-lifetime (NLL) borrow checker on MIR.
+- Generate drop glue in MIR, not in the parser.
+- Treat `Drop` as a trait; drop order is field order for frozen structs and
+  declaration order for internal structs.
+- Cross-module drop goes through an explicit lifecycle function in the stable
+  ABI; implicit drop glue is internal only.
+
+### Open questions
+
+- Full lifetimes with elision, or a simpler region system?
+- How much of Rust's lifetime syntax is worth the complexity for agent-written
+  code?
+- Async drop: not solved in v1. Resources that need async cleanup must expose
+  an explicit `close()`/`shutdown()` operation returning a task.
+
+## Async and concurrency
+
+### Surface
+
+```rust
+async fn fetch(url: String) -> Result<Data> {
+    let response = await http_get(url);
+    parse(response)
+}
+
+let task = spawn(async { process().await });
+let value = task.await;
+```
+
+- `await` suspends the current task and never blocks the OS thread.
+- `spawn` returns a task handle.
+- Threads, channels, mutexes, semaphores and processes are library types with
+  explicit capabilities.
+
+### Lowering
+
+Internally, `async fn` becomes a state machine for zero-cost polling. The state
+machine layout is **module-private**. At a stable module boundary, async is
+lowered to an opaque operation handle with `poll`, `cancel` and `destroy`
+operations (see [`05-abi.md`](05-abi.md)).
+
+### Cancellation
+
+- Cooperative by default.
+- Cancellation is requested, acknowledged and completed.
+- Dropping a task cancels it; destructors run at suspension points according to
+  the cancellation-safety rules.
+- A cancelled task never observes a partially constructed result.
+
+### Function coloring
+
+`async` colors functions. The language accepts this for v1: async functions can
+only be called from async contexts or through an explicit runtime entry point.
+A future stackful-coroutine runtime could remove coloring, but it changes memory
+and FFI trade-offs; this is an open decision.
+
+## Modules and visibility
+
+- `module a.b.c;` declares the module path.
+- `import a.b;` imports a module; `import a.b::{X, y};` imports items.
+- `pub` exposes an item; private items are excluded from `.smi`.
+- No implicit imports and no implicit module discovery.
+- Module identity is stable and content-addressed through the interface hash.
+- Dependency direction is explicit; implementation-only dependencies do not
+  force dependent recompilation.
+
+## Closures
+
+- Capture by shared reference, mutable reference or move.
+- Capture modes are explicit in the semantic model even when inferred.
+- A closure that crosses a stable boundary must use a stable environment
+  representation with explicit lifecycle operations. Compiler-generated closure
+  layouts are never public ABI.
+
+## Contracts and unsafe
+
+- `requires` / `ensures` are parsed in the draft; the v0 parser does not yet
+  implement them.
+- `assert` / `debug_assert` are library macros/functions.
+- `unsafe` blocks are explicit; the interface records whether a public function
+  is unsafe.
+- Capability security: a module cannot silently acquire a capability because
+  another module has it.
+
+## Not implemented yet
+
+- full NLL region inference and lifetime elision;
+- trait coherence, specialization and dynamic `dyn Trait` dispatch;
+- effect handlers at runtime;
+- struct/nested enum payloads in codegen;
+- async suspension/state machines (v0 executes async functions eagerly);
+- pattern exhaustiveness diagnostics;
+- const evaluation;
+- macros / metaprogramming;
+- FFI declarations and C header import;
+- canonical IR serialization.
+
+These are P1/P2 items. The parser, AST and typed HIR were built to accommodate
+them without a rewrite.
+
+## Testing strategy
+
+- Snapshot tests for every syntax construct.
+- Roundtrip tests once the formatter exists.
+- Negative tests for each diagnostic code.
+- Property tests: random token streams never panic the parser.
+- Differential tests against a reference interpreter for the executable subset.
+- Interface tests: private changes never change `.smi`; public changes always do.

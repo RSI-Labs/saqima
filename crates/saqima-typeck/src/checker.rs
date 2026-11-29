@@ -1,0 +1,2400 @@
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use saqima_ast::*;
+use saqima_common::{Diagnostic, Span};
+
+use crate::hir::*;
+use crate::Ty;
+
+#[derive(Debug, Clone)]
+pub struct CheckOutput {
+    pub program: Option<TypedProgram>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl CheckOutput {
+    pub fn is_ok(&self) -> bool {
+        self.program.is_some()
+            && self
+                .diagnostics
+                .iter()
+                .all(|diagnostic| !diagnostic.is_error())
+    }
+}
+
+pub fn check_module(module: &Module) -> CheckOutput {
+    TypeChecker::new(module.clone()).run()
+}
+
+#[derive(Debug, Clone)]
+struct CurrentFn {
+    ret: Ty,
+    declared_effects: BTreeSet<String>,
+    inferred_effects: BTreeSet<String>,
+    is_public: bool,
+    is_async: bool,
+    generic_params: Vec<String>,
+    saw_return: bool,
+}
+
+pub struct TypeChecker {
+    module: Module,
+    module_name: String,
+    structs: BTreeMap<String, StructInfo>,
+    enums: BTreeMap<String, EnumInfo>,
+    functions: BTreeMap<String, FnSig>,
+    fn_defs: BTreeMap<String, FnDef>,
+    method_defs: BTreeMap<String, (FnDef, FnSig)>,
+    impl_type: Option<String>,
+    effects: BTreeSet<String>,
+    diagnostics: Vec<Diagnostic>,
+    current: Option<CurrentFn>,
+    scopes: Vec<BTreeMap<String, LocalId>>,
+    locals: Vec<LocalInfo>,
+    loop_depth: usize,
+}
+
+impl TypeChecker {
+    pub fn new(module: Module) -> Self {
+        let module_name = module.name.as_dotted_string();
+        Self {
+            module,
+            module_name,
+            structs: BTreeMap::new(),
+            enums: BTreeMap::new(),
+            functions: BTreeMap::new(),
+            fn_defs: BTreeMap::new(),
+            method_defs: BTreeMap::new(),
+            impl_type: None,
+            effects: BTreeSet::new(),
+            diagnostics: Vec::new(),
+            current: None,
+            scopes: Vec::new(),
+            locals: Vec::new(),
+            loop_depth: 0,
+        }
+    }
+
+    pub fn run(mut self) -> CheckOutput {
+        self.collect_definitions();
+        self.collect_functions();
+        self.collect_methods();
+
+        let mut typed_functions = BTreeMap::new();
+        let mut function_order = Vec::new();
+        let function_defs: Vec<FnDef> = self
+            .module
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Fn(function) => Some(function.clone()),
+                _ => None,
+            })
+            .collect();
+
+        for function in &function_defs {
+            if function.body.is_none() {
+                continue;
+            }
+            let Some(signature) = self.functions.get(&function.name.name).cloned() else {
+                continue;
+            };
+            if let Some(typed) = self.check_function(function, &function.name.name, &signature) {
+                function_order.push(typed.name.clone());
+                typed_functions.insert(typed.name.clone(), typed);
+            }
+        }
+
+        let mut typed_methods = BTreeMap::new();
+        let method_defs = self.method_defs.clone();
+        for (key, (function, signature)) in method_defs {
+            if function.body.is_none() {
+                continue;
+            }
+            if let Some(typed) = self.check_function(&function, &key, &signature) {
+                typed_methods.insert(key, typed);
+            }
+        }
+
+        let program = Some(TypedProgram {
+            module: self.module_name,
+            structs: self.structs,
+            enums: self.enums,
+            functions: typed_functions,
+            methods: typed_methods,
+            function_order,
+            effects: self.effects,
+        });
+
+        if let Some(program) = &program {
+            let ownership = crate::borrow::check_ownership(program);
+            self.diagnostics.extend(ownership);
+        }
+
+        let has_errors = self
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.is_error());
+        let program = if has_errors { None } else { program };
+
+        CheckOutput {
+            program,
+            diagnostics: self.diagnostics,
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Definitions and signatures
+    // -----------------------------------------------------------------
+
+    fn collect_definitions(&mut self) {
+        let items = self.module.items.clone();
+
+        // Reserve all type and effect names so forward references resolve.
+        for item in &items {
+            match item {
+                Item::Struct(definition) => {
+                    let generics = generic_names(&definition.generics);
+                    let info = StructInfo {
+                        name: definition.name.name.clone(),
+                        fields: Vec::new(),
+                        generic_params: generics,
+                        is_public: definition.vis == Visibility::Public,
+                    };
+                    if self
+                        .structs
+                        .insert(definition.name.name.clone(), info)
+                        .is_some()
+                    {
+                        self.error(
+                            "SAQ1002",
+                            format!("duplicate struct `{}`", definition.name.name),
+                            definition.name.span,
+                        );
+                    }
+                }
+                Item::Enum(definition) => {
+                    let generics = generic_names(&definition.generics);
+                    let info = EnumInfo {
+                        name: definition.name.name.clone(),
+                        variants: Vec::new(),
+                        generic_params: generics,
+                        is_public: definition.vis == Visibility::Public,
+                    };
+                    if self
+                        .enums
+                        .insert(definition.name.name.clone(), info)
+                        .is_some()
+                    {
+                        self.error(
+                            "SAQ1002",
+                            format!("duplicate enum `{}`", definition.name.name),
+                            definition.name.span,
+                        );
+                    }
+                }
+                Item::Effect(definition) => {
+                    self.effects.insert(definition.name.name.clone());
+                }
+                _ => {}
+            }
+        }
+
+        // Fill struct fields and enum variants now that names exist.
+        for item in &items {
+            match item {
+                Item::Struct(definition) => {
+                    let generics = self
+                        .structs
+                        .get(&definition.name.name)
+                        .map(|info| info.generic_params.clone())
+                        .unwrap_or_default();
+                    let mut fields = Vec::new();
+                    let mut seen = HashSet::new();
+                    for (index, field) in definition.fields.iter().enumerate() {
+                        if !seen.insert(field.name.name.clone()) {
+                            self.error(
+                                "SAQ1003",
+                                format!("duplicate field `{}`", field.name.name),
+                                field.name.span,
+                            );
+                            continue;
+                        }
+                        let ty = self.resolve_type(&field.ty, &generics);
+                        fields.push(FieldInfo {
+                            name: field.name.name.clone(),
+                            ty,
+                            index,
+                        });
+                    }
+                    if let Some(info) = self.structs.get_mut(&definition.name.name) {
+                        info.fields = fields;
+                    }
+                }
+                Item::Enum(definition) => {
+                    let generics = self
+                        .enums
+                        .get(&definition.name.name)
+                        .map(|info| info.generic_params.clone())
+                        .unwrap_or_default();
+                    let mut variants = Vec::new();
+                    let mut seen = HashSet::new();
+                    for variant in &definition.variants {
+                        if !seen.insert(variant.name.name.clone()) {
+                            self.error(
+                                "SAQ1003",
+                                format!("duplicate variant `{}`", variant.name.name),
+                                variant.name.span,
+                            );
+                            continue;
+                        }
+                        let fields = match &variant.fields {
+                            VariantFields::Unit => Vec::new(),
+                            VariantFields::Tuple(types) => types
+                                .iter()
+                                .map(|ty| self.resolve_type(ty, &generics))
+                                .collect(),
+                            VariantFields::Struct(fields) => fields
+                                .iter()
+                                .map(|field| self.resolve_type(&field.ty, &generics))
+                                .collect(),
+                        };
+                        variants.push(VariantInfo {
+                            name: variant.name.name.clone(),
+                            fields,
+                        });
+                    }
+                    if let Some(info) = self.enums.get_mut(&definition.name.name) {
+                        info.variants = variants;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_functions(&mut self) {
+        let items = self.module.items.clone();
+        for item in &items {
+            let Item::Fn(function) = item else {
+                continue;
+            };
+            if function.params.iter().any(|param| param.is_self) {
+                self.error(
+                    "SAQ1014",
+                    "methods must be declared inside an `impl` block",
+                    function.span,
+                );
+                continue;
+            }
+
+            let generics = generic_names(&function.generics);
+            let mut param_tys = Vec::new();
+            for param in &function.params {
+                param_tys.push(self.resolve_type(&param.ty, &generics));
+            }
+            let ret = function
+                .ret
+                .as_ref()
+                .map(|ty| self.resolve_type(ty, &generics))
+                .unwrap_or(Ty::Unit);
+            let mut effects = BTreeSet::new();
+            for effect in &function.effects {
+                let name = effect.as_string();
+                if !self.effects.contains(&name) {
+                    self.error("SAQ1015", format!("unknown effect `{name}`"), effect.span);
+                }
+                effects.insert(name);
+            }
+
+            let signature = FnSig {
+                name: function.name.name.clone(),
+                params: param_tys,
+                ret,
+                effects,
+                generic_params: generics,
+                is_async: function.is_async,
+                is_public: function.vis == Visibility::Public,
+            };
+            if self
+                .functions
+                .insert(function.name.name.clone(), signature)
+                .is_some()
+            {
+                self.error(
+                    "SAQ1002",
+                    format!("duplicate function `{}`", function.name.name),
+                    function.name.span,
+                );
+            }
+            self.fn_defs
+                .insert(function.name.name.clone(), function.clone());
+        }
+    }
+
+    fn collect_methods(&mut self) {
+        let items = self.module.items.clone();
+        for item in &items {
+            let Item::Impl(block) = item else {
+                continue;
+            };
+            // Both inherent impls and trait impls are collected as static
+            // methods on the self type. Dynamic dispatch through `dyn Trait`
+            // is a later milestone; static dispatch covers the 0.1 programs.
+            let type_name = match &block.self_ty {
+                Type::Path(path) if path.args.is_empty() => path.as_string(),
+                other => {
+                    self.error(
+                        "SAQ1014",
+                        "only inherent impls for named structs are supported",
+                        other.span(),
+                    );
+                    continue;
+                }
+            };
+            if !self.structs.contains_key(&type_name) {
+                self.error(
+                    "SAQ1001",
+                    format!("impl target `{type_name}` is not a struct"),
+                    block.self_ty.span(),
+                );
+                continue;
+            }
+
+            self.impl_type = Some(type_name.clone());
+            for item in &block.items {
+                let Item::Fn(function) = item else {
+                    continue;
+                };
+                let key = format!("{type_name}::{}", function.name.name);
+                let generics = generic_names(&function.generics);
+                let mut params = Vec::new();
+                for param in &function.params {
+                    if param.is_self {
+                        let ty = match &param.ty {
+                            Type::Ref { mutable, .. } => Ty::Ref {
+                                mutable: *mutable,
+                                inner: Box::new(Ty::Struct(type_name.clone())),
+                            },
+                            Type::Infer(_) => Ty::Struct(type_name.clone()),
+                            other => self.resolve_type(other, &generics),
+                        };
+                        params.push(ty);
+                    } else {
+                        params.push(self.resolve_type(&param.ty, &generics));
+                    }
+                }
+                let ret = function
+                    .ret
+                    .as_ref()
+                    .map(|ty| self.resolve_type(ty, &generics))
+                    .unwrap_or(Ty::Unit);
+                let mut effects = BTreeSet::new();
+                for effect in &function.effects {
+                    let name = effect.as_string();
+                    if !self.effects.contains(&name) {
+                        self.error("SAQ1015", format!("unknown effect `{name}`"), effect.span);
+                    }
+                    effects.insert(name);
+                }
+                let signature = FnSig {
+                    name: key.clone(),
+                    params,
+                    ret,
+                    effects,
+                    generic_params: generics,
+                    is_async: function.is_async,
+                    is_public: function.vis == Visibility::Public,
+                };
+                if self
+                    .method_defs
+                    .insert(key.clone(), (function.clone(), signature))
+                    .is_some()
+                {
+                    self.error(
+                        "SAQ1002",
+                        format!("duplicate method `{key}`"),
+                        function.name.span,
+                    );
+                }
+            }
+            self.impl_type = None;
+        }
+    }
+
+    fn resolve_type(&mut self, ty: &Type, generics: &[String]) -> Ty {
+        match ty {
+            Type::Path(path) => {
+                let name = path.as_string();
+                if !path.args.is_empty() {
+                    self.error(
+                        "SAQ1014",
+                        "generic type arguments are not supported yet",
+                        path.span,
+                    );
+                }
+                match name.as_str() {
+                    "()" => Ty::Unit,
+                    "bool" => Ty::Bool,
+                    "i8" => Ty::I8,
+                    "i16" => Ty::I16,
+                    "i32" => Ty::I32,
+                    "i64" => Ty::I64,
+                    "i128" => Ty::I128,
+                    "u8" => Ty::U8,
+                    "u16" => Ty::U16,
+                    "u32" => Ty::U32,
+                    "u64" => Ty::U64,
+                    "u128" => Ty::U128,
+                    "usize" => Ty::Usize,
+                    "isize" => Ty::Isize,
+                    "f32" => Ty::F32,
+                    "f64" => Ty::F64,
+                    "char" => Ty::Char,
+                    "String" => Ty::String,
+                    "str" => Ty::Str,
+                    "Self" => match &self.impl_type {
+                        Some(name) => Ty::Struct(name.clone()),
+                        None => {
+                            self.error("SAQ1001", "`Self` is only valid inside an impl", path.span);
+                            Ty::Error
+                        }
+                    },
+                    other if generics.iter().any(|param| param == other) => {
+                        Ty::Param(other.to_string())
+                    }
+                    other if self.structs.contains_key(other) => Ty::Struct(other.to_string()),
+                    other if self.enums.contains_key(other) => Ty::Enum(other.to_string()),
+                    other => {
+                        self.error("SAQ1001", format!("unknown type `{other}`"), path.span);
+                        Ty::Error
+                    }
+                }
+            }
+            Type::Ref { mutable, inner, .. } => Ty::Ref {
+                mutable: *mutable,
+                inner: Box::new(self.resolve_type(inner, generics)),
+            },
+            Type::Pointer { mutable, inner, .. } => Ty::Ptr {
+                mutable: *mutable,
+                inner: Box::new(self.resolve_type(inner, generics)),
+            },
+            Type::Tuple(types, span) => {
+                if types.is_empty() {
+                    Ty::Unit
+                } else {
+                    self.error("SAQ1014", "tuple types are not supported yet", *span);
+                    Ty::Error
+                }
+            }
+            Type::Unit(_) => Ty::Unit,
+            Type::Never(_) => Ty::Never,
+            Type::Fn {
+                params,
+                ret,
+                span: _,
+            } => {
+                let params = params
+                    .iter()
+                    .map(|ty| self.resolve_type(ty, generics))
+                    .collect();
+                let ret = ret
+                    .as_ref()
+                    .map(|ty| self.resolve_type(ty, generics))
+                    .unwrap_or(Ty::Unit);
+                Ty::Fn {
+                    params,
+                    ret: Box::new(ret),
+                }
+            }
+            Type::Infer(span) => {
+                self.error(
+                    "SAQ1014",
+                    "`_` is only allowed in local inference positions",
+                    *span,
+                );
+                Ty::Error
+            }
+            Type::Array { element, len, span } => {
+                let element_ty = self.resolve_type(element, generics);
+                let Some(len_expr) = len else {
+                    self.error("SAQ1014", "array types require a constant length", *span);
+                    return Ty::Array(Box::new(element_ty), 0);
+                };
+                let length = match len_expr.as_ref() {
+                    Expr::Literal(Literal {
+                        kind: LiteralKind::Int(raw),
+                        ..
+                    }) => parse_int_literal(raw).unwrap_or(0).max(0) as usize,
+                    _ => {
+                        self.error(
+                            "SAQ1014",
+                            "array lengths must be integer literals in v0",
+                            *span,
+                        );
+                        0
+                    }
+                };
+                Ty::Array(Box::new(element_ty), length)
+            }
+            Type::Slice(_, span) => {
+                self.error("SAQ1014", "slice types are not supported yet", *span);
+                Ty::Error
+            }
+            Type::Dyn { span, .. } => {
+                self.error(
+                    "SAQ1014",
+                    "dynamic trait types are not supported yet",
+                    *span,
+                );
+                Ty::Error
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Function bodies
+    // -----------------------------------------------------------------
+
+    fn check_function(
+        &mut self,
+        function: &FnDef,
+        key: &str,
+        signature: &FnSig,
+    ) -> Option<TypedFunction> {
+        let signature = signature.clone();
+        let generics = signature.generic_params.clone();
+        self.current = Some(CurrentFn {
+            ret: signature.ret.clone(),
+            declared_effects: signature.effects.clone(),
+            inferred_effects: BTreeSet::new(),
+            is_public: signature.is_public,
+            is_async: signature.is_async,
+            generic_params: generics.clone(),
+            saw_return: false,
+        });
+        self.scopes = vec![BTreeMap::new()];
+        self.locals.clear();
+        self.loop_depth = 0;
+
+        for (index, param) in function.params.iter().enumerate() {
+            let ty = signature.params.get(index).cloned().unwrap_or(Ty::Error);
+            let mutable = param.is_mut
+                || (param.is_self
+                    && matches!(
+                        signature.params.get(index),
+                        Some(Ty::Ref { mutable: true, .. })
+                    ));
+            let local = self.add_local(&param.name.name, ty, mutable);
+            let _ = local;
+        }
+
+        let body = function
+            .body
+            .as_ref()
+            .map(|block| self.check_block(block))
+            .unwrap_or(TypedBlock {
+                stmts: Vec::new(),
+                tail: None,
+                ty: Ty::Unit,
+                span: function.span,
+            });
+
+        let ret = signature.ret.clone();
+        let body_ty = body.ty.clone();
+        let saw_return = self
+            .current
+            .as_ref()
+            .map(|current| current.saw_return)
+            .unwrap_or(false);
+        if ret != Ty::Unit
+            && body_ty != ret
+            && body_ty != Ty::Never
+            && body_ty != Ty::Error
+            && !saw_return
+        {
+            self.error(
+                "SAQ1011",
+                format!(
+                    "function `{}` returns `{}`, but its body has type `{}`",
+                    function.name.name,
+                    ret.display(),
+                    body_ty.display()
+                ),
+                body.span,
+            );
+        }
+
+        let effects = self
+            .current
+            .as_ref()
+            .map(|current| {
+                if current.is_public {
+                    current.declared_effects.clone()
+                } else {
+                    current
+                        .declared_effects
+                        .union(&current.inferred_effects)
+                        .cloned()
+                        .collect()
+                }
+            })
+            .unwrap_or_default();
+
+        let typed = TypedFunction {
+            name: key.to_string(),
+            params: function
+                .params
+                .iter()
+                .enumerate()
+                .map(|(index, param)| TypedParam {
+                    name: param.name.name.clone(),
+                    ty: signature.params.get(index).cloned().unwrap_or(Ty::Error),
+                })
+                .collect(),
+            ret,
+            effects,
+            generic_params: generics,
+            is_async: signature.is_async,
+            is_public: signature.is_public,
+            locals: self.locals.clone(),
+            body,
+            span: function.span,
+        };
+
+        self.current = None;
+        self.scopes.clear();
+        self.locals.clear();
+        Some(typed)
+    }
+
+    fn check_block(&mut self, block: &Block) -> TypedBlock {
+        self.scopes.push(BTreeMap::new());
+        let mut stmts = Vec::new();
+        let mut tail: Option<Box<TypedExpr>> = None;
+
+        for (index, stmt) in block.stmts.iter().enumerate() {
+            let is_last = index + 1 == block.stmts.len();
+            match stmt {
+                Stmt::Let(definition) => {
+                    if let Some(stmt) = self.check_let(definition) {
+                        stmts.push(stmt);
+                    }
+                }
+                Stmt::Expr { expr, semicolon } => {
+                    match expr {
+                        Expr::While { cond, body, span } => {
+                            if let Some(stmt) = self.check_while(cond, body, *span) {
+                                stmts.push(stmt);
+                            }
+                            continue;
+                        }
+                        Expr::Loop { body, span } => {
+                            if let Some(stmt) = self.check_loop(body, *span) {
+                                stmts.push(stmt);
+                            }
+                            continue;
+                        }
+                        Expr::For {
+                            pattern,
+                            iter,
+                            body,
+                            span,
+                        } => {
+                            if let Some(stmt) = self.check_for(pattern, iter, body, *span) {
+                                stmts.push(stmt);
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    if is_last && !semicolon {
+                        tail = Some(Box::new(self.check_expr(expr, None)));
+                        break;
+                    }
+                    let expr = self.check_expr(expr, None);
+                    stmts.push(TypedStmt::Expr(expr));
+                }
+                Stmt::Return(value, span) => {
+                    let ret = self.current_ret();
+                    let value = value.as_ref().map(|expr| self.check_expr(expr, Some(&ret)));
+                    if let Some(current) = &mut self.current {
+                        current.saw_return = true;
+                    }
+                    stmts.push(TypedStmt::Return(value, *span));
+                }
+                Stmt::Break(span) => {
+                    if self.loop_depth == 0 {
+                        self.error("SAQ1010", "`break` outside of a loop", *span);
+                    }
+                    stmts.push(TypedStmt::Break(*span));
+                }
+                Stmt::Continue(span) => {
+                    if self.loop_depth == 0 {
+                        self.error("SAQ1010", "`continue` outside of a loop", *span);
+                    }
+                    stmts.push(TypedStmt::Continue(*span));
+                }
+                Stmt::Item(item) => {
+                    self.error(
+                        "SAQ1014",
+                        format!(
+                            "item `{}` inside a block is not supported yet",
+                            item.name()
+                                .map(|name| name.name.as_str())
+                                .unwrap_or("<impl>")
+                        ),
+                        item.span(),
+                    );
+                }
+            }
+        }
+
+        self.scopes.pop();
+        let ty = if let Some(expr) = &tail {
+            expr.ty.clone()
+        } else if matches!(
+            stmts.last(),
+            Some(TypedStmt::Return(..))
+                | Some(TypedStmt::Break(..))
+                | Some(TypedStmt::Continue(..))
+        ) {
+            Ty::Never
+        } else {
+            Ty::Unit
+        };
+
+        TypedBlock {
+            stmts,
+            tail,
+            ty,
+            span: block.span,
+        }
+    }
+
+    fn check_let(&mut self, definition: &LetStmt) -> Option<TypedStmt> {
+        let generics = self.current_generics();
+        let annotation = definition
+            .ty
+            .as_ref()
+            .map(|ty| self.resolve_type(ty, &generics));
+        let init = match (&definition.init, &annotation) {
+            (Some(expr), Some(expected)) => Some(self.check_expr(expr, Some(expected))),
+            (Some(expr), None) => Some(self.check_expr(expr, None)),
+            (None, _) => None,
+        };
+        let ty = match (annotation, init.as_ref().map(|expr| expr.ty.clone())) {
+            (Some(annotation), Some(init_ty)) => {
+                if !compatible(&annotation, &init_ty) {
+                    self.error(
+                        "SAQ1004",
+                        format!(
+                            "cannot initialize `{}` of type `{}` with `{}`",
+                            definition.name.name,
+                            annotation.display(),
+                            init_ty.display()
+                        ),
+                        definition.span,
+                    );
+                }
+                annotation
+            }
+            (Some(annotation), None) => annotation,
+            (None, Some(init_ty)) => init_ty,
+            (None, None) => {
+                self.error(
+                    "SAQ1004",
+                    format!(
+                        "`{}` needs a type annotation or an initializer",
+                        definition.name.name
+                    ),
+                    definition.span,
+                );
+                Ty::Error
+            }
+        };
+        let local = self.add_local(&definition.name.name, ty, definition.mutable);
+        Some(TypedStmt::Let {
+            local,
+            init,
+            span: definition.span,
+        })
+    }
+
+    fn check_while(&mut self, cond: &Expr, body: &Block, span: Span) -> Option<TypedStmt> {
+        let cond = self.check_expr(cond, Some(&Ty::Bool));
+        if !compatible(&Ty::Bool, &cond.ty) {
+            self.error(
+                "SAQ1004",
+                format!(
+                    "while condition must be `bool`, found `{}`",
+                    cond.ty.display()
+                ),
+                cond.span,
+            );
+        }
+        self.loop_depth += 1;
+        let body = self.check_block(body);
+        self.loop_depth = self.loop_depth.saturating_sub(1);
+        Some(TypedStmt::While { cond, body, span })
+    }
+
+    fn check_loop(&mut self, body: &Block, span: Span) -> Option<TypedStmt> {
+        self.loop_depth += 1;
+        let body = self.check_block(body);
+        self.loop_depth = self.loop_depth.saturating_sub(1);
+        Some(TypedStmt::Loop { body, span })
+    }
+
+    fn check_for(
+        &mut self,
+        pattern: &Pattern,
+        iter: &Expr,
+        body: &Block,
+        span: Span,
+    ) -> Option<TypedStmt> {
+        let iterable = self.check_expr(iter, None);
+        let element_ty = match &iterable.ty {
+            Ty::Array(element, _) => *element.clone(),
+            Ty::Error => Ty::Error,
+            other => {
+                self.error(
+                    "SAQ1004",
+                    format!("cannot iterate over `{}`", other.display()),
+                    span,
+                );
+                Ty::Error
+            }
+        };
+        let name = match pattern {
+            Pattern::Path(path) if path.segments.len() == 1 => path.segments[0].name.clone(),
+            Pattern::Binding { name, .. } => name.name.clone(),
+            Pattern::Wildcard(_) => "_".to_string(),
+            other => {
+                self.error(
+                    "SAQ1014",
+                    "`for` patterns must be a binding or `_`",
+                    other.span(),
+                );
+                "_".to_string()
+            }
+        };
+        self.scopes.push(BTreeMap::new());
+        let local = self.add_local(&name, element_ty, false);
+        self.loop_depth += 1;
+        let body = self.check_block(body);
+        self.loop_depth = self.loop_depth.saturating_sub(1);
+        self.scopes.pop();
+        Some(TypedStmt::For {
+            local,
+            iter: iterable,
+            body,
+            span,
+        })
+    }
+
+    // -----------------------------------------------------------------
+    // Expressions
+    // -----------------------------------------------------------------
+
+    fn check_expr(&mut self, expr: &Expr, expected: Option<&Ty>) -> TypedExpr {
+        match expr {
+            Expr::Literal(literal) => self.check_literal(literal, expected),
+            Expr::Path(path) => self.check_path(path),
+            Expr::Call { callee, args, span } => self.check_call(callee, args, *span, None),
+            Expr::Binary { op, lhs, rhs, span } => self.check_binary(*op, lhs, rhs, *span),
+            Expr::Unary { op, expr, span } => self.check_unary(*op, expr, *span),
+            Expr::Assign {
+                target,
+                value,
+                span,
+            } => self.check_assign(target, value, *span),
+            Expr::Field { base, field, span } => self.check_field(base, field, *span),
+            Expr::StructInit { path, fields, span } => self.check_struct_init(path, fields, *span),
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+                span,
+            } => self.check_if(cond, then_branch, else_branch.as_deref(), *span),
+            Expr::Match {
+                scrutinee,
+                arms,
+                span,
+            } => self.check_match(scrutinee, arms, *span),
+            Expr::While { cond, body, span } => {
+                self.check_while(cond, body, *span);
+                TypedExpr::new(TypedExprKind::Unit, Ty::Unit, *span)
+            }
+            Expr::Loop { body, span } => {
+                self.check_loop(body, *span);
+                TypedExpr::new(TypedExprKind::Unit, Ty::Unit, *span)
+            }
+            Expr::For {
+                pattern,
+                iter,
+                body,
+                span,
+            } => {
+                self.check_for(pattern, iter, body, *span);
+                TypedExpr::new(TypedExprKind::Unit, Ty::Unit, *span)
+            }
+            Expr::Block(block) => {
+                let block = self.check_block(block);
+                let ty = block.ty.clone();
+                let span = block.span;
+                TypedExpr::new(TypedExprKind::Block(block), ty, span)
+            }
+            Expr::AsyncBlock { block, span } => {
+                self.check_block(block);
+                TypedExpr::new(TypedExprKind::Unit, Ty::Unit, *span)
+            }
+            Expr::Await { expr, span } => {
+                if !self.current_is_async() {
+                    self.error("SAQ1016", "`await` outside of an async function", *span);
+                }
+                let inner = self.check_expr(expr, None);
+                let ty = inner.ty.clone();
+                TypedExpr::new(
+                    TypedExprKind::Await {
+                        expr: Box::new(inner),
+                    },
+                    ty,
+                    *span,
+                )
+            }
+            Expr::Try { expr, span } => {
+                let inner = self.check_expr(expr, None);
+                let ty = match &inner.ty {
+                    Ty::Enum(name) => {
+                        let info = self.enums.get(name).cloned();
+                        let ok = info
+                            .as_ref()
+                            .and_then(|info| info.variant("Ok"))
+                            .and_then(|variant| variant.fields.first())
+                            .cloned();
+                        let err = info
+                            .as_ref()
+                            .and_then(|info| info.variant("Err"))
+                            .and_then(|variant| variant.fields.first())
+                            .cloned();
+                        match (ok, err) {
+                            (Some(ok), Some(_)) => {
+                                let ret = self.current_ret();
+                                if ret != inner.ty {
+                                    self.error(
+                                        "SAQ1017",
+                                        format!(
+                                            "`?` in a function returning `{}` needs a matching `Result` return type",
+                                            ret.display()
+                                        ),
+                                        *span,
+                                    );
+                                }
+                                ok
+                            }
+                            _ => {
+                                self.error(
+                                    "SAQ1017",
+                                    "`?` requires an enum with `Ok(..)` and `Err(..)` variants",
+                                    *span,
+                                );
+                                Ty::Error
+                            }
+                        }
+                    }
+                    Ty::Error => Ty::Error,
+                    other => {
+                        self.error(
+                            "SAQ1017",
+                            format!(
+                                "`?` requires a Result-like enum, found `{}`",
+                                other.display()
+                            ),
+                            *span,
+                        );
+                        Ty::Error
+                    }
+                };
+                TypedExpr::new(
+                    TypedExprKind::Try {
+                        expr: Box::new(inner),
+                    },
+                    ty,
+                    *span,
+                )
+            }
+            Expr::Cast { expr, ty, span } => {
+                let inner = self.check_expr(expr, None);
+                let generics = self.current_generics();
+                let target = self.resolve_type(ty, &generics);
+                if !inner.ty.is_numeric() || !target.is_numeric() {
+                    self.error(
+                        "SAQ1004",
+                        format!(
+                            "cannot cast `{}` to `{}`",
+                            inner.ty.display(),
+                            target.display()
+                        ),
+                        *span,
+                    );
+                }
+                TypedExpr::new(
+                    TypedExprKind::Cast {
+                        expr: Box::new(inner),
+                    },
+                    target,
+                    *span,
+                )
+            }
+            Expr::Return(value, span) => {
+                let ret = self.current_ret();
+                let value = value.as_ref().map(|expr| self.check_expr(expr, Some(&ret)));
+                if let Some(value) = &value {
+                    if !compatible(&ret, &value.ty) {
+                        self.error(
+                            "SAQ1004",
+                            format!(
+                                "return type mismatch: expected `{}`, found `{}`",
+                                ret.display(),
+                                value.ty.display()
+                            ),
+                            *span,
+                        );
+                    }
+                }
+                if let Some(current) = &mut self.current {
+                    current.saw_return = true;
+                }
+                TypedExpr::new(TypedExprKind::Return(value.map(Box::new)), Ty::Never, *span)
+            }
+            Expr::Break(value, span) => {
+                if value.is_some() {
+                    self.error(
+                        "SAQ1014",
+                        "`break` with a value is not supported yet",
+                        *span,
+                    );
+                }
+                if self.loop_depth == 0 {
+                    self.error("SAQ1010", "`break` outside of a loop", *span);
+                }
+                TypedExpr::new(TypedExprKind::Break, Ty::Never, *span)
+            }
+            Expr::Continue(span) => {
+                if self.loop_depth == 0 {
+                    self.error("SAQ1010", "`continue` outside of a loop", *span);
+                }
+                TypedExpr::new(TypedExprKind::Continue, Ty::Never, *span)
+            }
+            Expr::Tuple(items, span) => {
+                if items.is_empty() {
+                    TypedExpr::new(TypedExprKind::Unit, Ty::Unit, *span)
+                } else {
+                    self.error("SAQ1014", "tuple expressions are not supported yet", *span);
+                    TypedExpr::error(*span)
+                }
+            }
+            Expr::Paren(inner, _) => self.check_expr(inner, expected),
+            Expr::Array { items, span } => {
+                if items.is_empty() {
+                    self.error("SAQ1014", "empty array literals cannot be inferred", *span);
+                    return TypedExpr::error(*span);
+                }
+                let mut typed = Vec::new();
+                let mut element_ty: Option<Ty> = None;
+                for item in items {
+                    let value = self.check_expr(item, element_ty.as_ref());
+                    if let Some(expected) = &element_ty {
+                        if !compatible(expected, &value.ty) {
+                            self.error(
+                                "SAQ1004",
+                                format!(
+                                    "array elements must have the same type: expected `{}`, found `{}`",
+                                    expected.display(),
+                                    value.ty.display()
+                                ),
+                                value.span,
+                            );
+                        }
+                    } else {
+                        element_ty = Some(value.ty.clone());
+                    }
+                    typed.push(value);
+                }
+                let element_ty = element_ty.unwrap_or(Ty::Error);
+                TypedExpr::new(
+                    TypedExprKind::Array(typed),
+                    Ty::Array(Box::new(element_ty), items.len()),
+                    *span,
+                )
+            }
+            Expr::Index { base, index, span } => {
+                let base = self.check_expr(base, None);
+                let index = self.check_expr(index, Some(&Ty::I32));
+                if !index.ty.is_integer() {
+                    self.error("SAQ1004", "array index must be an integer", index.span);
+                }
+                let ty = match &base.ty {
+                    Ty::Array(element, _) => *element.clone(),
+                    Ty::Error => Ty::Error,
+                    other => {
+                        self.error(
+                            "SAQ1004",
+                            format!("cannot index `{}`", other.display()),
+                            *span,
+                        );
+                        Ty::Error
+                    }
+                };
+                TypedExpr::new(
+                    TypedExprKind::Index {
+                        base: Box::new(base),
+                        index: Box::new(index),
+                    },
+                    ty,
+                    *span,
+                )
+            }
+            Expr::Range { span, .. } => {
+                self.error("SAQ1014", "range expressions are not supported yet", *span);
+                TypedExpr::error(*span)
+            }
+        }
+    }
+
+    fn check_literal(&mut self, literal: &Literal, expected: Option<&Ty>) -> TypedExpr {
+        match &literal.kind {
+            LiteralKind::Int(raw) => {
+                let value = parse_int_literal(raw).unwrap_or(0);
+                let ty = match expected {
+                    Some(ty) if ty.is_integer() => ty.clone(),
+                    _ => Ty::I32,
+                };
+                TypedExpr::new(TypedExprKind::Int(value), ty, literal.span)
+            }
+            LiteralKind::Float(raw) => {
+                let value = raw
+                    .replace('_', "")
+                    .trim_end_matches(|ch: char| ch.is_ascii_alphabetic())
+                    .parse::<f64>()
+                    .unwrap_or(0.0);
+                let ty = match expected {
+                    Some(ty) if ty.is_float() => ty.clone(),
+                    _ => Ty::F64,
+                };
+                TypedExpr::new(TypedExprKind::Float(value), ty, literal.span)
+            }
+            LiteralKind::String(value) => {
+                TypedExpr::new(TypedExprKind::Str(value.clone()), Ty::String, literal.span)
+            }
+            LiteralKind::Char(value) => {
+                TypedExpr::new(TypedExprKind::Char(*value), Ty::Char, literal.span)
+            }
+            LiteralKind::Bool(value) => {
+                TypedExpr::new(TypedExprKind::Bool(*value), Ty::Bool, literal.span)
+            }
+        }
+    }
+
+    fn check_path(&mut self, path: &Path) -> TypedExpr {
+        if path.segments.len() == 1 {
+            let name = &path.segments[0].name;
+            if let Some(local) = self.lookup_local(name) {
+                let ty = self.local_ty(local);
+                return TypedExpr::new(TypedExprKind::Local(local), ty, path.span);
+            }
+            if self.functions.contains_key(name) {
+                let ty = Ty::Fn {
+                    params: self.functions[name].params.clone(),
+                    ret: Box::new(self.functions[name].ret.clone()),
+                };
+                return TypedExpr::new(TypedExprKind::Function(name.clone()), ty, path.span);
+            }
+            self.error("SAQ1002", format!("unknown name `{name}`"), path.span);
+            return TypedExpr::error(path.span);
+        }
+
+        if path.segments.len() == 2 {
+            let enum_name = &path.segments[0].name;
+            let variant_name = &path.segments[1].name;
+            if let Some(info) = self.enums.get(enum_name) {
+                if let Some(variant) = info.variant(variant_name) {
+                    if variant.fields.is_empty() {
+                        return TypedExpr::new(
+                            TypedExprKind::EnumInit {
+                                enum_name: enum_name.clone(),
+                                variant: variant_name.clone(),
+                                fields: Vec::new(),
+                            },
+                            Ty::Enum(enum_name.clone()),
+                            path.span,
+                        );
+                    }
+                }
+            }
+        }
+
+        self.error(
+            "SAQ1002",
+            format!("unknown value `{}`", path.as_string()),
+            path.span,
+        );
+        TypedExpr::error(path.span)
+    }
+
+    fn check_call(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        span: Span,
+        expected: Option<&Ty>,
+    ) -> TypedExpr {
+        let _ = expected;
+        if let Expr::Path(path) = callee {
+            if path.segments.len() == 1 {
+                let name = path.segments[0].name.clone();
+                if let Some(signature) = builtin_signature(&name) {
+                    return self.check_builtin_call(name, signature, args, span);
+                }
+                if let Some(signature) = self.functions.get(&name).cloned() {
+                    return self.check_user_call(&name, signature, &path.args, args, span);
+                }
+            }
+            if path.segments.len() == 2 {
+                let enum_name = path.segments[0].name.clone();
+                let variant_name = path.segments[1].name.clone();
+                if let Some(variant) = self
+                    .enums
+                    .get(&enum_name)
+                    .and_then(|info| info.variant(&variant_name))
+                    .cloned()
+                {
+                    if args.len() != variant.fields.len() {
+                        self.error(
+                            "SAQ1005",
+                            format!(
+                                "variant `{enum_name}::{variant_name}` expects {} field(s), found {}",
+                                variant.fields.len(),
+                                args.len()
+                            ),
+                            span,
+                        );
+                    }
+                    let fields: Vec<TypedExpr> = args
+                        .iter()
+                        .enumerate()
+                        .map(|(index, arg)| {
+                            let expected = variant.fields.get(index);
+                            self.check_expr(arg, expected)
+                        })
+                        .collect();
+                    return TypedExpr::new(
+                        TypedExprKind::EnumInit {
+                            enum_name: enum_name.clone(),
+                            variant: variant_name,
+                            fields,
+                        },
+                        Ty::Enum(enum_name),
+                        span,
+                    );
+                }
+            }
+        }
+
+        if let Expr::Field { base, field, .. } = callee {
+            let receiver = self.check_expr(base, None);
+            let Some(struct_name) = struct_name_of(&receiver.ty) else {
+                self.error(
+                    "SAQ1007",
+                    format!(
+                        "cannot call method `{}` on `{}`",
+                        field.name,
+                        receiver.ty.display()
+                    ),
+                    span,
+                );
+                return TypedExpr::error(span);
+            };
+            let key = format!("{struct_name}::{}", field.name);
+            let Some((_, signature)) = self.method_defs.get(&key).cloned() else {
+                self.error(
+                    "SAQ1002",
+                    format!("struct `{struct_name}` has no method `{}`", field.name),
+                    span,
+                );
+                return TypedExpr::error(span);
+            };
+            if !signature.generic_params.is_empty() {
+                self.error("SAQ1014", "generic methods are not supported yet", span);
+            }
+            let self_ty = signature.params.first().cloned().unwrap_or(Ty::Error);
+            let receiver = match (&self_ty, &receiver.ty) {
+                (Ty::Ref { mutable, .. }, Ty::Struct(_)) => {
+                    let op = if *mutable { UnOp::RefMut } else { UnOp::Ref };
+                    let receiver_span = receiver.span;
+                    TypedExpr::new(
+                        TypedExprKind::Unary {
+                            op,
+                            expr: Box::new(receiver),
+                        },
+                        self_ty.clone(),
+                        receiver_span,
+                    )
+                }
+                _ => receiver,
+            };
+            if !compatible(&self_ty, &receiver.ty) {
+                self.error(
+                    "SAQ1004",
+                    format!(
+                        "method `{key}` expects receiver `{}`, found `{}`",
+                        self_ty.display(),
+                        receiver.ty.display()
+                    ),
+                    span,
+                );
+            }
+            if args.len() + 1 != signature.params.len() {
+                self.error(
+                    "SAQ1005",
+                    format!(
+                        "method `{key}` expects {} argument(s), found {}",
+                        signature.params.len().saturating_sub(1),
+                        args.len()
+                    ),
+                    span,
+                );
+            }
+            let mut final_args = vec![receiver];
+            for (index, arg) in args.iter().enumerate() {
+                let expected = signature.params.get(index + 1);
+                let mut arg = self.check_expr(arg, expected);
+                if let Some(expected) = expected {
+                    if matches!(arg.kind, TypedExprKind::Int(_)) && expected.is_integer() {
+                        arg.ty = expected.clone();
+                    }
+                    if !compatible(expected, &arg.ty) {
+                        self.error(
+                            "SAQ1004",
+                            format!(
+                                "argument {} of `{key}` expects `{}`, found `{}`",
+                                index + 1,
+                                expected.display(),
+                                arg.ty.display()
+                            ),
+                            arg.span,
+                        );
+                    }
+                }
+                final_args.push(arg);
+            }
+            self.record_effects(&signature.effects, span);
+            return TypedExpr::new(
+                TypedExprKind::Call {
+                    function: key,
+                    args: final_args,
+                    type_args: Vec::new(),
+                },
+                signature.ret,
+                span,
+            );
+        }
+
+        let callee = self.check_expr(callee, None);
+        if let Ty::Fn { params, ret } = callee.ty.clone() {
+            if args.len() != params.len() {
+                self.error(
+                    "SAQ1005",
+                    format!(
+                        "expected {} argument(s), found {}",
+                        params.len(),
+                        args.len()
+                    ),
+                    span,
+                );
+            }
+            let args: Vec<TypedExpr> = args
+                .iter()
+                .enumerate()
+                .map(|(index, arg)| {
+                    let expected = params.get(index);
+                    self.check_expr(arg, expected)
+                })
+                .collect();
+            return TypedExpr::new(
+                TypedExprKind::Call {
+                    function: "<indirect>".to_string(),
+                    args,
+                    type_args: Vec::new(),
+                },
+                *ret,
+                span,
+            );
+        }
+        self.error("SAQ1006", "expression is not callable", span);
+        TypedExpr::error(span)
+    }
+
+    fn check_user_call(
+        &mut self,
+        name: &str,
+        signature: FnSig,
+        explicit_args: &[Type],
+        args: &[Expr],
+        span: Span,
+    ) -> TypedExpr {
+        if args.len() != signature.params.len() {
+            self.error(
+                "SAQ1005",
+                format!(
+                    "function `{name}` expects {} argument(s), found {}",
+                    signature.params.len(),
+                    args.len()
+                ),
+                span,
+            );
+        }
+
+        let generics = self.current_generics();
+        let mut substitution: BTreeMap<String, Ty> = BTreeMap::new();
+        if !explicit_args.is_empty() {
+            if explicit_args.len() != signature.generic_params.len() {
+                self.error(
+                    "SAQ1005",
+                    format!(
+                        "function `{name}` expects {} type argument(s), found {}",
+                        signature.generic_params.len(),
+                        explicit_args.len()
+                    ),
+                    span,
+                );
+            }
+            for (param, ty) in signature.generic_params.iter().zip(explicit_args) {
+                substitution.insert(param.clone(), self.resolve_type(ty, &generics));
+            }
+        }
+
+        // Check arguments without expectations first, then infer generic
+        // parameters from the actual argument types.
+        let checked_args: Vec<TypedExpr> =
+            args.iter().map(|arg| self.check_expr(arg, None)).collect();
+
+        if explicit_args.is_empty() {
+            for (param_ty, arg) in signature.params.iter().zip(&checked_args) {
+                unify_pattern(param_ty, &arg.ty, &mut substitution);
+            }
+            for param in &signature.generic_params {
+                if !substitution.contains_key(param) {
+                    self.error(
+                        "SAQ1004",
+                        format!("cannot infer type parameter `{param}` for `{name}`"),
+                        span,
+                    );
+                }
+            }
+        }
+
+        let mut final_args = Vec::new();
+        for (index, mut arg) in checked_args.into_iter().enumerate() {
+            let expected = signature
+                .params
+                .get(index)
+                .map(|ty| substitute(ty, &substitution));
+            if let Some(expected) = &expected {
+                // Numeric literals get the expected width when possible.
+                if matches!(arg.kind, TypedExprKind::Int(_)) && expected.is_integer() {
+                    arg.ty = expected.clone();
+                }
+                if matches!(arg.kind, TypedExprKind::Float(_)) && expected.is_float() {
+                    arg.ty = expected.clone();
+                }
+                if !compatible(expected, &arg.ty) {
+                    self.error(
+                        "SAQ1004",
+                        format!(
+                            "argument {} of `{name}` expects `{}`, found `{}`",
+                            index + 1,
+                            expected.display(),
+                            arg.ty.display()
+                        ),
+                        arg.span,
+                    );
+                }
+            }
+            final_args.push(arg);
+        }
+
+        let type_args: Vec<Ty> = signature
+            .generic_params
+            .iter()
+            .map(|param| substitution.get(param).cloned().unwrap_or(Ty::Error))
+            .collect();
+        self.record_effects(&signature.effects, span);
+
+        let ret = substitute(&signature.ret, &substitution);
+        TypedExpr::new(
+            TypedExprKind::Call {
+                function: name.to_string(),
+                args: final_args,
+                type_args,
+            },
+            ret,
+            span,
+        )
+    }
+
+    fn check_builtin_call(
+        &mut self,
+        name: String,
+        signature: FnSig,
+        args: &[Expr],
+        span: Span,
+    ) -> TypedExpr {
+        if args.len() != signature.params.len() {
+            self.error(
+                "SAQ1005",
+                format!(
+                    "builtin `{name}` expects {} argument(s), found {}",
+                    signature.params.len(),
+                    args.len()
+                ),
+                span,
+            );
+        }
+        let args: Vec<TypedExpr> = args
+            .iter()
+            .enumerate()
+            .map(|(index, arg)| {
+                let expected = signature.params.get(index);
+                self.check_expr(arg, expected)
+            })
+            .collect();
+        TypedExpr::new(TypedExprKind::Builtin { name, args }, signature.ret, span)
+    }
+
+    fn check_binary(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr, span: Span) -> TypedExpr {
+        let mut lhs = self.check_expr(lhs, None);
+        let mut rhs = self.check_expr(rhs, None);
+
+        if matches!(lhs.kind, TypedExprKind::Int(_)) && rhs.ty.is_integer() {
+            lhs.ty = rhs.ty.clone();
+        }
+        if matches!(rhs.kind, TypedExprKind::Int(_)) && lhs.ty.is_integer() {
+            rhs.ty = lhs.ty.clone();
+        }
+        if matches!(lhs.kind, TypedExprKind::Float(_)) && rhs.ty.is_float() {
+            lhs.ty = rhs.ty.clone();
+        }
+        if matches!(rhs.kind, TypedExprKind::Float(_)) && lhs.ty.is_float() {
+            rhs.ty = lhs.ty.clone();
+        }
+
+        let result_ty = match op {
+            BinOp::And | BinOp::Or => {
+                if !compatible(&Ty::Bool, &lhs.ty) || !compatible(&Ty::Bool, &rhs.ty) {
+                    self.error("SAQ1004", "logical operators require `bool` operands", span);
+                }
+                Ty::Bool
+            }
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
+                if !lhs.ty.is_integer() || !rhs.ty.is_integer() {
+                    self.error(
+                        "SAQ1004",
+                        "bitwise operators require integer operands",
+                        span,
+                    );
+                }
+                if lhs.ty != rhs.ty {
+                    self.error(
+                        "SAQ1004",
+                        format!(
+                            "operand types differ: `{}` and `{}`",
+                            lhs.ty.display(),
+                            rhs.ty.display()
+                        ),
+                        span,
+                    );
+                }
+                lhs.ty.clone()
+            }
+            BinOp::Eq | BinOp::Ne => {
+                if !compatible(&lhs.ty, &rhs.ty) {
+                    self.error(
+                        "SAQ1004",
+                        format!(
+                            "cannot compare `{}` with `{}`",
+                            lhs.ty.display(),
+                            rhs.ty.display()
+                        ),
+                        span,
+                    );
+                }
+                Ty::Bool
+            }
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                if !lhs.ty.is_numeric() || !rhs.ty.is_numeric() || lhs.ty != rhs.ty {
+                    self.error(
+                        "SAQ1004",
+                        "ordering comparisons require matching numeric operands",
+                        span,
+                    );
+                }
+                Ty::Bool
+            }
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                if !lhs.ty.is_numeric() || !rhs.ty.is_numeric() || lhs.ty != rhs.ty {
+                    self.error(
+                        "SAQ1004",
+                        format!(
+                            "arithmetic requires matching numeric operands, found `{}` and `{}`",
+                            lhs.ty.display(),
+                            rhs.ty.display()
+                        ),
+                        span,
+                    );
+                }
+                lhs.ty.clone()
+            }
+        };
+
+        TypedExpr::new(
+            TypedExprKind::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            },
+            result_ty,
+            span,
+        )
+    }
+
+    fn check_unary(&mut self, op: UnOp, expr: &Expr, span: Span) -> TypedExpr {
+        let inner = self.check_expr(expr, None);
+        match op {
+            UnOp::Neg => {
+                if !inner.ty.is_numeric() {
+                    self.error(
+                        "SAQ1004",
+                        format!("cannot negate `{}`", inner.ty.display()),
+                        span,
+                    );
+                }
+                let ty = inner.ty.clone();
+                TypedExpr::new(
+                    TypedExprKind::Unary {
+                        op,
+                        expr: Box::new(inner),
+                    },
+                    ty,
+                    span,
+                )
+            }
+            UnOp::Not => {
+                if !matches!(inner.ty, Ty::Bool) && !inner.ty.is_integer() {
+                    self.error(
+                        "SAQ1004",
+                        format!("cannot apply `!` to `{}`", inner.ty.display()),
+                        span,
+                    );
+                }
+                let ty = inner.ty.clone();
+                TypedExpr::new(
+                    TypedExprKind::Unary {
+                        op,
+                        expr: Box::new(inner),
+                    },
+                    ty,
+                    span,
+                )
+            }
+            UnOp::Deref => {
+                let ty = match inner.ty.clone() {
+                    Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => *inner,
+                    other => {
+                        self.error(
+                            "SAQ1004",
+                            format!("cannot dereference `{}`", other.display()),
+                            span,
+                        );
+                        Ty::Error
+                    }
+                };
+                TypedExpr::new(
+                    TypedExprKind::Unary {
+                        op,
+                        expr: Box::new(inner),
+                    },
+                    ty,
+                    span,
+                )
+            }
+            UnOp::Ref | UnOp::RefMut => {
+                if !self.is_place(&inner) {
+                    self.error(
+                        "SAQ1004",
+                        "can only take a reference to a place expression",
+                        span,
+                    );
+                }
+                if op == UnOp::RefMut && !self.is_mutable_place(&inner) {
+                    self.error(
+                        "SAQ1009",
+                        "cannot take a mutable reference to an immutable place",
+                        span,
+                    );
+                }
+                let ty = Ty::Ref {
+                    mutable: op == UnOp::RefMut,
+                    inner: Box::new(inner.ty.clone()),
+                };
+                TypedExpr::new(
+                    TypedExprKind::Unary {
+                        op,
+                        expr: Box::new(inner),
+                    },
+                    ty,
+                    span,
+                )
+            }
+        }
+    }
+
+    fn check_assign(&mut self, target: &Expr, value: &Expr, span: Span) -> TypedExpr {
+        let target = self.check_expr(target, None);
+        let value = self.check_expr(value, Some(&target.ty));
+        if !self.is_mutable_place(&target) {
+            self.error(
+                "SAQ1009",
+                "cannot assign to an immutable or non-place expression",
+                span,
+            );
+        }
+        if !compatible(&target.ty, &value.ty) {
+            self.error(
+                "SAQ1004",
+                format!(
+                    "cannot assign `{}` to `{}`",
+                    value.ty.display(),
+                    target.ty.display()
+                ),
+                span,
+            );
+        }
+        TypedExpr::new(
+            TypedExprKind::Assign {
+                target: Box::new(target),
+                value: Box::new(value),
+            },
+            Ty::Unit,
+            span,
+        )
+    }
+
+    fn check_field(&mut self, base: &Expr, field: &Ident, span: Span) -> TypedExpr {
+        let base = self.check_expr(base, None);
+        let struct_name = match &base.ty {
+            Ty::Struct(name) => Some(name.clone()),
+            Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => match inner.as_ref() {
+                Ty::Struct(name) => Some(name.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(struct_name) = struct_name else {
+            self.error(
+                "SAQ1007",
+                format!(
+                    "cannot access field `{}` on `{}`",
+                    field.name,
+                    base.ty.display()
+                ),
+                span,
+            );
+            return TypedExpr::error(span);
+        };
+        let Some(info) = self.structs.get(&struct_name) else {
+            self.error("SAQ1007", format!("unknown struct `{struct_name}`"), span);
+            return TypedExpr::error(span);
+        };
+        let Some(field_info) = info.field(&field.name) else {
+            self.error(
+                "SAQ1007",
+                format!("struct `{struct_name}` has no field `{}`", field.name),
+                span,
+            );
+            return TypedExpr::error(span);
+        };
+        let ty = field_info.ty.clone();
+        let index = field_info.index;
+        TypedExpr::new(
+            TypedExprKind::Field {
+                base: Box::new(base),
+                field: field.name.clone(),
+                index,
+            },
+            ty,
+            span,
+        )
+    }
+
+    fn check_struct_init(&mut self, path: &Path, fields: &[FieldInit], span: Span) -> TypedExpr {
+        let name = path.as_string();
+        let Some(info) = self.structs.get(&name).cloned() else {
+            self.error("SAQ1007", format!("unknown struct `{name}`"), span);
+            return TypedExpr::error(span);
+        };
+        let mut typed_fields = Vec::new();
+        let mut seen = HashSet::new();
+        for field in fields {
+            if !seen.insert(field.name.name.clone()) {
+                self.error(
+                    "SAQ1007",
+                    format!("field `{}` initialized twice", field.name.name),
+                    field.span,
+                );
+            }
+            let Some(field_info) = info.field(&field.name.name) else {
+                self.error(
+                    "SAQ1007",
+                    format!("struct `{name}` has no field `{}`", field.name.name),
+                    field.span,
+                );
+                continue;
+            };
+            let value = self.check_expr(&field.value, Some(&field_info.ty));
+            if !compatible(&field_info.ty, &value.ty) {
+                self.error(
+                    "SAQ1004",
+                    format!(
+                        "field `{}` expects `{}`, found `{}`",
+                        field.name.name,
+                        field_info.ty.display(),
+                        value.ty.display()
+                    ),
+                    field.span,
+                );
+            }
+            typed_fields.push((field.name.name.clone(), value));
+        }
+        for field in &info.fields {
+            if !seen.contains(&field.name) {
+                self.error(
+                    "SAQ1008",
+                    format!("missing field `{}` in `{name}` initializer", field.name),
+                    span,
+                );
+            }
+        }
+        TypedExpr::new(
+            TypedExprKind::StructInit {
+                name,
+                fields: typed_fields,
+            },
+            Ty::Struct(info.name),
+            span,
+        )
+    }
+
+    fn check_if(
+        &mut self,
+        cond: &Expr,
+        then_branch: &Block,
+        else_branch: Option<&Expr>,
+        span: Span,
+    ) -> TypedExpr {
+        let cond = self.check_expr(cond, Some(&Ty::Bool));
+        if !compatible(&Ty::Bool, &cond.ty) {
+            self.error(
+                "SAQ1004",
+                format!("if condition must be `bool`, found `{}`", cond.ty.display()),
+                cond.span,
+            );
+        }
+        let then_block = self.check_block(then_branch);
+        let else_branch = else_branch.map(|expr| Box::new(self.check_expr(expr, None)));
+        let ty = match &else_branch {
+            None => Ty::Unit,
+            Some(else_expr) => {
+                unify_branch_types(&then_block.ty, &else_expr.ty).unwrap_or_else(|| {
+                    self.error(
+                        "SAQ1004",
+                        format!(
+                            "if branches have incompatible types `{}` and `{}`",
+                            then_block.ty.display(),
+                            else_expr.ty.display()
+                        ),
+                        span,
+                    );
+                    Ty::Error
+                })
+            }
+        };
+        TypedExpr::new(
+            TypedExprKind::If {
+                cond: Box::new(cond),
+                then_block,
+                else_branch,
+            },
+            ty,
+            span,
+        )
+    }
+
+    fn check_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], span: Span) -> TypedExpr {
+        let scrutinee = self.check_expr(scrutinee, None);
+        let mut typed_arms = Vec::new();
+        let mut result_ty: Option<Ty> = None;
+        for arm in arms {
+            self.scopes.push(BTreeMap::new());
+            let pattern = self.check_pattern(&arm.pattern, &scrutinee.ty);
+            let guard = arm.guard.as_ref().map(|guard| {
+                let guard = self.check_expr(guard, Some(&Ty::Bool));
+                if !compatible(&Ty::Bool, &guard.ty) {
+                    self.error("SAQ1004", "match guard must be `bool`", guard.span);
+                }
+                guard
+            });
+            let body = self.check_expr(&arm.body, None);
+            self.scopes.pop();
+            result_ty = Some(match result_ty {
+                None => body.ty.clone(),
+                Some(previous) => unify_branch_types(&previous, &body.ty).unwrap_or_else(|| {
+                    self.error(
+                        "SAQ1004",
+                        format!(
+                            "match arms have incompatible types `{}` and `{}`",
+                            previous.display(),
+                            body.ty.display()
+                        ),
+                        arm.span,
+                    );
+                    Ty::Error
+                }),
+            });
+            typed_arms.push(TypedArm {
+                pattern,
+                guard,
+                body,
+                span: arm.span,
+            });
+        }
+        TypedExpr::new(
+            TypedExprKind::Match {
+                scrutinee: Box::new(scrutinee),
+                arms: typed_arms,
+            },
+            result_ty.unwrap_or(Ty::Unit),
+            span,
+        )
+    }
+
+    fn check_pattern(&mut self, pattern: &Pattern, scrutinee: &Ty) -> TypedPattern {
+        match pattern {
+            Pattern::Wildcard(_) => TypedPattern::Wildcard,
+            Pattern::Literal(literal) => match &literal.kind {
+                LiteralKind::Int(raw) => TypedPattern::Int(parse_int_literal(raw).unwrap_or(0)),
+                LiteralKind::Bool(value) => TypedPattern::Bool(*value),
+                LiteralKind::String(_) => {
+                    self.error(
+                        "SAQ1014",
+                        "string patterns are not supported yet",
+                        literal.span,
+                    );
+                    TypedPattern::Wildcard
+                }
+                LiteralKind::Float(_) | LiteralKind::Char(_) => {
+                    self.error(
+                        "SAQ1014",
+                        "this pattern form is not supported yet",
+                        literal.span,
+                    );
+                    TypedPattern::Wildcard
+                }
+            },
+            Pattern::Binding {
+                name,
+                mutable,
+                span,
+                ..
+            } => {
+                let local = self.add_local(&name.name, scrutinee.clone(), *mutable);
+                let _ = span;
+                TypedPattern::Binding(local)
+            }
+            Pattern::Path(path) => {
+                if path.segments.len() == 2 {
+                    let enum_name = &path.segments[0].name;
+                    let variant_name = &path.segments[1].name;
+                    if let Some(info) = self.enums.get(enum_name) {
+                        if let Some(variant) = info.variant(variant_name) {
+                            if variant.fields.is_empty() {
+                                return TypedPattern::EnumVariant {
+                                    enum_name: enum_name.clone(),
+                                    variant: variant_name.clone(),
+                                    fields: Vec::new(),
+                                };
+                            }
+                        }
+                    }
+                }
+                if path.segments.len() == 1 {
+                    if let Ty::Enum(enum_name) = scrutinee {
+                        if self
+                            .enums
+                            .get(enum_name)
+                            .and_then(|info| info.variant(&path.segments[0].name))
+                            .is_some()
+                        {
+                            return TypedPattern::EnumVariant {
+                                enum_name: enum_name.clone(),
+                                variant: path.segments[0].name.clone(),
+                                fields: Vec::new(),
+                            };
+                        }
+                    }
+                    let local = self.add_local(&path.segments[0].name, scrutinee.clone(), false);
+                    return TypedPattern::Binding(local);
+                }
+                self.error("SAQ1014", "unsupported pattern", path.span);
+                TypedPattern::Wildcard
+            }
+            Pattern::TupleStruct {
+                path, elems, span, ..
+            } => {
+                if path.segments.len() == 2 {
+                    let enum_name = path.segments[0].name.clone();
+                    let variant_name = path.segments[1].name.clone();
+                    if let Some(variant) = self
+                        .enums
+                        .get(&enum_name)
+                        .and_then(|info| info.variant(&variant_name))
+                        .cloned()
+                    {
+                        if elems.len() != variant.fields.len() {
+                            self.error(
+                                "SAQ1005",
+                                format!(
+                                    "variant `{enum_name}::{variant_name}` binds {} field(s), found {}",
+                                    variant.fields.len(),
+                                    elems.len()
+                                ),
+                                *span,
+                            );
+                        }
+                        let fields = elems
+                            .iter()
+                            .enumerate()
+                            .map(|(index, pattern)| {
+                                let ty = variant.fields.get(index).cloned().unwrap_or(Ty::Error);
+                                self.check_pattern(pattern, &ty)
+                            })
+                            .collect();
+                        return TypedPattern::EnumVariant {
+                            enum_name,
+                            variant: variant_name,
+                            fields,
+                        };
+                    }
+                }
+                self.error("SAQ1014", "unsupported tuple pattern", *span);
+                TypedPattern::Wildcard
+            }
+            Pattern::Struct {
+                path, fields, span, ..
+            } => {
+                let name = path.as_string();
+                let Some(info) = self.structs.get(&name).cloned() else {
+                    self.error("SAQ1007", format!("unknown struct `{name}`"), *span);
+                    return TypedPattern::Wildcard;
+                };
+                let mut typed = Vec::new();
+                for (field_name, field_pattern) in fields {
+                    let Some(field_info) = info.field(&field_name.name) else {
+                        self.error(
+                            "SAQ1007",
+                            format!("struct `{name}` has no field `{}`", field_name.name),
+                            field_name.span,
+                        );
+                        continue;
+                    };
+                    let pattern = self.check_pattern(field_pattern, &field_info.ty);
+                    typed.push((field_name.name.clone(), pattern));
+                }
+                TypedPattern::Struct {
+                    name,
+                    fields: typed,
+                }
+            }
+            Pattern::Tuple(_, span) => {
+                self.error("SAQ1014", "tuple patterns are not supported yet", *span);
+                TypedPattern::Wildcard
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Helpers
+    // -----------------------------------------------------------------
+
+    fn current_ret(&self) -> Ty {
+        self.current
+            .as_ref()
+            .map(|current| current.ret.clone())
+            .unwrap_or(Ty::Unit)
+    }
+
+    fn current_is_async(&self) -> bool {
+        self.current
+            .as_ref()
+            .map(|current| current.is_async)
+            .unwrap_or(false)
+    }
+
+    fn current_generics(&self) -> Vec<String> {
+        self.current
+            .as_ref()
+            .map(|current| current.generic_params.clone())
+            .unwrap_or_default()
+    }
+
+    fn record_effects(&mut self, effects: &BTreeSet<String>, span: Span) {
+        let mut missing = Vec::new();
+        if let Some(current) = &mut self.current {
+            for effect in effects {
+                current.inferred_effects.insert(effect.clone());
+                if current.is_public && !current.declared_effects.contains(effect) {
+                    missing.push(effect.clone());
+                }
+            }
+        }
+        for effect in missing {
+            self.error(
+                "SAQ1012",
+                format!("effect `{effect}` is not declared by this public function"),
+                span,
+            );
+        }
+    }
+
+    fn add_local(&mut self, name: &str, ty: Ty, mutable: bool) -> LocalId {
+        let id = LocalId(self.locals.len() as u32);
+        self.locals.push(LocalInfo {
+            id,
+            name: name.to_string(),
+            ty,
+            mutable,
+        });
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.to_string(), id);
+        }
+        id
+    }
+
+    fn lookup_local(&self, name: &str) -> Option<LocalId> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(id) = scope.get(name) {
+                return Some(*id);
+            }
+        }
+        None
+    }
+
+    fn local_ty(&self, id: LocalId) -> Ty {
+        self.locals
+            .get(id.0 as usize)
+            .map(|local| local.ty.clone())
+            .unwrap_or(Ty::Error)
+    }
+
+    fn is_place(&self, expr: &TypedExpr) -> bool {
+        matches!(
+            expr.kind,
+            TypedExprKind::Local(_)
+                | TypedExprKind::Field { .. }
+                | TypedExprKind::Unary {
+                    op: UnOp::Deref,
+                    ..
+                }
+        )
+    }
+
+    fn is_mutable_place(&self, expr: &TypedExpr) -> bool {
+        match &expr.kind {
+            TypedExprKind::Local(id) => self
+                .locals
+                .get(id.0 as usize)
+                .map(|local| local.mutable)
+                .unwrap_or(false),
+            TypedExprKind::Field { base, .. } => self.is_mutable_place(base),
+            TypedExprKind::Unary {
+                op: UnOp::Deref,
+                expr,
+            } => {
+                matches!(expr.ty, Ty::Ref { mutable: true, .. })
+            }
+            _ => false,
+        }
+    }
+
+    fn error(&mut self, code: &str, message: impl Into<String>, span: Span) {
+        self.diagnostics
+            .push(Diagnostic::error(code, message, span));
+    }
+}
+
+fn generic_names(params: &[GenericParam]) -> Vec<String> {
+    params.iter().map(|param| param.name.name.clone()).collect()
+}
+
+fn struct_name_of(ty: &Ty) -> Option<String> {
+    match ty {
+        Ty::Struct(name) => Some(name.clone()),
+        Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => struct_name_of(inner),
+        _ => None,
+    }
+}
+
+fn compatible(expected: &Ty, found: &Ty) -> bool {
+    expected == found || expected.is_error() || found.is_error() || matches!(found, Ty::Never)
+}
+
+fn unify_branch_types(a: &Ty, b: &Ty) -> Option<Ty> {
+    if a == b {
+        Some(a.clone())
+    } else if matches!(a, Ty::Never) {
+        Some(b.clone())
+    } else if matches!(b, Ty::Never) {
+        Some(a.clone())
+    } else if a.is_error() {
+        Some(b.clone())
+    } else if b.is_error() {
+        Some(a.clone())
+    } else {
+        None
+    }
+}
+
+fn substitute(ty: &Ty, substitution: &BTreeMap<String, Ty>) -> Ty {
+    match ty {
+        Ty::Param(name) => substitution
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| ty.clone()),
+        Ty::Ref { mutable, inner } => Ty::Ref {
+            mutable: *mutable,
+            inner: Box::new(substitute(inner, substitution)),
+        },
+        Ty::Ptr { mutable, inner } => Ty::Ptr {
+            mutable: *mutable,
+            inner: Box::new(substitute(inner, substitution)),
+        },
+        Ty::Fn { params, ret } => Ty::Fn {
+            params: params
+                .iter()
+                .map(|ty| substitute(ty, substitution))
+                .collect(),
+            ret: Box::new(substitute(ret, substitution)),
+        },
+        other => other.clone(),
+    }
+}
+
+fn unify_pattern(param: &Ty, arg: &Ty, substitution: &mut BTreeMap<String, Ty>) {
+    match (param, arg) {
+        (Ty::Param(name), ty) => {
+            substitution
+                .entry(name.clone())
+                .or_insert_with(|| ty.clone());
+        }
+        (
+            Ty::Ref {
+                mutable: a,
+                inner: a_inner,
+            },
+            Ty::Ref {
+                mutable: b,
+                inner: b_inner,
+            },
+        ) if a == b => unify_pattern(a_inner, b_inner, substitution),
+        (
+            Ty::Ptr {
+                mutable: a,
+                inner: a_inner,
+            },
+            Ty::Ptr {
+                mutable: b,
+                inner: b_inner,
+            },
+        ) if a == b => unify_pattern(a_inner, b_inner, substitution),
+        (
+            Ty::Fn {
+                params: a_params,
+                ret: a_ret,
+            },
+            Ty::Fn {
+                params: b_params,
+                ret: b_ret,
+            },
+        ) if a_params.len() == b_params.len() => {
+            for (a, b) in a_params.iter().zip(b_params) {
+                unify_pattern(a, b, substitution);
+            }
+            unify_pattern(a_ret, b_ret, substitution);
+        }
+        _ => {}
+    }
+}
+
+fn builtin_signature(name: &str) -> Option<FnSig> {
+    let (params, ret) = match name {
+        "print_i32" | "println_i32" => (vec![Ty::I32], Ty::Unit),
+        "print_i64" | "println_i64" => (vec![Ty::I64], Ty::Unit),
+        "print_bool" | "println_bool" => (vec![Ty::Bool], Ty::Unit),
+        "print_f64" | "println_f64" => (vec![Ty::F64], Ty::Unit),
+        "print_str" | "println_str" => (vec![Ty::String], Ty::Unit),
+        "assert" => (vec![Ty::Bool], Ty::Unit),
+        "assert_eq_i32" => (vec![Ty::I32, Ty::I32], Ty::Unit),
+        "panic" => (vec![Ty::String], Ty::Never),
+        "exit" => (vec![Ty::I32], Ty::Never),
+        _ => return None,
+    };
+    Some(FnSig {
+        name: name.to_string(),
+        params,
+        ret,
+        effects: BTreeSet::new(),
+        generic_params: Vec::new(),
+        is_async: false,
+        is_public: true,
+    })
+}
+
+fn parse_int_literal(raw: &str) -> Option<i64> {
+    let value: String = raw.chars().filter(|ch| *ch != '_').collect();
+    let (digits, radix) = if let Some(rest) = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+    {
+        (rest, 16)
+    } else if let Some(rest) = value
+        .strip_prefix("0b")
+        .or_else(|| value.strip_prefix("0B"))
+    {
+        (rest, 2)
+    } else if let Some(rest) = value
+        .strip_prefix("0o")
+        .or_else(|| value.strip_prefix("0O"))
+    {
+        (rest, 8)
+    } else {
+        (value.as_str(), 10)
+    };
+    let end = digits
+        .find(|ch: char| !ch.is_digit(radix))
+        .unwrap_or(digits.len());
+    if end == 0 {
+        return None;
+    }
+    i64::from_str_radix(&digits[..end], radix).ok()
+}

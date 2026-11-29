@@ -1,0 +1,1266 @@
+//! Saqima Global Manager server (v0 walking skeleton).
+//!
+//! The server owns the reference graph and the CAS index. It is intentionally
+//! small: clients register, renew leases, publish content-addressed artifacts,
+//! create roots, and run reconciliation-based GC.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use axum::body::{Body, Bytes};
+use axum::extract::{Path, Query, State};
+use axum::http::{header, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{delete, get, post, put};
+use axum::{Json, Router};
+use saqima_cas::ContentAddressedStore;
+use saqima_common::{hash_bytes, ContentHash};
+use saqima_db::{
+    now_unix, ActionRecord, ArtifactRecord, ClientKind, ClientRecord, Database, GcReport,
+    QueueOutcome, RootKind, Stats, WorkerRecord,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tracing::info;
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub bind: String,
+    pub db_path: PathBuf,
+    pub cas_root: PathBuf,
+    pub lease_ttl_secs: i64,
+    pub gc_grace_secs: i64,
+    pub default_root_ttl_secs: i64,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            bind: "127.0.0.1:7878".to_string(),
+            db_path: PathBuf::from(".saqima/manager.db"),
+            cas_root: PathBuf::from(".saqima/cas"),
+            lease_ttl_secs: 3_600,
+            gc_grace_secs: 86_400,
+            default_root_ttl_secs: 3_600,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Arc<Mutex<Database>>,
+    pub cas: Arc<ContentAddressedStore>,
+    pub config: Arc<ServerConfig>,
+}
+
+impl AppState {
+    pub fn new(config: ServerConfig) -> anyhow::Result<Self> {
+        let db = Database::open(&config.db_path)?;
+        let cas = ContentAddressedStore::new(&config.cas_root)?;
+        Ok(Self {
+            db: Arc::new(Mutex::new(db)),
+            cas: Arc::new(cas),
+            config: Arc::new(config),
+        })
+    }
+
+    pub fn with_database(config: ServerConfig, db: Database) -> anyhow::Result<Self> {
+        let cas = ContentAddressedStore::new(&config.cas_root)?;
+        Ok(Self {
+            db: Arc::new(Mutex::new(db)),
+            cas: Arc::new(cas),
+            config: Arc::new(config),
+        })
+    }
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/", get(dashboard))
+        .route("/metrics", get(metrics))
+        .route("/health", get(health))
+        .route("/v1/stats", get(stats))
+        .route("/v1/clients", get(list_clients).post(register_client))
+        .route("/v1/clients/{id}/heartbeat", post(heartbeat))
+        .route("/v1/clients/{id}", delete(remove_client))
+        .route("/v1/artifacts/by-action/{key}", get(artifact_by_action))
+        .route("/v1/artifacts/{hash}", put(put_artifact).get(get_artifact))
+        .route("/v1/artifacts/{hash}/meta", get(artifact_meta))
+        .route("/v1/roots", post(add_root))
+        .route("/v1/roots/{id}", delete(remove_root))
+        .route("/v1/actions", get(list_actions).post(queue_action))
+        .route("/v1/actions/{key}", get(get_action))
+        .route("/v1/actions/{key}/start", post(start_action))
+        .route("/v1/actions/{key}/complete", post(complete_action))
+        .route("/v1/workers", get(list_workers).post(register_worker))
+        .route("/v1/workers/{id}/heartbeat", post(heartbeat_worker))
+        .route("/v1/reconcile", post(reconcile))
+        .route("/v1/gc", post(run_gc))
+        .with_state(state)
+}
+
+pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
+    let state = AppState::new(config.clone())?;
+    let app = router(state);
+    let listener = tokio::net::TcpListener::bind(&config.bind).await?;
+    info!(bind = %config.bind, "saqima global manager listening");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct ApiError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+}
+
+impl ApiError {
+    fn bad_request(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn not_found(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "internal",
+            message: message.into(),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(json!({
+                "error": {
+                    "code": self.code,
+                    "message": self.message,
+                }
+            })),
+        )
+            .into_response()
+    }
+}
+
+impl From<saqima_db::DbError> for ApiError {
+    fn from(error: saqima_db::DbError) -> Self {
+        match error {
+            saqima_db::DbError::ClientNotFound(id) => {
+                ApiError::not_found("client_not_found", format!("client `{id}` not found"))
+            }
+            other => ApiError::internal(other.to_string()),
+        }
+    }
+}
+
+impl From<saqima_cas::CasError> for ApiError {
+    fn from(error: saqima_cas::CasError) -> Self {
+        match error {
+            saqima_cas::CasError::NotFound(hash) => {
+                ApiError::not_found("artifact_not_found", format!("artifact `{hash}` not found"))
+            }
+            saqima_cas::CasError::HashMismatch { expected, actual } => ApiError::bad_request(
+                "hash_mismatch",
+                format!("expected {expected}, computed {actual}"),
+            ),
+            other => ApiError::internal(other.to_string()),
+        }
+    }
+}
+
+fn lock_db(state: &AppState) -> Result<std::sync::MutexGuard<'_, Database>, ApiError> {
+    state
+        .db
+        .lock()
+        .map_err(|_| ApiError::internal("database mutex poisoned"))
+}
+
+// ---------------------------------------------------------------------------
+// Payloads
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct RegisterClientRequest {
+    pub kind: ClientKind,
+    pub endpoint: Option<String>,
+    pub root_path: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RegisterClientResponse {
+    pub client_id: String,
+    pub lease_expires_at: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HeartbeatResponse {
+    pub lease_expires_at: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RemoveClientResponse {
+    pub roots_released: usize,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PutArtifactQuery {
+    pub kind: Option<String>,
+    pub recompute_cost_ms: Option<u64>,
+    pub action_key: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PutArtifactResponse {
+    pub content_hash: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddRootRequest {
+    pub kind: RootKind,
+    pub owner_id: String,
+    pub artifact_id: String,
+    pub ttl_secs: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AddRootResponse {
+    pub root_id: String,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GcRequest {
+    #[serde(default)]
+    pub apply: bool,
+    #[serde(default)]
+    pub purge_trash: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct GcResponse {
+    #[serde(flatten)]
+    pub report: GcReport,
+    pub purged_objects: usize,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListQuery {
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct QueueActionRequest {
+    pub action_key: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct QueueActionResponse {
+    pub action_key: String,
+    pub outcome: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StartActionRequest {
+    pub worker_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RegisterWorkerRequest {
+    pub kind: String,
+    pub endpoint: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RegisterWorkerResponse {
+    pub worker_id: String,
+    pub state: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ReconcileResponse {
+    pub suspect_clients: usize,
+    pub expired_leases: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------
+
+async fn health() -> Json<serde_json::Value> {
+    Json(json!({
+        "status": "ok",
+        "service": "saqima-global-manager",
+        "version": env!("CARGO_PKG_VERSION"),
+        "module_abi_version": saqima_common::MODULE_ABI_VERSION,
+        "runtime_abi_version": saqima_common::RUNTIME_ABI_VERSION,
+    }))
+}
+
+async fn stats(State(state): State<AppState>) -> Result<Json<Stats>, ApiError> {
+    let db = lock_db(&state)?;
+    Ok(Json(db.stats()?))
+}
+
+async fn list_clients(State(state): State<AppState>) -> Result<Json<Vec<ClientRecord>>, ApiError> {
+    let db = lock_db(&state)?;
+    Ok(Json(db.list_clients()?))
+}
+
+async fn dashboard(State(state): State<AppState>) -> Result<Html<String>, ApiError> {
+    let (stats, clients, artifacts, actions, workers) = {
+        let db = lock_db(&state)?;
+        (
+            db.stats()?,
+            db.list_clients()?,
+            db.list_artifacts(20)?,
+            db.list_actions(20)?,
+            db.list_workers()?,
+        )
+    };
+
+    let clients_html = clients
+        .iter()
+        .map(|client| {
+            format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                html_escape(&client.id),
+                html_escape(client.kind.as_str()),
+                html_escape(&client.state),
+                html_escape(&client.root_path),
+                client.lease_expires_at.unwrap_or(0)
+            )
+        })
+        .collect::<String>();
+
+    let artifacts_html = artifacts
+        .iter()
+        .map(|artifact| {
+            format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                html_escape(&artifact.kind),
+                html_escape(&artifact.content_hash[..artifact.content_hash.len().min(16)]),
+                artifact.size,
+                html_escape(&artifact.state),
+                artifact.recompute_cost_ms
+            )
+        })
+        .collect::<String>();
+
+    let actions_html = actions
+        .iter()
+        .map(|action| {
+            format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                html_escape(&action.action_key[..action.action_key.len().min(16)]),
+                html_escape(&action.state),
+                html_escape(action.worker_id.as_deref().unwrap_or("-")),
+                action.waiters
+            )
+        })
+        .collect::<String>();
+
+    let workers_html = workers
+        .iter()
+        .map(|worker| {
+            format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                html_escape(&worker.id),
+                html_escape(&worker.kind),
+                html_escape(&worker.endpoint),
+                html_escape(&worker.state),
+                html_escape(&worker.capabilities.join(", "))
+            )
+        })
+        .collect::<String>();
+
+    Ok(Html(format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Saqima Global Manager</title>
+<style>
+body {{ font-family: -apple-system, BlinkMacSystemFont, sans-serif; margin: 2rem; color: #1d1d1f; }}
+h1 {{ margin-bottom: 0.25rem; }}
+.muted {{ color: #6e6e73; }}
+.cards {{ display: flex; gap: 1rem; flex-wrap: wrap; margin: 1.5rem 0; }}
+.card {{ border: 1px solid #d2d2d7; border-radius: 10px; padding: 1rem 1.25rem; min-width: 120px; }}
+.card .value {{ font-size: 1.5rem; font-weight: 600; }}
+table {{ border-collapse: collapse; width: 100%; margin-bottom: 2rem; }}
+th, td {{ text-align: left; border-bottom: 1px solid #e5e5ea; padding: 0.4rem 0.5rem; font-size: 0.9rem; }}
+th {{ color: #6e6e73; font-weight: 500; }}
+</style>
+</head>
+<body>
+<h1>Saqima Global Manager</h1>
+<p class="muted">version {version} · module ABI {abi} · runtime ABI {runtime}</p>
+<div class="cards">
+<div class="card"><div class="muted">Clients</div><div class="value">{clients}</div></div>
+<div class="card"><div class="muted">Artifacts</div><div class="value">{artifacts}</div></div>
+<div class="card"><div class="muted">Roots</div><div class="value">{roots}</div></div>
+<div class="card"><div class="muted">Pending actions</div><div class="value">{actions_pending}</div></div>
+<div class="card"><div class="muted">Total bytes</div><div class="value">{bytes}</div></div>
+</div>
+
+<h2>Clients</h2>
+<table><thead><tr><th>ID</th><th>Kind</th><th>State</th><th>Root path</th><th>Lease expires</th></tr></thead>
+<tbody>{clients_html}</tbody></table>
+
+<h2>Artifacts</h2>
+<table><thead><tr><th>Kind</th><th>Hash</th><th>Bytes</th><th>State</th><th>Recompute ms</th></tr></thead>
+<tbody>{artifacts_html}</tbody></table>
+
+<h2>Actions</h2>
+<table><thead><tr><th>Key</th><th>State</th><th>Worker</th><th>Waiters</th></tr></thead>
+<tbody>{actions_html}</tbody></table>
+
+<h2>Workers</h2>
+<table><thead><tr><th>ID</th><th>Kind</th><th>Endpoint</th><th>State</th><th>Capabilities</th></tr></thead>
+<tbody>{workers_html}</tbody></table>
+</body>
+</html>"#,
+        version = env!("CARGO_PKG_VERSION"),
+        abi = saqima_common::MODULE_ABI_VERSION,
+        runtime = saqima_common::RUNTIME_ABI_VERSION,
+        clients = stats.clients,
+        artifacts = stats.artifacts,
+        roots = stats.roots,
+        actions_pending = stats.pending_actions,
+        bytes = stats.total_bytes,
+    )))
+}
+
+async fn metrics(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let stats = {
+        let db = lock_db(&state)?;
+        db.stats()?
+    };
+    let body = format!(
+        "# HELP saqima_clients Registered clients\n\
+         # TYPE saqima_clients gauge\n\
+         saqima_clients {}\n\
+         # HELP saqima_active_leases Active leases\n\
+         # TYPE saqima_active_leases gauge\n\
+         saqima_active_leases {}\n\
+         # HELP saqima_artifacts Artifacts by state\n\
+         # TYPE saqima_artifacts gauge\n\
+         saqima_artifacts {}\n\
+         saqima_trash_artifacts {}\n\
+         # HELP saqima_roots Reference roots\n\
+         # TYPE saqima_roots gauge\n\
+         saqima_roots {}\n\
+         # HELP saqima_pending_actions Queued or running build actions\n\
+         # TYPE saqima_pending_actions gauge\n\
+         saqima_pending_actions {}\n\
+         # HELP saqima_total_bytes Total artifact bytes\n\
+         # TYPE saqima_total_bytes gauge\n\
+         saqima_total_bytes {}\n",
+        stats.clients,
+        stats.active_leases,
+        stats.artifacts,
+        stats.trash_artifacts,
+        stats.roots,
+        stats.pending_actions,
+        stats.total_bytes,
+    );
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/plain; version=0.0.4")
+        .body(Body::from(body))
+        .map_err(|error| ApiError::internal(error.to_string()))
+}
+
+async fn register_client(
+    State(state): State<AppState>,
+    Json(request): Json<RegisterClientRequest>,
+) -> Result<(StatusCode, Json<RegisterClientResponse>), ApiError> {
+    if request.root_path.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_root_path",
+            "root_path must not be empty",
+        ));
+    }
+    let now = now_unix();
+    let mut db = lock_db(&state)?;
+    let client = db.register_client(
+        request.kind,
+        request.endpoint,
+        request.root_path,
+        now,
+        state.config.lease_ttl_secs,
+    )?;
+    Ok((
+        StatusCode::CREATED,
+        Json(RegisterClientResponse {
+            client_id: client.id,
+            lease_expires_at: client.lease_expires_at.unwrap_or(now),
+        }),
+    ))
+}
+
+async fn heartbeat(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<HeartbeatResponse>, ApiError> {
+    let mut db = lock_db(&state)?;
+    let expires_at = db.heartbeat(&id, now_unix(), state.config.lease_ttl_secs)?;
+    Ok(Json(HeartbeatResponse {
+        lease_expires_at: expires_at,
+    }))
+}
+
+async fn remove_client(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<RemoveClientResponse>, ApiError> {
+    let mut db = lock_db(&state)?;
+    let roots_released = db.release_client(&id)?;
+    Ok(Json(RemoveClientResponse { roots_released }))
+}
+
+async fn put_artifact(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+    Query(query): Query<PutArtifactQuery>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<PutArtifactResponse>), ApiError> {
+    let expected = ContentHash::from_hex(&hash)
+        .map_err(|error| ApiError::bad_request("invalid_hash", error.to_string()))?;
+    let actual = ContentHash::new(hash_bytes(&body));
+    if actual != expected {
+        return Err(ApiError::bad_request(
+            "hash_mismatch",
+            format!("path hash {expected} does not match body hash {actual}"),
+        ));
+    }
+
+    state.cas.put_verified(expected, &body)?;
+
+    let now = now_unix();
+    let kind = query.kind.unwrap_or_else(|| "object".to_string());
+    let mut artifact = ArtifactRecord::new(expected, kind, body.len() as u64, now);
+    if let Some(cost) = query.recompute_cost_ms {
+        artifact = artifact.with_recompute_cost(cost);
+    }
+    if let Some(action_key) = query.action_key {
+        artifact = artifact.with_action_key(action_key);
+    }
+    let mut db = lock_db(&state)?;
+    db.upsert_artifact(&artifact)?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(PutArtifactResponse {
+            content_hash: expected.to_hex(),
+            size: body.len() as u64,
+        }),
+    ))
+}
+
+async fn get_artifact(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+) -> Result<Response, ApiError> {
+    let hash = ContentHash::from_hex(&hash)
+        .map_err(|error| ApiError::bad_request("invalid_hash", error.to_string()))?;
+    let bytes = state.cas.get(&hash)?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .body(Body::from(bytes))
+        .map_err(|error| ApiError::internal(error.to_string()))
+}
+
+async fn artifact_meta(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+) -> Result<Json<ArtifactRecord>, ApiError> {
+    let db = lock_db(&state)?;
+    let artifact = db
+        .get_artifact_by_hash(&hash)?
+        .ok_or_else(|| ApiError::not_found("artifact_not_found", format!("artifact `{hash}`")))?;
+    Ok(Json(artifact))
+}
+
+async fn artifact_by_action(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    Query(query): Query<PutArtifactQuery>,
+) -> Result<Json<ArtifactRecord>, ApiError> {
+    let db = lock_db(&state)?;
+    let artifact = db
+        .find_artifact_by_action_key(&key, query.kind.as_deref())?
+        .ok_or_else(|| {
+            ApiError::not_found(
+                "artifact_not_found",
+                format!("action `{key}` has no artifact"),
+            )
+        })?;
+    Ok(Json(artifact))
+}
+
+async fn add_root(
+    State(state): State<AppState>,
+    Json(request): Json<AddRootRequest>,
+) -> Result<(StatusCode, Json<AddRootResponse>), ApiError> {
+    let now = now_unix();
+    let expires_at = match request.kind {
+        RootKind::Pin => 0,
+        _ => {
+            now + request
+                .ttl_secs
+                .unwrap_or(state.config.default_root_ttl_secs)
+        }
+    };
+    let mut db = lock_db(&state)?;
+    if db.artifact(&request.artifact_id)?.is_none() {
+        return Err(ApiError::not_found(
+            "artifact_not_found",
+            format!("artifact `{}`", request.artifact_id),
+        ));
+    }
+    let root_id = db.add_root(
+        request.kind,
+        &request.owner_id,
+        &request.artifact_id,
+        now,
+        expires_at,
+    )?;
+    Ok((
+        StatusCode::CREATED,
+        Json(AddRootResponse {
+            root_id,
+            expires_at,
+        }),
+    ))
+}
+
+async fn remove_root(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let mut db = lock_db(&state)?;
+    let removed = db.remove_root(&id)?;
+    Ok(Json(json!({ "removed": removed })))
+}
+
+async fn queue_action(
+    State(state): State<AppState>,
+    Json(request): Json<QueueActionRequest>,
+) -> Result<(StatusCode, Json<QueueActionResponse>), ApiError> {
+    let outcome = {
+        let mut db = lock_db(&state)?;
+        db.queue_action(&request.action_key, now_unix())?
+    };
+    let outcome = match outcome {
+        QueueOutcome::New => "new",
+        QueueOutcome::Deduplicated => "deduplicated",
+    };
+    Ok((
+        StatusCode::CREATED,
+        Json(QueueActionResponse {
+            action_key: request.action_key,
+            outcome: outcome.to_string(),
+        }),
+    ))
+}
+
+async fn get_action(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+) -> Result<Json<ActionRecord>, ApiError> {
+    let db = lock_db(&state)?;
+    let action = db
+        .action(&key)?
+        .ok_or_else(|| ApiError::not_found("action_not_found", format!("action `{key}`")))?;
+    Ok(Json(action))
+}
+
+async fn list_actions(
+    State(state): State<AppState>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<Vec<ActionRecord>>, ApiError> {
+    let db = lock_db(&state)?;
+    Ok(Json(db.list_actions(query.limit.unwrap_or(50).min(500))?))
+}
+
+async fn start_action(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    Json(request): Json<StartActionRequest>,
+) -> Result<Json<ActionRecord>, ApiError> {
+    let now = now_unix();
+    let mut db = lock_db(&state)?;
+    db.start_action(&key, &request.worker_id, now)?;
+    let action = db
+        .action(&key)?
+        .ok_or_else(|| ApiError::not_found("action_not_found", format!("action `{key}`")))?;
+    Ok(Json(action))
+}
+
+async fn complete_action(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+) -> Result<Json<ActionRecord>, ApiError> {
+    let now = now_unix();
+    let mut db = lock_db(&state)?;
+    db.complete_action(&key, now)?;
+    let action = db
+        .action(&key)?
+        .ok_or_else(|| ApiError::not_found("action_not_found", format!("action `{key}`")))?;
+    Ok(Json(action))
+}
+
+async fn register_worker(
+    State(state): State<AppState>,
+    Json(request): Json<RegisterWorkerRequest>,
+) -> Result<(StatusCode, Json<RegisterWorkerResponse>), ApiError> {
+    if request.endpoint.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_endpoint",
+            "endpoint must not be empty",
+        ));
+    }
+    let mut db = lock_db(&state)?;
+    let worker = db.register_worker(
+        &request.kind,
+        &request.endpoint,
+        &request.capabilities,
+        now_unix(),
+    )?;
+    Ok((
+        StatusCode::CREATED,
+        Json(RegisterWorkerResponse {
+            worker_id: worker.id,
+            state: worker.state,
+        }),
+    ))
+}
+
+async fn heartbeat_worker(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let mut db = lock_db(&state)?;
+    db.heartbeat_worker(&id, now_unix())?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn list_workers(State(state): State<AppState>) -> Result<Json<Vec<WorkerRecord>>, ApiError> {
+    let db = lock_db(&state)?;
+    Ok(Json(db.list_workers()?))
+}
+
+async fn reconcile(State(state): State<AppState>) -> Result<Json<ReconcileResponse>, ApiError> {
+    let now = now_unix();
+    let mut db = lock_db(&state)?;
+    let suspect_clients = db.mark_suspect_clients(now, state.config.lease_ttl_secs)?;
+    let expired_leases = db.expire_leases(now)?;
+    Ok(Json(ReconcileResponse {
+        suspect_clients,
+        expired_leases,
+    }))
+}
+
+async fn run_gc(
+    State(state): State<AppState>,
+    Json(request): Json<GcRequest>,
+) -> Result<Json<GcResponse>, ApiError> {
+    let now = now_unix();
+    let (report, purged_objects) = {
+        let mut db = lock_db(&state)?;
+        db.expire_leases(now)?;
+        let mut report = db.run_gc(now, request.apply)?;
+        let mut purged_objects = 0;
+        if request.purge_trash {
+            let trash = db.trash_artifacts(now, state.config.gc_grace_secs)?;
+            for artifact in &trash {
+                if let Ok(hash) = ContentHash::from_hex(&artifact.content_hash) {
+                    if state.cas.remove(&hash).unwrap_or(false) {
+                        purged_objects += 1;
+                    }
+                }
+            }
+            let purge = db.purge_trash(now, state.config.gc_grace_secs)?;
+            report.purged = purge.purged;
+            report.reclaimed_bytes = purge.reclaimed_bytes;
+        }
+        (report, purged_objects)
+    };
+
+    Ok(Json(GcResponse {
+        report,
+        purged_objects,
+    }))
+}
+
+fn html_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+// Silence unused-import warnings for types that appear in public payloads.
+#[allow(dead_code)]
+fn _type_anchor(_client: &ClientRecord) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    fn test_state() -> (tempfile::TempDir, AppState) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = ServerConfig {
+            bind: "127.0.0.1:0".to_string(),
+            db_path: dir.path().join("manager.db"),
+            cas_root: dir.path().join("cas"),
+            lease_ttl_secs: 60,
+            gc_grace_secs: 0,
+            default_root_ttl_secs: 60,
+        };
+        let state = AppState::new(config).unwrap();
+        (dir, state)
+    }
+
+    async fn body_json<T: for<'de> Deserialize<'de>>(response: Response) -> T {
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn health_is_public() {
+        let (_dir, state) = test_state();
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: serde_json::Value = body_json(response).await;
+        assert_eq!(value["status"], "ok");
+    }
+
+    #[tokio::test]
+    async fn client_lifecycle() {
+        let (_dir, state) = test_state();
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/clients")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"kind":"native","root_path":"/tmp/repo"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let registered: RegisterClientResponse = body_json(response).await;
+        assert!(!registered.client_id.is_empty());
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/clients/{}/heartbeat", registered.client_id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn artifact_roundtrip_and_root_protection() {
+        let (_dir, state) = test_state();
+        let app = router(state);
+        let bytes = b"hello saqima";
+        let hash = ContentHash::new(hash_bytes(bytes));
+        let hex = hash.to_hex();
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!(
+                        "/v1/artifacts/{hex}?kind=object&recompute_cost_ms=42"
+                    ))
+                    .body(Body::from(bytes.as_slice()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/artifacts/{hex}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], bytes);
+
+        let artifact: ArtifactRecord = body_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/v1/artifacts/{hex}/meta"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(artifact.recompute_cost_ms, 42);
+
+        // Without a root, GC can trash the artifact.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/gc")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"apply":true,"purge_trash":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let gc: GcResponse = body_json(response).await;
+        assert_eq!(gc.report.candidates, 1);
+        assert_eq!(gc.report.trashed, 1);
+    }
+
+    #[tokio::test]
+    async fn artifact_can_be_found_by_action_key() {
+        let (_dir, state) = test_state();
+        let app = router(state);
+        let bytes = b"compiled-binary";
+        let hash = ContentHash::new(hash_bytes(bytes));
+        let hex = hash.to_hex();
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!(
+                        "/v1/artifacts/{hex}?kind=binary&action_key=action-1"
+                    ))
+                    .body(Body::from(bytes.as_slice()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/artifacts/by-action/action-1?kind=binary")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let artifact: ArtifactRecord = body_json(response).await;
+        assert_eq!(artifact.content_hash, hex);
+        assert_eq!(artifact.action_key.as_deref(), Some("action-1"));
+    }
+
+    #[tokio::test]
+    async fn dashboard_and_metrics_are_available() {
+        let (_dir, state) = test_state();
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains("Saqima Global Manager"));
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains("saqima_artifacts"));
+    }
+
+    #[tokio::test]
+    async fn actions_are_single_flighted_over_http() {
+        let (_dir, state) = test_state();
+        let app = router(state);
+        let body = r#"{"action_key":"aabbcc"}"#;
+        let first = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/actions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::CREATED);
+        let first: QueueActionResponse = body_json(first).await;
+        assert_eq!(first.outcome, "new");
+
+        let second = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/actions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let second: QueueActionResponse = body_json(second).await;
+        assert_eq!(second.outcome, "deduplicated");
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/actions/aabbcc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let action: ActionRecord = body_json(response).await;
+        assert_eq!(action.waiters, 2);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/actions/aabbcc/start")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"worker_id":"w1"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let action: ActionRecord = body_json(response).await;
+        assert_eq!(action.state, "running");
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/actions/aabbcc/complete")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let action: ActionRecord = body_json(response).await;
+        assert_eq!(action.state, "done");
+    }
+
+    #[tokio::test]
+    async fn workers_register_and_heartbeat() {
+        let (_dir, state) = test_state();
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/workers")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"kind":"local","endpoint":"unix:///tmp/worker","capabilities":["arm64"]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let worker: RegisterWorkerResponse = body_json(response).await;
+        assert_eq!(worker.state, "idle");
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/workers/{}/heartbeat", worker.worker_id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/workers")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let workers: Vec<WorkerRecord> = body_json(response).await;
+        assert_eq!(workers.len(), 1);
+        assert_eq!(workers[0].capabilities, vec!["arm64".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn ping_reconcile() {
+        let (_dir, state) = test_state();
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/reconcile")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let report: ReconcileResponse = body_json(response).await;
+        assert_eq!(report.suspect_clients, 0);
+    }
+
+    #[tokio::test]
+    async fn pin_prevents_gc_and_unpin_releases_it() {
+        let (_dir, state) = test_state();
+        let app = router(state);
+        let bytes = b"pinned";
+        let hash = ContentHash::new(hash_bytes(bytes));
+        let hex = hash.to_hex();
+        let artifact_id = format!("object:{hex}");
+
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/v1/artifacts/{hex}?kind=object"))
+                    .body(Body::from(bytes.as_slice()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/roots")
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"kind":"pin","owner_id":"user","artifact_id":"{artifact_id}"}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let root: serde_json::Value = body_json(response).await;
+        let root_id = root["root_id"].as_str().unwrap().to_string();
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/gc")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"apply":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let gc: GcResponse = body_json(response).await;
+        assert_eq!(gc.report.candidates, 0);
+
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/v1/roots/{root_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/gc")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"apply":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let gc: GcResponse = body_json(response).await;
+        assert_eq!(gc.report.candidates, 1);
+    }
+}

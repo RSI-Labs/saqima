@@ -1,0 +1,763 @@
+//! `saq` — the Saqima toolchain entry point.
+//!
+//! The v0 CLI is a thin composition layer: every command calls a library crate
+//! that can also be used by the language server, the build coordinator or a
+//! future IDE.
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use saqima_build::{ActionCache, ActionKind};
+use saqima_client::{ClientConfig, GlobalManager, HttpGlobalManager, LocalCache};
+use saqima_codegen_llvm::{
+    compile_to_executable, emit_llvm_ir, CodegenBackend, CodegenOptions, OptLevel, StubBackend,
+};
+use saqima_common::{hash_bytes, ContentHash};
+use saqima_db::ClientKind;
+use saqima_driver::Compiler;
+use saqima_package::{resolve_manifest, Manifest, RegistryIndex};
+use saqima_server::ServerConfig;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "saq",
+    version,
+    about = "Saqima compiler, package manager and global build coordinator"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Parse a source file, extract its interface and report syntax diagnostics.
+    Check {
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Type-check, lower to LLVM IR and produce a native executable.
+    Build {
+        path: PathBuf,
+        #[arg(long, default_value = "debug")]
+        optimization: String,
+        #[arg(long, value_enum, default_value_t = BackendArg::Llvm)]
+        backend: BackendArg,
+        #[arg(long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        emit_ir: bool,
+        #[arg(long)]
+        run: bool,
+        #[arg(long)]
+        server: Option<String>,
+        #[arg(long, default_value = ".saqima/cache")]
+        root: PathBuf,
+    },
+    /// Build and run a source file.
+    Run {
+        path: PathBuf,
+        #[arg(long, default_value = "debug")]
+        optimization: String,
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    /// Print the canonical `.smi` interface for a source file.
+    Interface { path: PathBuf },
+    /// Print the stable ABI descriptor and optionally check compatibility.
+    Abi {
+        path: PathBuf,
+        #[arg(long)]
+        check: bool,
+    },
+    /// Print the content hash of a file.
+    Hash { path: PathBuf },
+    /// Inspect or populate the local content-addressed cache.
+    Cache {
+        #[command(subcommand)]
+        command: CacheCommand,
+        #[arg(long, default_value = ".saqima/cache")]
+        root: PathBuf,
+    },
+    /// Run the Global Manager server.
+    Server {
+        #[arg(long, default_value = "127.0.0.1:7878")]
+        bind: String,
+        #[arg(long, default_value = ".saqima/manager.db")]
+        db: PathBuf,
+        #[arg(long, default_value = ".saqima/cas")]
+        cas: PathBuf,
+        #[arg(long, default_value_t = 3600)]
+        lease_ttl: i64,
+        #[arg(long, default_value_t = 86400)]
+        gc_grace: i64,
+    },
+    /// Client operations.
+    Client {
+        #[command(subcommand)]
+        command: ClientCommand,
+    },
+    /// Package manifest operations.
+    Package {
+        #[command(subcommand)]
+        command: PackageCommand,
+    },
+    /// Print the deterministic action key for a source file.
+    ActionKey {
+        path: PathBuf,
+        #[arg(long, default_value = "codegen")]
+        action: ActionArg,
+        #[arg(long, default_value = "debug")]
+        optimization: String,
+    },
+    /// Run the package registry server.
+    Registry {
+        #[arg(long, default_value = "examples/registry.toml")]
+        index: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:7879")]
+        bind: String,
+    },
+    /// Run the language server over stdin/stdout.
+    Lsp,
+    /// Print toolchain and ABI versions.
+    Version,
+}
+
+#[derive(Debug, Subcommand)]
+enum CacheCommand {
+    /// Store a file in the local CAS and print its hash.
+    Put { file: PathBuf },
+    /// Retrieve an object by hash.
+    Get { hash: String, output: PathBuf },
+    /// Print the CAS path for a hash.
+    Path { hash: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum ClientCommand {
+    /// Register this workspace with a Global Manager.
+    Register {
+        #[arg(long, default_value = "http://127.0.0.1:7878")]
+        server: String,
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        #[arg(long, value_enum, default_value_t = ClientKindArg::Native)]
+        kind: ClientKindArg,
+        #[arg(long)]
+        endpoint: Option<String>,
+    },
+    /// Renew a client lease.
+    Heartbeat {
+        #[arg(long, default_value = "http://127.0.0.1:7878")]
+        server: String,
+        #[arg(long)]
+        client_id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PackageCommand {
+    /// Parse and validate a `saqima.toml` manifest.
+    Check { manifest: PathBuf },
+    /// Resolve dependencies against a local registry index and write a lockfile.
+    Resolve {
+        manifest: PathBuf,
+        #[arg(long)]
+        registry: PathBuf,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ClientKindArg {
+    Native,
+    LocalDocker,
+    Remote,
+}
+
+impl ClientKindArg {
+    fn into_db(self) -> ClientKind {
+        match self {
+            ClientKindArg::Native => ClientKind::Native,
+            ClientKindArg::LocalDocker => ClientKind::LocalDocker,
+            ClientKindArg::Remote => ClientKind::Remote,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum BackendArg {
+    Llvm,
+    Stub,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ActionArg {
+    Parse,
+    Check,
+    Interface,
+    Codegen,
+    Link,
+    Test,
+}
+
+impl ActionArg {
+    fn into_build(self) -> ActionKind {
+        match self {
+            ActionArg::Parse => ActionKind::Parse,
+            ActionArg::Check => ActionKind::Check,
+            ActionArg::Interface => ActionKind::Interface,
+            ActionArg::Codegen => ActionKind::Codegen,
+            ActionArg::Link => ActionKind::Link,
+            ActionArg::Test => ActionKind::Test,
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Check { path, json } => run_check(&path, json),
+        Command::Build {
+            path,
+            optimization,
+            backend,
+            output,
+            emit_ir,
+            run,
+            server,
+            root,
+        } => run_build(
+            &path,
+            &optimization,
+            backend,
+            output.as_deref(),
+            emit_ir,
+            run,
+            server.as_deref(),
+            &root,
+            &[],
+        ),
+        Command::Run {
+            path,
+            optimization,
+            args,
+        } => run_build(
+            &path,
+            &optimization,
+            BackendArg::Llvm,
+            None,
+            false,
+            true,
+            None,
+            &PathBuf::from(".saqima/cache"),
+            &args,
+        ),
+        Command::Interface { path } => run_interface(&path),
+        Command::Abi { path, check } => run_abi(&path, check),
+        Command::Hash { path } => run_hash(&path),
+        Command::Cache { command, root } => run_cache(command, &root),
+        Command::Server {
+            bind,
+            db,
+            cas,
+            lease_ttl,
+            gc_grace,
+        } => {
+            init_tracing();
+            let config = ServerConfig {
+                bind,
+                db_path: db,
+                cas_root: cas,
+                lease_ttl_secs: lease_ttl,
+                gc_grace_secs: gc_grace,
+                ..ServerConfig::default()
+            };
+            saqima_server::run(config).await
+        }
+        Command::Client { command } => run_client(command),
+        Command::Package { command } => run_package(command),
+        Command::ActionKey {
+            path,
+            action,
+            optimization,
+        } => run_action_key(&path, action, &optimization),
+        Command::Registry { index, bind } => {
+            let text = std::fs::read_to_string(&index)
+                .with_context(|| format!("reading {}", index.display()))?;
+            let registry = RegistryIndex::parse(&text)?;
+            saqima_registry::run(&bind, registry).await
+        }
+        Command::Lsp => {
+            saqima_lsp::run_stdio()?;
+            Ok(())
+        }
+        Command::Version => {
+            println!("saq {}", env!("CARGO_PKG_VERSION"));
+            println!("spec {}", saqima_common::SPEC_VERSION);
+            println!("language edition {}", saqima_common::LANGUAGE_EDITION);
+            println!("module ABI {}", saqima_common::MODULE_ABI_VERSION);
+            println!("runtime ABI {}", saqima_common::RUNTIME_ABI_VERSION);
+            println!(
+                "interface format {}",
+                saqima_common::INTERFACE_FORMAT_VERSION
+            );
+            Ok(())
+        }
+    }
+}
+
+fn run_check(path: &PathBuf, json: bool) -> Result<()> {
+    let compiler = Compiler::new();
+    let output = compiler.check_path(path)?;
+
+    let ok = output.is_ok();
+    if json {
+        let value = serde_json::json!({
+            "module": &output.module,
+            "source_hash": &output.source_hash,
+            "interface_hash": &output.interface_hash,
+            "interface": &output.interface,
+            "abi": &output.abi,
+            "diagnostics": &output.diagnostics,
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        println!("module: {}", output.module);
+        println!("source hash: {}", output.source_hash);
+        match output.interface_hash {
+            Some(hash) => println!("interface hash: {hash}"),
+            None => println!("interface hash: <invalid>"),
+        }
+        if output.diagnostics.is_empty() {
+            println!("diagnostics: none");
+        } else {
+            for diagnostic in &output.diagnostics {
+                println!(
+                    "{:?}[{}]: {}",
+                    diagnostic.severity, diagnostic.code, diagnostic.message
+                );
+            }
+        }
+    }
+
+    if !ok {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_build(
+    path: &PathBuf,
+    optimization: &str,
+    backend: BackendArg,
+    output_path: Option<&std::path::Path>,
+    emit_ir: bool,
+    run: bool,
+    server: Option<&str>,
+    root: &PathBuf,
+    program_args: &[String],
+) -> Result<()> {
+    let compiler = Compiler::new();
+    let output = compiler.check_path(path)?;
+    if !output.is_ok() {
+        for diagnostic in &output.diagnostics {
+            eprintln!(
+                "{:?}[{}]: {}",
+                diagnostic.severity, diagnostic.code, diagnostic.message
+            );
+        }
+        anyhow::bail!("build failed: source has errors");
+    }
+
+    let interface = output
+        .interface
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("source did not produce a valid interface"))?;
+    let opt_level = parse_opt_level(optimization)?;
+    let options = CodegenOptions {
+        opt_level,
+        debug_info: matches!(opt_level, OptLevel::O0),
+        target: compiler.fingerprint.target.triple.clone(),
+        ..CodegenOptions::default()
+    };
+
+    let cache = LocalCache::new(root)?;
+    let source = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let source_hash = cache.put(&source)?;
+    let interface_hash = interface.interface_content_hash();
+    let interface_object = cache.put(&interface.to_bytes()?)?;
+    let key = compiler
+        .action_key(ActionKind::Codegen, &output, optimization, &[], &[])
+        .ok_or_else(|| anyhow::anyhow!("could not compute action key"))?;
+
+    println!("module: {}", output.module);
+    println!("source hash: {source_hash}");
+    println!("interface hash: {interface_hash}");
+    println!("interface object: {interface_object}");
+    println!("action key: {}", key.content_hash());
+
+    match backend {
+        BackendArg::Stub => {
+            let unit = compiler
+                .codegen_unit(&output)
+                .ok_or_else(|| anyhow::anyhow!("source did not produce a codegen unit"))?;
+            let backend = StubBackend;
+            let object = backend.emit(&unit, &options)?;
+            let object_hash = cache.put(&object.object)?;
+            println!("backend: stub");
+            println!("object hash: {object_hash}");
+            println!("object bytes: {}", object.object.len());
+        }
+        BackendArg::Llvm => {
+            let typed = output
+                .typed
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("source did not produce typed HIR"))?;
+            let executable = output_path
+                .map(PathBuf::from)
+                .unwrap_or_else(|| default_output_path(path));
+            if let Some(parent) = executable.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+
+            let action_key = key.content_hash();
+            let action_key_hex = action_key.to_hex();
+            let mut server_client: Option<(HttpGlobalManager, String)> = None;
+            if let Some(server_url) = server {
+                let manager = HttpGlobalManager::new(server_url);
+                let config = ClientConfig::new(manager.base_url().to_string(), path.clone());
+                let registration = manager.register(&config)?;
+                println!("server: {}", manager.base_url());
+                println!("client: {}", registration.client_id);
+                match manager.find_artifact_by_action_key(&action_key_hex, "binary")? {
+                    Some(metadata) => {
+                        let content = ContentHash::from_hex(&metadata.content_hash)
+                            .map_err(|error| anyhow::anyhow!("invalid artifact hash: {error}"))?;
+                        match manager.get_artifact(&content) {
+                            Ok(bytes) => {
+                                std::fs::write(&executable, &bytes)?;
+                                make_executable(&executable)?;
+                                println!("backend: llvm (clang)");
+                                println!("server cache: hit ({})", metadata.content_hash);
+                                println!("output: {}", executable.display());
+                                if run {
+                                    run_program(&executable, program_args)?;
+                                }
+                                println!("cache root: {}", cache.store().root().display());
+                                return Ok(());
+                            }
+                            Err(error) => {
+                                eprintln!("server cache entry could not be fetched: {error}");
+                            }
+                        }
+                    }
+                    None => println!("server cache: miss"),
+                }
+                server_client = Some((manager, registration.client_id));
+            }
+
+            let action_cache = ActionCache::new(root.join("build"))?;
+            if let Some(cached) = action_cache.get(&action_key) {
+                std::fs::copy(&cached, &executable).with_context(|| {
+                    format!(
+                        "restoring cached build {} -> {}",
+                        cached.display(),
+                        executable.display()
+                    )
+                })?;
+                make_executable(&executable)?;
+                println!("backend: llvm (clang)");
+                println!("cache: hit ({})", cached.display());
+                println!("output: {}", executable.display());
+            } else {
+                let ir = emit_llvm_ir(typed, &options)?;
+                let ir_hash = cache.put(ir.as_bytes())?;
+                compile_to_executable(typed, &options, &executable)?;
+                action_cache.put_file(&action_key, &executable)?;
+                println!("backend: llvm (clang)");
+                println!("cache: miss");
+                println!("ir hash: {ir_hash}");
+                println!("output: {}", executable.display());
+                if emit_ir {
+                    println!("ir: {}", executable.with_extension("ll").display());
+                }
+            }
+
+            if let Some((manager, client_id)) = &server_client {
+                let bytes = std::fs::read(&executable)
+                    .with_context(|| format!("reading {}", executable.display()))?;
+                let hash = ContentHash::new(hash_bytes(&bytes));
+                manager.put_artifact_with_key(&hash, &bytes, "binary", 0, Some(&action_key_hex))?;
+                let root = manager.add_lease(client_id, &format!("binary:{hash}"), 3_600)?;
+                println!("server artifact: binary:{hash}");
+                println!("server root: {}", root.root_id);
+            }
+
+            if run {
+                run_program(&executable, program_args)?;
+            }
+        }
+    }
+    println!("cache root: {}", cache.store().root().display());
+    Ok(())
+}
+
+fn make_executable(path: &std::path::Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(path)?.permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(path, permissions)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+fn run_program(executable: &std::path::Path, args: &[String]) -> Result<()> {
+    let status = std::process::Command::new(executable)
+        .args(args)
+        .status()
+        .with_context(|| format!("running {}", executable.display()))?;
+    if let Some(code) = status.code() {
+        println!("exit code: {code}");
+        if code != 0 {
+            std::process::exit(code);
+        }
+    }
+    Ok(())
+}
+
+fn default_output_path(path: &std::path::Path) -> PathBuf {
+    if path.extension().is_some() {
+        path.with_extension("")
+    } else {
+        path.with_extension("out")
+    }
+}
+
+fn parse_opt_level(value: &str) -> Result<OptLevel> {
+    match value {
+        "debug" | "o0" | "0" => Ok(OptLevel::O0),
+        "o1" | "1" => Ok(OptLevel::O1),
+        "release" | "o2" | "2" => Ok(OptLevel::O2),
+        "o3" | "3" => Ok(OptLevel::O3),
+        "os" | "s" => Ok(OptLevel::Os),
+        "oz" | "z" => Ok(OptLevel::Oz),
+        other => anyhow::bail!("unknown optimization profile `{other}`"),
+    }
+}
+
+fn run_interface(path: &PathBuf) -> Result<()> {
+    let compiler = Compiler::new();
+    let output = compiler.check_path(path)?;
+    let interface = output
+        .interface
+        .ok_or_else(|| anyhow::anyhow!("source did not produce a valid interface"))?;
+    println!("{}", interface.to_json_pretty()?);
+    Ok(())
+}
+
+fn run_abi(path: &PathBuf, check: bool) -> Result<()> {
+    let compiler = Compiler::new();
+    let output = compiler.check_path(path)?;
+    let abi = output
+        .abi
+        .ok_or_else(|| anyhow::anyhow!("source did not produce an ABI descriptor"))?;
+    println!("{}", serde_json::to_string_pretty(&abi)?);
+    if check {
+        let host = abi.target.clone();
+        let result = saqima_abi::check_compatibility(
+            &abi,
+            &host,
+            saqima_common::MODULE_ABI_VERSION,
+            saqima_common::INTERFACE_FORMAT_VERSION,
+            &saqima_abi::default_runtime_capabilities(),
+            &abi.dependencies,
+        );
+        match result {
+            Ok(()) => println!("compatibility: ok"),
+            Err(errors) => {
+                for error in &errors {
+                    eprintln!("incompatible: {error}");
+                }
+                std::process::exit(1);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_hash(path: &PathBuf) -> Result<()> {
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let hash = ContentHash::new(hash_bytes(&bytes));
+    println!("{hash}");
+    Ok(())
+}
+
+fn run_cache(command: CacheCommand, root: &PathBuf) -> Result<()> {
+    let cache = LocalCache::new(root)?;
+    match command {
+        CacheCommand::Put { file } => {
+            let bytes =
+                std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
+            let hash = cache.put(&bytes)?;
+            println!("{hash}");
+        }
+        CacheCommand::Get { hash, output } => {
+            let hash = ContentHash::from_hex(&hash)
+                .map_err(|error| anyhow::anyhow!("invalid hash: {error}"))?;
+            let bytes = cache.get(&hash)?;
+            if let Some(parent) = output.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&output, bytes)
+                .with_context(|| format!("writing {}", output.display()))?;
+            println!("{}", output.display());
+        }
+        CacheCommand::Path { hash } => {
+            let hash = ContentHash::from_hex(&hash)
+                .map_err(|error| anyhow::anyhow!("invalid hash: {error}"))?;
+            println!("{}", cache.store().path_for(&hash).display());
+        }
+    }
+    Ok(())
+}
+
+fn run_client(command: ClientCommand) -> Result<()> {
+    match command {
+        ClientCommand::Register {
+            server,
+            path,
+            kind,
+            endpoint,
+        } => {
+            let manager = HttpGlobalManager::new(server);
+            let mut config = ClientConfig::new(
+                manager.base_url().to_string(),
+                path.canonicalize().unwrap_or(path),
+            )
+            .with_kind(kind.into_db());
+            if let Some(endpoint) = endpoint {
+                config = config.with_endpoint(endpoint);
+            }
+            let registration = manager.register(&config)?;
+            println!("{}", serde_json::to_string_pretty(&registration)?);
+        }
+        ClientCommand::Heartbeat { server, client_id } => {
+            let manager = HttpGlobalManager::new(server);
+            let heartbeat = manager.heartbeat(&client_id)?;
+            println!("{}", serde_json::to_string_pretty(&heartbeat)?);
+        }
+    }
+    Ok(())
+}
+
+fn run_package(command: PackageCommand) -> Result<()> {
+    match command {
+        PackageCommand::Check { manifest } => {
+            let manifest = Manifest::load(&manifest)?;
+            println!(
+                "package: {} {}",
+                manifest.package.name, manifest.package.version
+            );
+            println!("dependencies: {}", manifest.dependencies.len());
+            println!("optimization: {}", manifest.build.optimization);
+            if let Some(minimum) = &manifest.abi.minimum {
+                println!("minimum ABI: {minimum}");
+            }
+        }
+        PackageCommand::Resolve {
+            manifest,
+            registry,
+            output,
+        } => {
+            let manifest_value = Manifest::load(&manifest)?;
+            let registry_text = std::fs::read_to_string(&registry)
+                .with_context(|| format!("reading {}", registry.display()))?;
+            let registry_value = RegistryIndex::parse(&registry_text)?;
+            let lockfile = resolve_manifest(&manifest_value, &registry_value)?;
+            let output = output.unwrap_or_else(|| {
+                manifest
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .join("saqima.lock")
+            });
+            std::fs::write(&output, lockfile.to_toml()?)
+                .with_context(|| format!("writing {}", output.display()))?;
+            println!("resolved {} package(s)", lockfile.packages.len());
+            for package in &lockfile.packages {
+                println!("  {} {}", package.name, package.version);
+            }
+            println!("lockfile: {}", output.display());
+        }
+    }
+    Ok(())
+}
+
+fn run_action_key(path: &PathBuf, action: ActionArg, optimization: &str) -> Result<()> {
+    let compiler = Compiler::new();
+    let output = compiler.check_path(path)?;
+    let key = compiler
+        .action_key(action.into_build(), &output, optimization, &[], &[])
+        .expect("action key");
+    println!("module: {}", output.module);
+    println!("action: {:?}", key.action);
+    println!("action key: {}", key.content_hash());
+    Ok(())
+}
+
+fn init_tracing() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "saqima_server=info,saq=info".into()),
+        )
+        .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn client_kind_mapping() {
+        assert_eq!(ClientKindArg::Native.into_db(), ClientKind::Native);
+        assert_eq!(
+            ClientKindArg::LocalDocker.into_db(),
+            ClientKind::LocalDocker
+        );
+        assert_eq!(ClientKindArg::Remote.into_db(), ClientKind::Remote);
+    }
+
+    #[test]
+    fn action_mapping() {
+        assert_eq!(ActionArg::Codegen.into_build(), ActionKind::Codegen);
+        assert_eq!(ActionArg::Check.into_build(), ActionKind::Check);
+    }
+
+    #[test]
+    fn optimization_profiles_map_to_backend_levels() {
+        assert_eq!(parse_opt_level("debug").unwrap(), OptLevel::O0);
+        assert_eq!(parse_opt_level("release").unwrap(), OptLevel::O2);
+        assert_eq!(parse_opt_level("o3").unwrap(), OptLevel::O3);
+        assert!(parse_opt_level("fastest").is_err());
+    }
+}

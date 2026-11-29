@@ -1,0 +1,143 @@
+# 17 — Draft Traceability
+
+This document maps every requirement in [`../draft/goal.md`](../draft/goal.md) and
+[`../draft/language_specs.md`](../draft/language_specs.md) to a design document,
+a crate, a phase and a status. It is the checklist that proves the plan is
+grounded in the draft rather than a parallel design.
+
+Status values:
+
+- **done** — implemented and tested in v0.
+- **planned** — designed, scheduled in the roadmap.
+- **changed** — implemented differently from the draft, with a reason.
+- **deferred** — intentionally out of v1.
+
+## A. Product goal and thesis
+
+| Draft | Requirement | Where | Status |
+|---|---|---|---|
+| goal.md L1 | design all compilers, checker, global cache DB, package manager | docs/03, 05, 07, 09, 19 | working subset + full infrastructure |
+| goal.md L9–11 | stable module ABI across modules/repos/compatible compilers | docs/05, ADR-0003, ADR-0008 | changed: stable boundary subset; cross-version is P6 |
+| goal.md L14–16 | fine-grained incremental cache at file/function/interface/generic/action | docs/03, 06 | partial: interface hash, ActionKey, action cache; query DB planned |
+| goal.md L19–21 | global build coordinator deduplicates agents | docs/07, crates/saqima-build, saqima-db | done (queue/dedup) |
+| goal.md L24–26 | reference-aware artifact storage | docs/07, crates/saqima-db | done (roots/reachability) |
+| goal.md L29–31 | cost-aware GC | docs/07, ADR-0007 | partial (cost ordering) |
+| goal.md L34 | 1000 agents, one shared build infrastructure | docs/07, 13, 14 | planned (100-agent target) |
+
+## B. Language requirements
+
+| Draft | Requirement | Where | Status |
+|---|---|---|---|
+| L38 | strong static typing, no classes, structs + methods | docs/04, crates/saqima-ast/typeck | parser/typeck/methods done for subset |
+| L40 | minimal syntax for tokenizer/parser performance | docs/04, crates/saqima-lexer/parser | done for 0.1 subset |
+| L42 | lambda, effects, ownership, IO, async, threads, processes, coroutines | docs/04, 05, 10 | effects/ownership basic; async eager; threads/processes planned |
+| L44 | static compilation, per-file incremental, global cache | docs/03, 06 | static build + action cache done; per-function query DB planned |
+| L46 | LLVM optimization per file | docs/03, crates/saqima-codegen-llvm | LLVM IR + clang done for executable subset |
+| L48 | global manager, checksum-indexed cache | docs/06, 07 | ActionKey + CAS done |
+| L50 | fetch binary on hit, compile on miss | docs/02, 06, 08 | client/local-first done |
+| L52 | delete stale cache when files disappear/update | docs/07, ADR-0002/0006 | changed: reachability + leases, not file mtime |
+
+## C. Package manager / server requirements
+
+| Draft | Requirement | Where | Status |
+|---|---|---|---|
+| L63 | unified package management, link instead of copy | docs/09, crates/saqima-package | manifest/lockfile done; resolver planned |
+| L65 | compile once, share binaries across agents | docs/06, 07 | ActionKey + single-flight done |
+| L69–73 | caches are one-way and fill local storage | docs/07, ADR-0007 | addressed by roots/GC |
+| L77 | server as tyrant, clients register | docs/07, 08, 15, crates/saqima-server | done |
+| L79 | dependency refcount add/remove reporting | docs/07, ADR-0006 | changed: reconcile + leases |
+| L81 | trash bin for source and binaries | docs/07, crates/saqima-db | done (trash/purge) |
+| L83 | disable trash => delete unreferenced | docs/07 | planned (config) |
+| L85–89 | server prepares deps, default server-side fetch/compile | docs/06, 07, ADR-0009 | changed: local-first, server coordinates |
+| L91 | module checksum = source files + filenames | docs/05, 06, ADR-0005 | changed: InterfaceHash + ImplHash + ActionKey |
+| L93 | transitive deps cached, reference graph, GC | docs/06, 07, crates/saqima-db | done (artifact_deps + reachability) |
+| L95–97 | per-client optimization level | docs/06, 16 | changed: small profile set; bitcode cache later |
+| L99–101 | source/binary packages with target metadata | docs/05, 09, crates/saqima-abi | model done; registry planned |
+| L103–105 | OS/arch/compiler defaults | docs/05, 09 | target model done; "latest" default rejected |
+| L107 | server download strategy | docs/07, 09 | planned |
+| L109–111 | client delete reports | docs/07, 08 | done (DELETE client/roots); reconcile planned |
+| L113–115 | server scans local repo for orphans | docs/07 | planned |
+| L117–123 | pin/unpin, pin disabled behavior | docs/07, crates/saqima-db | pin done; "no report" corrected via reconcile |
+| L125–133 | native / local Docker / remote modes | docs/08 | model designed; remote outbound-only |
+| L131 | delete client data when unreachable | docs/07, ADR-0006 | changed: lease + grace, never nuke on one failure |
+| L135 | database for clients/deps | docs/15, crates/saqima-db | done (SQLite) |
+| L137 | request handling + one compile per module | docs/07, crates/saqima-build/db | changed: ActionKey single-flight |
+| L139 | server config file | docs/08, 15 | partial (CLI flags) |
+| L141–143 | actions, workers, local/remote execution | docs/07 | model done; worker pool planned |
+| L145 | web UI | docs/11, 14 | read-only dashboard implemented; full UI P5 |
+| L147 | logging system | docs/12 | planned (structured logs) |
+| L149 | cache size and log size limits | docs/07, 12 | quotas/watermarks designed |
+| L151 | monitoring and alerts | docs/12 | planned |
+| L153 | client local fetch/compile/cache/offline | docs/08, crates/saqima-client | local cache done; offline resolution planned |
+| L155–157 | pin cleanup when repo deleted | docs/07, crates/saqima-db | `release_client` done |
+
+## D. Language specification parts
+
+| Spec part | Requirement | Where | Status |
+|---|---|---|---|
+| P1 | stable module ABI | docs/05, ADR-0003 | boundary designed; conformance P6 |
+| P2 | explicit dependencies | docs/04 | parser done; resolver planned |
+| P3 | parallel compilation | docs/03, 06 | design; query DB planned |
+| P4 | immutable interfaces | docs/05, crates/saqima-interface | done |
+| P5 | deterministic builds | docs/06, 13 | key design done; reproducibility suite planned |
+| P6 | explicit effects | docs/04, 05 | syntax/ABI designed; checker planned |
+| P7 | explicit ownership | docs/04 | syntax; checker planned |
+| P8 | optimization freedom | docs/05 | internal/stable split done |
+| P9 | artifact reuse | docs/06, 07 | CAS + refs done |
+| P10 | agent-friendly APIs | docs/11 | JSON API partial |
+| Part II | lexical/syntax | crates/saqima-lexer/parser | done for 0.1 subset |
+| Part III | structs/enums/traits/generics | docs/04, crates/saqima-ast/parser | AST/parser done; typeck planned |
+| Part IV | functions/closures | docs/04 | parser done; semantics planned |
+| Part V | ownership/lifetimes/unsafe | docs/04 | syntax; borrowck planned |
+| Part VI | effects/handlers | docs/04, 05 | syntax; checker/handlers planned |
+| Part VII | async/threads/tasks/processes | docs/04, 05, 10 | syntax + handle ABI; runtime planned |
+| Part VIII | control flow/patterns/defer | docs/04, crates/saqima-parser | parser done; typeck planned |
+| Part IX | modules/packages | docs/04, 09 | parser + manifest done |
+| Part X | stable ABI | docs/05 | model + compatibility checker; conformance P6 |
+| Part XI | compiler pipeline/LLVM | docs/03, crates/saqima-codegen-llvm | frontend/typeck/LLVM subset done; canonical IR/query DB planned |
+| Part XII | global artifact system | docs/06, 07 | done (v0) |
+| Part XIII | standard library | docs/10, crates/saqima-std | facade |
+| Part XIV | contracts/verification/security | docs/04, 12 | deferred |
+| Part XV | FFI | docs/05 | design; implementation planned |
+| Part XVI | toolchain | docs/08, 11, crates/saqima-cli | partial: build/run/check/lsp/abi/package resolve |
+| Part XVII | diagnostics/LSP/agent interface | docs/03, 11, crates/saqima-lsp | diagnostics + JSON-RPC done; navigation stubs |
+| Part XVIII | runtime/platform | docs/10, crates/saqima-runtime | block_on done |
+| Part XIX | versioning | docs/05, crates/saqima-common | constants done |
+| Part XX | testing/conformance | docs/13 | 140 tests; full conformance suites planned |
+| Part XXI | example program | examples/hello.sqi | subset done |
+| Part XXII | roadmap | docs/14 | done |
+| Part XXIII | decisions/deferred | docs/16 | done |
+| Appendix A | spec hierarchy | docs/README.md | consolidated to 17 docs |
+| Appendix B | invariants | docs/02, 05 | done |
+
+## E. Deliberate changes from the draft
+
+These are not omissions. They are corrections based on the architecture review.
+
+| Draft idea | Change | Why |
+|---|---|---|
+| one module checksum | InterfaceHash + ImplHash + ActionKey | early cutoff and correct cache identity |
+| refcount everything | three lifecycles | source data loss vs artifact eviction |
+| client reports are truth | reconcile from manifests/scans | clients crash and lie |
+| delete on unreachable | lease + grace + release roots | avoid cache nukes |
+| default server-side compile | local-first | bottleneck, SPOF, security |
+| remote client inbound port | outbound persistent connection | NAT/firewall reality |
+| per-client optimization level | small profile set + bitcode | storage explosion |
+| stable ABI for all code | stable boundary subset | generics/async/LTO incompatibility |
+| cross-version ABI in v1 | same-toolchain first | risk reduction |
+| web UI/log/monitoring first | after core loop | scope control |
+| module name with dots and imports with dots | parser accepts both `.` and `::` | match the draft examples |
+
+## F. What is intentionally not in v1
+
+- multi-shot algebraic effects;
+- cross-compiler-version binary sharing outside the frozen boundary;
+- distributed consensus / multi-server HA;
+- Windows shipping;
+- GPU/NPU;
+- self-hosting;
+- public registry billing;
+- web UI before P4.
+
+Every deferred item has a phase or an open decision in
+[`14-roadmap.md`](14-roadmap.md) and [`16-open-decisions.md`](16-open-decisions.md).

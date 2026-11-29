@@ -1,0 +1,322 @@
+# 07 — Global Manager
+
+## Responsibilities
+
+The Global Manager owns:
+
+- client registration and leases;
+- the repository/package/module graph;
+- the artifact index and reference graph;
+- pins, trash and cost-aware GC;
+- the build action queue and single-flight;
+- worker registry and dispatch;
+- quotas, observability and audit.
+
+It does **not** own:
+
+- source code (the repo/VCS owns it);
+- the compiler (workers run it);
+- package publishing policy (the registry owns it);
+- user secrets.
+
+## Three lifecycles
+
+This is the most important correction to the original draft.
+
+### Source packages
+
+- Durable, possibly the only copy.
+- Retained by repo roots and explicit pins.
+- Never deleted by artifact GC.
+- Backed up or mirrored if local-only.
+
+### Build artifacts
+
+- Rebuildable from source + toolchain.
+- Retained by reachability from roots.
+- Evicted by cost-aware policy.
+- Trashed, then purged after a grace period.
+
+### Client registrations
+
+- Ephemeral.
+- Lease-based.
+- Heartbeat-renewed.
+- Expire to `suspect`, then release roots.
+
+One refcount policy cannot serve all three. Mixing them causes either data loss
+or a cache that never shrinks.
+
+## Reference graph
+
+```text
+Client 1──* Repo 1──* Package 1──* Module 1──* Artifact
+                                                │
+                                                ├── ArtifactDependency (DAG)
+                                                └── Root (lease | pin | repo)
+```
+
+### Roots
+
+A root is a reason to keep an artifact alive.
+
+```text
+Root
+  id
+  kind: lease | pin | repo
+  owner_id: client id, user id or repo id
+  artifact_id
+  created_at
+  expires_at   (0 = never)
+```
+
+Reachability:
+
+```sql
+WITH RECURSIVE reachable(id) AS (
+    SELECT artifact_id FROM roots
+    WHERE expires_at = 0 OR expires_at > now
+    UNION
+    SELECT d.to_artifact
+    FROM artifact_deps d
+    JOIN reachable r ON d.from_artifact = r.id
+)
+SELECT * FROM artifacts
+WHERE state = 'ready' AND id NOT IN (SELECT id FROM reachable);
+```
+
+This is implemented in `saqima-db::gc_candidates`.
+
+## Reconciliation, not reporting
+
+Clients can crash, be killed, lose the network or disappear. Reports are hints.
+The server reconciles:
+
+```text
+desired state: manifests + lockfiles + repo scans
+observed state: filesystem, CAS, client heartbeats
+difference: actions, roots, warnings
+```
+
+### Client lifecycle
+
+```text
+register -> active
+heartbeat -> active
+missed heartbeats -> suspect
+lease expires -> roots released, client offline
+explicit delete -> roots released immediately
+```
+
+A single failed request must never delete a cache. The remote-client rule from
+the draft ("if the client cannot be reached, delete all its modules") is
+replaced by:
+
+1. lease expiry (hours/days, configurable);
+2. a grace period;
+3. release of roots, not deletion of artifacts;
+4. artifact GC only after it becomes unreachable.
+
+### Source of truth
+
+- **Repo dependencies:** manifest + lockfile, verified by scanning.
+- **Build artifacts:** CAS + action keys.
+- **Client liveness:** leases.
+- **Pins:** explicit roots owned by a user or client.
+
+The server may accept client reports for low latency, but a periodic reconcile
+is authoritative. `saqima-db` already stores the state needed for this loop.
+
+## GC policy
+
+### Safety constraints (hard)
+
+1. Never evict an artifact reachable from an unexpired root.
+2. Never evict a pinned artifact.
+3. Never delete the only copy of non-reconstructible source.
+4. Never evict an artifact currently being built or served.
+5. Never purge a trash object before its grace period.
+
+### Efficiency objective
+
+For each candidate artifact:
+
+```text
+recompute_cost = EWMA(observed build time) * resource_weight
+                 + network_fetch_cost
+                 + rarity_penalty
+
+reuse_probability = f(recent_access, repo count, artifact kind)
+
+eviction_score = (reuse_probability * recompute_cost) / size_bytes
+```
+
+Evict the lowest score first. This is the "cost-aware" part of the thesis.
+
+The v0 database orders candidates by `recompute_cost_ms ASC, last_used ASC,
+size DESC` as a conservative first approximation. The full score is P4.
+
+### Watermarks
+
+- **soft limit:** start background GC;
+- **high limit:** aggressive GC, reject large publishes;
+- **hard limit:** emergency GC, reserve free space for the OS and swap.
+
+Reserve at least 20 GB (configurable) on a developer workstation.
+
+### Per-tenant quotas
+
+A single agent must not fill the cache. Each client/repo gets:
+
+- a byte quota;
+- an artifact-count quota;
+- a publish rate limit.
+
+Quota accounting counts reachable bytes, not raw CAS bytes, so deduplication is
+shared fairly.
+
+### Trash and purge
+
+```text
+ready -> trash -> purged
+```
+
+- `trash` is reversible.
+- Purge after a grace period (default 24 h).
+- Purging deletes the DB row and the CAS object.
+- A pin can rescue an artifact from trash before purge.
+
+## Scheduler
+
+### Queue
+
+- keyed by `ActionKey` digest;
+- one in-flight build per key;
+- waiters are reference-counted;
+- priority classes: interactive (LSP), foreground (build), background (GC,
+  prewarm);
+- resource-aware admission: CPU, RAM, disk I/O, not just a max concurrency
+  number.
+
+### Workers
+
+```text
+Worker
+  id
+  endpoint
+  capabilities: os, arch, sdk, gpu, labels
+  capacity: cpu, memory
+  state: idle | busy | draining | offline
+  last_seen
+```
+
+- Workers pull actions or receive them over a persistent connection.
+- A worker lease has a fencing token; a stale worker cannot publish after its
+  lease expires.
+- Outputs are uploaded to CAS before the action is marked complete.
+- Retries are idempotent because the key is stable.
+
+### Remote execution
+
+The REAPI model is the reference:
+
+1. client uploads inputs to CAS;
+2. client submits an Action;
+3. worker fetches inputs by digest;
+4. worker executes in a sandbox;
+5. worker uploads outputs;
+6. server records the result.
+
+No shared filesystem paths across trust boundaries. No inbound port on the
+client.
+
+## HTTP API (v0)
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/health` | liveness and versions |
+| GET | `/v1/stats` | counts and bytes |
+| POST | `/v1/clients` | register and lease |
+| POST | `/v1/clients/{id}/heartbeat` | renew lease |
+| DELETE | `/v1/clients/{id}` | release roots |
+| PUT | `/v1/artifacts/{hash}` | publish bytes |
+| GET | `/v1/artifacts/{hash}` | fetch bytes |
+| GET | `/v1/artifacts/{hash}/meta` | artifact metadata |
+| GET | `/v1/artifacts/by-action/{key}` | shared lookup by ActionKey |
+| POST | `/v1/roots` | add lease/pin/repo root |
+| DELETE | `/v1/roots/{id}` | remove root |
+| GET/POST | `/v1/actions` | list/queue build actions |
+| POST | `/v1/actions/{key}/start` | claim an action for a worker |
+| POST | `/v1/actions/{key}/complete` | mark an action done |
+| GET/POST | `/v1/workers` | list/register workers |
+| POST | `/v1/workers/{id}/heartbeat` | renew worker liveness |
+| POST | `/v1/reconcile` | stale-client and lease reconciliation |
+| POST | `/v1/gc` | run GC / purge |
+| GET | `/` | read-only HTML dashboard |
+| GET | `/metrics` | Prometheus metrics |
+
+The full schema and examples are in
+[`15-data-model-api.md`](15-data-model-api.md).
+
+## Web UI, logs and monitoring
+
+The draft lists a web UI, a logging system and a monitoring system. The plan
+delays all three until the core loop works:
+
+- **v0:** JSON API + `saq stats` + structured logs.
+- **v1:** minimal read-only web UI (clients, artifacts, GC, queue).
+- **v2:** charts, alerts, audit search.
+
+Logs are structured events (JSON or tracing spans), not a custom log database.
+Metrics are Prometheus-compatible counters and histograms. Traces are
+OpenTelemetry-compatible.
+
+## Failure modes
+
+| Failure | Behavior |
+|---|---|
+| Server down | clients build locally; queue publishes; retry with backoff |
+| DB locked | short retries; SQLite WAL; single writer |
+| CAS full | emergency GC; reject publishes with a clear error |
+| Worker dies | action lease expires; retry elsewhere; partial outputs discarded |
+| Client offline | suspect → roots released → artifact becomes collectable |
+| Network partition | no deletion on a single failure; lease TTL decides |
+| Clock skew | server time is authoritative for leases |
+| DB corruption | restore backup; rescan CAS and manifests |
+
+## High availability
+
+v1 is single-node. The database is SQLite with WAL; backups are periodic
+snapshots plus a WAL checkpoint. The CAS is a directory; backups are rsync or
+snapshots.
+
+A future multi-server design needs:
+
+- Postgres or a distributed KV store;
+- a distributed lock service with fencing;
+- CAS replication;
+- a leader for GC;
+- consistent hashing for workers.
+
+Do not pretend SQLite is HA. Document the recovery procedure instead.
+
+## Implementation status
+
+| Feature | v0 |
+|---|---|
+| clients + leases | implemented |
+| artifact upsert + lookup | implemented |
+| dependency edges | implemented |
+| roots + reachability | implemented |
+| pin/trash/purge | implemented |
+| cost-ordered candidates | implemented |
+| build action dedup + status endpoints | implemented |
+| artifact lookup by action key | implemented |
+| GC endpoint | implemented |
+| suspect/offline reconciliation endpoint | implemented (periodic scanner planned) |
+| worker registry + heartbeat | implemented |
+| resource-aware worker pool | planned |
+| remote execution | planned |
+| read-only web dashboard | implemented |
+| Prometheus metrics | implemented |
+| structured tracing | partial (server startup; request spans planned) |

@@ -1,0 +1,15 @@
+[package]
+name = "saqima-package"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+saqima-common = { path = "../saqima-common" }
+semver.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

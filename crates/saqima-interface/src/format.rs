@@ -1,0 +1,195 @@
+use saqima_ast::{Expr, FnDef, GenericParam, LiteralKind, Param, Path, Type, UnOp};
+
+pub fn format_path(path: &Path) -> String {
+    let mut value = path.as_string();
+    if !path.args.is_empty() {
+        value.push('<');
+        value.push_str(
+            &path
+                .args
+                .iter()
+                .map(format_type)
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        value.push('>');
+    }
+    value
+}
+
+pub fn format_type(ty: &Type) -> String {
+    match ty {
+        Type::Path(path) => format_path(path),
+        Type::Ref { mutable, inner, .. } => {
+            if *mutable {
+                format!("&mut {}", format_type(inner))
+            } else {
+                format!("&{}", format_type(inner))
+            }
+        }
+        Type::Pointer { mutable, inner, .. } => {
+            if *mutable {
+                format!("*mut {}", format_type(inner))
+            } else {
+                format!("*const {}", format_type(inner))
+            }
+        }
+        Type::Tuple(types, _) => {
+            if types.is_empty() {
+                "()".to_string()
+            } else if types.len() == 1 {
+                format!("({},)", format_type(&types[0]))
+            } else {
+                format!(
+                    "({})",
+                    types.iter().map(format_type).collect::<Vec<_>>().join(", ")
+                )
+            }
+        }
+        Type::Unit(_) => "()".to_string(),
+        Type::Array { element, len, .. } => {
+            let length = len
+                .as_ref()
+                .map(|expr| format_expr_summary(expr))
+                .unwrap_or_else(|| "_".to_string());
+            format!("[{}; {}]", format_type(element), length)
+        }
+        Type::Slice(element, _) => format!("[{}]", format_type(element)),
+        Type::Fn { params, ret, .. } => {
+            let params = params
+                .iter()
+                .map(format_type)
+                .collect::<Vec<_>>()
+                .join(", ");
+            match ret {
+                Some(ret) => format!("fn({params}) -> {}", format_type(ret)),
+                None => format!("fn({params})"),
+            }
+        }
+        Type::Dyn { bounds, .. } => format!(
+            "dyn {}",
+            bounds
+                .iter()
+                .map(format_path)
+                .collect::<Vec<_>>()
+                .join(" + ")
+        ),
+        Type::Never(_) => "!".to_string(),
+        Type::Infer(_) => "_".to_string(),
+    }
+}
+
+pub fn format_generic_param(param: &GenericParam) -> String {
+    if param.bounds.is_empty() {
+        param.name.name.clone()
+    } else {
+        format!(
+            "{}: {}",
+            param.name.name,
+            param
+                .bounds
+                .iter()
+                .map(format_path)
+                .collect::<Vec<_>>()
+                .join(" + ")
+        )
+    }
+}
+
+pub fn format_generics(generics: &[GenericParam]) -> String {
+    if generics.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<{}>",
+            generics
+                .iter()
+                .map(format_generic_param)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+}
+
+fn format_param(param: &Param) -> String {
+    if param.is_self {
+        match &param.ty {
+            Type::Ref { mutable, .. } => {
+                if *mutable {
+                    "&mut self".to_string()
+                } else {
+                    "&self".to_string()
+                }
+            }
+            _ => {
+                if param.is_mut {
+                    "mut self".to_string()
+                } else {
+                    "self".to_string()
+                }
+            }
+        }
+    } else {
+        let prefix = if param.is_mut { "mut " } else { "" };
+        format!("{prefix}{}: {}", param.name.name, format_type(&param.ty))
+    }
+}
+
+pub fn format_fn_signature(function: &FnDef) -> String {
+    let mut value = String::new();
+    if function.is_async {
+        value.push_str("async ");
+    }
+    if function.is_unsafe {
+        value.push_str("unsafe ");
+    }
+    value.push_str("fn ");
+    value.push_str(&function.name.name);
+    value.push_str(&format_generics(&function.generics));
+    value.push('(');
+    value.push_str(
+        &function
+            .params
+            .iter()
+            .map(format_param)
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    value.push(')');
+    if let Some(ret) = &function.ret {
+        value.push_str(" -> ");
+        value.push_str(&format_type(ret));
+    }
+    if !function.effects.is_empty() {
+        value.push_str(" !{");
+        value.push_str(
+            &function
+                .effects
+                .iter()
+                .map(format_path)
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        value.push('}');
+    }
+    value
+}
+
+pub fn format_expr_summary(expr: &Expr) -> String {
+    match expr {
+        Expr::Literal(literal) => match &literal.kind {
+            LiteralKind::Int(value) | LiteralKind::Float(value) => value.clone(),
+            LiteralKind::String(value) => format!("{value:?}"),
+            LiteralKind::Char(value) => format!("{value:?}"),
+            LiteralKind::Bool(value) => value.to_string(),
+        },
+        Expr::Path(path) => format_path(path),
+        Expr::Unary { op, expr, .. } => format!("{}{}", unop(op), format_expr_summary(expr)),
+        Expr::Paren(expr, _) => format!("({})", format_expr_summary(expr)),
+        _ => "_".to_string(),
+    }
+}
+
+fn unop(op: &UnOp) -> &'static str {
+    op.as_str()
+}

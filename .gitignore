@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+.saqima/
+*.smi
+*.smb
+*.sir
+*.smeta
+*.smap
+.DS_Store
+/examples/*.ll
+/examples/features
+/examples/hello

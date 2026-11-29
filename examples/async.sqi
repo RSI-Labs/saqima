@@ -1,0 +1,18 @@
+module example.async;
+
+effect Network {
+    fn get(url: String) -> i32;
+}
+
+pub fn fetch_sync(url: String) -> i32 !{Network} {
+    1
+}
+
+pub async fn fetch(url: String) -> i32 !{Network} {
+    let response = await fetch_sync(url);
+    response
+}
+
+fn main() -> i32 {
+    0
+}

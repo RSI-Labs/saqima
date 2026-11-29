@@ -1,0 +1,8 @@
+[package]
+name = "saqima-std"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+saqima-runtime = { path = "../saqima-runtime" }

@@ -1,0 +1,19 @@
+//! Name resolution, type checking, effect checking and basic ownership
+//! checking for the Saqima 0.1 executable subset.
+//!
+//! The checker produces a typed program that the LLVM backend consumes. It is
+//! deliberately a separate crate from the parser so that the language server
+//! and the build driver share the same semantics.
+
+mod borrow;
+mod checker;
+mod hir;
+mod ty;
+
+pub use borrow::check_ownership;
+pub use checker::{check_module, CheckOutput, TypeChecker};
+pub use hir::*;
+pub use ty::Ty;
+
+#[cfg(test)]
+mod tests;
