@@ -958,6 +958,7 @@ dependencies = [
  "saqima-doc",
  "saqima-driver",
  "saqima-format",
+ "saqima-interface",
  "saqima-lint",
  "saqima-lsp",
  "saqima-package",

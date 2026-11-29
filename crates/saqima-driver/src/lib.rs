@@ -30,15 +30,16 @@ use saqima_codegen_llvm::{
     DebugMap, FunctionDef,
 };
 use saqima_common::{
-    hash_canonical_json, ContentHash, Diagnostic, INTERFACE_FORMAT_VERSION, MODULE_ABI_VERSION,
-    RUNTIME_ABI_VERSION,
+    hash_canonical_json, ContentHash, Diagnostic, Span, INTERFACE_FORMAT_VERSION,
+    MODULE_ABI_VERSION, RUNTIME_ABI_VERSION,
 };
 use saqima_interface::{InterfaceItem, ModuleInterface};
 use saqima_ir::{CanonicalFunction, CanonicalModule};
 use saqima_parser::parse_module;
 use saqima_query::{QueryDatabase, QueryError, QueryKey};
 use saqima_typeck::{
-    CachedFunctionBody, Externals, FunctionBodyCache, FunctionBodyKey, TypeChecker, TypedProgram,
+    CachedFunctionBody, EnumInfo, Externals, FieldInfo, FnSig, FunctionBodyCache, FunctionBodyKey,
+    StructInfo, Ty, TypeChecker, TypedProgram, VariantInfo,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -649,11 +650,66 @@ impl Compiler {
         output
     }
 
+    /// Check a source module against decoded `.smi` interface externals.
+    pub fn check_source_with_interface(
+        &self,
+        source: &str,
+        fallback_module: &str,
+        interface: &ModuleInterface,
+    ) -> CheckOutput {
+        self.check_source_with_interfaces(source, fallback_module, std::slice::from_ref(interface))
+    }
+
+    /// Check a source module against several decoded `.smi` interfaces.
+    pub fn check_source_with_interfaces(
+        &self,
+        source: &str,
+        fallback_module: &str,
+        interfaces: &[ModuleInterface],
+    ) -> CheckOutput {
+        let source_hash = ModuleInterface::source_hash(source);
+        match externals_from_interfaces(interfaces) {
+            Ok(externals) => self.check_source_with_externals_uncached(
+                source,
+                fallback_module,
+                source_hash,
+                externals,
+            ),
+            Err(message) => CheckOutput {
+                module: fallback_module.to_string(),
+                source_hash,
+                interface: None,
+                interface_hash: None,
+                abi: None,
+                typed: None,
+                ir: None,
+                diagnostics: vec![Diagnostic::error("SAQ2001", message, Span::empty(0))],
+                reused_bodies: BTreeSet::new(),
+                rechecked_bodies: BTreeSet::new(),
+            },
+        }
+    }
+
     fn check_source_uncached(
         &self,
         source: &str,
         fallback_module: &str,
         source_hash: ContentHash,
+    ) -> CheckOutput {
+        self.check_source_with_externals_uncached(
+            source,
+            fallback_module,
+            source_hash,
+            Externals::default(),
+        )
+    }
+
+    fn check_source_with_externals_uncached(
+        &self,
+        source: &str,
+        fallback_module: &str,
+        source_hash: ContentHash,
+        externals: Externals,
     ) -> CheckOutput {
         let parsed = parse_module(source);
         if !parsed.errors.is_empty() {
@@ -688,8 +744,7 @@ impl Compiler {
                 errors: Arc::clone(&self.body_errors),
             }) as Box<dyn FunctionBodyCache>
         });
-        let mut checker =
-            TypeChecker::with_externals(module, Externals::default()).with_source(source);
+        let mut checker = TypeChecker::with_externals(module, externals).with_source(source);
         if let Some(cache) = body_cache {
             checker = checker.with_body_cache(cache);
         }
@@ -764,6 +819,340 @@ impl Compiler {
         }
         Some(builder.build())
     }
+}
+
+/// Build a type-checking external surface from one decoded `.smi` interface.
+///
+/// This is deliberately a *consumer* of the stable interface model: it never
+/// reads the producing module's private AST or typed program. Function, struct
+/// and enum signatures are parsed back into the checker's type vocabulary.
+pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals, String> {
+    let mut known = BTreeMap::new();
+    for item in &interface.items {
+        match item {
+            InterfaceItem::Struct { name, .. } => {
+                known.insert(name.clone(), false);
+            }
+            InterfaceItem::Enum { name, .. } => {
+                known.insert(name.clone(), true);
+            }
+            _ => {}
+        }
+    }
+
+    let mut externals = Externals::default();
+    for item in &interface.items {
+        match item {
+            InterfaceItem::Struct {
+                name,
+                generics,
+                fields,
+                ..
+            } => {
+                let (generic_params, generic_bounds) = interface_generics(generics)?;
+                let fields = fields
+                    .iter()
+                    .enumerate()
+                    .map(|(index, field)| {
+                        Ok(FieldInfo {
+                            name: field.name.clone(),
+                            ty: parse_interface_type(&field.ty, &generic_params, &known)?,
+                            index,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                externals.structs.insert(
+                    name.clone(),
+                    StructInfo {
+                        name: name.clone(),
+                        fields,
+                        generic_params,
+                        generic_bounds,
+                        is_public: true,
+                    },
+                );
+            }
+            InterfaceItem::Enum {
+                name,
+                generics,
+                variants,
+            } => {
+                let (generic_params, generic_bounds) = interface_generics(generics)?;
+                let variants = variants
+                    .iter()
+                    .map(|variant| {
+                        let fields = variant
+                            .fields
+                            .iter()
+                            .map(|field| {
+                                let ty = field.split_once(": ").map(|(_, ty)| ty).unwrap_or(field);
+                                parse_interface_type(ty, &generic_params, &known)
+                            })
+                            .collect::<Result<Vec<_>, String>>()?;
+                        Ok(VariantInfo {
+                            name: variant.name.clone(),
+                            fields,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                externals.enums.insert(
+                    name.clone(),
+                    EnumInfo {
+                        name: name.clone(),
+                        variants,
+                        generic_params,
+                        generic_bounds,
+                        is_public: true,
+                    },
+                );
+            }
+            InterfaceItem::Function {
+                name,
+                is_async,
+                generics,
+                params,
+                ret,
+                effects,
+                ..
+            } => {
+                let (generic_params, generic_bounds) = interface_generics(generics)?;
+                let params = params
+                    .iter()
+                    .map(|param| parse_interface_type(&param.ty, &generic_params, &known))
+                    .collect::<Result<Vec<_>, String>>()?;
+                let ret = match ret {
+                    Some(ret) => parse_interface_type(ret, &generic_params, &known)?,
+                    None => Ty::Unit,
+                };
+                let signature = FnSig {
+                    module: interface.module.clone(),
+                    name: name.clone(),
+                    params,
+                    ret,
+                    effects: effects.iter().cloned().collect(),
+                    generic_bounds,
+                    generic_params,
+                    is_async: *is_async,
+                    is_public: true,
+                };
+                if externals
+                    .functions
+                    .insert(name.clone(), signature)
+                    .is_some()
+                {
+                    return Err(format!(
+                        "interface `{}` declares function `{name}` more than once",
+                        interface.module
+                    ));
+                }
+            }
+            InterfaceItem::Trait { name, .. } => {
+                externals.traits.insert(name.clone());
+            }
+            InterfaceItem::Effect { name, .. } => {
+                externals.effects.insert(name.clone());
+            }
+            InterfaceItem::Impl { .. }
+            | InterfaceItem::Const { .. }
+            | InterfaceItem::TypeAlias { .. } => {}
+        }
+    }
+    Ok(externals)
+}
+
+pub fn externals_from_interfaces(interfaces: &[ModuleInterface]) -> Result<Externals, String> {
+    let mut externals = Externals::default();
+    for interface in interfaces {
+        let other = externals_from_interface(interface)?;
+        externals.merge(&other)?;
+    }
+    Ok(externals)
+}
+
+type InterfaceGenerics = (Vec<String>, BTreeMap<String, Vec<String>>);
+
+fn interface_generics(generics: &[String]) -> Result<InterfaceGenerics, String> {
+    let mut names = Vec::new();
+    let mut bounds = BTreeMap::new();
+    for generic in generics {
+        let (name, generic_bounds) = match generic.split_once(':') {
+            Some((name, rest)) => (
+                name.trim(),
+                rest.split('+')
+                    .map(str::trim)
+                    .filter(|bound| !bound.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>(),
+            ),
+            None => (generic.trim(), Vec::new()),
+        };
+        if name.is_empty() {
+            return Err("interface contains an empty generic parameter".to_string());
+        }
+        names.push(name.to_string());
+        if !generic_bounds.is_empty() {
+            bounds.insert(name.to_string(), generic_bounds);
+        }
+    }
+    Ok((names, bounds))
+}
+
+fn parse_interface_type(
+    text: &str,
+    generics: &[String],
+    known: &BTreeMap<String, bool>,
+) -> Result<Ty, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("interface contains an empty type".to_string());
+    }
+    if text == "()" || text == "Unit" {
+        return Ok(Ty::Unit);
+    }
+    if text == "!" || text == "Never" {
+        return Ok(Ty::Never);
+    }
+    if let Some(rest) = text.strip_prefix("&mut ") {
+        return Ok(Ty::Ref {
+            mutable: true,
+            inner: Box::new(parse_interface_type(rest, generics, known)?),
+        });
+    }
+    if let Some(rest) = text.strip_prefix('&') {
+        return Ok(Ty::Ref {
+            mutable: false,
+            inner: Box::new(parse_interface_type(rest, generics, known)?),
+        });
+    }
+    if let Some(rest) = text.strip_prefix("*mut ") {
+        return Ok(Ty::Ptr {
+            mutable: true,
+            inner: Box::new(parse_interface_type(rest, generics, known)?),
+        });
+    }
+    if let Some(rest) = text.strip_prefix("*const ") {
+        return Ok(Ty::Ptr {
+            mutable: false,
+            inner: Box::new(parse_interface_type(rest, generics, known)?),
+        });
+    }
+    if let Some(rest) = text.strip_prefix("dyn ") {
+        let traits = split_top_level(rest, '+')
+            .into_iter()
+            .map(|trait_name| {
+                let name = trait_name.split('<').next().unwrap_or(trait_name).trim();
+                name.to_string()
+            })
+            .collect();
+        return Ok(Ty::Dyn {
+            traits,
+            bindings: BTreeMap::new(),
+        });
+    }
+    if let Some(inner) = text
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        let (element, length) = inner
+            .split_once(';')
+            .ok_or_else(|| format!("invalid array type `{text}`"))?;
+        let length = length
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| format!("invalid array length in `{text}`"))?;
+        return Ok(Ty::Array(
+            Box::new(parse_interface_type(element, generics, known)?),
+            length,
+        ));
+    }
+    if let Some(inner) = text
+        .strip_prefix("Task<")
+        .and_then(|rest| rest.strip_suffix('>'))
+    {
+        return Ok(Ty::Task(Box::new(parse_interface_type(
+            inner, generics, known,
+        )?)));
+    }
+    if generics.iter().any(|generic| generic == text) {
+        return Ok(Ty::Param(text.to_string()));
+    }
+    if let Some(primitive) = primitive_type(text) {
+        return Ok(primitive);
+    }
+    if let Some((name, args)) = split_named_generic(text) {
+        if generics.iter().any(|generic| generic == name) {
+            return Ok(Ty::Param(name.to_string()));
+        }
+        let args = split_top_level(args, ',')
+            .into_iter()
+            .map(|arg| parse_interface_type(arg, generics, known))
+            .collect::<Result<Vec<_>, String>>()?;
+        if !known.contains_key(name) {
+            return Err(format!("unknown interface type `{name}`"));
+        }
+        return Ok(Ty::Generic(name.to_string(), args));
+    }
+    if generics.iter().any(|generic| generic == "Self") && text == "Self" {
+        return Ok(Ty::Param("Self".to_string()));
+    }
+    match known.get(text) {
+        Some(false) => Ok(Ty::Struct(text.to_string())),
+        Some(true) => Ok(Ty::Enum(text.to_string())),
+        None if text == "Self" => Ok(Ty::Param("Self".to_string())),
+        None => Err(format!("unknown interface type `{text}`")),
+    }
+}
+
+fn primitive_type(text: &str) -> Option<Ty> {
+    Some(match text {
+        "bool" => Ty::Bool,
+        "i8" => Ty::I8,
+        "i16" => Ty::I16,
+        "i32" => Ty::I32,
+        "i64" => Ty::I64,
+        "i128" => Ty::I128,
+        "u8" => Ty::U8,
+        "u16" => Ty::U16,
+        "u32" => Ty::U32,
+        "u64" => Ty::U64,
+        "u128" => Ty::U128,
+        "usize" => Ty::Usize,
+        "isize" => Ty::Isize,
+        "f32" => Ty::F32,
+        "f64" => Ty::F64,
+        "char" => Ty::Char,
+        "String" => Ty::String,
+        "str" => Ty::Str,
+        _ => return None,
+    })
+}
+
+fn split_named_generic(text: &str) -> Option<(&str, &str)> {
+    let open = text.find('<')?;
+    let name = text[..open].trim();
+    if name.is_empty() || !text.ends_with('>') {
+        return None;
+    }
+    Some((name, &text[open + 1..text.len() - 1]))
+}
+
+fn split_top_level(text: &str, separator: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '<' | '[' | '(' => depth += 1,
+            '>' | ']' | ')' => depth -= 1,
+            _ if ch == separator && depth == 0 => {
+                parts.push(text[start..index].trim());
+                start = index + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(text[start..].trim());
+    parts
 }
 
 fn build_abi_descriptor(
@@ -1428,6 +1817,54 @@ mod tests {
         assert!(output.is_ok());
         assert_eq!(output.module, "hello");
     }
+    #[test]
+    fn cross_version_smi_interface_import_typechecks() {
+        use saqima_interface::{InterfaceArtifact, InterfaceHost};
+
+        let decoded = InterfaceArtifact::decode_json(include_str!(
+            "../../saqima-interface/fixtures/old-lib.smi.json"
+        ))
+        .unwrap();
+        let report = decoded.check_compatibility(&InterfaceHost::current());
+        assert!(report.compatible, "{:?}", report.errors);
+        assert!(report.cross_version);
+
+        let compiler = Compiler::new();
+        let source = r#"
+            module app;
+            import lib;
+            fn main() -> i32 {
+                let point = origin();
+                add(point.x, 2)
+            }
+        "#;
+        let output = compiler.check_source_with_interface(source, "app.sqi", &decoded.interface);
+        assert!(output.is_ok(), "{:?}", output.diagnostics);
+        assert_eq!(
+            output
+                .typed
+                .as_ref()
+                .and_then(|program| program.functions.get("main"))
+                .map(|function| &function.ret),
+            Some(&Ty::I32)
+        );
+
+        let bad = compiler.check_source_with_interface(
+            r#"
+            module app;
+            import lib;
+            fn main() -> i32 { add(true, 2) }
+            "#,
+            "app.sqi",
+            &decoded.interface,
+        );
+        assert!(!bad.is_ok());
+        assert!(bad
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "SAQ1004"));
+    }
+
     #[test]
     fn cross_compiler_stable_abi_fixture_links_and_runs() {
         use saqima_abi::{check_artifact_compatibility, AbiHost, ModuleAbiDescriptor, TargetInfo};

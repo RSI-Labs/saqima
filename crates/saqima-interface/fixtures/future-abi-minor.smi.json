@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "format_version": 1,
+  "format_minor": 0,
+  "module_abi_version": 1,
+  "module_abi_minor": 1,
+  "language_edition": "2026",
+  "producer_version": "0.0.9",
+  "runtime_abi_requirements": [],
+  "interface_hash": "6d60f5cce557460a02f25352d5f0a608a6a7b8ffb5a68d4338be3b62262f3a8e",
+  "interface": {
+    "format_version": 1,
+    "module": "lib",
+    "language_edition": "2026",
+    "module_abi_version": 1,
+    "runtime_abi_requirements": [],
+    "dependencies": [],
+    "imports": [],
+    "items": [
+      {
+        "kind": "struct",
+        "name": "Point",
+        "layout": "opaque",
+        "generics": [],
+        "fields": [
+          {
+            "name": "x",
+            "ty": "i32",
+            "public": true
+          },
+          {
+            "name": "y",
+            "ty": "i32",
+            "public": true
+          }
+        ]
+      },
+      {
+        "kind": "function",
+        "name": "add",
+        "signature": "fn add(a: i32, b: i32) -> i32",
+        "is_async": false,
+        "generics": [],
+        "params": [
+          {
+            "name": "a",
+            "ty": "i32",
+            "is_self": false
+          },
+          {
+            "name": "b",
+            "ty": "i32",
+            "is_self": false
+          }
+        ],
+        "ret": "i32",
+        "effects": []
+      },
+      {
+        "kind": "function",
+        "name": "origin",
+        "signature": "fn origin() -> Point",
+        "is_async": false,
+        "generics": [],
+        "params": [],
+        "ret": "Point",
+        "effects": []
+      }
+    ]
+  }
+}

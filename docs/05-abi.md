@@ -97,9 +97,45 @@ ModuleInterface
     TypeAlias { name, ty }
 ```
 
-v0 encodes this as canonical JSON. The binary encoding is a later change; the
-identity is already stable because `interface_hash()` hashes the canonicalized
-model, not the bytes.
+v0 encodes the interface as canonical JSON. The identity is stable because
+`interface_hash()` hashes the canonicalized model, not the bytes.
+
+### Versioned `.smi` artifact
+
+The file artifact wraps the interface in an explicit decoder envelope:
+
+```text
+InterfaceArtifact
+  schema_version
+  format_version + format_minor
+  module_abi_version + module_abi_minor
+  language_edition
+  producer_version
+  runtime_abi_requirements
+  interface_hash            BLAKE3 of the embedded interface
+  interface                 ModuleInterface
+```
+
+`InterfaceArtifact::decode_json` rejects:
+
+- unknown envelope schema;
+- envelope/interface format, ABI, edition or runtime metadata mismatch;
+- a stored interface hash that differs from the embedded interface.
+
+`InterfaceArtifact::check_compatibility(InterfaceHost)` then rejects format or
+module-ABI major mismatches, future minors, unsupported language editions and
+missing runtime capabilities. Older minors are accepted. Decode/gate happens
+before any consumer parses signatures.
+
+CLI:
+
+```text
+saq interface <source> --artifact module.smi
+saq interface-check module.smi consumer.sqi [--json]
+```
+
+`interface-check` typechecks the consumer against the decoded public
+functions/structs/enums. No private AST or producing compiler state is read.
 
 ### Interface hash
 
@@ -408,9 +444,12 @@ runs. Source-level compilation alone is not sufficient.
    the generated drop state machine runs on `cancel`, `await` cleanup and
    executor shutdown. Initialization/move flags cover owned parameters,
    locals and results. The async-drop ABI is internal (not a stable boundary).
-2. **Cross-version metadata.** Stable binary linking and ABI admission are
-   implemented; cross-version *type checking* still requires a frozen `.smi`
-   metadata decoder and is not complete.
+2. **Cross-version metadata.** Stable binary linking, ABI admission, a versioned
+   `.smi` decoder/gate and consumer type checking for functions/structs/enums
+   are implemented. The interface-to-externals parser currently covers the
+   concrete type surface used by the checker (primitives, refs/pointers, arrays,
+   `Task`, generics and `dyn` names); cross-version trait-method/effect-handler
+   reconstruction and the full type syntax remain pending.
 3. **Trait object layout.** Freeze it or require explicit vtables.
 4. **Unwinding.** v1 uses abort at the stable boundary or catches into status.
 5. **LTO.** Cross-module LTO is not compatible with a frozen boundary; it is an

@@ -780,6 +780,58 @@ repeated. The project action key includes the checked program (bodies, supertrai
 - a project query database is required for incremental reuse; `Project::check`
   remains a full rebuild path.
 
+## 4f. Imported `.smi` interfaces
+
+`saqima-interface` exposes a versioned `InterfaceArtifact` envelope around the
+canonical `ModuleInterface`:
+
+```text
+schema_version
+format_version + format_minor
+module_abi_version + module_abi_minor
+language_edition
+producer_version
+runtime_abi_requirements
+interface_hash
+interface
+```
+
+`decode_json` validates envelope/interface metadata consistency and recomputes
+the interface hash. `check_compatibility(InterfaceHost)` applies the same
+major/minor/edition/runtime policy as the ABI gate before the checker sees any
+signature.
+
+`saqima-driver::externals_from_interface` converts the decoded public surface
+into `Externals`:
+
+- struct fields and generic parameters;
+- enum variants and payload types;
+- free function params/return/effects/generics;
+- visible traits and effects.
+
+The consumer source is then checked with
+`Compiler::check_source_with_interface`; no private AST, typed program or
+compiler-private metadata from the producer is read.
+
+```text
+saq interface <source> --artifact module.smi
+saq interface-check module.smi consumer.sqi
+```
+
+Type strings are parsed back into `Ty` for primitives, structs/enums, generic
+instances, `&`/`&mut`, raw pointers, arrays, `Task<T>` and `dyn` trait names.
+Unresolved type names are a structured `SAQ2001` error.
+
+Limitations:
+
+- trait method signatures and effect handler methods are not reconstructed from
+  the textual interface method lists yet, so cross-version trait/effect calls
+  are not typechecked through `.smi`;
+- function-type and slice type syntax are not part of the imported type parser
+  yet;
+- the decoder is JSON-backed; a binary `.smi` encoding and signature/provenance
+  metadata are future work.
+
 ## 5. Async checking and tasks
 
 - `async fn` is typed with its declared return type; codegen wraps it in a

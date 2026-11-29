@@ -102,8 +102,8 @@ Implemented now:
 - `saqima-runtime` (`block_on`, capabilities), `saqima-lsp` JSON-RPC loop with formatting/code actions, `saqima-worker` sandbox/execution boundary, and `saqima-dbg`/`saqdbg` debug builds + LLDB integration.
 
 Not implemented yet: explicit lifetime syntax, aggregate continuation values,
-live CPU/memory-pressure scheduling and full cross-version type-checking
-conformance.
+live CPU/memory-pressure scheduling and full cross-version trait/effect
+interface conformance.
 
 ## 3. The architecture in one diagram
 
@@ -154,7 +154,7 @@ flowchart LR
 | P3 | incremental compiler | partial: ActionKey, interface split, canonical IR, persistent check queries, function-granular value/body reuse, project-wide module/function dependency cache, cross-package graph invalidation, IR-keyed codegen cache, incremental project linking, LRU/byte quotas and a persistent package metadata cache with signing/vendoring |
 | P4 | multi-agent cache | partial: server/client, leases, roots, GC, actions, worker claim/lease/heartbeat/complete, resource-aware admission (capabilities/CPU/memory/sandbox), sandboxed worker execution with logs, remote source build and dashboard; live pressure scheduling and quota enforcement pending |
 | P5 | packages and tools | partial: manifest/lockfile/resolver, registry, LSP diagnostics + formatting/code actions + definition/completion/rename/hover/signature help/semantic tokens + workspace index/references/cancellation, canonical formatter, AST linter, test runner, docs generator and `saqdbg`; completion resolve and mid-request cancellation pending |
-| P6 | stable ABI | partial: versioned host/artifact descriptors, minor-range admission, cross-compiler stable-boundary checks, fixtures and an old-artifact/current-module link+run; full conformance matrix, cross-version type checking and async/effect/generic ABI conformance pending |
+| P6 | stable ABI | partial: versioned host/artifact descriptors, minor-range admission, cross-compiler stable-boundary checks, fixtures and an old-artifact/current-module link+run; full conformance matrix, cross-version trait/effect interface reconstruction and async/effect/generic ABI conformance pending |
 
 Detailed exit criteria are in [`docs/14-roadmap.md`](docs/14-roadmap.md).
 

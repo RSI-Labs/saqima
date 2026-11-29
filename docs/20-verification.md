@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 526
+total tests: 532
 ```
 
 Coverage includes:
@@ -103,6 +103,8 @@ Coverage includes:
   stable-boundary link and run;
 - method-bearing disjoint trait impls with impl-self-type method keys, static
   and dynamic dispatch, and unchanged overlap rejection;
+- versioned `.smi` artifact decoding/gating and cross-version consumer
+  typechecking of imported functions, structs and enums;
 - async task spawn on a work-stealing pool, join/result propagation,
   cooperative cancellation, global shutdown, task async drop and thread-local
   effect handler isolation;
@@ -3345,6 +3347,135 @@ same self type remain overlapping and are rejected. Method visibility and
 cross-module exported method bodies still follow the existing public-method
 rules.
 
+## 4am. Cross-version `.smi` interface type checking
+
+`.smi` files now use a versioned envelope:
+
+```text
+schema_version
+format_version + format_minor
+module_abi_version + module_abi_minor
+language_edition
+producer_version
+runtime_abi_requirements
+interface_hash
+interface
+```
+
+Decoding validates envelope/interface metadata agreement and recomputes the
+interface hash. The compatibility gate rejects:
+
+- unknown schema;
+- format or module ABI major mismatch;
+- future format/ABI minor;
+- unsupported language edition;
+- missing runtime capability;
+- mismatched stored interface hash.
+
+Older minors are accepted. The gate runs before signatures are parsed.
+
+### Positive cross-version import
+
+Fixture `crates/saqima-interface/fixtures/old-lib.smi.json` was produced by a
+`0.0.9` producer. It declares `Point`, `add`, and `origin`. A current source file
+imports and typechecks against it:
+
+```text
+$ saq interface-check \
+    crates/saqima-interface/fixtures/old-lib.smi.json \
+    /tmp/saqima-check-iface-app.sqi
+interface: lib producer=0.0.9 format=1.0 module_abi=1.0
+  interface-format-major: ok (artifact 1, host 1)
+  interface-format-minor: ok (artifact 1.0, host 1.0)
+  module-abi-major: ok (artifact 1, host 1)
+  module-abi-minor: ok (artifact 1.0, host 1.0)
+  language-edition: ok (artifact `2026`)
+  runtime-capabilities: ok (all runtime capabilities are available)
+typecheck: ok (cross-version: true)
+```
+
+The consumer uses the imported struct field and function return type:
+
+```saqima
+import lib;
+fn main() -> i32 {
+    let point = origin();
+    add(point.x, 2)
+}
+```
+
+No producer AST or typed program is read; the exported function/struct surface is
+converted to `Externals` and typechecked normally.
+
+### Negative gate
+
+```text
+$ saq interface-check \
+    crates/saqima-interface/fixtures/future-format-minor.smi.json \
+    /tmp/saqima-check-iface-app.sqi
+...
+incompatible: interface format minor 1 is newer than host 0
+Error: interface artifact is incompatible with the host
+```
+
+### Negative imported typecheck
+
+```text
+$ cat /tmp/saqima-check-iface-bad.sqi
+module app;
+import lib;
+fn main() -> i32 { add(true, 2) }
+
+$ saq interface-check old-lib.smi.json /tmp/saqima-check-iface-bad.sqi
+Error[SAQ1004]: argument 1 of `add` expects `i32`, found `bool`
+Error: cross-version interface typecheck failed
+```
+
+The CLI smoke (`scripts/check.sh`) asserts both negative cases and a current
+artifact roundtrip:
+
+```text
+saq interface lib.sqi --artifact /tmp/saqima-check-current.smi
+saq interface-check /tmp/saqima-check-current.smi app.sqi
+typecheck: ok (cross-version: false)
+```
+
+### Evidence
+
+```text
+$ cargo test -p saqima-interface --quiet
+running 12 tests
+............
+test result: ok. 12 passed
+
+$ cargo test -p saqima-driver --quiet cross_version_smi
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-cli --quiet interface_check_cli
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test --workspace --quiet
+tests=532
+```
+
+Coverage:
+
+- `versioned_fixtures_decode_and_gate_correctly`
+- `roundtrips_and_validates_metadata_and_hash`
+- `cross_version_minor_and_older_producer_are_compatible`
+- `future_versions_editions_and_runtime_are_rejected`
+- `cross_version_smi_interface_import_typechecks`
+- `interface_check_cli_accepts_old_smi_and_rejects_future_or_bad_source`
+
+Limitations: trait methods and effect handler methods are not reconstructed from
+`.smi` textual method lists yet; function-type/slice syntax is not parsed back;
+the encoding is JSON, and interface signatures/provenance are not signed. These
+remain on the P6 conformance roadmap.
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -3448,7 +3579,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 27 workspace crates
-~52,200 lines of Rust
+~53,300 lines of Rust
 ```
 
 ## 7. What this does not prove

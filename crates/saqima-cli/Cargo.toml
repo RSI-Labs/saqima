@@ -22,6 +22,7 @@ saqima-dbg = { path = "../saqima-dbg" }
 saqima-doc = { path = "../saqima-doc" }
 saqima-driver = { path = "../saqima-driver" }
 saqima-format = { path = "../saqima-format" }
+saqima-interface = { path = "../saqima-interface" }
 saqima-lint = { path = "../saqima-lint" }
 saqima-lsp = { path = "../saqima-lsp" }
 saqima-package = { path = "../saqima-package" }

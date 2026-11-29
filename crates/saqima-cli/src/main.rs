@@ -150,7 +150,19 @@ enum Command {
         args: Vec<String>,
     },
     /// Print the canonical `.smi` interface for a source file.
-    Interface { path: PathBuf },
+    Interface {
+        path: PathBuf,
+        /// Write a versioned `.smi` artifact envelope.
+        #[arg(long)]
+        artifact: Option<PathBuf>,
+    },
+    /// Decode a versioned `.smi` artifact and typecheck a source against it.
+    InterfaceCheck {
+        artifact: PathBuf,
+        source: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// Print the stable ABI descriptor and optionally check compatibility.
     Abi {
         path: PathBuf,
@@ -600,7 +612,12 @@ async fn main() -> Result<()> {
             query_db.as_deref(),
             &args,
         ),
-        Command::Interface { path } => run_interface(&path),
+        Command::Interface { path, artifact } => run_interface(&path, artifact.as_deref()),
+        Command::InterfaceCheck {
+            artifact,
+            source,
+            json,
+        } => run_interface_check(&artifact, &source, json),
         Command::Abi {
             path,
             check,
@@ -1478,13 +1495,97 @@ fn parse_opt_level(value: &str) -> Result<OptLevel> {
     }
 }
 
-fn run_interface(path: &PathBuf) -> Result<()> {
+fn run_interface(path: &PathBuf, artifact: Option<&std::path::Path>) -> Result<()> {
     let compiler = Compiler::new();
     let output = compiler.check_path(path)?;
     let interface = output
         .interface
         .ok_or_else(|| anyhow::anyhow!("source did not produce a valid interface"))?;
     println!("{}", interface.to_json_pretty()?);
+    if let Some(path) = artifact {
+        let artifact =
+            saqima_interface::InterfaceArtifact::new(interface, env!("CARGO_PKG_VERSION"));
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(path, artifact.encode_json()?)
+            .with_context(|| format!("writing {}", path.display()))?;
+        println!("interface artifact: {}", path.display());
+    }
+    Ok(())
+}
+
+fn run_interface_check(
+    artifact_path: &std::path::Path,
+    source_path: &std::path::Path,
+    json: bool,
+) -> Result<()> {
+    let text = std::fs::read_to_string(artifact_path)
+        .with_context(|| format!("reading {}", artifact_path.display()))?;
+    let artifact = saqima_interface::InterfaceArtifact::decode_json(&text)?;
+    let host = saqima_interface::InterfaceHost::current();
+    let report = artifact.check_compatibility(&host);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "module": artifact.interface.module,
+                "producer_version": artifact.producer_version,
+                "interface_hash": artifact.interface_hash,
+                "compatibility": report,
+            }))?
+        );
+    } else {
+        println!(
+            "interface: {} producer={} format={}.{} module_abi={}.{}",
+            artifact.interface.module,
+            artifact.producer_version,
+            artifact.format_version,
+            artifact.format_minor,
+            artifact.module_abi_version,
+            artifact.module_abi_minor
+        );
+        for check in &report.checks {
+            println!(
+                "  {}: {} ({})",
+                check.rule,
+                if check.passed { "ok" } else { "FAILED" },
+                check.detail
+            );
+        }
+    }
+    if !report.compatible {
+        for error in &report.errors {
+            eprintln!("incompatible: {error}");
+        }
+        anyhow::bail!("interface artifact is incompatible with the host");
+    }
+    let source = std::fs::read_to_string(source_path)
+        .with_context(|| format!("reading {}", source_path.display()))?;
+    let compiler = Compiler::new();
+    let output = compiler.check_source_with_interface(
+        &source,
+        &source_path.display().to_string(),
+        &artifact.interface,
+    );
+    if !json {
+        for diagnostic in &output.diagnostics {
+            if diagnostic.is_error() {
+                eprintln!(
+                    "{:?}[{}]: {}",
+                    diagnostic.severity, diagnostic.code, diagnostic.message
+                );
+            }
+        }
+    }
+    if !output.is_ok() {
+        anyhow::bail!("cross-version interface typecheck failed");
+    }
+    if !json {
+        println!("typecheck: ok (cross-version: {})", report.cross_version);
+    }
     Ok(())
 }
 
@@ -2814,6 +2915,34 @@ mod tests {
             cache_dir: directory.path().join("package-cache"),
         })
         .is_err());
+    }
+
+    #[test]
+    fn interface_check_cli_accepts_old_smi_and_rejects_future_or_bad_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("app.sqi");
+        std::fs::write(
+            &source,
+            "module app;\nimport lib;\nfn main() -> i32 {\n    let point = origin();\n    add(point.x, 2)\n}\n",
+        )
+        .unwrap();
+        let fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../saqima-interface/fixtures");
+        run_interface_check(&fixtures.join("old-lib.smi.json"), &source, false).unwrap();
+        assert!(run_interface_check(
+            &fixtures.join("future-format-minor.smi.json"),
+            &source,
+            false
+        )
+        .is_err());
+
+        let bad = directory.path().join("bad.sqi");
+        std::fs::write(
+            &bad,
+            "module app;\nimport lib;\nfn main() -> i32 { add(true, 2) }\n",
+        )
+        .unwrap();
+        assert!(run_interface_check(&fixtures.join("old-lib.smi.json"), &bad, false).is_err());
     }
 
     #[test]

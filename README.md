@@ -27,7 +27,7 @@ Rust workspace that proves the architecture end to end:
   monomorphization, `if`/`while`/`loop`/`match`, casts and print/exit builtins;
 - IR-native canonical-IR lowering to LLVM IR and native executable generation through `clang`;
 - immutable `.smi` module interfaces and interface hashing;
-- stable ABI descriptors, versioned minor-range admission, cross-compiler stable-boundary checks and `saq abi-check`;
+- stable ABI descriptors, versioned minor-range admission, cross-compiler stable-boundary checks, `saq abi-check`, and versioned `.smi` decoding/gating with cross-version consumer typechecking;
 - complete `ActionKey` construction, a local action cache and in-flight
   deduplication;
 - local content-addressed store (CAS);
@@ -101,7 +101,7 @@ crates/
   saqima-ast/           syntax tree
   saqima-parser/        recursive-descent parser
   saqima-typeck/        name/type/effect/ownership checking
-  saqima-interface/     immutable .smi interface and interface hash
+  saqima-interface/     immutable .smi interface, versioned artifact gate and hash
   saqima-abi/           stable ABI descriptors and compatibility checks
   saqima-build/         ActionKey, build actions, single-flight queue
   saqima-cas/           local content-addressed store

@@ -147,7 +147,7 @@ the changed interface; even then, B's own `InterfaceHash` may remain unchanged.
 | `saqima-lexer` | tokens | done |
 | `saqima-ast` | syntax tree | done |
 | `saqima-parser` | parser | done |
-| `saqima-interface` | `.smi` model + interface hash | done |
+| `saqima-interface` | `.smi` model, interface hash, versioned artifact decoder/gate | done |
 | `saqima-format` | canonical formatter + `saqfmt` binary | done (AST + comment trivia) |
 | `saqima-lint` | AST linter + `saqlint` binary | done (4 rules + parse errors) |
 | `saqima-test` | `#[test]` discovery, parallel build/run, hermetic cache, `saqtest` | done |

@@ -5,8 +5,14 @@
 //! only from public, semantically relevant facts. Private bodies, comments and
 //! formatting never change it.
 
+mod artifact;
 mod format;
 mod model;
+
+pub use artifact::{
+    default_runtime_capabilities, InterfaceArtifact, InterfaceCheck, InterfaceCompatibilityError,
+    InterfaceCompatibilityReport, InterfaceDecodeError, InterfaceHost, INTERFACE_ARTIFACT_SCHEMA,
+};
 
 pub use format::{format_fn_signature, format_type};
 pub use model::{

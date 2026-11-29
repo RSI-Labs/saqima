@@ -325,6 +325,52 @@ if cargo run --quiet -p saqima-cli -- abi-check /tmp/saqima-check-abi-bad.json \
 fi
 grep -q "module ABI version 2 is incompatible" /tmp/saqima-check-abi-bad.log
 
+echo "==> cross-version .smi interface smoke test"
+cat > /tmp/saqima-check-iface-lib.sqi <<'EOF'
+module lib;
+pub struct Point { pub x: i32, pub y: i32 }
+pub fn add(a: i32, b: i32) -> i32 { a + b }
+pub fn origin() -> Point { Point { x: 0, y: 0 } }
+EOF
+cat > /tmp/saqima-check-iface-app.sqi <<'EOF'
+module app;
+import lib;
+fn main() -> i32 {
+    let point = origin();
+    add(point.x, 2)
+}
+EOF
+cargo run --quiet -p saqima-cli -- interface /tmp/saqima-check-iface-lib.sqi \
+  --artifact /tmp/saqima-check-current.smi > /tmp/saqima-check-current-smi.log
+cargo run --quiet -p saqima-cli -- interface-check \
+  /tmp/saqima-check-current.smi /tmp/saqima-check-iface-app.sqi \
+  > /tmp/saqima-check-current-smi-check.log
+grep -q "typecheck: ok" /tmp/saqima-check-current-smi-check.log
+cargo run --quiet -p saqima-cli -- interface-check \
+  crates/saqima-interface/fixtures/old-lib.smi.json \
+  /tmp/saqima-check-iface-app.sqi > /tmp/saqima-check-old-smi.log
+grep -q "cross-version: true" /tmp/saqima-check-old-smi.log
+if cargo run --quiet -p saqima-cli -- interface-check \
+  crates/saqima-interface/fixtures/future-format-minor.smi.json \
+  /tmp/saqima-check-iface-app.sqi \
+  > /tmp/saqima-check-future-smi.log 2>&1; then
+  echo "future interface format unexpectedly passed"
+  exit 1
+fi
+grep -q "interface format minor 1 is newer" /tmp/saqima-check-future-smi.log
+cat > /tmp/saqima-check-iface-bad.sqi <<'EOF'
+module app;
+import lib;
+fn main() -> i32 { add(true, 2) }
+EOF
+if cargo run --quiet -p saqima-cli -- interface-check \
+  crates/saqima-interface/fixtures/old-lib.smi.json \
+  /tmp/saqima-check-iface-bad.sqi > /tmp/saqima-check-bad-smi.log 2>&1; then
+  echo "bad interface typecheck unexpectedly passed"
+  exit 1
+fi
+grep -q "SAQ1004" /tmp/saqima-check-bad-smi.log
+
 echo "==> package manifest smoke test"
 cargo run -p saqima-cli -- package check examples/saqima.toml
 
