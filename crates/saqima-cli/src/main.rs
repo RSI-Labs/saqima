@@ -37,6 +37,14 @@ enum Command {
         path: PathBuf,
         #[arg(long)]
         json: bool,
+        #[arg(long)]
+        query_db: Option<PathBuf>,
+    },
+    /// Print the versioned canonical IR for a source file.
+    Ir {
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
     },
     /// Type-check, lower to LLVM IR and produce a native executable.
     Build {
@@ -221,7 +229,12 @@ impl ActionArg {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Check { path, json } => run_check(&path, json),
+        Command::Check {
+            path,
+            json,
+            query_db,
+        } => run_check(&path, json, query_db.as_deref()),
+        Command::Ir { path, json } => run_ir(&path, json),
         Command::Build {
             path,
             optimization,
@@ -311,11 +324,17 @@ async fn main() -> Result<()> {
     }
 }
 
-fn run_check(path: &PathBuf, json: bool) -> Result<()> {
+fn run_check(path: &PathBuf, json: bool, query_db: Option<&std::path::Path>) -> Result<()> {
     if path.is_dir() {
+        if query_db.is_some() {
+            anyhow::bail!("--query-db is currently supported for single-file checks");
+        }
         return run_project_check(path, json);
     }
-    let compiler = Compiler::new();
+    let compiler = match query_db {
+        Some(path) => Compiler::open_query_database(path)?,
+        None => Compiler::new(),
+    };
     let output = compiler.check_path(path)?;
 
     let ok = output.is_ok();
@@ -324,6 +343,8 @@ fn run_check(path: &PathBuf, json: bool) -> Result<()> {
             "module": &output.module,
             "source_hash": &output.source_hash,
             "interface_hash": &output.interface_hash,
+            "ir_version": output.ir.as_ref().map(|ir| ir.ir_version),
+            "ir_hash": &output.ir_hash(),
             "interface": &output.interface,
             "abi": &output.abi,
             "diagnostics": &output.diagnostics,
@@ -335,6 +356,17 @@ fn run_check(path: &PathBuf, json: bool) -> Result<()> {
         match output.interface_hash {
             Some(hash) => println!("interface hash: {hash}"),
             None => println!("interface hash: <invalid>"),
+        }
+        if let Some(ir) = &output.ir {
+            println!("canonical ir: v{} {}", ir.ir_version, ir.content_hash());
+        }
+        if let Some(stats) = compiler.query_stats() {
+            println!(
+                "query cache: hits={} misses={} entries={}",
+                compiler.query_hits(),
+                compiler.query_misses(),
+                stats.entries
+            );
         }
         if output.diagnostics.is_empty() {
             println!("diagnostics: none");
@@ -350,6 +382,22 @@ fn run_check(path: &PathBuf, json: bool) -> Result<()> {
 
     if !ok {
         std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn run_ir(path: &PathBuf, json: bool) -> Result<()> {
+    let compiler = Compiler::new();
+    let output = compiler.check_path(path)?;
+    let ir = output
+        .ir
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("source did not produce canonical IR"))?;
+    if json {
+        println!("{}", ir.to_json_pretty()?);
+    } else {
+        print!("{}", ir.to_text());
+        println!("ir hash: {}", ir.content_hash());
     }
     Ok(())
 }
@@ -535,6 +583,9 @@ fn run_build(
     println!("interface hash: {interface_hash}");
     println!("interface object: {interface_object}");
     println!("action key: {}", key.content_hash());
+    if let Some(ir) = &output.ir {
+        println!("canonical ir: v{} {}", ir.ir_version, ir.content_hash());
+    }
 
     match backend {
         BackendArg::Stub => {

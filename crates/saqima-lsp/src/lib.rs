@@ -6,9 +6,10 @@
 //! and the LSP `Content-Length` framing.
 
 use std::io::{self, BufRead, Write};
+use std::path::Path;
 
 use saqima_common::Diagnostic;
-use saqima_driver::Compiler;
+use saqima_driver::{Compiler, DriverError};
 use serde_json::{json, Value};
 
 #[derive(Debug, Default, Clone)]
@@ -21,6 +22,25 @@ impl LanguageServer {
         Self {
             compiler: Compiler::new(),
         }
+    }
+
+    /// Open the language server with a persistent query database.
+    pub fn with_query_database(path: impl AsRef<Path>) -> Result<Self, DriverError> {
+        Ok(Self {
+            compiler: Compiler::open_query_database(path)?,
+        })
+    }
+
+    pub fn query_hits(&self) -> u64 {
+        self.compiler.query_hits()
+    }
+
+    pub fn query_misses(&self) -> u64 {
+        self.compiler.query_misses()
+    }
+
+    pub fn query_stats(&self) -> Option<saqima_driver::QueryStats> {
+        self.compiler.query_stats()
     }
 
     /// Parse and check a document without touching the filesystem.
@@ -315,5 +335,30 @@ mod tests {
         run_loop(&LanguageServer::new(), &mut reader, &mut output).unwrap();
         let output = String::from_utf8(output).unwrap();
         assert!(output.contains("-32601"));
+    }
+}
+
+#[cfg(test)]
+mod query_tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_are_memoized_in_the_persistent_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lsp-query.db");
+        let server = LanguageServer::with_query_database(&path).unwrap();
+        let source = "module demo; fn f() -> i32 { 42 }";
+        let first = server.diagnostics("file:///demo.sqi", source);
+        assert!(first.is_empty());
+        assert_eq!(server.query_misses(), 1);
+        let second = server.diagnostics("file:///demo.sqi", source);
+        assert!(second.is_empty());
+        assert_eq!(server.query_hits(), 1);
+        assert_eq!(server.query_stats().unwrap().entries, 1);
+
+        let changed = server.diagnostics("file:///demo.sqi", "module demo; fn f() -> i32 { 43 }");
+        assert!(changed.is_empty());
+        assert_eq!(server.query_misses(), 2);
+        assert_eq!(server.query_stats().unwrap().entries, 2);
     }
 }

@@ -87,7 +87,8 @@ without querying mutable registry metadata.
 The v0 CLI is `saq`.
 
 ```text
-saq check <path> [--json]
+saq check <path> [--json] [--query-db <db>]
+saq ir <path> [--json]
 saq build <path> [--optimization] [--backend llvm|stub] [--output]
                  [--emit-ir] [--run] [--server URL] [--root DIR]
 saq run <path> [--optimization] [-- program args]
@@ -138,6 +139,8 @@ saq build examples/project --optimization release --run
 saq check examples/project
 saq abi examples/hello.sqi --check
 saq check examples/hello.sqi --json
+saq check examples/hello.sqi --query-db /tmp/saqima-query.db
+saq ir examples/hello.sqi
 saq action-key examples/hello.sqi --optimization release
 saq cache put examples/hello.sqi
 saq package check examples/saqima.toml

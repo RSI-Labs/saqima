@@ -13,8 +13,11 @@
 pub mod project;
 
 pub use project::{Project, ProjectCheck, ProjectError, ProjectModule, ProjectModuleCheck};
+pub use saqima_query::QueryStats;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use saqima_abi::{
     AsyncOperationAbi, CallingConvention, ErrorContract, FunctionAbi, ModuleAbiDescriptor,
@@ -26,8 +29,11 @@ use saqima_common::{
     ContentHash, Diagnostic, INTERFACE_FORMAT_VERSION, MODULE_ABI_VERSION, RUNTIME_ABI_VERSION,
 };
 use saqima_interface::{InterfaceItem, ModuleInterface};
+use saqima_ir::CanonicalModule;
 use saqima_parser::parse_module;
+use saqima_query::{QueryDatabase, QueryError, QueryKey};
 use saqima_typeck::TypedProgram;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -38,9 +44,11 @@ pub enum DriverError {
         #[source]
         source: std::io::Error,
     },
+    #[error("query database error: {0}")]
+    Query(#[from] QueryError),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckOutput {
     pub module: String,
     pub source_hash: ContentHash,
@@ -48,6 +56,8 @@ pub struct CheckOutput {
     pub interface_hash: Option<ContentHash>,
     pub abi: Option<ModuleAbiDescriptor>,
     pub typed: Option<TypedProgram>,
+    /// Versioned canonical IR; only present when checking succeeded.
+    pub ir: Option<CanonicalModule>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -63,6 +73,10 @@ impl CheckOutput {
 
     pub fn interface_hash(&self) -> Option<ContentHash> {
         self.interface_hash
+    }
+
+    pub fn ir_hash(&self) -> Option<ContentHash> {
+        self.ir.as_ref().map(CanonicalModule::content_hash)
     }
 }
 
@@ -89,6 +103,10 @@ impl CompilerFingerprint {
 #[derive(Debug, Clone)]
 pub struct Compiler {
     pub fingerprint: CompilerFingerprint,
+    query: Option<Arc<Mutex<QueryDatabase>>>,
+    query_hits: Arc<AtomicU64>,
+    query_misses: Arc<AtomicU64>,
+    query_errors: Arc<AtomicU64>,
 }
 
 impl Default for Compiler {
@@ -101,7 +119,40 @@ impl Compiler {
     pub fn new() -> Self {
         Self {
             fingerprint: CompilerFingerprint::current(),
+            query: None,
+            query_hits: Arc::new(AtomicU64::new(0)),
+            query_misses: Arc::new(AtomicU64::new(0)),
+            query_errors: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn with_query_database(mut self, database: QueryDatabase) -> Self {
+        self.query = Some(Arc::new(Mutex::new(database)));
+        self
+    }
+
+    pub fn open_query_database(path: impl AsRef<Path>) -> Result<Self, DriverError> {
+        let database = QueryDatabase::open(path)?;
+        Ok(Self::new().with_query_database(database))
+    }
+
+    pub fn query_stats(&self) -> Option<QueryStats> {
+        self.query
+            .as_ref()
+            .and_then(|query| query.lock().ok())
+            .and_then(|database| database.stats().ok())
+    }
+
+    pub fn query_hits(&self) -> u64 {
+        self.query_hits.load(Ordering::Relaxed)
+    }
+
+    pub fn query_misses(&self) -> u64 {
+        self.query_misses.load(Ordering::Relaxed)
+    }
+
+    pub fn query_errors(&self) -> u64 {
+        self.query_errors.load(Ordering::Relaxed)
     }
 
     pub fn check_path(&self, path: impl AsRef<Path>) -> Result<CheckOutput, DriverError> {
@@ -118,15 +169,65 @@ impl Compiler {
     }
 
     pub fn check_source(&self, source: &str, fallback_module: &str) -> CheckOutput {
+        let source_hash = ModuleInterface::source_hash(source);
+        let key = QueryKey::new(
+            "check",
+            fallback_module,
+            source_hash,
+            self.fingerprint.as_string(),
+        );
+        if let Some(query) = &self.query {
+            if let Ok(mut database) = query.lock() {
+                match database.get(&key) {
+                    Ok(Some(bytes)) => match serde_json::from_slice::<CheckOutput>(&bytes) {
+                        Ok(output) if output.source_hash == source_hash => {
+                            self.query_hits.fetch_add(1, Ordering::Relaxed);
+                            return output;
+                        }
+                        Ok(_) | Err(_) => {
+                            self.query_errors.fetch_add(1, Ordering::Relaxed);
+                        }
+                    },
+                    Ok(None) => {}
+                    Err(_) => {
+                        self.query_errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            } else {
+                self.query_errors.fetch_add(1, Ordering::Relaxed);
+            }
+            self.query_misses.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let output = self.check_source_uncached(source, fallback_module, source_hash);
+        if let Some(query) = &self.query {
+            if let Ok(mut database) = query.lock() {
+                if let Ok(bytes) = serde_json::to_vec(&output) {
+                    if database.put(&key, &bytes).is_err() {
+                        self.query_errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        output
+    }
+
+    fn check_source_uncached(
+        &self,
+        source: &str,
+        fallback_module: &str,
+        source_hash: ContentHash,
+    ) -> CheckOutput {
         let parsed = parse_module(source);
         if !parsed.errors.is_empty() {
             return CheckOutput {
                 module: fallback_module.to_string(),
-                source_hash: ModuleInterface::source_hash(source),
+                source_hash,
                 interface: None,
                 interface_hash: None,
                 abi: None,
                 typed: None,
+                ir: None,
                 diagnostics: parsed
                     .errors
                     .into_iter()
@@ -140,13 +241,15 @@ impl Compiler {
         let interface_hash = interface.interface_content_hash();
         let abi = build_abi_descriptor(&interface, &self.fingerprint);
         let checked = saqima_typeck::check_module(&module);
+        let ir = checked.program.as_ref().map(CanonicalModule::from_typed);
         CheckOutput {
             module: interface.module.clone(),
-            source_hash: ModuleInterface::source_hash(source),
+            source_hash,
             interface: Some(interface),
             interface_hash: Some(interface_hash),
             abi: Some(abi),
             typed: checked.program,
+            ir,
             diagnostics: checked.diagnostics,
         }
     }
@@ -361,6 +464,64 @@ mod tests {
             .action_key(ActionKind::Codegen, &output, "debug", &[dep], &[])
             .unwrap();
         assert_ne!(debug.digest(), with_dep.digest());
+    }
+
+    #[test]
+    fn check_produces_canonical_ir() {
+        let compiler = Compiler::new();
+        let output = compiler.check_source(SOURCE, "fallback");
+        let ir = output.ir.as_ref().expect("canonical ir");
+        assert_eq!(ir.ir_version, saqima_common::CANONICAL_IR_VERSION);
+        assert_eq!(ir.module, "demo.math");
+        assert!(ir.functions.contains_key("add"));
+        assert_eq!(output.ir_hash(), Some(ir.content_hash()));
+        let text = ir.to_text();
+        assert!(text.contains("saqima-ir v1"));
+        assert!(text.contains("fn add"));
+    }
+
+    #[test]
+    fn query_database_memoizes_checks_across_compilers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("query.db");
+        let compiler = Compiler::open_query_database(&db_path).unwrap();
+        let first = compiler.check_source(SOURCE, "fallback");
+        assert_eq!(compiler.query_hits(), 0);
+        assert_eq!(compiler.query_misses(), 1);
+        let second = compiler.check_source(SOURCE, "fallback");
+        assert_eq!(compiler.query_hits(), 1);
+        assert_eq!(first.ir_hash(), second.ir_hash());
+
+        drop(compiler);
+        let reopened = Compiler::open_query_database(&db_path).unwrap();
+        let third = reopened.check_source(SOURCE, "fallback");
+        assert_eq!(reopened.query_hits(), 1);
+        assert_eq!(third.ir_hash(), first.ir_hash());
+        assert_eq!(reopened.query_stats().unwrap().entries, 1);
+
+        let changed = reopened.check_source(
+            "module demo.math; pub fn add(a: i32, b: i32) -> i32 { a * b }",
+            "fallback",
+        );
+        assert_eq!(reopened.query_misses(), 1);
+        assert_ne!(first.ir_hash(), changed.ir_hash());
+        assert_eq!(reopened.query_stats().unwrap().entries, 2);
+    }
+
+    #[test]
+    fn query_database_roundtrips_in_memory() {
+        use saqima_common::hash_str;
+        use saqima_query::{QueryDatabase, QueryKey};
+
+        let mut db = QueryDatabase::open_in_memory().unwrap();
+        let key = QueryKey::new(
+            "check",
+            "demo",
+            ContentHash::new(hash_str("source")),
+            "saqc test",
+        );
+        db.put(&key, b"value").unwrap();
+        assert_eq!(db.get(&key).unwrap(), Some(b"value".to_vec()));
     }
 
     #[test]

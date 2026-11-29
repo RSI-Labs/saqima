@@ -125,7 +125,7 @@ ImplHash(module) = H(
 - A private body change changes `ImplHash` but not `InterfaceHash`.
 - A public signature change changes both.
 
-The v0 code implements this split in `saqima-interface` and `saqima-build`.
+The v0 code implements this split in `saqima-interface`, `saqima-build`, `saqima-ir` and `saqima-query`.
 
 ### Early cutoff
 
@@ -154,8 +154,8 @@ the changed interface; even then, B's own `InterfaceHash` may remain unchanged.
 | `saqima-codegen-llvm` | typed HIR → LLVM IR → clang executable; deterministic stub | done for the executable subset |
 | `saqima-typeck` | name resolution, type/effect checking, NLL ownership/lifetimes | done for the 0.1 subset |
 | future `saqima-hir` | dedicated typed HIR/MIR layer | planned; `saqima-typeck::TypedProgram` is the current HIR |
-| future `saqima-ir` | canonical IR serialization | planned |
-| future `saqima-query` | persistent query database | planned |
+| `saqima-ir` | versioned canonical IR projection and hashing | v1 done; backend migration pending |
+| `saqima-query` | persistent SQLite query database | v1 done for check/IR |
 
 ## LLVM backend plan
 

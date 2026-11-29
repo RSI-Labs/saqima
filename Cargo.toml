@@ -6,6 +6,8 @@ members = [
     "crates/saqima-ast",
     "crates/saqima-parser",
     "crates/saqima-typeck",
+    "crates/saqima-ir",
+    "crates/saqima-query",
     "crates/saqima-interface",
     "crates/saqima-abi",
     "crates/saqima-cas",

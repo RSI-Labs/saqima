@@ -1,0 +1,14 @@
+[package]
+name = "saqima-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+saqima-common = { path = "../saqima-common" }
+saqima-typeck = { path = "../saqima-typeck" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+saqima-parser = { path = "../saqima-parser" }

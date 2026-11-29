@@ -9,3 +9,6 @@ saqima-common = { path = "../saqima-common" }
 saqima-driver = { path = "../saqima-driver" }
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

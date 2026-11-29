@@ -1023,10 +1023,13 @@ dependencies = [
  "saqima-codegen-llvm",
  "saqima-common",
  "saqima-interface",
+ "saqima-ir",
  "saqima-lexer",
  "saqima-parser",
+ "saqima-query",
  "saqima-typeck",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
 ]
@@ -1041,6 +1044,17 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "saqima-ir"
+version = "0.1.0"
+dependencies = [
+ "saqima-common",
+ "saqima-parser",
+ "saqima-typeck",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1059,6 +1073,7 @@ dependencies = [
  "saqima-driver",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1080,6 +1095,18 @@ dependencies = [
  "saqima-ast",
  "saqima-common",
  "saqima-lexer",
+ "thiserror",
+]
+
+[[package]]
+name = "saqima-query"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "saqima-common",
+ "serde",
+ "serde_json",
+ "tempfile",
  "thiserror",
 ]
 

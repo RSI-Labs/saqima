@@ -42,6 +42,8 @@ If you read only four documents, read these:
 | [`20-verification.md`](20-verification.md) | recorded v0 test and end-to-end evidence |
 | [`21-language-subset.md`](21-language-subset.md) | exactly what parses/checks/compiles today |
 | [`22-project-compiler.md`](22-project-compiler.md) | multi-module loading, ordering, linking and interfaces |
+| [`23-canonical-ir.md`](23-canonical-ir.md) | versioned canonical IR, hashing and printer |
+| [`24-query-database.md`](24-query-database.md) | persistent query keys, SQLite schema and memoization |
 | [`adr/`](adr/) | architecture decision records |
 
 ## Conventions
@@ -62,6 +64,9 @@ The documents are not a promise that everything exists. The current code is:
 crates/saqima-lexer          tokenizer                        tested
 crates/saqima-parser         recursive-descent parser         tested
 crates/saqima-typeck         name/type/effect/ownership       tested
+crates/saqima-typeck         NLL checker + typed HIR         tested
+crates/saqima-ir             versioned canonical IR          tested
+crates/saqima-query          persistent SQLite query DB      tested
 crates/saqima-interface      .smi model + interface hash      tested
 crates/saqima-abi            ABI descriptor + compatibility   tested
 crates/saqima-build          ActionKey + action cache         tested
@@ -78,5 +83,5 @@ crates/saqima-runtime        block_on + capabilities          tested
 crates/saqima-lsp            diagnostics + JSON-RPC           tested
 ```
 
-Run `cargo test --workspace` for the evidence. The current suite has 212 tests
-across 20 crates, including compilation and execution of native binaries.
+Run `cargo test --workspace` for the evidence. The current suite has 226 tests
+across 22 crates, including compilation and execution of native binaries.

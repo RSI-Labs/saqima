@@ -28,8 +28,8 @@ The script runs:
 ## 2. Test totals
 
 ```text
-test result: ok ... (20 crates)
-total tests: 212
+test result: ok ... (22 crates)
+total tests: 226
 ```
 
 Coverage includes:
@@ -46,6 +46,8 @@ Coverage includes:
 - project-level module loading, ordering, interface hashes, external symbols,
   imported methods/generic functions/generic methods, private-helper closure
   and cross-module linking;
+- canonical IR serialization/hashing and a persistent query database shared by
+  the driver and language server;
 - typed HIR → LLVM IR → executable compilation and execution;
 - interface extraction and interface hashing;
 - ABI compatibility checks;
@@ -250,6 +252,36 @@ Cross-module async is covered by `examples/project`: the library exports
 `pub async fn compute`, the app calls it from synchronous `main`, and the
 project links the state machine.
 
+## 4g. Canonical IR and query database
+
+`saq ir examples/hello.sqi` prints the versioned canonical IR:
+
+```text
+saqima-ir v1
+module example.hello
+...
+ir hash: 824e975734c9d4d4c66882351ac216a43c715bde9e4d5689865fb0cd0b6e7e04
+```
+
+The persistent query database memoizes checks across processes:
+
+```text
+$ saq check examples/hello.sqi --query-db /tmp/saq-query.db
+canonical ir: v1 824e9757...
+query cache: hits=0 misses=1 entries=1
+
+$ saq check examples/hello.sqi --query-db /tmp/saq-query.db
+canonical ir: v1 824e9757...
+query cache: hits=1 misses=0 entries=1
+
+$ saq check /tmp/changed.sqi --query-db /tmp/saq-query.db
+query cache: hits=0 misses=1 entries=2
+```
+
+The driver and LSP tests additionally drop and reopen the database to prove
+cross-process persistence, and tamper with a row to prove corrupt values are
+rejected and removed.
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -350,10 +382,10 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 ## 6. Link and documentation checks
 
 ```text
-35 markdown files checked
+37 markdown files checked
 all relative links resolve
-20 workspace crates
-~24,200 lines of Rust
+22 workspace crates
+~25,500 lines of Rust
 ```
 
 ## 7. What this does not prove
@@ -364,7 +396,8 @@ all relative links resolve
   upcasting;
 - multi-shot algebraic effects/continuations and a thread-safe handler stack;
 - async cancellation, task spawn, async drop and a threaded executor;
-- persistent query-database reuse across processes;
+- per-function query granularity, codegen query caching, eviction/quotas and a
+  backend that consumes canonical IR directly;
 - remote worker execution;
 - cross-compiler-version ABI conformance.
 

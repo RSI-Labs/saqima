@@ -43,6 +43,14 @@ echo "==> async state machine smoke test"
 cargo run -p saqima-cli -- build examples/async_state.sqi --optimization release \
   --output /tmp/saqima-check-async
 
+echo "==> canonical IR smoke test"
+cargo run -p saqima-cli -- ir examples/hello.sqi
+
+echo "==> query database smoke test"
+rm -f /tmp/saqima-check-query.db /tmp/saqima-check-query.db-shm /tmp/saqima-check-query.db-wal
+cargo run -p saqima-cli -- check examples/hello.sqi --query-db /tmp/saqima-check-query.db
+cargo run -p saqima-cli -- check examples/hello.sqi --query-db /tmp/saqima-check-query.db
+
 echo "==> multi-module project check"
 cargo run -p saqima-cli -- check examples/project
 

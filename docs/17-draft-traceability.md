@@ -18,7 +18,7 @@ Status values:
 |---|---|---|---|
 | goal.md L1 | design all compilers, checker, global cache DB, package manager | docs/03, 05, 07, 09, 19, 22 | working subset + full infrastructure |
 | goal.md L9–11 | stable module ABI across modules/repos/compatible compilers | docs/05, ADR-0003, ADR-0008 | changed: stable boundary subset; cross-version is P6 |
-| goal.md L14–16 | fine-grained incremental cache at file/function/interface/generic/action | docs/03, 06 | partial: interface hash, ActionKey, action cache; query DB planned |
+| goal.md L14–16 | fine-grained incremental cache at file/function/interface/generic/action | docs/03, 06, 23, 24 | interface hash, ActionKey, canonical IR and persistent check/IR query cache done; per-function/codegen queries pending |
 | goal.md L19–21 | global build coordinator deduplicates agents | docs/07, crates/saqima-build, saqima-db | done (queue/dedup) |
 | goal.md L24–26 | reference-aware artifact storage | docs/07, crates/saqima-db | done (roots/reachability) |
 | goal.md L29–31 | cost-aware GC | docs/07, ADR-0007 | partial (cost ordering) |
@@ -94,8 +94,8 @@ Status values:
 | Part VIII | control flow/patterns/defer | docs/04, crates/saqima-parser | parser done; typeck planned |
 | Part IX | modules/packages | docs/04, 09, 22 | project multi-module builds, generic structs/enums/methods and receivers, trait bounds, enum struct payloads, imported bodies, private helper closure, manifest, resolver and registry done |
 | Part X | stable ABI | docs/05 | model + compatibility checker; conformance P6 |
-| Part XI | compiler pipeline/LLVM | docs/03, crates/saqima-codegen-llvm | frontend/typeck/LLVM subset done; canonical IR/query DB planned |
-| Part XII | global artifact system | docs/06, 07 | done (v0) |
+| Part XI | compiler pipeline/LLVM | docs/03, 23, crates/saqima-codegen-llvm | frontend/typeck/LLVM subset done; canonical IR projection done, backend migration pending |
+| Part XII | global artifact system | docs/06, 07, 24 | CAS/reference graph and persistent query DB done |
 | Part XIII | standard library | docs/10, crates/saqima-std | facade |
 | Part XIV | contracts/verification/security | docs/04, 12 | deferred |
 | Part XV | FFI | docs/05 | design; implementation planned |
@@ -103,7 +103,7 @@ Status values:
 | Part XVII | diagnostics/LSP/agent interface | docs/03, 11, crates/saqima-lsp | diagnostics + JSON-RPC done; navigation stubs |
 | Part XVIII | runtime/platform | docs/10, crates/saqima-runtime | block_on done |
 | Part XIX | versioning | docs/05, crates/saqima-common | constants done |
-| Part XX | testing/conformance | docs/13 | 212 tests; full conformance suites planned |
+| Part XX | testing/conformance | docs/13 | 226 tests; full conformance suites planned |
 | Part XXI | example program | examples/hello.sqi | subset done |
 | Part XXII | roadmap | docs/14 | done |
 | Part XXIII | decisions/deferred | docs/16 | done |

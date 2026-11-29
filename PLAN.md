@@ -48,6 +48,8 @@ many agents; remote workers follow once the local loop is correct.
 | [`docs/20-verification.md`](docs/20-verification.md) | recorded v0 test and end-to-end evidence |
 | [`docs/21-language-subset.md`](docs/21-language-subset.md) | exact executable language subset |
 | [`docs/22-project-compiler.md`](docs/22-project-compiler.md) | project-level cross-module compilation |
+| [`docs/23-canonical-ir.md`](docs/23-canonical-ir.md) | versioned canonical IR and hashing |
+| [`docs/24-query-database.md`](docs/24-query-database.md) | persistent query database |
 | [`docs/adr/`](docs/adr/) | architecture decision records |
 
 ### Rust workspace
@@ -147,7 +149,7 @@ flowchart LR
 | P0 | walking skeleton | done |
 | P1 | language core | partial: name/type/effect checking, NLL borrow/storage lifetimes, static traits, generics, methods; explicit lifetimes pending |
 | P2 | native codegen | partial: typed HIR → LLVM IR → clang executable; canonical IR, debug info, formal ABI lowering pending |
-| P3 | incremental compiler | partial: ActionKey + local action cache + interface/impl split; persistent query DB pending |
+| P3 | incremental compiler | partial: ActionKey, local action cache, interface split, canonical IR, persistent check/IR queries; per-function/codegen queries pending |
 | P4 | multi-agent cache | partial: server/client, leases, roots, GC, actions, workers, dashboard; remote execution pending |
 | P5 | packages and tools | partial: manifest/lockfile/resolver, LSP diagnostics; registry, formatter, linter pending |
 | P6 | stable ABI | design + compatibility checker; conformance matrix and cross-version artifacts pending |
