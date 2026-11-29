@@ -1857,6 +1857,66 @@ mod tests {
     }
 
     #[test]
+    fn rejects_orphan_impl_across_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            r#"
+            module lib;
+            pub trait Show { fn show(&self) -> i32; }
+            pub struct Thing { pub value: i32 }
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app;
+            import lib;
+            impl Show for Thing { fn show(&self) -> i32 { self.value } }
+            fn main() -> i32 { 0 }
+            "#,
+        )
+        .unwrap();
+        let check = Project::load(dir.path()).unwrap().check();
+        assert!(!check.is_ok());
+        assert!(
+            check
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "SAQ1032"),
+            "{:?}",
+            check.diagnostics
+        );
+    }
+
+    #[test]
+    fn allows_local_trait_for_imported_type_across_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            r#"
+            module lib;
+            pub struct Thing { pub value: i32 }
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app;
+            import lib;
+            trait Local { fn local(&self) -> i32; }
+            impl Local for Thing { fn local(&self) -> i32 { self.value } }
+            fn main() -> i32 { 0 }
+            "#,
+        )
+        .unwrap();
+        let check = Project::load(dir.path()).unwrap().check();
+        assert!(check.is_ok(), "{:?}", check.diagnostics);
+    }
+
+    #[test]
     fn builds_thin_lto_project_through_direct_ir_link() {
         let dir = tempfile::tempdir().unwrap();
         write_three_module_project(dir.path());

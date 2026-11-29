@@ -14,7 +14,7 @@ use saqima_common::{hash_bytes, hash_canonical_json, to_hex, ContentHash};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub const QUERY_SCHEMA_VERSION: u32 = 14;
+pub const QUERY_SCHEMA_VERSION: u32 = 15;
 
 #[derive(Debug, Error)]
 pub enum QueryError {

@@ -15,7 +15,7 @@ and compile to a native executable. It is the contract behind
 | `fn` / `pub fn` | yes | yes | yes | free functions |
 | `impl` inherent methods | yes | yes | yes | `self`, `&self`, `&mut self`; public/generic methods and generic receivers importable |
 | `impl Trait for Type` | yes | static dispatch | yes | methods are statically dispatched by receiver type |
-| `trait` declarations | yes | static + dynamic dispatch; coherence pending | n/a | supertraits, associated types/GATs, object safety |
+| `trait` declarations | yes | static + dynamic dispatch, coherence + orphan rule | n/a | supertraits, associated types/GATs, object safety |
 | generics | yes | inference + monomorphization + trait bounds | yes | generic structs/enums/functions/methods; imported bodies; bounds checked and propagated |
 | `effect` + `!{...}` | yes | declared/inferred, public enforcement, handler masking | yes | thread-local stack, one-shot + stackful multi-shot (`resume`, cross-function/module) |
 | `let` / `var` | yes | yes | yes | local inference |
@@ -126,10 +126,9 @@ saq run examples/features.sqi
 
 1. Nested enum payloads and `std.*` type checking.
 2. Explicit lifetime parameters, higher-ranked lifetimes and two-phase borrows.
-3. Trait coherence.
-4. Nested enum payloads in codegen.
-5. Structured-concurrency scopes, `Send` checking and user-defined async destructors; answer-type polymorphism, escaping continuations and aggregate continuation values.
-6. Incremental linking and a fully independent canonical IR type system.
+3. Nested enum payloads in codegen.
+4. Structured-concurrency scopes, `Send` checking and user-defined async destructors; answer-type polymorphism, escaping continuations and aggregate continuation values.
+5. A fully independent canonical IR type system.
 7. Debugger, workspace index and cancellation in the LSP.
 8. Package signing, vendoring and a persistent package cache.
 

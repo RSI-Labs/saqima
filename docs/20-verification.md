@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (27 crates)
-total tests: 444
+total tests: 455
 ```
 
 Coverage includes:
@@ -88,6 +88,7 @@ Coverage includes:
   breakpoint/stack/variable verification through `saqdbg`;
 - optional ThinLTO bitcode objects, cached summaries and a ThinLTO-aware
   project link path;
+- trait coherence, overlap detection and the module-scoped orphan rule;
 - async task spawn on a work-stealing pool, join/result propagation,
   cooperative cancellation, global shutdown, task async drop and thread-local
   effect handler isolation;
@@ -1218,7 +1219,7 @@ New IR/query metadata:
 
 ```text
 CANONICAL_IR_VERSION = 9   (DynBinding / GAT trait objects)
-QUERY_SCHEMA_VERSION = 14
+QUERY_SCHEMA_VERSION = 15
 ```
 
 Vtables do not carry binding dictionaries: bindings are erased after type
@@ -2086,7 +2087,7 @@ The canonical IR and query schema changed with `DynBinding`:
 
 ```text
 CANONICAL_IR_VERSION = 9
-QUERY_SCHEMA_VERSION = 14
+QUERY_SCHEMA_VERSION = 15
 ```
 
 Limitations: a GAT projection whose type arguments mention method-generic
@@ -2326,6 +2327,124 @@ Limitations: no persisted ThinLTO index beyond the cached bitcode wrappers, no
 distributed ThinLTO, no debug/O0 ThinLTO, and the final native link is not
 incremental. ThinLTO is internal and must not cross a stable-ABI boundary.
 
+## 4ae. Trait coherence and the orphan rule
+
+The checker records local impl patterns and merges dependency records into
+importers. Two impls of the same trait conflict when their self types can
+unify after alpha-renaming the impl parameters.
+
+### Duplicate and overlapping impls
+
+```text
+$ saq check /tmp/coh_marker_dup.sqi
+Error[SAQ1031]: conflicting implementations of `Marker` for `Thing`;
+                previous implementation in module `demo`
+
+$ saq check /tmp/coh_marker_overlap.sqi
+Error[SAQ1031]: conflicting implementations of `Marker` for `Wrapper<i32>`;
+                previous implementation in module `demo`
+```
+
+`impl<U> Marker for Wrapper<U>` overlaps `impl<T> Marker for Wrapper<T>`
+because the parameters are alpha-renamed before unification. Distinct concrete
+impls are accepted:
+
+```text
+$ saq check /tmp/coh_marker_disjoint.sqi
+diagnostics: none
+```
+
+Repeated parameters preserve equality rather than acting as independent
+wildcards:
+
+```text
+impl<T> Marker for Pair<T, T> {}
+impl Marker for Pair<i32, bool> {}   // disjoint, accepted
+```
+
+### Orphan rule
+
+An impl is an orphan when neither the trait nor the self type is declared in
+the impl's module. Importing both from a dependency is rejected:
+
+```text
+$ saq check /tmp/coh-proj
+project: /tmp/coh-proj
+    Error[SAQ1032]: orphan implementation of trait `Show` for `Thing`:
+        neither the trait nor the type is declared in this module
+```
+
+Allowed combinations:
+
+- local trait + imported type;
+- imported trait + local type;
+- local trait + local type.
+
+### Cross-module records
+
+`TraitImplRecord { trait_name, self_ty, generics, module, is_effect }` is
+exported by the defining module (local records only) and merged into importers.
+`Externals::merge` rejects overlapping imported records with `SAQ2001`.
+Records carry no spans, so canonical IR identity is unchanged. The persistent
+query/dependency cache uses schema v15 because the cached `TypedProgram` and
+`Externals` now carry records.
+
+Effects use the same overlap check (`SAQ1031`) for handler impls. The orphan
+rule is defined only for traits.
+
+### Evidence
+
+```text
+$ cargo test -p saqima-typeck --quiet trait_impl
+running 4 tests
+....
+test result: ok. 4 passed
+
+$ cargo test -p saqima-typeck --quiet disjoint
+running 4 tests
+....
+test result: ok. 4 passed
+
+$ cargo test -p saqima-typeck --quiet orphan
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-driver --quiet orphan_impl
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-driver --quiet local_trait_for_imported
+running 1 test
+.
+test result: ok. 1 passed
+```
+
+Coverage:
+
+- `rejects_duplicate_trait_impl`
+- `rejects_overlapping_generic_and_concrete_impls`
+- `rejects_alpha_renamed_generic_impls`
+- `accepts_disjoint_concrete_impls`
+- `accepts_disjoint_repeated_parameter_impls`
+- `rejects_orphan_trait_impl`
+- `allows_local_trait_for_imported_type`
+- `rejects_orphan_impl_across_modules`
+- `allows_local_trait_for_imported_type_across_modules`
+- `externals_merge_rejects_overlapping_impl_records`
+- `externals_merge_accepts_disjoint_impl_records`
+
+`scripts/check.sh` adds a coherence smoke test that asserts `SAQ1031` for a
+duplicate impl and `SAQ1032` for an imported-trait/imported-type orphan impl.
+
+Limitations: v0 method keys are not specialized per concrete impl instance, so
+two method-bearing concrete impls for the same head type are still rejected as
+duplicate methods (`SAQ1002`); marker traits cover the disjoint-impl case. The
+orphan rule is module-scoped rather than package-scoped; a future package
+identity should replace the module owner check. Specialization is not
+implemented.
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -2429,7 +2548,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 27 workspace crates
-~45,600 lines of Rust
+~46,400 lines of Rust
 ```
 
 ## 7. What this does not prove

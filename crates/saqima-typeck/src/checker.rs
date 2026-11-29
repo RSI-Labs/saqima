@@ -76,6 +76,12 @@ pub fn collect_exports(module: &Module) -> (Externals, Vec<Diagnostic>) {
             generic_functions: BTreeMap::new(),
             generic_methods: BTreeMap::new(),
             trait_impls: checker.trait_impls.clone(),
+            impl_records: checker
+                .impl_records
+                .iter()
+                .filter(|record| record.module == checker.module_name)
+                .cloned()
+                .collect(),
             trait_supertraits: checker.trait_supertraits.clone(),
             trait_methods: checker.trait_methods.clone(),
             traits: checker.traits.clone(),
@@ -172,6 +178,7 @@ pub fn exports_from_program(program: &TypedProgram) -> Externals {
         generic_functions,
         generic_methods,
         trait_impls: program.trait_impls.clone(),
+        impl_records: program.impl_records.clone(),
         trait_supertraits: program.trait_supertraits.clone(),
         trait_methods: program.trait_methods.clone(),
         traits: program.traits.clone(),
@@ -213,6 +220,9 @@ pub struct TypeChecker {
     direct_supertraits: BTreeMap<String, BTreeSet<String>>,
     trait_supertraits: BTreeMap<String, BTreeSet<String>>,
     trait_impls: BTreeSet<String>,
+    impl_records: Vec<TraitImplRecord>,
+    local_traits: BTreeSet<String>,
+    local_types: BTreeSet<String>,
     trait_methods: BTreeMap<String, BTreeMap<String, FnSig>>,
     trait_impl_modules: BTreeMap<String, String>,
     trait_assoc_types: BTreeMap<String, Vec<String>>,
@@ -287,6 +297,9 @@ impl TypeChecker {
             direct_supertraits: BTreeMap::new(),
             trait_supertraits: externals.trait_supertraits.clone(),
             trait_impls: externals.trait_impls.clone(),
+            impl_records: externals.impl_records.clone(),
+            local_traits: BTreeSet::new(),
+            local_types: BTreeSet::new(),
             trait_methods: externals.trait_methods.clone(),
             trait_impl_modules: externals.trait_impl_modules.clone(),
             trait_assoc_types: externals.trait_assoc_types.clone(),
@@ -375,6 +388,12 @@ impl TypeChecker {
             }
         }
 
+        let local_impl_records: Vec<TraitImplRecord> = self
+            .impl_records
+            .iter()
+            .filter(|record| record.module == self.module_name)
+            .cloned()
+            .collect();
         let program = Some(TypedProgram {
             module: self.module_name,
             structs: self.structs,
@@ -391,6 +410,7 @@ impl TypeChecker {
             external_method_bodies: BTreeMap::new(),
             ffi_functions: self.ffi_functions.clone(),
             trait_impls: self.trait_impls.clone(),
+            impl_records: local_impl_records,
             trait_supertraits: self.trait_supertraits.clone(),
             trait_methods: self.trait_methods.clone(),
             traits: self.traits.clone(),
@@ -434,6 +454,7 @@ impl TypeChecker {
         for item in &items {
             match item {
                 Item::Struct(definition) => {
+                    self.local_types.insert(definition.name.name.clone());
                     let generics = generic_names(&definition.generics);
                     let info = StructInfo {
                         name: definition.name.name.clone(),
@@ -455,6 +476,7 @@ impl TypeChecker {
                     }
                 }
                 Item::Enum(definition) => {
+                    self.local_types.insert(definition.name.name.clone());
                     let generics = generic_names(&definition.generics);
                     let info = EnumInfo {
                         name: definition.name.name.clone(),
@@ -476,6 +498,7 @@ impl TypeChecker {
                     }
                 }
                 Item::Trait(definition) => {
+                    self.local_traits.insert(definition.name.name.clone());
                     self.traits.insert(definition.name.name.clone());
                     self.direct_supertraits.insert(
                         definition.name.name.clone(),
@@ -1014,6 +1037,13 @@ impl TypeChecker {
                 let trait_name = trait_path.as_string();
                 if self.effects.contains(&trait_name) {
                     impl_effect = Some(trait_name.clone());
+                    self.check_impl_coherence(
+                        &trait_name,
+                        &self_type,
+                        &impl_generics,
+                        block.span,
+                        true,
+                    );
                     let exact = format!("{}|{}", trait_name, type_key(&self_type));
                     self.effect_impls.insert(exact.clone());
                     self.effect_impl_modules
@@ -1026,6 +1056,13 @@ impl TypeChecker {
                     }
                 } else if self.traits.contains(&trait_name) {
                     impl_trait = Some(trait_name.clone());
+                    self.check_impl_coherence(
+                        &trait_name,
+                        &self_type,
+                        &impl_generics,
+                        block.span,
+                        false,
+                    );
                     let exact = format!("{}|{}", trait_name, type_key(&self_type));
                     self.trait_impls.insert(exact.clone());
                     self.trait_impl_modules
@@ -1323,6 +1360,77 @@ impl TypeChecker {
             self.impl_type = None;
             self.current_trait = None;
         }
+    }
+
+    fn check_impl_coherence(
+        &mut self,
+        trait_name: &str,
+        self_type: &Ty,
+        impl_generics: &[String],
+        span: Span,
+        is_effect: bool,
+    ) -> bool {
+        if !is_effect {
+            let local_trait = self.local_traits.contains(trait_name);
+            let local_type = match self_type {
+                Ty::Struct(name) | Ty::Generic(name, _) | Ty::Enum(name) => {
+                    self.local_types.contains(name)
+                }
+                _ => false,
+            };
+            if !local_trait && !local_type {
+                self.error(
+                    "SAQ1032",
+                    format!(
+                        "orphan implementation of trait `{trait_name}` for `{}`: neither the trait nor the type is declared in this module",
+                        self_type.display()
+                    ),
+                    span,
+                );
+                return false;
+            }
+        }
+        if let Some(existing) = self.impl_records.iter().find(|record| {
+            record.trait_name == trait_name
+                && record.is_effect == is_effect
+                && crate::ty::impl_types_overlap(
+                    &record.self_ty,
+                    &record.generics,
+                    self_type,
+                    impl_generics,
+                )
+        }) {
+            self.error(
+                "SAQ1031",
+                format!(
+                    "conflicting implementations of `{trait_name}` for `{}`; previous implementation in module `{}`",
+                    self_type.display(),
+                    existing.module
+                ),
+                span,
+            );
+            return false;
+        }
+        let exact = format!("{trait_name}|{}", self_type.display());
+        if self.trait_impls.contains(&exact) || self.effect_impls.contains(&exact) {
+            self.error(
+                "SAQ1031",
+                format!(
+                    "duplicate implementation of `{trait_name}` for `{}`",
+                    self_type.display()
+                ),
+                span,
+            );
+            return false;
+        }
+        self.impl_records.push(TraitImplRecord {
+            trait_name: trait_name.to_string(),
+            self_ty: self_type.clone(),
+            generics: impl_generics.to_vec(),
+            module: self.module_name.clone(),
+            is_effect,
+        });
+        true
     }
 
     fn resolve_type(&mut self, ty: &Type, generics: &[String]) -> Ty {

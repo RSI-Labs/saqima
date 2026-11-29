@@ -401,8 +401,42 @@ stores the specialized symbol in the vtable. A different receiver instantiation
 specialization is generated in the importing module when the impl lives in a
 dependency, so cross-module vtables link correctly.
 
+### Coherence and the orphan rule
+
+Trait impls are checked when the impl is collected:
+
+- **overlap/conflict (`SAQ1031`)**: for a given trait, two impl self types must
+  not describe the same concrete type;
+- **orphan (`SAQ1032`)**: a trait impl must be in a module that declares either
+  the trait or the self type; an impl of an imported trait for an imported type
+  is rejected;
+- duplicate methods on the same head type remain a separate `SAQ1002` error
+  because v0 method keys are not specialized per concrete impl instance.
+
+Overlap uses alpha-renamed impl parameters and unification:
+
+```text
+impl<T> Marker for Wrapper<T>      overlaps Wrapper<i32>
+impl<T> Marker for Wrapper<T>      overlaps impl<U> Marker for Wrapper<U>
+impl<T> Marker for Pair<T, T>      does NOT overlap Pair<i32, bool>
+impl Marker for Wrapper<i32>       does NOT overlap Wrapper<bool>
+```
+
+`TraitImplRecord { trait_name, self_ty, generics, module, is_effect }` is
+exported by a module (local records only) and merged into importers. The record
+has no span, so coherence metadata does not change canonical IR. Project query/dependency cache schema v15 persists these records; a
+dependency's impl records are visible to its importers.
+
+Effects use the same overlap check (`SAQ1031`) for handler impls, but the
+orphan rule is defined only for traits.
+
 ### Current limitations
 
+- `impl<T> Trait for Wrapper<T>` and a concrete `Wrapper<i32>` impl are
+  rejected as overlapping (`SAQ1031`);
+- methods on disjoint concrete impls of the same head type still collide at
+  the method-key level (`SAQ1002`), so marker traits are the supported v0
+  disjoint-impl case;
 - generic impl methods are monomorphized for each concrete receiver type when
   building a vtable; method generics beyond the impl/receiver parameters are
   still rejected by object safety;
@@ -875,4 +909,4 @@ executor_shutdown()  explicit shutdown, returns dropped states
 - Borrow checking: implemented as NLL liveness, move/maybe-moved and
   storage-lifetime analysis; explicit lifetime syntax is pending.
 - Query database: persistent SQLite check memoization, per-function dependency hashing with skipped body checks, function-granular canonical value reuse, IR-keyed codegen caching and LRU/byte quotas; project-wide module/function dependency cache (P3); cross-package graph invalidation implemented; persistent package cache pending.
-- Type system: static/dynamic traits, supertrait upcasting, associated types, GAT projection, `dyn Trait<Item = ...>` bindings, bounded GAT trait objects and generic impl dynamic-dispatch targets are implemented.
+- Type system: static/dynamic traits, supertrait upcasting, associated types, GAT projection, `dyn Trait<Item = ...>` bindings, bounded GAT trait objects, generic impl dynamic-dispatch targets, and trait/effect coherence plus the orphan rule are implemented.

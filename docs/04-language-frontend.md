@@ -298,7 +298,7 @@ and FFI trade-offs; this is an open decision.
 - nested enum payloads, associated types, multi-trait `dyn A + B` and trait
   upcasting;
 - explicit lifetime parameters, higher-ranked lifetimes and two-phase borrows;
-- trait coherence and specialization;
+- specialization;
 - async cancellation, task spawn and a threaded executor;
 - pattern exhaustiveness diagnostics;
 - const evaluation;

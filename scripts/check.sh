@@ -117,6 +117,42 @@ set -e
 test "$thin_status" -eq 42
 file /tmp/saqima-check-thin-root/project-modules/obj/*.o | grep -q "LLVM bitcode"
 
+echo "==> trait coherence smoke test"
+cat > /tmp/saqima-check-coherence.sqi <<'EOF'
+module demo;
+trait Marker {}
+struct Thing {}
+impl Marker for Thing {}
+impl Marker for Thing {}
+fn main() -> i32 { 0 }
+EOF
+if cargo run --quiet -p saqima-cli -- check /tmp/saqima-check-coherence.sqi \
+  > /tmp/saqima-check-coherence.log 2>&1; then
+  echo "coherence smoke unexpectedly passed"
+  exit 1
+fi
+grep -q "SAQ1031" /tmp/saqima-check-coherence.log
+
+rm -rf /tmp/saqima-check-orphan
+mkdir -p /tmp/saqima-check-orphan
+cat > /tmp/saqima-check-orphan/lib.sqi <<'EOF'
+module lib;
+pub trait Show { fn show(&self) -> i32; }
+pub struct Thing { pub value: i32 }
+EOF
+cat > /tmp/saqima-check-orphan/app.sqi <<'EOF'
+module app;
+import lib;
+impl Show for Thing { fn show(&self) -> i32 { 1 } }
+fn main() -> i32 { 0 }
+EOF
+if cargo run --quiet -p saqima-cli -- check /tmp/saqima-check-orphan \
+  > /tmp/saqima-check-orphan.log 2>&1; then
+  echo "orphan smoke unexpectedly passed"
+  exit 1
+fi
+grep -q "SAQ1032" /tmp/saqima-check-orphan.log
+
 echo "==> debug info and LLDB smoke test"
 if command -v dwarfdump >/dev/null 2>&1 && command -v lldb >/dev/null 2>&1; then
   rm -rf /tmp/saqima-check-debug /tmp/saqima-check-debug.dSYM

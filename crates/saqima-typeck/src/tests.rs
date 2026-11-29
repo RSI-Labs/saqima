@@ -2270,3 +2270,207 @@ fn checks_gat_trait_object_supertrait_upcast() {
     );
     assert_eq!(program.functions["main"].body.ty, Ty::I32);
 }
+
+fn check_with_externals(source: &str, externals: crate::Externals) -> CheckOutput {
+    let parsed = parse_module(source);
+    assert!(
+        parsed.errors.is_empty(),
+        "parse errors: {:?}",
+        parsed.errors
+    );
+    crate::TypeChecker::with_externals(parsed.module.expect("module"), externals).run()
+}
+
+fn externals_for(source: &str) -> crate::Externals {
+    let parsed = parse_module(source);
+    assert!(
+        parsed.errors.is_empty(),
+        "parse errors: {:?}",
+        parsed.errors
+    );
+    let (externals, diagnostics) = crate::collect_exports(&parsed.module.expect("module"));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    externals
+}
+
+#[test]
+fn rejects_duplicate_trait_impl() {
+    assert_error(
+        r#"
+        module demo;
+        trait Marker {}
+        struct Thing { value: i32 }
+        impl Marker for Thing {}
+        impl Marker for Thing {}
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1031",
+    );
+}
+
+#[test]
+fn rejects_overlapping_generic_and_concrete_impls() {
+    assert_error(
+        r#"
+        module demo;
+        trait Marker {}
+        struct Wrapper<T> { value: T }
+        impl<T> Marker for Wrapper<T> {}
+        impl Marker for Wrapper<i32> {}
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1031",
+    );
+}
+
+#[test]
+fn rejects_alpha_renamed_generic_impls() {
+    assert_error(
+        r#"
+        module demo;
+        trait Marker {}
+        struct Wrapper<T> { value: T }
+        impl<T> Marker for Wrapper<T> {}
+        impl<U> Marker for Wrapper<U> {}
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1031",
+    );
+}
+
+#[test]
+fn accepts_disjoint_concrete_impls() {
+    assert_ok(
+        r#"
+        module demo;
+        trait Marker {}
+        struct Wrapper<T> { value: T }
+        impl Marker for Wrapper<i32> {}
+        impl Marker for Wrapper<bool> {}
+        fn main() -> i32 { 0 }
+        "#,
+    );
+}
+
+#[test]
+fn accepts_disjoint_repeated_parameter_impls() {
+    assert_ok(
+        r#"
+        module demo;
+        trait Marker {}
+        struct Pair<T, U> { first: T, second: U }
+        impl<T> Marker for Pair<T, T> {}
+        impl Marker for Pair<i32, bool> {}
+        fn main() -> i32 { 0 }
+        "#,
+    );
+}
+
+#[test]
+fn rejects_orphan_trait_impl() {
+    let externals = externals_for(
+        r#"
+        module lib;
+        pub trait Show { fn show(&self) -> i32; }
+        pub struct Thing { pub value: i32 }
+        "#,
+    );
+    let output = check_with_externals(
+        r#"
+        module app;
+        import lib;
+        impl Show for Thing { fn show(&self) -> i32 { self.value } }
+        fn main() -> i32 { 0 }
+        "#,
+        externals,
+    );
+    assert!(
+        output
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "SAQ1032"),
+        "{:?}",
+        output.diagnostics
+    );
+}
+
+#[test]
+fn allows_local_trait_for_imported_type() {
+    let externals = externals_for(
+        r#"
+        module lib;
+        pub struct Thing { pub value: i32 }
+        "#,
+    );
+    let output = check_with_externals(
+        r#"
+        module app;
+        import lib;
+        trait Local { fn local(&self) -> i32; }
+        impl Local for Thing { fn local(&self) -> i32 { self.value } }
+        fn main() -> i32 { 0 }
+        "#,
+        externals,
+    );
+    assert!(
+        output
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code != "SAQ1032"),
+        "{:?}",
+        output.diagnostics
+    );
+}
+
+fn impl_record(
+    trait_name: &str,
+    self_ty: Ty,
+    generics: &[&str],
+    module: &str,
+) -> crate::TraitImplRecord {
+    crate::TraitImplRecord {
+        trait_name: trait_name.to_string(),
+        self_ty,
+        generics: generics.iter().map(|name| name.to_string()).collect(),
+        module: module.to_string(),
+        is_effect: false,
+    }
+}
+
+#[test]
+fn externals_merge_rejects_overlapping_impl_records() {
+    let mut left = crate::Externals::default();
+    left.impl_records.push(impl_record(
+        "Marker",
+        Ty::Generic("Wrapper".to_string(), vec![Ty::Param("T".to_string())]),
+        &["T"],
+        "left",
+    ));
+    let mut right = crate::Externals::default();
+    right.impl_records.push(impl_record(
+        "Marker",
+        Ty::Generic("Wrapper".to_string(), vec![Ty::I32]),
+        &[],
+        "right",
+    ));
+    assert!(left.merge(&right).is_err());
+}
+
+#[test]
+fn externals_merge_accepts_disjoint_impl_records() {
+    let mut left = crate::Externals::default();
+    left.impl_records.push(impl_record(
+        "Marker",
+        Ty::Generic("Wrapper".to_string(), vec![Ty::I32]),
+        &[],
+        "left",
+    ));
+    let mut right = crate::Externals::default();
+    right.impl_records.push(impl_record(
+        "Marker",
+        Ty::Generic("Wrapper".to_string(), vec![Ty::Bool]),
+        &[],
+        "right",
+    ));
+    assert!(left.merge(&right).is_ok());
+}

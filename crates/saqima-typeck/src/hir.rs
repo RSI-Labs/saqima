@@ -143,6 +143,20 @@ pub struct AssocImpl {
     pub templates: BTreeMap<String, AssocTemplate>,
 }
 
+/// One trait/effect implementation pattern, shared between modules for
+/// coherence and orphan checks. Spans intentionally omitted so canonical IR
+/// identity cannot depend on source positions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraitImplRecord {
+    pub trait_name: String,
+    pub self_ty: Ty,
+    #[serde(default)]
+    pub generics: Vec<String>,
+    pub module: String,
+    #[serde(default)]
+    pub is_effect: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TypedProgram {
     pub module: String,
@@ -173,6 +187,9 @@ pub struct TypedProgram {
     pub ffi_functions: BTreeMap<String, FnSig>,
     /// Local trait implementation keys (`Trait|SelfType`).
     pub trait_impls: BTreeSet<String>,
+    /// Local implementation patterns for cross-module coherence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub impl_records: Vec<TraitImplRecord>,
     /// Transitive supertraits per trait, including the trait itself.
     #[serde(default)]
     pub trait_supertraits: BTreeMap<String, BTreeSet<String>>,
@@ -208,6 +225,8 @@ pub struct Externals {
     pub generic_functions: BTreeMap<String, TypedFunction>,
     pub generic_methods: BTreeMap<String, TypedFunction>,
     pub trait_impls: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub impl_records: Vec<TraitImplRecord>,
     #[serde(default)]
     pub trait_supertraits: BTreeMap<String, BTreeSet<String>>,
     pub trait_methods: BTreeMap<String, BTreeMap<String, FnSig>>,
@@ -236,6 +255,7 @@ impl Externals {
             && self.generic_functions.is_empty()
             && self.generic_methods.is_empty()
             && self.trait_impls.is_empty()
+            && self.impl_records.is_empty()
             && self.trait_supertraits.is_empty()
             && self.trait_methods.is_empty()
             && self.traits.is_empty()
@@ -302,6 +322,27 @@ impl Externals {
         }
         for implementation in &other.trait_impls {
             self.trait_impls.insert(implementation.clone());
+        }
+        for record in &other.impl_records {
+            if let Some(existing) = self.impl_records.iter().find(|existing| {
+                existing.trait_name == record.trait_name
+                    && existing.is_effect == record.is_effect
+                    && crate::ty::impl_types_overlap(
+                        &existing.self_ty,
+                        &existing.generics,
+                        &record.self_ty,
+                        &record.generics,
+                    )
+            }) {
+                return Err(format!(
+                    "conflicting implementations of `{}` for `{}` in modules `{}` and `{}`",
+                    record.trait_name,
+                    record.self_ty.display(),
+                    existing.module,
+                    record.module
+                ));
+            }
+            self.impl_records.push(record.clone());
         }
         for (trait_name, supertraits) in &other.trait_supertraits {
             self.trait_supertraits
