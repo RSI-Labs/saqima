@@ -197,7 +197,7 @@ assignment or move site; richer notes and fix-its are planned.
   projected through aggregates;
 - kill points for holder loans are computed in node order; exotic CFG joins may
   keep a loan live slightly longer than necessary (conservative);
-- two-phase borrows and general user-defined drop glue are not modeled yet; async destructors are limited to owned async-function parameters.
+- two-phase borrows and general user-defined drop glue are not modeled yet; async destructors cover owned parameters, locals and results.
 
 ## 4b. Dynamic trait objects
 
@@ -841,12 +841,22 @@ Checking rules:
   async destructor.
 
 Codegen treats the method as an async function and generates
-`Resource__drop_create/poll/destroy`. A task's generated `destroy` function
-runs the destructor to completion for each owned async-function parameter,
-then frees the task state:
+`Resource__drop_create/poll/destroy`. The async state layout reserves an `i32`
+initialization mask after the locals/result fields. A bit is assigned to every
+droppable owned parameter/local and to a droppable result:
 
-- `cancel(task)` waits for the task to stop, runs the destructor, and frees;
-- `await task` destroys the completed task and runs the destructor;
+- parameters start set in `create`;
+- a `let` or direct local assignment sets the local bit;
+- storing the async return value sets the result bit;
+- `_result` clears the result bit when ownership moves to the caller;
+- a static move analysis marks direct moves (`let x = resource`, call arguments,
+  returns and constructor fields); moved locals get no drop bit.
+
+A task's generated `destroy` checks the mask and runs each live destructor to
+completion before freeing state:
+
+- `cancel(task)` waits for the task to stop, runs live destructors, and frees;
+- `await task` destroys the completed task and runs remaining live destructors;
 - `saq_executor_shutdown` cancels/joins outstanding tasks and runs their
   destructors once.
 
@@ -856,13 +866,11 @@ a borrowed `self` parameter, so its own destroy does not recurse.
 
 Limitations:
 
-- only owned parameters of async functions are dropped; locals and result
-  values with async destructors are not yet tracked;
-- moving an owned parameter out of the task is not yet tracked, so such a
-  parameter should remain in the task state when an async destructor runs;
+- move analysis is path-insensitive and covers direct/move positions only; a
+  local moved on one branch is conservatively not dropped anywhere;
 - generic async-drop impls are skipped by codegen;
-- destructor ordering between multiple owned parameters follows parameter
-  order, not reverse declaration order;
+- destructor ordering follows local ID (parameters first), then result, not
+  reverse declaration order;
 - the async-drop ABI is internal and not part of the stable boundary.
 
 ### Runtime and executor
@@ -903,8 +911,8 @@ executor_shutdown()  explicit shutdown, returns dropped states
 - no task-local storage or structured-concurrency scope;
 - no `Send`/`Sync` checking of spawned values; tasks may capture references;
 - a panic inside a task is not propagated as a typed error;
-- user-defined async destructors run only for owned async-function parameters;
-  locals/results and generic drop impls are not yet covered;
+- user-defined async destructors cover owned parameters, locals and results;
+  move analysis is path-insensitive and generic drop impls are not covered;
 - cancellation is cooperative at poll boundaries;
 - a worker blocking on another task relies on the pool having at least two
   workers; `SAQ_WORKERS` is clamped to a minimum of two.

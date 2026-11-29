@@ -445,6 +445,9 @@ impl Value {
 
 struct AsyncCtx {
     state_field: String,
+    flags: String,
+    drop_bits: BTreeMap<LocalId, u32>,
+    result_bit: Option<u32>,
     result_ptr: Option<String>,
     done_tag: usize,
     child_ptrs: Vec<String>,
@@ -956,6 +959,8 @@ entry:
         if !matches!(function.ret, Ty::Unit | Ty::Never) {
             fields.push(self.llvm_ty(&function.ret)?);
         }
+        // Initialization/move mask for destructible locals and results.
+        fields.push("i32".to_string());
         let sites = count_async_awaits(&function.body);
         for _ in 0..sites {
             fields.push("ptr".to_string());
@@ -1023,8 +1028,21 @@ entry:
                 "  %param{index} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {field}\n  store {llvm_ty} %arg{index}, ptr %param{index}\n"
             ));
         }
-        let child_base =
+        let flags_index =
             1 + function.locals.len() + usize::from(!matches!(function.ret, Ty::Unit | Ty::Never));
+        self.out.push_str(&format!(
+            "  %flags = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {flags_index}\n  store i32 0, ptr %flags\n"
+        ));
+        let (drop_bits, _) = self.async_drop_layout(function);
+        for (index, param) in function.params.iter().enumerate() {
+            if let Some(local) = function.locals.get(index) {
+                if let Some(bit) = drop_bits.get(&local.id) {
+                    let _ = param;
+                    self.async_set_flag("%flags", *bit, true);
+                }
+            }
+        }
+        let child_base = flags_index + 1;
         let sites = count_async_awaits(&function.body);
         for index in 0..sites {
             let field = child_base + index;
@@ -1042,35 +1060,136 @@ entry:
         base: &str,
         state_ty: &str,
     ) -> Result<(), CodegenError> {
+        let (drop_bits, result_bit) = self.async_drop_layout(function);
+        let flags_index = self.async_flags_index(function);
         self.out.push_str(&format!(
             "define void @{base}_destroy(ptr %task) {{\nentry:\n"
         ));
-        for (index, param) in function.params.iter().enumerate() {
-            let Some((drop_symbol, is_async)) = self.async_drop_target(&param.ty) else {
+        if drop_bits.is_empty() && result_bit.is_none() {
+            self.out
+                .push_str("  call void @free(ptr %task)\n  ret void\n}\n\n");
+            return Ok(());
+        }
+        let flags = self.new_temp();
+        let mask_value = self.new_temp();
+        self.out.push_str(&format!(
+            "  {flags} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {flags_index}\n  {mask_value} = load i32, ptr {flags}\n"
+        ));
+        for (local_id, bit) in &drop_bits {
+            let Some(local) = function.locals.iter().find(|local| local.id == *local_id) else {
                 continue;
             };
-            let field = 1 + index;
+            let Some((drop_symbol, is_async)) = self.async_drop_target(&local.ty) else {
+                continue;
+            };
             let slot = self.new_temp();
             self.out.push_str(&format!(
-                "  {slot} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {field}\n"
+                "  {slot} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {}\n",
+                1 + local_id.0
             ));
-            if is_async {
-                let poll = self.new_label();
-                let done = self.new_label();
-                let handle = self.new_temp();
-                let status = self.new_temp();
-                let ready = self.new_temp();
+            self.async_conditional_drop(&flags, &mask_value, *bit, &slot, &drop_symbol, is_async);
+        }
+        if let Some(bit) = result_bit {
+            if let Some((drop_symbol, is_async)) = self.async_drop_target(&function.ret) {
+                let slot = self.new_temp();
                 self.out.push_str(&format!(
-                    "  {handle} = call ptr @{drop_symbol}_create(ptr {slot})\n  br label %{poll}\n{poll}:\n  {status} = call i32 @{drop_symbol}_poll(ptr {handle})\n  {ready} = icmp eq i32 {status}, 1\n  br i1 {ready}, label %{done}, label %{poll}\n{done}:\n  call void @{drop_symbol}_destroy(ptr {handle})\n"
+                    "  {slot} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {}\n",
+                    1 + function.locals.len()
                 ));
-            } else {
-                self.out
-                    .push_str(&format!("  call void @{drop_symbol}(ptr {slot})\n"));
+                self.async_conditional_drop(
+                    &flags,
+                    &mask_value,
+                    bit,
+                    &slot,
+                    &drop_symbol,
+                    is_async,
+                );
             }
         }
         self.out
             .push_str("  call void @free(ptr %task)\n  ret void\n}\n\n");
         Ok(())
+    }
+
+    fn async_flags_index(&self, function: &IrFunction) -> usize {
+        1 + function.locals.len() + usize::from(!matches!(function.ret, Ty::Unit | Ty::Never))
+    }
+
+    fn async_drop_layout(&self, function: &IrFunction) -> (BTreeMap<LocalId, u32>, Option<u32>) {
+        let moved = collect_moved_locals(&function.body);
+        let mut bits = BTreeMap::new();
+        let mut next = 0u32;
+        for local in &function.locals {
+            if moved.contains(&local.id) || self.async_drop_target(&local.ty).is_none() {
+                continue;
+            }
+            bits.insert(local.id, next);
+            next += 1;
+        }
+        let result_bit = if !matches!(function.ret, Ty::Unit | Ty::Never)
+            && self.async_drop_target(&function.ret).is_some()
+        {
+            let bit = next;
+            next += 1;
+            Some(bit)
+        } else {
+            None
+        };
+        let _ = next;
+        (bits, result_bit)
+    }
+
+    fn async_set_flag(&mut self, flags: &str, bit: u32, value: bool) {
+        let mask = 1i32 << (bit % 31);
+        let current = self.new_temp();
+        let updated = self.new_temp();
+        self.out
+            .push_str(&format!("  {current} = load i32, ptr {flags}\n"));
+        if value {
+            self.out
+                .push_str(&format!("  {updated} = or i32 {current}, {mask}\n"));
+        } else {
+            let clear = !mask;
+            self.out
+                .push_str(&format!("  {updated} = and i32 {current}, {clear}\n"));
+        }
+        self.out
+            .push_str(&format!("  store i32 {updated}, ptr {flags}\n"));
+    }
+
+    fn async_conditional_drop(
+        &mut self,
+        flags: &str,
+        mask_value: &str,
+        bit: u32,
+        slot: &str,
+        drop_symbol: &str,
+        is_async: bool,
+    ) {
+        let drop_label = self.new_label();
+        let skip_label = self.new_label();
+        let mask = 1i32 << (bit % 31);
+        let selected = self.new_temp();
+        let present = self.new_temp();
+        self.out.push_str(&format!(
+            "  {selected} = and i32 {mask_value}, {mask}\n  {present} = icmp ne i32 {selected}, 0\n  br i1 {present}, label %{drop_label}, label %{skip_label}\n{drop_label}:\n"
+        ));
+        if is_async {
+            let poll = self.new_label();
+            let done = self.new_label();
+            let handle = self.new_temp();
+            let status = self.new_temp();
+            let ready = self.new_temp();
+            self.out.push_str(&format!(
+                "  {handle} = call ptr @{drop_symbol}_create(ptr {slot})\n  br label %{poll}\n{poll}:\n  {status} = call i32 @{drop_symbol}_poll(ptr {handle})\n  {ready} = icmp eq i32 {status}, 1\n  br i1 {ready}, label %{done}, label %{poll}\n{done}:\n  call void @{drop_symbol}_destroy(ptr {handle})\n"
+            ));
+        } else {
+            self.out
+                .push_str(&format!("  call void @{drop_symbol}(ptr {slot})\n"));
+        }
+        self.out
+            .push_str(&format!("  br label %{skip_label}\n{skip_label}:\n"));
+        let _ = flags;
     }
 
     fn async_drop_target(&self, ty: &Ty) -> Option<(String, bool)> {
@@ -1102,9 +1221,19 @@ entry:
         let state_ty = format!("%async.{base}");
         let ret = self.llvm_ty(&function.ret)?;
         let index = 1 + function.locals.len();
+        let (_, result_bit) = self.async_drop_layout(function);
         self.out.push_str(&format!(
-            "define {ret} @{base}_result(ptr %task) {{\nentry:\n  %resultp = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {index}\n  %value = load {ret}, ptr %resultp\n  ret {ret} %value\n}}\n\n"
+            "define {ret} @{base}_result(ptr %task) {{\nentry:\n  %resultp = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {index}\n  %value = load {ret}, ptr %resultp\n"
         ));
+        if let Some(bit) = result_bit {
+            let flags_index = self.async_flags_index(function);
+            let flags = self.new_temp();
+            self.out.push_str(&format!(
+                "  {flags} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {flags_index}\n"
+            ));
+            self.async_set_flag(&flags, bit, false);
+        }
+        self.out.push_str(&format!("  ret {ret} %value\n}}\n\n"));
         Ok(())
     }
 
@@ -1115,8 +1244,9 @@ entry:
         state_ty: &str,
     ) -> Result<(), CodegenError> {
         let sites = count_async_awaits(&function.body);
-        let child_base =
+        let flags_index =
             1 + function.locals.len() + usize::from(!matches!(function.ret, Ty::Unit | Ty::Never));
+        let child_base = flags_index + 1;
         let done_tag = sites + 1;
         let mut poll_labels = Vec::new();
         let mut resume_labels = Vec::new();
@@ -1185,8 +1315,16 @@ entry:
             ));
         }
 
+        let flags = self.new_temp();
+        self.out.push_str(&format!(
+            "  {flags} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {flags_index}\n"
+        ));
+        let (drop_bits, result_bit) = self.async_drop_layout(function);
         let mut ctx = AsyncCtx {
             state_field,
+            flags,
+            drop_bits,
+            result_bit,
             result_ptr,
             done_tag,
             child_ptrs,
@@ -1236,6 +1374,9 @@ entry:
                                         "  store {llvm_ty} {}, ptr {slot}\n",
                                         value.operand
                                     ));
+                                    if let Some(bit) = ctx.drop_bits.get(local).copied() {
+                                        self.async_set_flag(&ctx.flags, bit, true);
+                                    }
                                 }
                             }
                         }
@@ -1246,6 +1387,13 @@ entry:
                         self.emit_async_await(expr, ctx)?;
                     } else {
                         self.gen_expr(expr)?;
+                        if let IrExprKind::Assign { target, .. } = &expr.kind {
+                            if let IrExprKind::Local(id) = &target.kind {
+                                if let Some(bit) = ctx.drop_bits.get(id).copied() {
+                                    self.async_set_flag(&ctx.flags, bit, true);
+                                }
+                            }
+                        }
                     }
                 }
                 IrStmt::While { cond, body, .. } => self.emit_while(cond, body)?,
@@ -1270,6 +1418,9 @@ entry:
                             "  store {llvm_ty} {}, ptr {result_ptr}\n",
                             value.operand
                         ));
+                        if let Some(bit) = ctx.result_bit {
+                            self.async_set_flag(&ctx.flags, bit, true);
+                        }
                     }
                     self.finish_async_poll(ctx);
                 }
@@ -1295,6 +1446,9 @@ entry:
                     "  store {llvm_ty} {}, ptr {result_ptr}\n",
                     value.operand
                 ));
+                if let Some(bit) = ctx.result_bit {
+                    self.async_set_flag(&ctx.flags, bit, true);
+                }
             }
             self.finish_async_poll(ctx);
         }
@@ -5441,6 +5595,151 @@ fn ty_tag(ty: &Ty) -> String {
     }
 }
 
+fn collect_moved_locals(block: &IrBlock) -> BTreeSet<LocalId> {
+    let mut moved = BTreeSet::new();
+    collect_moved_block(block, &mut moved);
+    moved
+}
+
+fn collect_moved_block(block: &IrBlock, moved: &mut BTreeSet<LocalId>) {
+    for stmt in &block.stmts {
+        match stmt {
+            IrStmt::Let { init, .. } => {
+                if let Some(init) = init {
+                    if let IrExprKind::Local(id) = &init.kind {
+                        moved.insert(*id);
+                    }
+                    collect_moved_expr(init, moved, false);
+                }
+            }
+            IrStmt::Expr(expr) => collect_moved_expr(expr, moved, false),
+            IrStmt::While { cond, body, .. } => {
+                collect_moved_expr(cond, moved, false);
+                collect_moved_block(body, moved);
+            }
+            IrStmt::Loop { body, .. } => collect_moved_block(body, moved),
+            IrStmt::For { iter, body, .. } => {
+                collect_moved_expr(iter, moved, true);
+                collect_moved_block(body, moved);
+            }
+            IrStmt::Return(value) => {
+                if let Some(value) = value {
+                    collect_moved_expr(value, moved, true);
+                }
+            }
+            IrStmt::Break | IrStmt::Continue => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        collect_moved_expr(tail, moved, true);
+    }
+}
+
+fn collect_moved_expr(expr: &IrExpr, moved: &mut BTreeSet<LocalId>, direct: bool) {
+    if direct {
+        if let IrExprKind::Local(id) = &expr.kind {
+            moved.insert(*id);
+        }
+    }
+    match &expr.kind {
+        IrExprKind::Call { args, .. } => {
+            for arg in args {
+                collect_moved_expr(arg, moved, true);
+            }
+        }
+        IrExprKind::DynamicCall { receiver, args, .. } => {
+            collect_moved_expr(receiver, moved, false);
+            for arg in args {
+                collect_moved_expr(arg, moved, true);
+            }
+        }
+        IrExprKind::EffectCall { args, .. } => {
+            for arg in args {
+                collect_moved_expr(arg, moved, true);
+            }
+        }
+        IrExprKind::Builtin { args, .. } => {
+            for arg in args {
+                collect_moved_expr(arg, moved, false);
+            }
+        }
+        IrExprKind::Binary { lhs, rhs, .. } => {
+            collect_moved_expr(lhs, moved, false);
+            collect_moved_expr(rhs, moved, false);
+        }
+        IrExprKind::Unary { expr, .. } => collect_moved_expr(expr, moved, false),
+        IrExprKind::Assign { target, value } => {
+            collect_moved_expr(target, moved, false);
+            collect_moved_expr(value, moved, true);
+        }
+        IrExprKind::Field { base, .. } => collect_moved_expr(base, moved, false),
+        IrExprKind::Index { base, index } => {
+            collect_moved_expr(base, moved, false);
+            collect_moved_expr(index, moved, false);
+        }
+        IrExprKind::StructInit { fields, .. } => {
+            for (_, value) in fields {
+                collect_moved_expr(value, moved, true);
+            }
+        }
+        IrExprKind::EnumInit { fields, .. } => {
+            for value in fields {
+                collect_moved_expr(value, moved, true);
+            }
+        }
+        IrExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            collect_moved_expr(cond, moved, false);
+            collect_moved_block(then_block, moved);
+            if let Some(else_branch) = else_branch {
+                collect_moved_expr(else_branch, moved, false);
+            }
+        }
+        IrExprKind::Match { scrutinee, arms } => {
+            collect_moved_expr(scrutinee, moved, true);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    collect_moved_expr(guard, moved, false);
+                }
+                collect_moved_expr(&arm.body, moved, false);
+            }
+        }
+        IrExprKind::Block(block) => collect_moved_block(block, moved),
+        IrExprKind::Cast { expr } | IrExprKind::Await { expr } | IrExprKind::Try { expr } => {
+            collect_moved_expr(expr, moved, true);
+        }
+        IrExprKind::SpawnTask { call, .. } => collect_moved_expr(call, moved, true),
+        IrExprKind::CancelTask { task } => collect_moved_expr(task, moved, true),
+        IrExprKind::Resume { value } => collect_moved_expr(value, moved, true),
+        IrExprKind::Return(value) => {
+            if let Some(value) = value {
+                collect_moved_expr(value, moved, true);
+            }
+        }
+        IrExprKind::Array(items) => {
+            for item in items {
+                collect_moved_expr(item, moved, true);
+            }
+        }
+        IrExprKind::Unit
+        | IrExprKind::Int(_)
+        | IrExprKind::Float(_)
+        | IrExprKind::Bool(_)
+        | IrExprKind::Char(_)
+        | IrExprKind::Str(_)
+        | IrExprKind::Local(_)
+        | IrExprKind::Function(_)
+        | IrExprKind::DynCoerce { .. }
+        | IrExprKind::HandleEffect { .. }
+        | IrExprKind::Break
+        | IrExprKind::Continue
+        | IrExprKind::Error => {}
+    }
+}
+
 fn inner_ty(ty: &Ty) -> &Ty {
     match ty {
         Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => inner,
@@ -7406,5 +7705,89 @@ mod tests {
             "#);
         assert_eq!(code, 0);
         assert_eq!(stdout, "40\n41\n");
+    }
+    #[test]
+    fn completed_task_runs_local_async_drop() {
+        let (code, stdout) = run(r#"
+            module demo;
+            struct Resource { value: i32 }
+            impl Drop for Resource {
+                async fn drop(&mut self) {
+                    println_i32(self.value);
+                    await yield_now();
+                    println_i32(self.value + 1);
+                }
+            }
+            async fn work() -> i32 {
+                let resource = Resource { value: 40 };
+                await yield_now();
+                let _ = resource.value;
+                1
+            }
+            fn main() -> i32 {
+                let task = spawn(work());
+                let _ = await task;
+                0
+            }
+            "#);
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "40\n41\n");
+    }
+
+    #[test]
+    fn moved_local_is_not_dropped_twice() {
+        let (code, stdout) = run(r#"
+            module demo;
+            struct Resource { value: i32 }
+            impl Drop for Resource {
+                async fn drop(&mut self) {
+                    println_i32(self.value);
+                    await yield_now();
+                    println_i32(self.value + 1);
+                }
+            }
+            async fn consume(resource: Resource) -> i32 {
+                await yield_now();
+                let _ = resource.value;
+                1
+            }
+            async fn work() -> i32 {
+                let resource = Resource { value: 40 };
+                await consume(resource)
+            }
+            fn main() -> i32 {
+                let task = spawn(work());
+                let _ = await task;
+                0
+            }
+            "#);
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "40\n41\n");
+    }
+
+    #[test]
+    fn result_async_drop_glue_is_generated() {
+        let program = typed(
+            r#"
+            module demo;
+            struct Resource { value: i32 }
+            impl Drop for Resource {
+                async fn drop(&mut self) {
+                    println_i32(self.value);
+                    await yield_now();
+                    println_i32(self.value + 1);
+                }
+            }
+            async fn make() -> Resource {
+                Resource { value: 50 }
+            }
+            fn main() -> i32 { 0 }
+            "#,
+        );
+        let ir = emit_llvm_ir(&program, &options()).unwrap();
+        assert!(ir.contains("define void @saq_demo_make_destroy"));
+        assert!(ir.contains("@saq_demo_Resource__drop_create"));
+        assert!(ir.contains("define %struct.Resource @saq_demo_make_result"));
+        assert!(ir.contains("and i32"));
     }
 }

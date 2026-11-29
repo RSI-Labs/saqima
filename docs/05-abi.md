@@ -357,8 +357,8 @@ pairs, and run the result. Source-level compilation is not enough.
    runtime, including outstanding tasks at executor shutdown. `impl Drop` with
    `async fn drop(&mut self)` is supported for owned async-function parameters;
    the generated drop state machine runs on `cancel`, `await` cleanup and
-   executor shutdown. Locals/results with async destructors are not yet
-   dropped, and the async-drop ABI is internal (not a stable boundary).
+   executor shutdown. Initialization/move flags cover owned parameters,
+   locals and results. The async-drop ABI is internal (not a stable boundary).
 2. **Cross-version metadata.** The interface format must be stable before
    cross-version type checking is possible.
 3. **Trait object layout.** Freeze it or require explicit vtables.

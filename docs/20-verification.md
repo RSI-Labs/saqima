@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (27 crates)
-total tests: 467
+total tests: 471
 ```
 
 Coverage includes:
@@ -91,8 +91,8 @@ Coverage includes:
 - trait coherence, overlap detection and the module-scoped orphan rule;
 - LSP workspace indexing, cross-file definition/references, workspace symbols
   and pre-dispatch request cancellation;
-- user-defined async destructors for owned async-function parameters, driven
-  on cancel, completion and executor shutdown;
+- user-defined async destructors for live parameters, locals and results,
+  driven on cancel, completion and executor shutdown;
 - async task spawn on a work-stealing pool, join/result propagation,
   cooperative cancellation, global shutdown, task async drop and thread-local
   effect handler isolation;
@@ -545,9 +545,9 @@ The task handlers return 2 and 3, the main handler returns 1, and the sum is 6.
 a task cannot accidentally depend on a parent thread's handler.
 
 The executor supports global shutdown and task-level async drop, plus
-user-defined async destructors for owned task parameters (section 4ag).
-Structured-concurrency scopes, `Send` checking and async destructors for
-locals/results are still pending.
+user-defined async destructors for live parameters, locals and results (section 4ag).
+Structured-concurrency scopes, `Send` checking and path-sensitive async
+destructor move analysis are still pending.
 
 ## 4k. Stackful multi-shot continuations
 
@@ -2588,9 +2588,13 @@ Drop impl for imported type    -> SAQ1032 (orphan rule)
 ```
 
 Codegen emits the normal async state machine (`create`/`poll`/`destroy`) for
-the destructor. A task's destroy function runs the destructor to completion for
-each owned async-function parameter before freeing the task state. The
-destructor can suspend; destroy polls it synchronously until it is ready.
+the destructor. Async state reserves an `i32` initialization mask; bits cover
+live owned parameters, locals and result values. `let`/assignment sets a local
+bit, result storage sets the result bit, and `_result` clears it when ownership
+moves to the caller. A direct-move analysis excludes locals moved out by value.
+A task's destroy function runs each live destructor to completion before
+freeing state. The destructor can suspend; destroy polls it synchronously until
+ready.
 
 ### Cancellation, completion and shutdown
 
@@ -2615,7 +2619,10 @@ $ /tmp/async-drop-bin
 The same `40/41` output occurs for:
 
 - `await task` (completed task cleanup);
-- `saq_executor_shutdown()` with an outstanding task.
+- `saq_executor_shutdown()` with an outstanding task;
+- a local `Resource` initialized before an `await` and dropped on completion;
+- result drop glue is generated and `_result` clears the result ownership bit
+  (verified in emitted LLVM IR).
 
 This covers the runtime paths:
 
@@ -2639,15 +2646,15 @@ running 4 tests
 ....
 test result: ok. 4 passed
 
-$ cargo test -p saqima-codegen-llvm --quiet user_async_drop
-running 3 tests
-...
-test result: ok. 3 passed
+$ cargo test -p saqima-codegen-llvm --quiet async_drop
+running 6 tests
+......
+test result: ok. 6 passed
 
 $ cargo test -p saqima-driver --quiet cross_module_async_drop
-running 1 test
-.
-test result: ok. 1 passed
+running 2 tests
+..
+test result: ok. 2 passed
 ```
 
 Coverage:
@@ -2659,16 +2666,20 @@ Coverage:
 - `cancel_runs_user_async_drop`
 - `completed_task_runs_user_async_drop`
 - `executor_shutdown_runs_user_async_drop`
+- `completed_task_runs_local_async_drop`
+- `moved_local_is_not_dropped_twice`
+- `result_async_drop_glue_is_generated`
 - `builds_and_runs_cross_module_async_drop`
+- `builds_and_runs_cross_module_local_async_drop`
 
 `scripts/check.sh` adds an async-destructor smoke test that cancels a task and
 asserts the destructor output `40`/`41`.
 
-Limitations: only owned async-function parameters are dropped; moves of an owned
-parameter out of the task are not tracked, and async destructors for locals,
-result values, generic drop impls and reverse-order multi-parameter destruction
-are not yet supported. The async-drop ABI is internal,
-not a stable boundary.
+Limitations: move analysis is path-insensitive and covers direct move positions
+only (a local moved on one branch is conservatively not dropped anywhere);
+generic async-drop impls are skipped; destruction follows local ID order then
+result, not reverse declaration order. The async-drop ABI is internal, not a
+stable boundary.
 
 ## 5. Global Manager end-to-end
 
@@ -2773,7 +2784,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 27 workspace crates
-~47,900 lines of Rust
+~48,300 lines of Rust
 ```
 
 ## 7. What this does not prove
