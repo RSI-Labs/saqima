@@ -5,6 +5,7 @@
 
 pub mod diagnostic;
 pub mod hash;
+pub mod scheduling;
 pub mod span;
 pub mod version;
 
@@ -12,6 +13,10 @@ pub use diagnostic::{Diagnostic, Severity};
 pub use hash::{
     canonical_json, from_hex, hash_bytes, hash_canonical_json, hash_str, to_hex, ContentHash, Hash,
     HashParseError,
+};
+pub use scheduling::{
+    normalize_capabilities, normalize_capability, validate_capability, ActionRequirements,
+    WorkerResources,
 };
 pub use span::Span;
 pub use version::{

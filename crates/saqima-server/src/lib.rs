@@ -14,10 +14,10 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use saqima_cas::ContentAddressedStore;
-use saqima_common::{hash_bytes, ContentHash};
+use saqima_common::{hash_bytes, ActionRequirements, ContentHash, WorkerResources};
 use saqima_db::{
-    now_unix, ActionRecord, ArtifactRecord, ClientKind, ClientRecord, Database, GcReport,
-    QueueOutcome, RootKind, Stats, WorkerRecord,
+    now_unix, ActionRecord, ArtifactRecord, ClaimReport, ClientKind, ClientRecord, Database,
+    GcReport, QueueOutcome, RootKind, Stats, WorkerRecord,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -100,6 +100,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/workers", get(list_workers).post(register_worker))
         .route("/v1/workers/{id}/heartbeat", post(heartbeat_worker))
         .route("/v1/workers/{id}/claim", post(claim_action))
+        .route("/v1/workers/{id}/claim-report", post(claim_action_report))
         .route("/v1/reconcile", post(reconcile))
         .route("/v1/gc", post(run_gc))
         .with_state(state)
@@ -289,6 +290,9 @@ pub struct QueueActionRequest {
     pub action_key: String,
     #[serde(default)]
     pub payload: Option<String>,
+    /// CPU/memory/capability/sandbox admission requirements.
+    #[serde(default)]
+    pub requirements: ActionRequirements,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -308,6 +312,15 @@ pub struct RegisterWorkerRequest {
     pub endpoint: String,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Declared CPU capacity. Defaults to 1 when omitted.
+    #[serde(default)]
+    pub cpus: Option<u32>,
+    /// Declared memory in MiB. Defaults to 1024 when omitted.
+    #[serde(default)]
+    pub memory_mb: Option<u64>,
+    /// Whether this worker executes claimed actions in an isolated sandbox.
+    #[serde(default)]
+    pub sandbox: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -719,9 +732,25 @@ async fn queue_action(
     State(state): State<AppState>,
     Json(request): Json<QueueActionRequest>,
 ) -> Result<(StatusCode, Json<QueueActionResponse>), ApiError> {
+    if request.action_key.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_action_key",
+            "action_key must not be empty",
+        ));
+    }
+    let mut requirements = request.requirements.clone();
+    requirements.normalize();
+    requirements
+        .validate()
+        .map_err(|message| ApiError::bad_request("invalid_requirements", message))?;
     let outcome = {
         let mut db = lock_db(&state)?;
-        db.queue_action_with_payload(&request.action_key, now_unix(), request.payload.as_deref())?
+        db.queue_action_with_requirements(
+            &request.action_key,
+            now_unix(),
+            request.payload.as_deref(),
+            &requirements,
+        )?
     };
     let outcome = match outcome {
         QueueOutcome::New => "new",
@@ -851,11 +880,28 @@ async fn register_worker(
             "endpoint must not be empty",
         ));
     }
+    if request.kind.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_kind",
+            "worker kind must not be empty",
+        ));
+    }
+    let resources = WorkerResources::new(
+        request.cpus.unwrap_or(1),
+        request.memory_mb.unwrap_or(1024),
+        request.sandbox,
+    );
+    resources
+        .validate()
+        .map_err(|message| ApiError::bad_request("invalid_resources", message))?;
+    let capabilities = saqima_common::normalize_capabilities(&request.capabilities)
+        .map_err(|message| ApiError::bad_request("invalid_capability", message))?;
     let mut db = lock_db(&state)?;
-    let worker = db.register_worker_with_lease(
+    let worker = db.register_worker_with_resources(
         &request.kind,
         &request.endpoint,
-        &request.capabilities,
+        &capabilities,
+        &resources,
         now_unix(),
         state.config.worker_lease_ttl_secs,
     )?;
@@ -891,6 +937,17 @@ async fn claim_action(
     let mut db = lock_db(&state)?;
     let action = db.claim_action(&id, now_unix(), state.config.action_lease_ttl_secs)?;
     Ok(Json(action))
+}
+
+/// Claim with admission diagnostics. Non-matching actions stay queued and are
+/// returned with the requirement that rejected them.
+async fn claim_action_report(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<ClaimReport>, ApiError> {
+    let mut db = lock_db(&state)?;
+    let report = db.claim_action_report(&id, now_unix(), state.config.action_lease_ttl_secs)?;
+    Ok(Json(report))
 }
 
 async fn list_workers(State(state): State<AppState>) -> Result<Json<Vec<WorkerRecord>>, ApiError> {
@@ -1672,5 +1729,189 @@ mod tests {
             .unwrap();
         let gc: GcResponse = body_json(response).await;
         assert_eq!(gc.report.candidates, 1);
+    }
+    #[tokio::test]
+    async fn worker_resources_gate_action_admission_and_report_blocked_actions() {
+        let (_dir, state) = test_state();
+        let app = router(state);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/workers")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"kind":"remote","endpoint":"http://small","capabilities":["x86_64"],"cpus":2,"memory_mb":1024,"sandbox":false}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let small: RegisterWorkerResponse = body_json(response).await;
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/workers")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"kind":"remote","endpoint":"http://big","capabilities":["ARM64","GPU"],"cpus":8,"memory_mb":8192,"sandbox":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let big: RegisterWorkerResponse = body_json(response).await;
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/workers")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let workers: Vec<WorkerRecord> = body_json(response).await;
+        assert_eq!(workers.len(), 2);
+        let big_record = workers
+            .iter()
+            .find(|worker| worker.id == big.worker_id)
+            .unwrap();
+        assert_eq!(big_record.capabilities, vec!["arm64", "gpu"]);
+        assert_eq!(big_record.cpus, 8);
+        assert_eq!(big_record.memory_mb, 8192);
+        assert!(big_record.sandbox);
+        let small_record = workers
+            .iter()
+            .find(|worker| worker.id == small.worker_id)
+            .unwrap();
+        assert_eq!(small_record.cpus, 2);
+        assert!(!small_record.sandbox);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/actions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"action_key":"gpu-build","payload":"{}","requirements":{"capabilities":["arm64","gpu"],"min_cpus":4,"min_memory_mb":4096,"sandbox":true}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/workers/{}/claim-report", small.worker_id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let report: ClaimReport = body_json(response).await;
+        assert!(report.action.is_none());
+        assert_eq!(report.blocked.len(), 1);
+        assert_eq!(report.blocked[0].action_key, "gpu-build");
+        assert!(report.blocked[0].reason.contains("arm64"));
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/actions/gpu-build")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let queued: ActionRecord = body_json(response).await;
+        assert_eq!(queued.state, "queued");
+        assert_eq!(queued.requirements.min_cpus, 4);
+        assert!(queued.requirements.sandbox);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/workers/{}/claim-report", big.worker_id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let report: ClaimReport = body_json(response).await;
+        let claimed = report.action.expect("matching worker claims the action");
+        assert_eq!(claimed.action_key, "gpu-build");
+        assert_eq!(claimed.state, "running");
+    }
+
+    #[tokio::test]
+    async fn invalid_worker_resources_and_requirements_are_rejected() {
+        let (_dir, state) = test_state();
+        let app = router(state);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/workers")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"kind":"remote","endpoint":"http://worker","cpus":0,"memory_mb":1024}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/workers")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"kind":"remote","endpoint":"http://worker","capabilities":["bad tag"]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/actions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"action_key":"bad","requirements":{"min_cpus":4,"sandbox":true}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 }

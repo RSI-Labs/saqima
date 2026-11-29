@@ -92,9 +92,12 @@ saq check <path> [--json] [--query-db <db>] [--functions]
 saq ir <path> [--json] [--functions]
 saq build <path> [--optimization] [--thin-lto] [--backend llvm|stub] [--output]
                  [--emit-ir] [--run] [--server URL] [--remote] [--root DIR]
-                 [--query-db <db>]
+                 [--query-db <db>] [--require-capability TAG]...
+                 [--min-cpus N] [--min-memory-mb N] [--require-sandbox]
 saq worker --server URL [--kind KIND] [--endpoint URL]
-                       [--capability TAG] [--once] [--poll-ms N]
+                       [--capability TAG]... [--cpus N] [--memory-mb N]
+                       [--sandbox] [--sandbox-root DIR] [--keep-sandbox]
+                       [--cpu-limit-secs N] [--once] [--poll-ms N]
 saq run <path> [--optimization] [--thin-lto] [--query-db <db>] [-- program args]
 saq interface <path>
 saq abi <path> [--check]
@@ -130,10 +133,18 @@ the deterministic stub path for cache experiments. Async functions are executed
 as resumable state machines in v0; synchronous callers use an inline poll
 bridge and async callers propagate `Pending`. `--server`
 enables shared action lookup and publication through the Global Manager.
-`--remote` queues an `ActionSpec` on the manager and waits for a worker to
-publish the binary; `saq worker` claims actions, compiles the source locally,
-publishes the result and completes the lease. Without `--remote`, a server miss
-is still built locally and then published to the shared cache.
+`--remote` queues an `ActionSpec` v2 on the manager and waits for a worker to
+publish the binary. `--require-capability`, `--min-cpus`, `--min-memory-mb` and
+`--require-sandbox` become scheduler admission requirements; a worker that does
+not satisfy them is returned a blocked-action diagnostic and the action stays
+queued. `saq worker` declares `--cpus`, `--memory-mb`, capabilities and
+`--sandbox`, claims matching actions, compiles or rejects them, publishes the
+result and completes the lease. `--sandbox` runs each action through
+`saqima-worker` in a child process with isolated `work`/`home`/`tmp`
+directories, an environment allowlist, `RLIMIT_CPU` (and `RLIMIT_AS` on Linux),
+and a captured log. Failed sandboxes are retained under `--sandbox-root`
+(default `.saqima/worker-sandbox`). Without `--remote`, a server miss is still
+built locally and then published to the shared cache.
 
 When `<path>` is a directory, `check`/`build`/`run` use the project compiler:
 modules are loaded, ordered, checked and linked together (see
@@ -192,9 +203,11 @@ saq package check examples/saqima.toml
 saq package resolve examples/saqima.toml --registry examples/registry.toml
 saq build examples/hello.sqi --server http://127.0.0.1:7878 --run
 saq build examples/hello.sqi --server http://127.0.0.1:7878 --remote \
-  --output /tmp/hello-remote
+  --output /tmp/hello-remote --require-capability arm64 \
+  --min-cpus 4 --min-memory-mb 4096 --require-sandbox
 saq worker --server http://127.0.0.1:7878 --kind remote \
-  --endpoint http://127.0.0.1:7879 --capability arm64
+  --endpoint http://127.0.0.1:7879 --capability arm64 \
+  --cpus 8 --memory-mb 8192 --sandbox
 ```
 
 ## Configuration

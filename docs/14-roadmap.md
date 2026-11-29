@@ -19,7 +19,7 @@ Do not attempt all three at once.
 
 Delivered:
 
-- Rust workspace with 27 crates;
+- Rust workspace with 28 crates;
 - lexer, parser, AST for the 0.1 subset;
 - name/type/effect/ownership checking, methods, static traits and generics;
 - project-level multi-module loading, ordering, interfaces and linking;
@@ -210,7 +210,7 @@ P1–P4.
 ## What to cut if time is short
 
 1. Web UI (use the JSON API).
-2. Resource-aware remote scheduling (remote execution already works).
+2. Live CPU/memory-pressure scheduling (declared resource admission already works).
 3. Cross-version ABI (same-toolchain sharing captures most value).
 4. LTO (correctness first).
 5. Windows.
@@ -238,6 +238,6 @@ P1–P4.
 | P1 | partial: name/type/effect checking, NLL lifetimes, traits (`dyn A + B`, upcasting), coherence/orphan rules, associated types, thread-local runtime effects, generics, async state machines, work-stealing task spawn/join/cancel/shutdown and async destructors for task parameters/locals/results; explicit lifetimes, aggregate continuation values and answer-type polymorphism pending |
 | P2 | partial: canonical IR v9 → IR-native LLVM → clang executable, async state machines, work-stealing task runtime, DWARF/dSYM debug info, `saqdbg` and optional ThinLTO; formal ABI lowering pending |
 | P3 | partial: ActionKey, interface hash, local action cache, canonical IR, persistent check queries, function-granular value/body reuse, project-wide module/function dependency cache, cross-package graph invalidation, IR-keyed codegen cache, incremental project linking and LRU/byte-budget eviction; persistent package cache pending |
-| P4 | partial: leases, roots, GC, actions, worker claim/lease/heartbeat/complete, remote source build, dashboard; resource-aware scheduling and sandboxing pending |
+| P4 | partial: leases, roots, GC, actions, worker claim/lease/heartbeat/complete, resource-aware admission (capabilities/CPU/memory/sandbox), sandboxed worker execution with retained failure logs, remote source build and dashboard; live-pressure scheduling and quota enforcement pending |
 | P5 | partial: manifest/lockfile/resolver, registry, LSP diagnostics + formatting/code actions + definition/completion/rename/hover/signature help/semantic tokens + workspace index/references/cancellation, `saqfmt`, `saqlint`, `saq test`, `saqdoc` and `saqdbg`; completion resolve and mid-request cancellation pending |
 | P6 | design + compatibility checker; conformance matrix and cross-version artifacts pending |

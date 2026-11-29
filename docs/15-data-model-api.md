@@ -74,7 +74,11 @@ CREATE TABLE build_actions (
     payload TEXT,                    -- opaque remote ActionSpec JSON
     lease_expires_at INTEGER,
     attempts INTEGER NOT NULL DEFAULT 0,
-    error TEXT
+    error TEXT,
+    required_capabilities TEXT NOT NULL DEFAULT '',
+    min_cpus INTEGER NOT NULL DEFAULT 0,
+    min_memory_mb INTEGER NOT NULL DEFAULT 0,
+    require_sandbox INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE workers (
@@ -85,9 +89,15 @@ CREATE TABLE workers (
     state TEXT NOT NULL DEFAULT 'idle',
     created_at INTEGER NOT NULL,
     last_seen INTEGER NOT NULL,
-    lease_expires_at INTEGER
+    lease_expires_at INTEGER,
+    cpus INTEGER NOT NULL DEFAULT 1,
+    memory_mb INTEGER NOT NULL DEFAULT 1024,
+    sandbox INTEGER NOT NULL DEFAULT 0
 );
 ```
+
+`schema_meta` records `schema_version = 3`; opening an earlier database adds the
+new worker/action columns with their conservative defaults.
 
 Indexes cover content hash, artifact state, root artifact/owner/expiry, reverse
 dependency edges and action state.
@@ -318,7 +328,7 @@ with a different local cache gets a shared build.
 ### Actions
 
 ```http
-POST /v1/actions          {"action_key":"..."}
+POST /v1/actions          {"action_key":"...","requirements":{"capabilities":["arm64"],"min_cpus":4,"min_memory_mb":4096,"sandbox":true}}
 GET  /v1/actions/{key}
 GET  /v1/actions?limit=50
 POST /v1/actions/{key}/start     {"worker_id":"..."}  (legacy)
@@ -333,11 +343,17 @@ Queueing the same action key twice returns `"outcome":"deduplicated"`; the
 ### Workers
 
 ```http
-POST /v1/workers          {"kind":"local","endpoint":"...","capabilities":["arm64"]}
+POST /v1/workers          {"kind":"local","endpoint":"...","capabilities":["arm64"],"cpus":8,"memory_mb":8192,"sandbox":true}
 GET  /v1/workers
 POST /v1/workers/{id}/heartbeat
 POST /v1/workers/{id}/claim
+POST /v1/workers/{id}/claim-report
 ```
+
+`/claim-report` returns `{"action": <record|null>, "blocked": [{"action_key",
+"reason"}]}`. Blocked actions remain `queued`. Capability tags are lowercased,
+trimmed, sorted and deduplicated; requirements are merged conservatively when
+the same action is queued again.
 
 ### Reconciliation
 

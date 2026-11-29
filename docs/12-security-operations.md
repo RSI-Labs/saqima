@@ -44,12 +44,27 @@ Every remote or semi-trusted build runs in a sandbox:
 - explicit environment allowlist;
 - process count limit.
 
-Platform implementations:
+Implemented in-tree (`saqima-worker` + `saq worker --sandbox`):
+
+- per-action directory tree with writable `work/`, `home/` and `tmp/`;
+- environment allowlist (`PATH`, `LANG`, `LC_ALL`, `TERM`) and sandbox markers;
+- `RLIMIT_CPU` (default 600 s), `RLIMIT_CORE=0`, and `RLIMIT_AS` on Linux;
+- action execution in a child process (`saq worker-exec`), so worker state is
+  not shared with compiler crashes;
+- captured `action.log`; failed sandboxes are retained with the log tail in the
+  action error, successful ones are removed;
+- artifacts are published to CAS before the action is marked complete.
+
+Operator-level isolation still preferred for hostile tenants:
 
 - Linux: namespaces + landlock/seccomp, or nsjail/bubblewrap;
 - macOS: `sandbox-exec` profile or a lightweight VM;
 - containers: Docker with `--network=none`, read-only mounts, `--pids-limit`,
   `--memory`.
+
+The scheduler additionally enforces declared CPU/memory/capability/sandbox
+requirements before dispatch (`/v1/workers/{id}/claim-report`). It is admission
+control, not a substitute for OS isolation.
 
 ## Artifact integrity
 

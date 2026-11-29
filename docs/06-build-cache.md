@@ -252,6 +252,25 @@ slow" is unactionable.
 - CAS growth and GC reclaim rate;
 - artifact reuse count.
 
+## Remote execution boundary
+
+`ActionSpec` v2 carries a scheduler requirements block in addition to the
+compiler/module/source inputs. Requirements are placement metadata only; they
+are not part of `ActionKey` and cannot change artifact bytes.
+
+- The client queues an action with `requirements` (capabilities, min CPU,
+  memory, sandbox).
+- The server stores requirements with the queued action and only dispatches it
+  to a worker whose registered capacity satisfies them.
+- The worker rechecks its own declaration before execution.
+- A sandboxed worker runs the action in a child process with isolated
+  `work`/`home`/`tmp` directories, an environment allowlist, and OS CPU/memory
+  limits. Inputs are written into the sandbox; the output artifact is read and
+  published to CAS before completion.
+- Failed sandboxes are retained with logs; successful sandboxes are removed.
+- Cache lookup by ActionKey remains independent of the executing worker or
+  sandbox, so a retry on another worker hits the same artifact.
+
 ## Security
 
 - Every upload is hash-verified.
@@ -273,8 +292,9 @@ slow" is unactionable.
 | shared server action lookup by ActionKey | implemented |
 | SQLite artifact/root storage | implemented |
 | interface/impl hash split | interface done; impl hash fields exist but are not populated yet |
-| query database | planned |
-| remote worker protocol | planned |
+| query database | implemented |
+| remote worker protocol | implemented (resource-aware claim, sandboxed worker) |
+| remote worker sandbox (dirs/env/CPU limits/log retention) | implemented |
 | compression/reflink | planned |
 | miss-reason telemetry | partial (`cache: hit` / `cache: miss`); taxonomy planned |
 

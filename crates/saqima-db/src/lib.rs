@@ -14,6 +14,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use saqima_common::{ActionRequirements, WorkerResources};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -111,10 +112,19 @@ pub struct WorkerRecord {
     pub kind: String,
     pub endpoint: String,
     pub capabilities: Vec<String>,
+    pub cpus: u32,
+    pub memory_mb: u64,
+    pub sandbox: bool,
     pub state: String,
     pub created_at: Timestamp,
     pub last_seen: Timestamp,
     pub lease_expires_at: Option<Timestamp>,
+}
+
+impl WorkerRecord {
+    pub fn resources(&self) -> WorkerResources {
+        WorkerResources::new(self.cpus, self.memory_mb, self.sandbox)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +140,26 @@ pub struct ActionRecord {
     pub lease_expires_at: Option<Timestamp>,
     pub attempts: u32,
     pub error: Option<String>,
+    #[serde(default)]
+    pub requirements: ActionRequirements,
+}
+
+/// Why a queued action could not be claimed by a worker, with the admission
+/// rule that rejected it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockedAction {
+    pub action_key: String,
+    pub reason: String,
+}
+
+/// Result of a claim attempt. `action` is `Some` when an action was admitted;
+/// otherwise `blocked` lists the queued actions that did not match so a worker
+/// can report a useful diagnostic instead of a silent idle poll.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimReport {
+    pub action: Option<ActionRecord>,
+    #[serde(default)]
+    pub blocked: Vec<BlockedAction>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,9 +267,28 @@ impl Database {
         self.ensure_column("build_actions", "attempts", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("build_actions", "error", "TEXT")?;
         self.ensure_column("workers", "lease_expires_at", "INTEGER")?;
+        self.ensure_column("workers", "cpus", "INTEGER NOT NULL DEFAULT 1")?;
+        self.ensure_column("workers", "memory_mb", "INTEGER NOT NULL DEFAULT 1024")?;
+        self.ensure_column("workers", "sandbox", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column(
+            "build_actions",
+            "required_capabilities",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        self.ensure_column("build_actions", "min_cpus", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column(
+            "build_actions",
+            "min_memory_mb",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.ensure_column(
+            "build_actions",
+            "require_sandbox",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         self.conn.execute(
-            "INSERT INTO schema_meta(key, value) VALUES('schema_version', '2')
-             ON CONFLICT(key) DO UPDATE SET value = '2'",
+            "INSERT INTO schema_meta(key, value) VALUES('schema_version', '3')
+             ON CONFLICT(key) DO UPDATE SET value = '3'",
             [],
         )?;
         Ok(())
@@ -637,21 +686,50 @@ impl Database {
         now: Timestamp,
         payload: Option<&str>,
     ) -> Result<QueueOutcome> {
-        let existing: Option<String> = self
+        self.queue_action_with_requirements(
+            action_key,
+            now,
+            payload,
+            &ActionRequirements::default(),
+        )
+    }
+
+    /// Queue an action together with its admission requirements. Re-queueing a
+    /// deduplicated action merges requirements conservatively so a second
+    /// client cannot weaken the resources promised to the first waiter.
+    pub fn queue_action_with_requirements(
+        &mut self,
+        action_key: &str,
+        now: Timestamp,
+        payload: Option<&str>,
+        requirements: &ActionRequirements,
+    ) -> Result<QueueOutcome> {
+        let mut requirements = requirements.clone();
+        requirements.normalize();
+        requirements.validate().map_err(DbError::Invalid)?;
+        let existing: Option<ActionRequirements> = self
             .conn
             .query_row(
-                "SELECT action_key FROM build_actions WHERE action_key = ?1",
+                "SELECT required_capabilities, min_cpus, min_memory_mb, require_sandbox
+                 FROM build_actions WHERE action_key = ?1",
                 params![action_key],
-                |row| row.get(0),
+                requirements_from_row,
             )
             .optional()?;
-        if existing.is_some() {
+        if let Some(mut existing) = existing {
+            existing.merge(&requirements);
+            let (capabilities, min_cpus, min_memory_mb, require_sandbox) =
+                encode_requirements(&existing);
             // A failed action can be retried by queueing it again; a running or
             // completed action is only deduplicated.
             self.conn.execute(
                 "UPDATE build_actions
                  SET waiters = waiters + 1,
                      payload = COALESCE(?2, payload),
+                     required_capabilities = ?3,
+                     min_cpus = ?4,
+                     min_memory_mb = ?5,
+                     require_sandbox = ?6,
                      state = CASE WHEN state = 'failed' THEN 'queued' ELSE state END,
                      error = CASE WHEN state = 'failed' THEN NULL ELSE error END,
                      worker_id = CASE WHEN state = 'failed' THEN NULL ELSE worker_id END,
@@ -659,14 +737,33 @@ impl Database {
                      finished_at = CASE WHEN state = 'failed' THEN NULL ELSE finished_at END,
                      lease_expires_at = CASE WHEN state = 'failed' THEN NULL ELSE lease_expires_at END
                  WHERE action_key = ?1",
-                params![action_key, payload],
+                params![
+                    action_key,
+                    payload,
+                    capabilities,
+                    min_cpus,
+                    min_memory_mb,
+                    require_sandbox
+                ],
             )?;
             Ok(QueueOutcome::Deduplicated)
         } else {
+            let (capabilities, min_cpus, min_memory_mb, require_sandbox) =
+                encode_requirements(&requirements);
             self.conn.execute(
-                "INSERT INTO build_actions(action_key, state, created_at, waiters, payload)
-                 VALUES(?1, 'queued', ?2, 1, ?3)",
-                params![action_key, now, payload],
+                "INSERT INTO build_actions(
+                     action_key, state, created_at, waiters, payload,
+                     required_capabilities, min_cpus, min_memory_mb, require_sandbox
+                 ) VALUES(?1, 'queued', ?2, 1, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    action_key,
+                    now,
+                    payload,
+                    capabilities,
+                    min_cpus,
+                    min_memory_mb,
+                    require_sandbox
+                ],
             )?;
             Ok(QueueOutcome::New)
         }
@@ -696,13 +793,28 @@ impl Database {
         Ok(())
     }
 
-    /// Atomically claim the oldest queued action for a live worker.
+    /// Atomically claim the oldest queued action whose requirements the worker
+    /// satisfies.
     pub fn claim_action(
         &mut self,
         worker_id: &str,
         now: Timestamp,
         lease_ttl_secs: i64,
     ) -> Result<Option<ActionRecord>> {
+        Ok(self
+            .claim_action_report(worker_id, now, lease_ttl_secs)?
+            .action)
+    }
+
+    /// Claim an action and report why queued actions were not admitted. A
+    /// non-matching action remains queued; the report lets a worker log a
+    /// precise capacity diagnostic instead of polling silently.
+    pub fn claim_action_report(
+        &mut self,
+        worker_id: &str,
+        now: Timestamp,
+        lease_ttl_secs: i64,
+    ) -> Result<ClaimReport> {
         let worker = self
             .worker(worker_id)?
             .ok_or_else(|| DbError::ClientNotFound(worker_id.to_string()))?;
@@ -715,24 +827,48 @@ impl Database {
             )));
         }
         self.requeue_expired_actions(now)?;
-        let action_key: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT action_key FROM build_actions
+        let queued = {
+            let mut statement = self.conn.prepare(
+                "SELECT action_key, state, worker_id, created_at,
+                        started_at, finished_at, waiters, payload,
+                        lease_expires_at, attempts, error,
+                        required_capabilities, min_cpus, min_memory_mb, require_sandbox
+                 FROM build_actions
                  WHERE state = 'queued'
-                 ORDER BY created_at ASC, rowid ASC LIMIT 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(action_key) = action_key else {
+                 ORDER BY created_at ASC, rowid ASC",
+            )?;
+            let rows = statement.query_map([], action_from_row)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let resources = worker.resources();
+        let mut blocked = Vec::new();
+        let mut admitted = None;
+        for action in queued {
+            if let Some(reason) = action
+                .requirements
+                .admission_failure(&worker.capabilities, &resources)
+            {
+                blocked.push(BlockedAction {
+                    action_key: action.action_key.clone(),
+                    reason,
+                });
+            } else {
+                admitted = Some(action);
+                break;
+            }
+        }
+        let Some(action) = admitted else {
             self.conn.execute(
                 "UPDATE workers SET state = 'idle', last_seen = ?1,
                         lease_expires_at = ?2 WHERE id = ?3",
                 params![now, now + lease_ttl_secs, worker_id],
             )?;
-            return Ok(None);
+            return Ok(ClaimReport {
+                action: None,
+                blocked,
+            });
         };
+        let action_key = action.action_key.clone();
         let lease_expires_at = now + lease_ttl_secs;
         let claimed = self.conn.execute(
             "UPDATE build_actions
@@ -742,14 +878,20 @@ impl Database {
             params![worker_id, now, lease_expires_at, action_key],
         )?;
         if claimed == 0 {
-            return Ok(None);
+            return Ok(ClaimReport {
+                action: None,
+                blocked,
+            });
         }
         self.conn.execute(
             "UPDATE workers SET state = 'busy', last_seen = ?1,
                     lease_expires_at = ?2 WHERE id = ?3",
             params![now, lease_expires_at, worker_id],
         )?;
-        self.action(&action_key)
+        Ok(ClaimReport {
+            action: self.action(&action_key)?,
+            blocked,
+        })
     }
 
     pub fn heartbeat_action(
@@ -833,7 +975,8 @@ impl Database {
             .query_row(
                 "SELECT action_key, state, worker_id, created_at,
                         started_at, finished_at, waiters, payload,
-                        lease_expires_at, attempts, error
+                        lease_expires_at, attempts, error,
+                        required_capabilities, min_cpus, min_memory_mb, require_sandbox
                  FROM build_actions WHERE action_key = ?1",
                 params![action_key],
                 action_from_row,
@@ -846,7 +989,8 @@ impl Database {
         let mut stmt = self.conn.prepare(
             "SELECT action_key, state, worker_id, created_at,
                     started_at, finished_at, waiters, payload,
-                    lease_expires_at, attempts, error
+                    lease_expires_at, attempts, error,
+                    required_capabilities, min_cpus, min_memory_mb, require_sandbox
              FROM build_actions ORDER BY created_at DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], action_from_row)?;
@@ -876,12 +1020,47 @@ impl Database {
         now: Timestamp,
         lease_ttl_secs: i64,
     ) -> Result<WorkerRecord> {
+        self.register_worker_with_resources(
+            kind,
+            endpoint,
+            capabilities,
+            &WorkerResources::default(),
+            now,
+            lease_ttl_secs,
+        )
+    }
+
+    /// Register a worker with an explicit CPU/memory/sandbox declaration.
+    pub fn register_worker_with_resources(
+        &mut self,
+        kind: &str,
+        endpoint: &str,
+        capabilities: &[String],
+        resources: &WorkerResources,
+        now: Timestamp,
+        lease_ttl_secs: i64,
+    ) -> Result<WorkerRecord> {
+        resources.validate().map_err(DbError::Invalid)?;
+        let capabilities =
+            saqima_common::normalize_capabilities(capabilities).map_err(DbError::Invalid)?;
         let id = Uuid::new_v4().to_string();
         let capabilities = capabilities.join(",");
         self.conn.execute(
-            "INSERT INTO workers(id, kind, endpoint, capabilities, state, created_at, last_seen, lease_expires_at)
-             VALUES(?1, ?2, ?3, ?4, 'idle', ?5, ?5, ?6)",
-            params![id, kind, endpoint, capabilities, now, now + lease_ttl_secs],
+            "INSERT INTO workers(
+                 id, kind, endpoint, capabilities, state, created_at, last_seen,
+                 lease_expires_at, cpus, memory_mb, sandbox
+             ) VALUES(?1, ?2, ?3, ?4, 'idle', ?5, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                kind,
+                endpoint,
+                capabilities,
+                now,
+                now + lease_ttl_secs,
+                resources.cpus,
+                resources.memory_mb as i64,
+                i64::from(resources.sandbox)
+            ],
         )?;
         self.worker(&id)?.ok_or_else(|| DbError::ClientNotFound(id))
     }
@@ -909,8 +1088,8 @@ impl Database {
     pub fn worker(&self, worker_id: &str) -> Result<Option<WorkerRecord>> {
         self.conn
             .query_row(
-                "SELECT id, kind, endpoint, capabilities, state, created_at,
-                        last_seen, lease_expires_at
+                "SELECT id, kind, endpoint, capabilities, cpus, memory_mb, sandbox,
+                        state, created_at, last_seen, lease_expires_at
                  FROM workers WHERE id = ?1",
                 params![worker_id],
                 worker_from_row,
@@ -921,8 +1100,8 @@ impl Database {
 
     pub fn list_workers(&self) -> Result<Vec<WorkerRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, kind, endpoint, capabilities, state, created_at,
-                    last_seen, lease_expires_at
+            "SELECT id, kind, endpoint, capabilities, cpus, memory_mb, sandbox,
+                    state, created_at, last_seen, lease_expires_at
              FROM workers ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], worker_from_row)?;
@@ -944,7 +1123,35 @@ fn action_from_row(row: &Row<'_>) -> rusqlite::Result<ActionRecord> {
         lease_expires_at: row.get(8)?,
         attempts: row.get::<_, i64>(9)? as u32,
         error: row.get(10)?,
+        requirements: requirements_from_row_at(row, 11)?,
     })
+}
+
+fn requirements_from_row(row: &Row<'_>) -> rusqlite::Result<ActionRequirements> {
+    requirements_from_row_at(row, 0)
+}
+
+fn requirements_from_row_at(row: &Row<'_>, offset: usize) -> rusqlite::Result<ActionRequirements> {
+    let capabilities: String = row.get(offset)?;
+    Ok(ActionRequirements {
+        capabilities: if capabilities.is_empty() {
+            Vec::new()
+        } else {
+            capabilities.split(',').map(str::to_string).collect()
+        },
+        min_cpus: row.get::<_, i64>(offset + 1)? as u32,
+        min_memory_mb: row.get::<_, i64>(offset + 2)? as u64,
+        sandbox: row.get::<_, i64>(offset + 3)? != 0,
+    })
+}
+
+fn encode_requirements(requirements: &ActionRequirements) -> (String, i64, i64, i64) {
+    (
+        requirements.capabilities.join(","),
+        requirements.min_cpus as i64,
+        requirements.min_memory_mb as i64,
+        i64::from(requirements.sandbox),
+    )
 }
 
 fn worker_from_row(row: &Row<'_>) -> rusqlite::Result<WorkerRecord> {
@@ -958,10 +1165,13 @@ fn worker_from_row(row: &Row<'_>) -> rusqlite::Result<WorkerRecord> {
         } else {
             capabilities.split(',').map(str::to_string).collect()
         },
-        state: row.get(4)?,
-        created_at: row.get(5)?,
-        last_seen: row.get(6)?,
-        lease_expires_at: row.get(7)?,
+        cpus: row.get::<_, i64>(4)? as u32,
+        memory_mb: row.get::<_, i64>(5)? as u64,
+        sandbox: row.get::<_, i64>(6)? != 0,
+        state: row.get(7)?,
+        created_at: row.get(8)?,
+        last_seen: row.get(9)?,
+        lease_expires_at: row.get(10)?,
     })
 }
 
@@ -1068,7 +1278,11 @@ CREATE TABLE IF NOT EXISTS build_actions (
     payload TEXT,
     lease_expires_at INTEGER,
     attempts INTEGER NOT NULL DEFAULT 0,
-    error TEXT
+    error TEXT,
+    required_capabilities TEXT NOT NULL DEFAULT '',
+    min_cpus INTEGER NOT NULL DEFAULT 0,
+    min_memory_mb INTEGER NOT NULL DEFAULT 0,
+    require_sandbox INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS workers (
@@ -1079,7 +1293,10 @@ CREATE TABLE IF NOT EXISTS workers (
     state TEXT NOT NULL DEFAULT 'idle',
     created_at INTEGER NOT NULL,
     last_seen INTEGER NOT NULL,
-    lease_expires_at INTEGER
+    lease_expires_at INTEGER,
+    cpus INTEGER NOT NULL DEFAULT 1,
+    memory_mb INTEGER NOT NULL DEFAULT 1024,
+    sandbox INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_artifacts_content ON artifacts(content_hash);
@@ -1252,6 +1469,188 @@ mod tests {
         db.start_action("key", "worker-1", 102).unwrap();
         db.complete_action("key", 103).unwrap();
         assert_eq!(db.stats().unwrap().pending_actions, 0);
+    }
+
+    fn register_test_worker(
+        db: &mut Database,
+        capabilities: &[&str],
+        cpus: u32,
+        memory_mb: u64,
+        sandbox: bool,
+    ) -> WorkerRecord {
+        db.register_worker_with_resources(
+            "remote",
+            "http://worker",
+            &capabilities
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>(),
+            &WorkerResources::new(cpus, memory_mb, sandbox),
+            100,
+            60,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn claims_only_actions_whose_requirements_match() {
+        let mut db = Database::open_in_memory().unwrap();
+        let small = register_test_worker(&mut db, &["x86_64"], 2, 2048, false);
+        let big = register_test_worker(&mut db, &["ARM64", "gpu"], 8, 8192, true);
+        assert_eq!(big.capabilities, vec!["arm64", "gpu"]);
+        assert_eq!(big.cpus, 8);
+        assert!(big.sandbox);
+
+        let requirements = ActionRequirements::default()
+            .with_capability("arm64")
+            .with_cpus(4)
+            .with_memory_mb(4096)
+            .with_sandbox(true);
+        db.queue_action_with_requirements("sandboxed", 101, Some("{}"), &requirements)
+            .unwrap();
+
+        let report = db.claim_action_report(&small.id, 102, 60).unwrap();
+        assert!(report.action.is_none());
+        assert_eq!(report.blocked.len(), 1);
+        assert!(report.blocked[0].reason.contains("arm64"));
+        assert_eq!(
+            db.action("sandboxed").unwrap().unwrap().state,
+            "queued",
+            "a rejected action must remain queued"
+        );
+
+        let report = db.claim_action_report(&big.id, 102, 60).unwrap();
+        let action = report.action.expect("big worker admits the action");
+        assert_eq!(action.action_key, "sandboxed");
+        assert_eq!(action.state, "running");
+        assert_eq!(action.requirements, requirements);
+        assert!(report.blocked.is_empty());
+    }
+
+    #[test]
+    fn admission_skips_blocked_older_actions_and_claims_the_next_match() {
+        let mut db = Database::open_in_memory().unwrap();
+        let cpu_worker = register_test_worker(&mut db, &["arm64"], 8, 8192, false);
+        db.queue_action_with_requirements(
+            "needs-gpu",
+            100,
+            None,
+            &ActionRequirements::default().with_capability("gpu"),
+        )
+        .unwrap();
+        db.queue_action_with_requirements(
+            "needs-cpu",
+            101,
+            None,
+            &ActionRequirements::default()
+                .with_capability("arm64")
+                .with_cpus(4),
+        )
+        .unwrap();
+
+        let report = db.claim_action_report(&cpu_worker.id, 102, 60).unwrap();
+        let action = report.action.expect("second action matches");
+        assert_eq!(action.action_key, "needs-cpu");
+        assert_eq!(report.blocked.len(), 1);
+        assert_eq!(report.blocked[0].action_key, "needs-gpu");
+        assert!(report.blocked[0].reason.contains("gpu"));
+    }
+
+    #[test]
+    fn rejected_action_stays_queued_for_a_later_capable_worker() {
+        let mut db = Database::open_in_memory().unwrap();
+        let weak = register_test_worker(&mut db, &[], 2, 1024, false);
+        db.queue_action_with_requirements(
+            "heavy",
+            100,
+            None,
+            &ActionRequirements::default()
+                .with_cpus(8)
+                .with_memory_mb(4096),
+        )
+        .unwrap();
+        let report = db.claim_action_report(&weak.id, 101, 60).unwrap();
+        assert!(report.action.is_none());
+        let reason = &report.blocked[0].reason;
+        assert!(
+            reason.contains("8 CPUs") || reason.contains("4096 MiB"),
+            "{reason}"
+        );
+
+        let strong = register_test_worker(&mut db, &[], 8, 4096, false);
+        let report = db.claim_action_report(&strong.id, 102, 60).unwrap();
+        assert_eq!(report.action.unwrap().action_key, "heavy");
+    }
+
+    #[test]
+    fn requeued_action_merges_requirements_conservatively() {
+        let mut db = Database::open_in_memory().unwrap();
+        let worker = register_test_worker(&mut db, &["arm64"], 8, 4096, false);
+        db.queue_action_with_requirements(
+            "merged",
+            100,
+            None,
+            &ActionRequirements::default().with_cpus(2),
+        )
+        .unwrap();
+        db.queue_action_with_requirements(
+            "merged",
+            101,
+            None,
+            &ActionRequirements::default()
+                .with_capability("gpu")
+                .with_memory_mb(2048),
+        )
+        .unwrap();
+        let action = db.action("merged").unwrap().unwrap();
+        assert_eq!(action.waiters, 2);
+        assert_eq!(action.requirements.min_cpus, 2);
+        assert_eq!(action.requirements.min_memory_mb, 2048);
+        assert_eq!(action.requirements.capabilities, vec!["gpu"]);
+        let report = db.claim_action_report(&worker.id, 102, 60).unwrap();
+        assert!(report.action.is_none());
+        assert!(report.blocked[0].reason.contains("gpu"));
+    }
+
+    #[test]
+    fn worker_resources_survive_reopen_and_migration_defaults_legacy_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("manager.db");
+        {
+            let mut db = Database::open(&path).unwrap();
+            register_test_worker(&mut db, &["arm64"], 6, 6144, true);
+        }
+        let db = Database::open(&path).unwrap();
+        let workers = db.list_workers().unwrap();
+        assert_eq!(workers.len(), 1);
+        assert_eq!(workers[0].cpus, 6);
+        assert_eq!(workers[0].memory_mb, 6144);
+        assert!(workers[0].sandbox);
+
+        let legacy = directory.path().join("legacy.db");
+        let connection = Connection::open(&legacy).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE workers (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    endpoint TEXT NOT NULL,
+                    capabilities TEXT NOT NULL DEFAULT '',
+                    state TEXT NOT NULL DEFAULT 'idle',
+                    created_at INTEGER NOT NULL,
+                    last_seen INTEGER NOT NULL
+                 );
+                 INSERT INTO workers
+                    (id, kind, endpoint, capabilities, state, created_at, last_seen)
+                 VALUES ('legacy', 'remote', 'http://worker', 'arm64', 'idle', 1, 1);",
+            )
+            .unwrap();
+        drop(connection);
+        let db = Database::open(&legacy).unwrap();
+        let worker = db.worker("legacy").unwrap().unwrap();
+        assert_eq!(worker.cpus, 1);
+        assert_eq!(worker.memory_mb, 1024);
+        assert!(!worker.sandbox);
     }
 
     #[test]

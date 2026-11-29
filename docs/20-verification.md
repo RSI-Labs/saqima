@@ -28,8 +28,8 @@ The script runs:
 ## 2. Test totals
 
 ```text
-test result: ok ... (27 crates)
-total tests: 471
+test result: ok ... (28 crates)
+total tests: 493
 ```
 
 Coverage includes:
@@ -93,6 +93,10 @@ Coverage includes:
   and pre-dispatch request cancellation;
 - user-defined async destructors for live parameters, locals and results,
   driven on cancel, completion and executor shutdown;
+- resource-aware worker admission (capabilities/CPU/memory/sandbox) with
+  blocked-action diagnostics;
+- process-level worker sandboxing with isolated directories, environment
+  allowlists, OS limits and retained failure logs;
 - async task spawn on a work-stealing pool, join/result propagation,
   cooperative cancellation, global shutdown, task async drop and thread-local
   effect handler isolation;
@@ -876,9 +880,16 @@ Tests:
   `completion_without_an_artifact_is_rejected_over_http`
 - CLI end-to-end: `remote_worker_builds_a_source_end_to_end`,
   `remote_spec_rejects_a_different_compiler_fingerprint`,
-  `remote_spec_rejects_invalid_source`
+  `remote_spec_rejects_invalid_source`,
+  `remote_requirements_validate_and_describe_admission`
+- scheduler admission: `claims_only_actions_whose_requirements_match`,
+  `admission_skips_blocked_older_actions_and_claims_the_next_match`,
+  `rejected_action_stays_queued_for_a_later_capable_worker`
+- worker sandbox: `creates_a_unique_isolated_tree_per_action`,
+  `command_uses_an_environment_allowlist_and_the_sandbox_cwd`,
+  `applies_cpu_limit_and_runs_in_the_sandbox`
 
-Not implemented yet: resource-aware placement/priorities, worker sandboxing,
+Not implemented yet: live CPU/memory-pressure placement, priority preemption,
 inbound callbacks/push notifications, worker authentication, and multi-worker
 per-host quotas.
 
@@ -2681,6 +2692,190 @@ generic async-drop impls are skipped; destruction follows local ID order then
 result, not reverse declaration order. The async-drop ABI is internal, not a
 stable boundary.
 
+## 4ah. Worker sandboxing and resource-aware scheduling
+
+Queued actions now carry `ActionRequirements`:
+
+```json
+{
+  "capabilities": ["arm64", "gpu"],
+  "min_cpus": 4,
+  "min_memory_mb": 4096,
+  "sandbox": true
+}
+```
+
+Workers declare `WorkerResources { cpus, memory_mb, sandbox }` plus capability
+tags at registration. The scheduler only claims an action when every
+requirement matches. Non-matching actions stay `queued`, and
+`POST /v1/workers/{id}/claim-report` returns the exact rejecting rule.
+
+### Positive admission
+
+```text
+$ saq worker --server http://127.0.0.1:18999 \
+    --capability demo --cpus 4 --memory-mb 4096 --sandbox \
+    --sandbox-root /tmp/saq-sched/sandboxes --once
+worker: 45a7071f-... (state=idle, cpus=4, memory_mb=4096,
+        sandbox=true, capabilities=[demo], lease=...)
+worker claim: 49b637a4... (attempt 1)
+worker complete: 49b637a4... state=done
+```
+
+The build that queued the action then resumes from the shared cache:
+
+```text
+$ saq build examples/hello.sqi --optimization release --remote \
+    --server http://127.0.0.1:18999 --root /tmp/saq-sched-root \
+    --output /tmp/saq-sched/bin2
+server cache: hit (78481fe4...)
+output: /tmp/saq-sched/bin2
+$ /tmp/saq-sched/bin2; echo $?
+42
+```
+
+Sandbox trees are removed after success:
+
+```text
+$ ls /tmp/saq-sched/sandboxes
+# empty
+```
+
+### Negative admission
+
+A queued action requiring `gpu` is not claimable by the `demo` worker:
+
+```text
+$ saq build /tmp/saq-sched/neg.sqi --optimization release --remote \
+    --require-capability gpu --min-cpus 1 --min-memory-mb 512 ...
+remote action: queued (2f1c9189..., admission:
+  capabilities=[gpu] cpus>=1 memory>=512MiB)
+
+$ saq worker ... --capability demo --cpus 4 --memory-mb 4096 --sandbox --once
+worker blocked: 2f1c9189...: worker is missing capabilities: gpu
+worker idle
+```
+
+The action remains queued with `attempts=0` and its original requirements:
+
+```text
+$ curl -s .../v1/actions/2f1c9189... | ...
+{'state': 'queued', 'worker_id': None, 'attempts': 0,
+ 'requirements': {'capabilities': ['gpu'], 'min_cpus': 1,
+                  'min_memory_mb': 512}}
+```
+
+A matching worker later claims it and the build hits the shared artifact:
+
+```text
+$ saq worker ... --capability gpu --cpus 2 --memory-mb 1024 --once
+worker claim: 2f1c9189... (attempt 1)
+worker complete: 2f1c9189... state=done
+
+$ saq build ... --remote ...
+server cache: hit (a0553ef5...)
+$ /tmp/saq-sched/neg-bin2; echo $?
+7
+```
+
+### Sandbox enforcement and failure logs
+
+The sandbox runs the action in a child process (`saq worker-exec`) with
+`HOME`/`TMPDIR` under a fresh per-action directory, an environment allowlist,
+`RLIMIT_CPU` (default 600 s), `RLIMIT_CORE=0` and `RLIMIT_AS` on Linux.
+A compiler-fingerprint failure is captured and retained:
+
+```text
+$ saq worker ... --sandbox --sandbox-root /tmp/saq-sched/sandboxes --once
+worker claim: sandbox-failure-demo (attempt 1)
+worker failed: sandbox-failure-demo: sandboxed action failed (exit status: 1);
+  sandbox retained at /tmp/saq-sched/sandboxes/sandbox-failure-demo-...
+--- worker-exec stderr ---
+Error: action requires compiler `saqc 0.0.0-other`, worker has `saqc 0.1.0 ...`
+
+$ curl -s .../v1/actions/sandbox-failure-demo | ...
+{'state': 'failed', 'error': 'sandboxed action failed ...', 'attempts': 1}
+
+$ find /tmp/saq-sched/sandboxes -maxdepth 2 -type f
+.../sandbox.json
+.../action.log
+```
+
+The same log tail is persisted in the action `error`, so the failure is visible
+without access to the worker filesystem.
+
+### HTTP and CLI surface
+
+```text
+saq build <path> --remote --server URL \
+  [--require-capability TAG]... [--min-cpus N] [--min-memory-mb N] \
+  [--require-sandbox]
+
+saq worker --server URL [--capability TAG]... \
+  [--cpus N] [--memory-mb N] [--sandbox] \
+  [--sandbox-root DIR] [--keep-sandbox] [--cpu-limit-secs N] [--once]
+
+POST /v1/workers/{id}/claim-report
+```
+
+`--require-sandbox` requires a positive `--min-memory-mb`, so a client cannot
+request isolation without a bounded capacity. Capability tags are normalized
+(lowercase, trimmed, sorted, deduplicated); commas and whitespace are rejected.
+Worker CPU/memory declarations are validated to `1..=1024` CPUs and
+`64 MiB..=4 TiB`.
+
+### Evidence
+
+```text
+$ cargo test -p saqima-db --quiet
+running 15 tests
+...............
+test result: ok. 15 passed
+
+$ cargo test -p saqima-worker --quiet
+running 6 tests
+......
+test result: ok. 6 passed
+
+$ cargo test -p saqima-server --quiet worker_resources_gate
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-server --test remote_worker --quiet
+running 3 tests
+...
+test result: ok. 3 passed
+```
+
+Coverage:
+
+- `claims_only_actions_whose_requirements_match`
+- `admission_skips_blocked_older_actions_and_claims_the_next_match`
+- `rejected_action_stays_queued_for_a_later_capable_worker`
+- `requeued_action_merges_requirements_conservatively`
+- `worker_resources_survive_reopen_and_migration_defaults_legacy_rows`
+- `worker_resources_gate_action_admission_and_report_blocked_actions`
+- `invalid_worker_resources_and_requirements_are_rejected`
+- `underpowered_worker_receives_a_blocked_report_over_http`
+- `creates_a_unique_isolated_tree_per_action`
+- `command_uses_an_environment_allowlist_and_the_sandbox_cwd`
+- `applies_cpu_limit_and_runs_in_the_sandbox`
+- `rejects_invalid_capacity_and_cpu_budget`
+- `log_tail_is_bounded_and_keep_preserves_the_tree`
+- `detected_resources_are_valid_defaults`
+- `remote_requirements_validate_and_describe_admission`
+
+`scripts/check.sh` adds a scheduler smoke test: it starts a manager, queues a
+sandbox-required action, verifies an underpowered worker is blocked, then runs a
+matching sandboxed worker and executes the resulting binary.
+
+Limitations: admission is static (no live CPU/memory pressure or disk I/O
+accounting), quotas are per declaration rather than per action, and the sandbox
+does not create a network or filesystem namespace. `RLIMIT_AS` is applied on
+Linux only because macOS ignores it for most processes. Hard multi-tenant
+isolation still belongs in a container/VM or `sandbox-exec` profile.
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -2784,7 +2979,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 27 workspace crates
-~48,300 lines of Rust
+~49,200 lines of Rust
 ```
 
 ## 7. What this does not prove
@@ -2802,8 +2997,8 @@ all relative links resolve
   and GC for relocatable bundles;
 - a fully independent canonical IR type system (`IrProgram` shares `Ty`,
   layout and signature types with `saqima-typeck`);
-- resource-aware remote scheduling, worker sandboxing, worker authentication and
-  push/callback notifications;
+- live-pressure remote scheduling, priority preemption, worker authentication
+  and push/callback notifications;
 - cross-compiler-version ABI conformance.
 
 Those are tracked in [`14-roadmap.md`](14-roadmap.md) and

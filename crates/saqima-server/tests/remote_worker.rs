@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use saqima_client::{wait_for_action_artifact, ClientError, GlobalManager, HttpGlobalManager};
-use saqima_common::{hash_bytes, ContentHash};
+use saqima_common::{hash_bytes, ActionRequirements, ContentHash, WorkerResources};
 use saqima_server::{router, AppState, ServerConfig};
 
 async fn start_server() -> (String, tokio::task::JoinHandle<()>, tempfile::TempDir) {
@@ -30,11 +30,25 @@ async fn client_and_worker_complete_an_action_over_http() {
     let result = tokio::task::spawn_blocking(move || {
         let manager = HttpGlobalManager::new(&url);
         let worker = manager
-            .register_worker("remote", "http://worker", &["arm64".to_string()])
+            .register_worker_with_resources(
+                "remote",
+                "http://worker",
+                &["arm64".to_string()],
+                &WorkerResources::new(8, 8192, true),
+            )
             .expect("register worker");
         assert!(worker.lease_expires_at.is_some());
+        let requirements = ActionRequirements::default()
+            .with_capability("arm64")
+            .with_cpus(4)
+            .with_memory_mb(4096)
+            .with_sandbox(true);
         manager
-            .queue_action("remote-action", Some(r#"{"module":"demo"}"#))
+            .queue_action_with_requirements(
+                "remote-action",
+                Some(r#"{"module":"demo"}"#),
+                &requirements,
+            )
             .expect("queue");
 
         let claimed = manager
@@ -44,6 +58,7 @@ async fn client_and_worker_complete_an_action_over_http() {
         assert_eq!(claimed.state, "running");
         assert_eq!(claimed.attempts, 1);
         assert_eq!(claimed.payload.as_deref(), Some(r#"{"module":"demo"}"#));
+        assert_eq!(claimed.requirements, requirements);
 
         let renewed = manager
             .heartbeat_action(&claimed.action_key, &worker.worker_id)
@@ -128,6 +143,47 @@ async fn completion_without_an_artifact_is_rejected_over_http() {
             .expect("fail action");
         assert_eq!(failed.state, "failed");
         assert_eq!(failed.error.as_deref(), Some("compile error"));
+    })
+    .await;
+    server.abort();
+    result.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn underpowered_worker_receives_a_blocked_report_over_http() {
+    let (url, server, _directory) = start_server().await;
+    let result = tokio::task::spawn_blocking(move || {
+        let manager = HttpGlobalManager::new(&url);
+        let worker = manager
+            .register_worker_with_resources(
+                "remote",
+                "http://small",
+                &["x86_64".to_string()],
+                &WorkerResources::new(2, 2048, false),
+            )
+            .expect("register worker");
+        manager
+            .queue_action_with_requirements(
+                "sandboxed",
+                None,
+                &ActionRequirements::default()
+                    .with_capability("arm64")
+                    .with_cpus(4)
+                    .with_memory_mb(4096)
+                    .with_sandbox(true),
+            )
+            .expect("queue");
+        let report = manager
+            .claim_action_report(&worker.worker_id)
+            .expect("claim report");
+        assert!(report.action.is_none());
+        assert_eq!(report.blocked.len(), 1);
+        assert!(report.blocked[0].reason.contains("arm64"));
+        let action = manager
+            .get_action("sandboxed")
+            .expect("get action")
+            .expect("action");
+        assert_eq!(action.state, "queued");
     })
     .await;
     server.abort();

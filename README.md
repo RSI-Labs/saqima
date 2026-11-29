@@ -32,8 +32,11 @@ Rust workspace that proves the architecture end to end:
   deduplication;
 - local content-addressed store (CAS);
 - SQLite reference graph with leases, pins, reachability and cost-aware GC;
-- Global Manager HTTP server with dashboard, Prometheus metrics, remote action/worker
-  endpoints and client;
+- Global Manager HTTP server with dashboard, Prometheus metrics, remote
+  action/worker endpoints and client, resource-aware admission
+  (capabilities/CPU/memory/sandbox) and a process-level worker sandbox
+  (`saqima-worker`) with isolated directories, environment allowlists, OS
+  limits and retained failure logs;
 - package manifest, lockfile, deterministic semver resolver and cross-package dependency graph with interface/source invalidation;
 - `saq` CLI, including `build`, `run`, `check`, `fmt`, `lint`, `lsp`, `abi` and `package resolve`;
 - NLL borrow checking with liveness, alias classes and storage lifetimes;
@@ -116,8 +119,10 @@ crates/
   saqima-lint/          AST linter and `saqlint`
   saqima-test/          `#[test]` discovery, parallel runner and caching
   saqima-doc/           public-interface documentation (`saqdoc`, JSON/HTML)
+  saqima-dbg/           debug builds, dSYM and LLDB integration (`saqdbg`)
   saqima-lsp/           language-server foundation
   saqima-runtime/       executor bridge and effect capabilities
+  saqima-worker/        worker sandbox: isolated dirs/env, limits, logs
   saqima-std/           standard library facade
 docs/                   architecture, ABI, cache, server, roadmap
 draft/                  original language and product drafts

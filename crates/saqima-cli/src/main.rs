@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use saqima_build::{ActionCache, ActionKind, ActionSpec};
 use saqima_client::{
     wait_for_action_artifact, ClientConfig, GlobalManager, HttpGlobalManager, LocalCache,
@@ -18,7 +18,9 @@ use saqima_client::{
 use saqima_codegen_llvm::{
     compile_ir_text_to_executable, CodegenBackend, CodegenOptions, OptLevel, StubBackend,
 };
-use saqima_common::{hash_bytes, hash_canonical_json, ContentHash};
+use saqima_common::{
+    hash_bytes, hash_canonical_json, ActionRequirements, ContentHash, WorkerResources,
+};
 use saqima_db::ClientKind;
 use saqima_dbg::{DebugBuildOptions, DebugSession};
 use saqima_doc::generate as generate_docs;
@@ -29,6 +31,7 @@ use saqima_package::{resolve_manifest, Lockfile, Manifest, PackageGraph, Registr
 use saqima_query::QueryDatabase;
 use saqima_server::ServerConfig;
 use saqima_test::{discover_tests, run_path, TestOptions};
+use saqima_worker::{detect_resources, Sandbox, SandboxConfig};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -39,6 +42,44 @@ use saqima_test::{discover_tests, run_path, TestOptions};
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+/// Scheduler admission requirements for remote actions.
+#[derive(Debug, Clone, Default, Args)]
+struct RemoteRequirementsArgs {
+    /// Repeatable capability tag the worker must declare, e.g. `arm64`.
+    #[arg(long = "require-capability", value_name = "TAG")]
+    capabilities: Vec<String>,
+    /// Minimum CPU count on the worker.
+    #[arg(long, default_value_t = 0)]
+    min_cpus: u32,
+    /// Minimum worker memory in MiB.
+    #[arg(long, default_value_t = 0)]
+    min_memory_mb: u64,
+    /// Require a worker that executes actions in a sandbox.
+    #[arg(long)]
+    require_sandbox: bool,
+}
+
+impl RemoteRequirementsArgs {
+    fn to_requirements(&self) -> Result<ActionRequirements> {
+        let mut requirements = ActionRequirements {
+            capabilities: self.capabilities.clone(),
+            min_cpus: self.min_cpus,
+            min_memory_mb: self.min_memory_mb,
+            sandbox: self.require_sandbox,
+        };
+        requirements.normalize();
+        if requirements.sandbox && requirements.min_memory_mb == 0 {
+            anyhow::bail!(
+                "--require-sandbox needs --min-memory-mb so the worker declares a bounded capacity"
+            );
+        }
+        requirements
+            .validate()
+            .map_err(|message| anyhow::anyhow!("invalid remote requirements: {message}"))?;
+        Ok(requirements)
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -88,6 +129,8 @@ enum Command {
         root: PathBuf,
         #[arg(long)]
         query_db: Option<PathBuf>,
+        #[command(flatten)]
+        requirements: RemoteRequirementsArgs,
     },
     /// Build and run a source file.
     Run {
@@ -98,6 +141,8 @@ enum Command {
         thin_lto: bool,
         #[arg(long)]
         query_db: Option<PathBuf>,
+        #[command(flatten)]
+        requirements: RemoteRequirementsArgs,
         #[arg(last = true)]
         args: Vec<String>,
     },
@@ -222,6 +267,32 @@ enum Command {
         once: bool,
         #[arg(long, default_value_t = 200)]
         poll_ms: u64,
+        /// Declared CPU capacity; defaults to the host's available parallelism.
+        #[arg(long)]
+        cpus: Option<u32>,
+        /// Declared memory in MiB; defaults to the host's physical memory.
+        #[arg(long)]
+        memory_mb: Option<u64>,
+        /// Execute actions in an isolated sandbox and advertise sandbox support.
+        #[arg(long)]
+        sandbox: bool,
+        /// Root directory for per-action sandbox trees.
+        #[arg(long, default_value = ".saqima/worker-sandbox")]
+        sandbox_root: PathBuf,
+        /// Keep sandbox directories after successful actions.
+        #[arg(long)]
+        keep_sandbox: bool,
+        /// Hard CPU-time limit for a sandboxed action.
+        #[arg(long, default_value_t = 600)]
+        cpu_limit_secs: u64,
+    },
+    /// Internal: execute one sandboxed action payload.
+    #[command(hide = true)]
+    WorkerExec {
+        #[arg(long)]
+        payload: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
     },
     /// Client operations.
     Client {
@@ -401,10 +472,12 @@ async fn main() -> Result<()> {
             remote,
             root,
             query_db,
+            requirements,
         } => run_build(
             &path,
             &optimization,
             thin_lto,
+            &requirements.to_requirements()?,
             backend,
             output.as_deref(),
             emit_ir,
@@ -420,11 +493,13 @@ async fn main() -> Result<()> {
             optimization,
             thin_lto,
             query_db,
+            requirements,
             args,
         } => run_build(
             &path,
             &optimization,
             thin_lto,
+            &requirements.to_requirements()?,
             BackendArg::Llvm,
             None,
             false,
@@ -506,7 +581,27 @@ async fn main() -> Result<()> {
             capabilities,
             once,
             poll_ms,
-        } => run_worker(&server, &kind, &endpoint, &capabilities, once, poll_ms),
+            cpus,
+            memory_mb,
+            sandbox,
+            sandbox_root,
+            keep_sandbox,
+            cpu_limit_secs,
+        } => run_worker(
+            &server,
+            &kind,
+            &endpoint,
+            &capabilities,
+            once,
+            poll_ms,
+            cpus,
+            memory_mb,
+            sandbox,
+            &sandbox_root,
+            keep_sandbox,
+            cpu_limit_secs,
+        ),
+        Command::WorkerExec { payload, output } => run_worker_exec(&payload, &output),
         Command::Client { command } => run_client(command),
         Command::Package { command } => run_package(command),
         Command::ActionKey {
@@ -937,6 +1032,7 @@ fn run_build(
     path: &PathBuf,
     optimization: &str,
     thin_lto: bool,
+    requirements: &ActionRequirements,
     backend: BackendArg,
     output_path: Option<&std::path::Path>,
     emit_ir: bool,
@@ -1120,9 +1216,21 @@ fn run_build(
                         optimization,
                         compiler.fingerprint.target.triple.clone(),
                         compiler.fingerprint.as_string(),
-                    );
-                    manager.queue_action(&action_key_hex, Some(&spec.encode()))?;
-                    println!("remote action: queued ({action_key_hex})");
+                    )
+                    .with_requirements(requirements.clone());
+                    manager.queue_action_with_requirements(
+                        &action_key_hex,
+                        Some(&spec.encode()),
+                        requirements,
+                    )?;
+                    if requirements.is_empty() {
+                        println!("remote action: queued ({action_key_hex})");
+                    } else {
+                        println!(
+                            "remote action: queued ({action_key_hex}, admission: {})",
+                            describe_requirements(requirements)
+                        );
+                    }
                     let metadata = wait_for_action_artifact(
                         &manager,
                         &action_key_hex,
@@ -1382,6 +1490,7 @@ fn run_query(command: QueryCommand, db_path: &PathBuf) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_worker(
     server: &str,
     kind: &str,
@@ -1389,15 +1498,47 @@ fn run_worker(
     capabilities: &[String],
     once: bool,
     poll_ms: u64,
+    cpus: Option<u32>,
+    memory_mb: Option<u64>,
+    sandbox: bool,
+    sandbox_root: &std::path::Path,
+    keep_sandbox: bool,
+    cpu_limit_secs: u64,
 ) -> Result<()> {
+    let detected = detect_resources();
+    let resources = WorkerResources::new(
+        cpus.unwrap_or(detected.cpus),
+        memory_mb.unwrap_or(detected.memory_mb),
+        sandbox,
+    );
+    resources
+        .validate()
+        .map_err(|message| anyhow::anyhow!("invalid worker resources: {message}"))?;
+    let normalized_capabilities = saqima_common::normalize_capabilities(capabilities)
+        .map_err(|message| anyhow::anyhow!("invalid worker capability: {message}"))?;
     let manager = HttpGlobalManager::new(server);
-    let worker = manager.register_worker(kind, endpoint, capabilities)?;
+    let worker = manager.register_worker_with_resources(
+        kind,
+        endpoint,
+        &normalized_capabilities,
+        &resources,
+    )?;
     println!(
-        "worker: {} (state={}, lease={:?})",
-        worker.worker_id, worker.state, worker.lease_expires_at
+        "worker: {} (state={}, cpus={}, memory_mb={}, sandbox={}, capabilities=[{}], lease={:?})",
+        worker.worker_id,
+        worker.state,
+        resources.cpus,
+        resources.memory_mb,
+        resources.sandbox,
+        normalized_capabilities.join(","),
+        worker.lease_expires_at
     );
     loop {
-        match manager.claim_action(&worker.worker_id)? {
+        let report = manager.claim_action_report(&worker.worker_id)?;
+        for blocked in &report.blocked {
+            println!("worker blocked: {}: {}", blocked.action_key, blocked.reason);
+        }
+        match report.action {
             Some(action) => {
                 println!(
                     "worker claim: {} (attempt {})",
@@ -1425,7 +1566,23 @@ fn run_worker(
                         .as_deref()
                         .ok_or_else(|| anyhow::anyhow!("action has no remote execution payload"))?;
                     let spec = ActionSpec::decode(payload)?;
-                    let bytes = execute_remote_spec(&spec)?;
+                    // The manager performs admission, but the worker rechecks
+                    // its own declaration before executing: a stale worker
+                    // record must never run a sandbox-required action.
+                    if let Some(reason) = spec
+                        .requirements
+                        .admission_failure(&normalized_capabilities, &resources)
+                    {
+                        anyhow::bail!("worker no longer satisfies action requirements: {reason}");
+                    }
+                    let bytes = if resources.sandbox {
+                        let config = SandboxConfig::new(sandbox_root, resources.clone())
+                            .with_cpu_seconds(cpu_limit_secs)
+                            .keep(keep_sandbox);
+                        execute_remote_spec_sandboxed(&spec, &action.action_key, &config)?
+                    } else {
+                        execute_remote_spec(&spec)?
+                    };
                     let hash = ContentHash::new(hash_bytes(&bytes));
                     manager.put_artifact_with_key(
                         &hash,
@@ -1481,8 +1638,93 @@ fn run_worker(
     Ok(())
 }
 
+fn describe_requirements(requirements: &ActionRequirements) -> String {
+    let mut parts = Vec::new();
+    if !requirements.capabilities.is_empty() {
+        parts.push(format!(
+            "capabilities=[{}]",
+            requirements.capabilities.join(",")
+        ));
+    }
+    if requirements.min_cpus > 0 {
+        parts.push(format!("cpus>={}", requirements.min_cpus));
+    }
+    if requirements.min_memory_mb > 0 {
+        parts.push(format!("memory>={}MiB", requirements.min_memory_mb));
+    }
+    if requirements.sandbox {
+        parts.push("sandbox".to_string());
+    }
+    if parts.is_empty() {
+        "none".to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn execute_remote_spec_sandboxed(
+    spec: &ActionSpec,
+    action_key: &str,
+    config: &SandboxConfig,
+) -> Result<Vec<u8>> {
+    let sandbox = Sandbox::create(config, action_key)?;
+    let payload = sandbox.work_dir().join("action.json");
+    std::fs::write(&payload, spec.encode())
+        .with_context(|| format!("writing {}", payload.display()))?;
+    let output = sandbox.work_dir().join("artifact.bin");
+    let executable = std::env::var_os("SAQ_WORKER_EXECUTABLE")
+        .map(PathBuf::from)
+        .map(Ok)
+        .unwrap_or_else(|| std::env::current_exe().context("resolving the saq executable"))?;
+    let mut command = sandbox.command(&executable)?;
+    command
+        .arg("worker-exec")
+        .arg("--payload")
+        .arg(&payload)
+        .arg("--output")
+        .arg(&output);
+    let result = command
+        .output()
+        .with_context(|| format!("spawning {}", executable.display()))?;
+    sandbox.append_log(b"--- worker-exec stdout ---\n");
+    sandbox.append_log(&result.stdout);
+    sandbox.append_log(b"\n--- worker-exec stderr ---\n");
+    sandbox.append_log(&result.stderr);
+    if !result.status.success() {
+        let tail = sandbox.log_tail(4096);
+        let directory = sandbox.preserve();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        anyhow::bail!(
+            "sandboxed action failed ({}); sandbox retained at {}\n{}",
+            result.status,
+            directory.display(),
+            if tail.trim().is_empty() {
+                stderr.trim().to_string()
+            } else {
+                tail.trim().to_string()
+            }
+        );
+    }
+    let bytes = std::fs::read(&output)
+        .with_context(|| format!("reading sandboxed artifact {}", output.display()))?;
+    if let Some(path) = sandbox.finish()? {
+        println!("worker sandbox kept: {}", path.display());
+    }
+    Ok(bytes)
+}
+
+fn run_worker_exec(payload: &std::path::Path, output: &std::path::Path) -> Result<()> {
+    let text = std::fs::read_to_string(payload)
+        .with_context(|| format!("reading {}", payload.display()))?;
+    let spec = ActionSpec::decode(&text)?;
+    let bytes = execute_remote_spec(&spec)?;
+    std::fs::write(output, &bytes).with_context(|| format!("writing {}", output.display()))?;
+    println!("worker-exec: {} bytes", bytes.len());
+    Ok(())
+}
+
 fn execute_remote_spec(spec: &ActionSpec) -> Result<Vec<u8>> {
-    if spec.schema_version != 1 {
+    if !(1..=2).contains(&spec.schema_version) {
         anyhow::bail!("unsupported remote action schema {}", spec.schema_version);
     }
     if spec.output_kind != "binary" {
@@ -2131,6 +2373,7 @@ mod tests {
             &source,
             "debug",
             true,
+            &ActionRequirements::default(),
             BackendArg::Llvm,
             None,
             false,
@@ -2146,6 +2389,7 @@ mod tests {
             &source,
             "release",
             true,
+            &ActionRequirements::default(),
             BackendArg::Stub,
             None,
             false,
@@ -2293,6 +2537,42 @@ mod tests {
     }
 
     #[test]
+    fn remote_requirements_validate_and_describe_admission() {
+        let invalid = RemoteRequirementsArgs {
+            capabilities: vec!["arm64".to_string()],
+            min_cpus: 2,
+            min_memory_mb: 0,
+            require_sandbox: true,
+        };
+        assert!(invalid.to_requirements().is_err());
+        let invalid = RemoteRequirementsArgs {
+            capabilities: vec!["bad tag".to_string()],
+            min_cpus: 0,
+            min_memory_mb: 0,
+            require_sandbox: false,
+        };
+        assert!(invalid.to_requirements().is_err());
+
+        let args = RemoteRequirementsArgs {
+            capabilities: vec!["ARM64".to_string(), "arm64".to_string()],
+            min_cpus: 4,
+            min_memory_mb: 4096,
+            require_sandbox: true,
+        };
+        let requirements = args.to_requirements().unwrap();
+        assert_eq!(requirements.capabilities, vec!["arm64"]);
+        let text = describe_requirements(&requirements);
+        assert!(text.contains("capabilities=[arm64]"), "{text}");
+        assert!(text.contains("cpus>=4"), "{text}");
+        assert!(text.contains("memory>=4096MiB"), "{text}");
+        assert!(text.contains("sandbox"), "{text}");
+        assert_eq!(
+            describe_requirements(&ActionRequirements::default()),
+            "none"
+        );
+    }
+
+    #[test]
     fn remote_worker_builds_a_source_end_to_end() {
         use saqima_server::{router, AppState, ServerConfig};
         use tokio::sync::oneshot;
@@ -2345,6 +2625,7 @@ mod tests {
                 &client_source,
                 "release",
                 false,
+                &ActionRequirements::default(),
                 BackendArg::Llvm,
                 Some(&client_output),
                 false,
@@ -2375,7 +2656,21 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
 
-        run_worker(&url, "remote", "http://worker", &[], true, 25).unwrap();
+        run_worker(
+            &url,
+            "remote",
+            "http://worker",
+            &[],
+            true,
+            25,
+            Some(2),
+            Some(2048),
+            false,
+            &directory.path().join("worker-sandbox"),
+            false,
+            600,
+        )
+        .unwrap();
         client.join().unwrap().unwrap();
 
         let status = std::process::Command::new(&output).status().unwrap();

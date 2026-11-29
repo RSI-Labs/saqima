@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 
 pub use action_cache::{ActionCache, ActionCacheError};
 use saqima_common::{
-    hash_bytes, hash_canonical_json, ContentHash, Hash, INTERFACE_FORMAT_VERSION,
-    MODULE_ABI_VERSION, RUNTIME_ABI_VERSION,
+    hash_bytes, hash_canonical_json, ActionRequirements, ContentHash, Hash,
+    INTERFACE_FORMAT_VERSION, MODULE_ABI_VERSION, RUNTIME_ABI_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -65,6 +65,10 @@ pub struct ActionSpec {
     pub target: String,
     pub output_kind: String,
     pub compiler_fingerprint: String,
+    /// Scheduler admission requirements. These affect placement only, not the
+    /// artifact content or action key.
+    #[serde(default)]
+    pub requirements: ActionRequirements,
 }
 
 impl ActionSpec {
@@ -77,7 +81,7 @@ impl ActionSpec {
         compiler_fingerprint: impl Into<String>,
     ) -> Self {
         Self {
-            schema_version: 1,
+            schema_version: 2,
             module: module.into(),
             source_name: source_name.into(),
             source: source.into(),
@@ -85,7 +89,13 @@ impl ActionSpec {
             target: target.into(),
             output_kind: "binary".to_string(),
             compiler_fingerprint: compiler_fingerprint.into(),
+            requirements: ActionRequirements::default(),
         }
+    }
+
+    pub fn with_requirements(mut self, requirements: ActionRequirements) -> Self {
+        self.requirements = requirements;
+        self
     }
 
     pub fn encode(&self) -> String {
@@ -395,6 +405,32 @@ mod tests {
             .dependency_implementation("impl-a")
             .env(&[("SOURCE_DATE_EPOCH", "0")])
             .build()
+    }
+
+    #[test]
+    fn action_spec_roundtrips_scheduler_requirements() {
+        let requirements = ActionRequirements::default()
+            .with_capability("arm64")
+            .with_cpus(4)
+            .with_memory_mb(4096)
+            .with_sandbox(true);
+        let spec = ActionSpec::binary(
+            "demo",
+            "demo.sqi",
+            "module demo; fn main() -> i32 { 0 }",
+            "release",
+            "aarch64-apple-darwin",
+            "saqc 0.1.0",
+        )
+        .with_requirements(requirements.clone());
+        assert_eq!(spec.schema_version, 2);
+        let decoded = ActionSpec::decode(&spec.encode()).unwrap();
+        assert_eq!(decoded, spec);
+        assert_eq!(decoded.requirements, requirements);
+
+        let legacy = r#"{"schema_version":1,"module":"demo","source_name":"demo.sqi","source":"module demo;","optimization":"debug","target":"host","output_kind":"binary","compiler_fingerprint":"saqc"}"#;
+        let decoded = ActionSpec::decode(legacy).unwrap();
+        assert!(decoded.requirements.is_empty());
     }
 
     #[test]

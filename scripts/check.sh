@@ -291,6 +291,70 @@ cargo run --quiet -p saqima-cli -- package graph examples/saqima.toml \
 cargo run --quiet -p saqima-cli -- package graph examples/saqima.toml \
   --lockfile /tmp/saqima-check.lock --baseline /tmp/saqima-check.lock
 
+echo "==> worker scheduler and sandbox smoke test"
+rm -rf /tmp/saqima-check-sched
+mkdir -p /tmp/saqima-check-sched
+./target/debug/saq server --bind 127.0.0.1:18777 \
+  --db /tmp/saqima-check-sched/manager.db \
+  --cas /tmp/saqima-check-sched/cas \
+  > /tmp/saqima-check-sched/server.log 2>&1 &
+SERVER_PID=$!
+cleanup_scheduler() {
+  kill "$SERVER_PID" 2>/dev/null || true
+  wait "$SERVER_PID" 2>/dev/null || true
+}
+trap cleanup_scheduler EXIT
+for _ in $(seq 1 100); do
+  if curl -sf http://127.0.0.1:18777/health > /dev/null; then
+    break
+  fi
+  sleep 0.1
+done
+curl -sf http://127.0.0.1:18777/health > /dev/null
+
+./target/debug/saq build examples/hello.sqi --optimization release --remote \
+  --server http://127.0.0.1:18777 \
+  --root /tmp/saqima-check-sched/client-cache \
+  --output /tmp/saqima-check-sched/remote-bin \
+  --require-capability sched --min-cpus 2 --min-memory-mb 1024 \
+  --require-sandbox > /tmp/saqima-check-sched/build.log 2>&1 &
+BUILD_PID=$!
+for _ in $(seq 1 100); do
+  if grep -q "remote action: queued" /tmp/saqima-check-sched/build.log; then
+    break
+  fi
+  sleep 0.1
+done
+grep -q "remote action: queued" /tmp/saqima-check-sched/build.log
+ACTION_KEY=$(grep -oE 'queued \([a-f0-9]+' /tmp/saqima-check-sched/build.log | head -1 | cut -d'(' -f2)
+test -n "$ACTION_KEY"
+
+./target/debug/saq worker --server http://127.0.0.1:18777 \
+  --endpoint http://worker-mismatch --capability wrong --cpus 8 --memory-mb 8192 \
+  --sandbox --sandbox-root /tmp/saqima-check-sched/sandboxes --once \
+  > /tmp/saqima-check-sched/mismatch.log 2>&1
+grep -q "worker blocked: $ACTION_KEY" /tmp/saqima-check-sched/mismatch.log
+grep -q "missing capabilities: sched" /tmp/saqima-check-sched/mismatch.log
+curl -sf "http://127.0.0.1:18777/v1/actions/$ACTION_KEY" | grep -q '"state":"queued"'
+
+./target/debug/saq worker --server http://127.0.0.1:18777 \
+  --endpoint http://worker-match --capability sched --cpus 4 --memory-mb 4096 \
+  --sandbox --sandbox-root /tmp/saqima-check-sched/sandboxes --once \
+  > /tmp/saqima-check-sched/match.log 2>&1
+grep -q "worker complete: $ACTION_KEY" /tmp/saqima-check-sched/match.log
+wait "$BUILD_PID"
+test -x /tmp/saqima-check-sched/remote-bin
+set +e
+/tmp/saqima-check-sched/remote-bin
+REMOTE_STATUS=$?
+set -e
+test "$REMOTE_STATUS" -eq 42
+test -z "$(find /tmp/saqima-check-sched/sandboxes -mindepth 1 -maxdepth 1 -type d)"
+kill "$SERVER_PID" 2>/dev/null || true
+wait "$SERVER_PID" 2>/dev/null || true
+SERVER_PID=""
+trap - EXIT
+
 echo "==> action key smoke test"
 cargo run -p saqima-cli -- action-key examples/hello.sqi --optimization release
 

@@ -195,8 +195,12 @@ ready -> trash -> purged
 - waiters are reference-counted;
 - priority classes: interactive (LSP), foreground (build), background (GC,
   prewarm);
-- resource-aware admission: CPU, RAM, disk I/O, not just a max concurrency
-  number.
+- resource-aware admission: the scheduler checks declared CPU, memory,
+  capabilities and sandbox support, not just a max concurrency number;
+- queued actions carry `ActionRequirements`; a worker only claims an action
+  whose requirements it satisfies. Non-matching actions stay queued. The
+  scheduler scans queued actions in age order and skips blocked ones, so one
+  GPU action cannot head-of-line-block a CPU action.
 
 ### Workers
 
@@ -205,13 +209,24 @@ Worker
   id
   endpoint
   capabilities: os, arch, sdk, gpu, labels
-  capacity: cpu, memory
+  capacity: cpus, memory_mb, sandbox
   state: idle | busy | draining | offline
   last_seen
 ```
 
-- Workers poll `/v1/workers/{id}/claim`; the claim atomically moves the oldest
-  queued action to `running` and records worker + action leases.
+- Workers poll `/v1/workers/{id}/claim` (or `/claim-report` for admission
+  diagnostics). The claim atomically moves the oldest *matching* queued action
+  to `running` and records worker + action leases.
+- `/claim-report` returns `{ action, blocked }`. Every queued action that did
+  not match is listed with the exact rule that rejected it (for example
+  `worker is missing capabilities: gpu`), and the action remains `queued` for
+  a later worker.
+- Admission compares normalized capability tags and declared `cpus` /
+  `memory_mb`; `requirements.sandbox` only matches workers with
+  `sandbox=true`. A worker declaration is validated on registration and on
+  every local execution as defense in depth.
+- Requirements are merged conservatively when a deduplicated action is queued
+  again: a later client cannot weaken them.
 - Heartbeats extend both leases. A stale worker cannot complete after its
   action lease expires; reconcile returns the action to `queued` for another
   worker. Worker id checks act as the fencing token.
@@ -228,9 +243,32 @@ The REAPI model is the reference:
 1. client uploads inputs to CAS;
 2. client submits an Action;
 3. worker fetches inputs by digest;
-4. worker executes in a sandbox;
+4. worker executes in a sandbox (`saqima-worker`);
 5. worker uploads outputs;
 6. server records the result.
+
+### Sandbox enforcement
+
+`saq worker --sandbox` advertises sandbox support and executes every claimed
+action through the `saqima-worker` boundary:
+
+- a fresh directory tree per action (`<root>/<action>-<pid>-<nonce>/`);
+- `work/`, `home/` and `tmp/` inside it, with `HOME`, `TMPDIR`, `TMP` and
+  `TEMP` redirected there;
+- environment allowlist only (`PATH`, `LANG`, `LC_ALL`, `TERM`) plus sandbox
+  markers; credentials and unrelated variables are removed;
+- `RLIMIT_CPU` (default 600 s), `RLIMIT_CORE=0`, and `RLIMIT_AS` on Linux;
+- the action runs in a child process (`saq worker-exec`) with the declared
+  resources, so a crash cannot poison the long-lived worker;
+- logs are captured in `action.log`. Successful sandboxes are removed; failed
+  sandboxes are retained and the path plus log tail is stored on the failed
+  action.
+- successful artifacts are published to CAS before completion, so a retained
+  failed sandbox can never be mistaken for a result.
+
+Hard filesystem/network isolation (namespaces, `sandbox-exec`, containers)
+remains the operator's responsibility; the process/environment/directory
+boundary is implemented in-tree.
 
 No shared filesystem paths across trust boundaries. No inbound port on the
 client.
@@ -256,7 +294,8 @@ client.
 | POST | `/v1/actions/{key}/complete` | complete/fail; leased completion requires a published artifact |
 | GET/POST | `/v1/workers` | list/register workers |
 | POST | `/v1/workers/{id}/heartbeat` | renew worker lease |
-| POST | `/v1/workers/{id}/claim` | atomically claim the oldest queued action |
+| POST | `/v1/workers/{id}/claim` | atomically claim the oldest matching queued action |
+| POST | `/v1/workers/{id}/claim-report` | claim plus blocked-action admission diagnostics |
 | POST | `/v1/reconcile` | stale-client and lease reconciliation |
 | POST | `/v1/gc` | run GC / purge |
 | GET | `/` | read-only HTML dashboard |
@@ -324,7 +363,8 @@ Do not pretend SQLite is HA. Document the recovery procedure instead.
 | worker registry + heartbeat | implemented |
 | worker claim + action lease/heartbeat/complete | implemented |
 | remote source action execution | implemented (polling worker, compiler fingerprint check) |
-| resource-aware worker pool / sandboxing | planned |
+| resource-aware worker pool (CPU/RAM/capabilities/sandbox admission) | implemented |
+| worker sandbox (`saqima-worker`: isolated dirs/env/limits/logs) | implemented |
 | read-only web dashboard | implemented |
 | Prometheus metrics | implemented |
 | structured tracing | partial (server startup; request spans planned) |

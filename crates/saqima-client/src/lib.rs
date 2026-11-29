@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use saqima_cas::{CasError, ContentAddressedStore};
-use saqima_common::ContentHash;
-use saqima_db::{ActionRecord, ClientKind};
+use saqima_common::{ActionRequirements, ContentHash, WorkerResources};
+use saqima_db::{ActionRecord, ClaimReport, ClientKind};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -178,6 +178,38 @@ pub trait GlobalManager {
         Err(ClientError::Transport(
             "worker registration is not supported by this manager".to_string(),
         ))
+    }
+
+    /// Register a remote worker together with its CPU/memory/sandbox capacity.
+    fn register_worker_with_resources(
+        &self,
+        kind: &str,
+        endpoint: &str,
+        capabilities: &[String],
+        resources: &WorkerResources,
+    ) -> Result<WorkerRegistration, ClientError> {
+        let _ = resources;
+        self.register_worker(kind, endpoint, capabilities)
+    }
+
+    /// Queue an action with explicit scheduler admission requirements.
+    fn queue_action_with_requirements(
+        &self,
+        action_key: &str,
+        payload: Option<&str>,
+        requirements: &ActionRequirements,
+    ) -> Result<(), ClientError> {
+        let _ = requirements;
+        self.queue_action(action_key, payload)
+    }
+
+    /// Claim with admission diagnostics. Managers that do not implement the
+    /// report endpoint fall back to the plain claim result.
+    fn claim_action_report(&self, worker_id: &str) -> Result<ClaimReport, ClientError> {
+        Ok(ClaimReport {
+            action: self.claim_action(worker_id)?,
+            blocked: Vec::new(),
+        })
     }
 
     fn heartbeat_worker(&self, _worker_id: &str) -> Result<WorkerHeartbeat, ClientError> {
@@ -369,6 +401,25 @@ impl GlobalManager for HttpGlobalManager {
         Ok(response.into_json()?)
     }
 
+    fn register_worker_with_resources(
+        &self,
+        kind: &str,
+        endpoint: &str,
+        capabilities: &[String],
+        resources: &WorkerResources,
+    ) -> Result<WorkerRegistration, ClientError> {
+        let payload = serde_json::json!({
+            "kind": kind,
+            "endpoint": endpoint,
+            "capabilities": capabilities,
+            "cpus": resources.cpus,
+            "memory_mb": resources.memory_mb,
+            "sandbox": resources.sandbox,
+        });
+        let response = ureq::post(&self.url("/v1/workers")).send_json(payload)?;
+        Ok(response.into_json()?)
+    }
+
     fn heartbeat_worker(&self, worker_id: &str) -> Result<WorkerHeartbeat, ClientError> {
         let response =
             ureq::post(&self.url(&format!("/v1/workers/{worker_id}/heartbeat"))).send_string("")?;
@@ -379,6 +430,21 @@ impl GlobalManager for HttpGlobalManager {
         let payload = serde_json::json!({
             "action_key": action_key,
             "payload": payload,
+        });
+        ureq::post(&self.url("/v1/actions")).send_json(payload)?;
+        Ok(())
+    }
+
+    fn queue_action_with_requirements(
+        &self,
+        action_key: &str,
+        payload: Option<&str>,
+        requirements: &ActionRequirements,
+    ) -> Result<(), ClientError> {
+        let payload = serde_json::json!({
+            "action_key": action_key,
+            "payload": payload,
+            "requirements": requirements,
         });
         ureq::post(&self.url("/v1/actions")).send_json(payload)?;
         Ok(())
@@ -395,6 +461,12 @@ impl GlobalManager for HttpGlobalManager {
     fn claim_action(&self, worker_id: &str) -> Result<Option<ActionRecord>, ClientError> {
         let response =
             ureq::post(&self.url(&format!("/v1/workers/{worker_id}/claim"))).send_string("")?;
+        Ok(response.into_json()?)
+    }
+
+    fn claim_action_report(&self, worker_id: &str) -> Result<ClaimReport, ClientError> {
+        let response = ureq::post(&self.url(&format!("/v1/workers/{worker_id}/claim-report")))
+            .send_string("")?;
         Ok(response.into_json()?)
     }
 

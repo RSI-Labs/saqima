@@ -964,6 +964,7 @@ dependencies = [
  "saqima-registry",
  "saqima-server",
  "saqima-test",
+ "saqima-worker",
  "serde_json",
  "tempfile",
  "tokio",
@@ -1251,6 +1252,16 @@ dependencies = [
  "saqima-common",
  "saqima-parser",
  "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "saqima-worker"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "saqima-common",
+ "tempfile",
  "thiserror",
 ]
 

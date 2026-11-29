@@ -29,6 +29,7 @@ saqima-query = { path = "../saqima-query" }
 saqima-registry = { path = "../saqima-registry" }
 saqima-server = { path = "../saqima-server" }
 saqima-test = { path = "../saqima-test" }
+saqima-worker = { path = "../saqima-worker" }
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
