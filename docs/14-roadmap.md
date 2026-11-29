@@ -235,7 +235,7 @@ P1–P4.
 | Phase | Status |
 |---|---|
 | P0 | done |
-| P1 | partial: name/type/effect checking, NLL lifetimes, traits (`dyn A + B`, upcasting), coherence/orphan rules, associated types, thread-local runtime effects, generics, async state machines and work-stealing task spawn/join/cancel/shutdown; explicit lifetimes, aggregate continuation values and answer-type polymorphism pending |
+| P1 | partial: name/type/effect checking, NLL lifetimes, traits (`dyn A + B`, upcasting), coherence/orphan rules, associated types, thread-local runtime effects, generics, async state machines, work-stealing task spawn/join/cancel/shutdown and async destructors for task parameters; explicit lifetimes, aggregate continuation values and answer-type polymorphism pending |
 | P2 | partial: canonical IR v9 → IR-native LLVM → clang executable, async state machines, work-stealing task runtime, DWARF/dSYM debug info, `saqdbg` and optional ThinLTO; formal ABI lowering pending |
 | P3 | partial: ActionKey, interface hash, local action cache, canonical IR, persistent check queries, function-granular value/body reuse, project-wide module/function dependency cache, cross-package graph invalidation, IR-keyed codegen cache, incremental project linking and LRU/byte-budget eviction; persistent package cache pending |
 | P4 | partial: leases, roots, GC, actions, worker claim/lease/heartbeat/complete, remote source build, dashboard; resource-aware scheduling and sandboxing pending |

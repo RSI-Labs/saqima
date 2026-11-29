@@ -2474,3 +2474,63 @@ fn externals_merge_accepts_disjoint_impl_records() {
     ));
     assert!(left.merge(&right).is_ok());
 }
+
+#[test]
+fn checks_async_drop_impl() {
+    assert_ok(
+        r#"
+        module demo;
+        struct Resource { value: i32 }
+        impl Drop for Resource {
+            async fn drop(&mut self) {
+                println_i32(self.value);
+                await yield_now();
+            }
+        }
+        fn main() -> i32 { 0 }
+        "#,
+    );
+}
+
+#[test]
+fn rejects_missing_drop_method() {
+    assert_error(
+        r#"
+        module demo;
+        struct Resource { value: i32 }
+        impl Drop for Resource {}
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1033",
+    );
+}
+
+#[test]
+fn rejects_drop_without_mutable_receiver() {
+    assert_error(
+        r#"
+        module demo;
+        struct Resource { value: i32 }
+        impl Drop for Resource {
+            async fn drop(&self) { }
+        }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1033",
+    );
+}
+
+#[test]
+fn rejects_drop_with_wrong_return_type() {
+    assert_error(
+        r#"
+        module demo;
+        struct Resource { value: i32 }
+        impl Drop for Resource {
+            async fn drop(&mut self) -> i32 { 1 }
+        }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1033",
+    );
+}

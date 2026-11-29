@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (27 crates)
-total tests: 459
+total tests: 467
 ```
 
 Coverage includes:
@@ -91,6 +91,8 @@ Coverage includes:
 - trait coherence, overlap detection and the module-scoped orphan rule;
 - LSP workspace indexing, cross-file definition/references, workspace symbols
   and pre-dispatch request cancellation;
+- user-defined async destructors for owned async-function parameters, driven
+  on cancel, completion and executor shutdown;
 - async task spawn on a work-stealing pool, join/result propagation,
   cooperative cancellation, global shutdown, task async drop and thread-local
   effect handler isolation;
@@ -542,9 +544,10 @@ The task handlers return 2 and 3, the main handler returns 1, and the sum is 6.
 `spawn` still rejects a function with unhandled declared effects (`SAQ1027`) so
 a task cannot accidentally depend on a parent thread's handler.
 
-The executor supports global shutdown and task-level async drop; structured
-concurrency scopes, `Send` checking and user-defined async destructors are
-still pending.
+The executor supports global shutdown and task-level async drop, plus
+user-defined async destructors for owned task parameters (section 4ag).
+Structured-concurrency scopes, `Send` checking and async destructors for
+locals/results are still pending.
 
 ## 4k. Stackful multi-shot continuations
 
@@ -2560,6 +2563,113 @@ it does not resolve imports or types across files, reports duplicate names in UR
 order, has no file-watcher/persistent index, and `textDocument/rename` remains
 single-document. Cancellation is checked before dispatch, not mid-request.
 
+## 4ag. User-defined async destructors
+
+`Drop` is a compiler-provided marker trait. An impl may declare an async
+destructor:
+
+```rust
+impl Drop for Resource {
+    async fn drop(&mut self) {
+        println_i32(self.value);
+        await yield_now();
+        println_i32(self.value + 1);
+    }
+}
+```
+
+The checker validates `drop` (`SAQ1033`):
+
+```text
+missing drop method            -> SAQ1033
+drop(&self) or drop(self)      -> SAQ1033
+drop returning i32             -> SAQ1033
+Drop impl for imported type    -> SAQ1032 (orphan rule)
+```
+
+Codegen emits the normal async state machine (`create`/`poll`/`destroy`) for
+the destructor. A task's destroy function runs the destructor to completion for
+each owned async-function parameter before freeing the task state. The
+destructor can suspend; destroy polls it synchronously until it is ready.
+
+### Cancellation, completion and shutdown
+
+Using a resource parameter:
+
+```rust
+async fn work(resource: Resource) -> i32 {
+    await yield_now();
+    1
+}
+```
+
+`cancel(task)` produces:
+
+```text
+$ saq build /tmp/async_drop_runtime.sqi --optimization release ...
+$ /tmp/async-drop-bin
+40
+41
+```
+
+The same `40/41` output occurs for:
+
+- `await task` (completed task cleanup);
+- `saq_executor_shutdown()` with an outstanding task.
+
+This covers the runtime paths:
+
+```text
+cancel(task)        -> wait for stop, async-drop, free state
+await task          -> result, async-drop, free state
+executor_shutdown   -> cancel/join, async-drop remaining task once
+```
+
+### Cross-module project
+
+`lib.sqi` declares `Resource` and its async `Drop`; `app.sqi` imports the type,
+spawns `work(resource)`, and cancels it. The project links the destructor state
+machine across modules and prints `40/41`.
+
+### Evidence
+
+```text
+$ cargo test -p saqima-typeck --quiet drop
+running 4 tests
+....
+test result: ok. 4 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet user_async_drop
+running 3 tests
+...
+test result: ok. 3 passed
+
+$ cargo test -p saqima-driver --quiet cross_module_async_drop
+running 1 test
+.
+test result: ok. 1 passed
+```
+
+Coverage:
+
+- `checks_async_drop_impl`
+- `rejects_missing_drop_method`
+- `rejects_drop_without_mutable_receiver`
+- `rejects_drop_with_wrong_return_type`
+- `cancel_runs_user_async_drop`
+- `completed_task_runs_user_async_drop`
+- `executor_shutdown_runs_user_async_drop`
+- `builds_and_runs_cross_module_async_drop`
+
+`scripts/check.sh` adds an async-destructor smoke test that cancels a task and
+asserts the destructor output `40`/`41`.
+
+Limitations: only owned async-function parameters are dropped; moves of an owned
+parameter out of the task are not tracked, and async destructors for locals,
+result values, generic drop impls and reverse-order multi-parameter destruction
+are not yet supported. The async-drop ABI is internal,
+not a stable boundary.
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -2663,7 +2773,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 27 workspace crates
-~47,200 lines of Rust
+~47,900 lines of Rust
 ```
 
 ## 7. What this does not prove

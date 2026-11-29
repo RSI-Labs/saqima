@@ -283,6 +283,10 @@ impl TypeChecker {
                 },
             );
         }
+        let mut traits = externals.traits.clone();
+        // `Drop` is a compiler-provided marker trait. A user impl supplies
+        // `drop(&mut self)`, optionally declared `async`.
+        traits.insert("Drop".to_string());
         Self {
             module,
             module_name,
@@ -293,7 +297,7 @@ impl TypeChecker {
             method_defs: BTreeMap::new(),
             impl_type: None,
             effects: externals.effects.clone(),
-            traits: externals.traits.clone(),
+            traits,
             direct_supertraits: BTreeMap::new(),
             trait_supertraits: externals.trait_supertraits.clone(),
             trait_impls: externals.trait_impls.clone(),
@@ -1084,6 +1088,10 @@ impl TypeChecker {
                 }
             }
 
+            if impl_trait.as_deref() == Some("Drop") {
+                self.validate_drop_impl(block);
+            }
+
             self.impl_type = Some(self_type.clone());
             self.current_trait = impl_trait.clone();
             if let Some(trait_name) = &impl_trait {
@@ -1359,6 +1367,45 @@ impl TypeChecker {
             }
             self.impl_type = None;
             self.current_trait = None;
+        }
+    }
+
+    fn validate_drop_impl(&mut self, block: &ImplBlock) {
+        let drop_methods = block
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Fn(function) if function.name.name == "drop" => Some(function),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if drop_methods.is_empty() {
+            self.error(
+                "SAQ1033",
+                "`Drop` impl must define `drop(&mut self)`",
+                block.span,
+            );
+            return;
+        }
+        if drop_methods.len() > 1 {
+            self.error(
+                "SAQ1033",
+                "`Drop` impl must define `drop` exactly once",
+                block.span,
+            );
+            return;
+        }
+        let method = drop_methods[0];
+        let receiver_ok = method.params.len() == 1
+            && method.params[0].is_self
+            && matches!(method.params[0].ty, Type::Ref { mutable: true, .. });
+        let return_ok = matches!(method.ret, None | Some(Type::Unit(_)));
+        if !receiver_ok || !return_ok || !method.generics.is_empty() {
+            self.error(
+                "SAQ1033",
+                "`Drop::drop` must be `fn drop(&mut self)` (optionally async) and return `()`",
+                method.span,
+            );
         }
     }
 

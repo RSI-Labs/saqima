@@ -1917,6 +1917,52 @@ mod tests {
     }
 
     #[test]
+    fn builds_and_runs_cross_module_async_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            r#"
+            module lib;
+            pub struct Resource { pub value: i32 }
+            impl Drop for Resource {
+                async fn drop(&mut self) {
+                    println_i32(self.value);
+                    await yield_now();
+                    println_i32(self.value + 1);
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app;
+            import lib;
+            async fn work(resource: Resource) -> i32 {
+                await yield_now();
+                let _ = resource.value;
+                1
+            }
+            fn main() -> i32 {
+                let resource = Resource { value: 40 };
+                let task = spawn(work(resource));
+                cancel(task);
+                0
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app-async-drop");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&result.stdout), "40\n41\n");
+    }
+
+    #[test]
     fn builds_thin_lto_project_through_direct_ir_link() {
         let dir = tempfile::tempdir().unwrap();
         write_three_module_project(dir.path());

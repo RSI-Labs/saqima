@@ -987,7 +987,7 @@ entry:
         let base = symbol(&function.module, &function.name);
         let state_ty = format!("%async.{base}");
         self.emit_async_create(function, &base, &state_ty)?;
-        self.emit_async_destroy(&base)?;
+        self.emit_async_destroy(function, &base, &state_ty)?;
         if !matches!(function.ret, Ty::Unit | Ty::Never) {
             self.emit_async_result(function, &base)?;
         }
@@ -1036,11 +1036,66 @@ entry:
         Ok(())
     }
 
-    fn emit_async_destroy(&mut self, base: &str) -> Result<(), CodegenError> {
+    fn emit_async_destroy(
+        &mut self,
+        function: &IrFunction,
+        base: &str,
+        state_ty: &str,
+    ) -> Result<(), CodegenError> {
         self.out.push_str(&format!(
-            "define void @{base}_destroy(ptr %task) {{\nentry:\n  call void @free(ptr %task)\n  ret void\n}}\n\n"
+            "define void @{base}_destroy(ptr %task) {{\nentry:\n"
         ));
+        for (index, param) in function.params.iter().enumerate() {
+            let Some((drop_symbol, is_async)) = self.async_drop_target(&param.ty) else {
+                continue;
+            };
+            let field = 1 + index;
+            let slot = self.new_temp();
+            self.out.push_str(&format!(
+                "  {slot} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {field}\n"
+            ));
+            if is_async {
+                let poll = self.new_label();
+                let done = self.new_label();
+                let handle = self.new_temp();
+                let status = self.new_temp();
+                let ready = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {handle} = call ptr @{drop_symbol}_create(ptr {slot})\n  br label %{poll}\n{poll}:\n  {status} = call i32 @{drop_symbol}_poll(ptr {handle})\n  {ready} = icmp eq i32 {status}, 1\n  br i1 {ready}, label %{done}, label %{poll}\n{done}:\n  call void @{drop_symbol}_destroy(ptr {handle})\n"
+                ));
+            } else {
+                self.out
+                    .push_str(&format!("  call void @{drop_symbol}(ptr {slot})\n"));
+            }
+        }
+        self.out
+            .push_str("  call void @free(ptr %task)\n  ret void\n}\n\n");
         Ok(())
+    }
+
+    fn async_drop_target(&self, ty: &Ty) -> Option<(String, bool)> {
+        // References and pointers do not own their pointee; dropping them must
+        // not recursively invoke the pointee's destructor.
+        if !matches!(ty, Ty::Struct(_) | Ty::Generic(_, _) | Ty::Enum(_)) {
+            return None;
+        }
+        let name = concrete_type_name(ty)?;
+        let exact = format!("Drop|{}", ty.display());
+        let head = format!("Drop|{name}");
+        if !self.program.trait_impls.contains(&exact) && !self.program.trait_impls.contains(&head) {
+            return None;
+        }
+        let key = format!("{name}::drop");
+        let method = self.program.methods.get(&key).or_else(|| {
+            self.program
+                .external_method_bodies
+                .values()
+                .find(|method| method.name == key)
+        })?;
+        if !method.generic_params.is_empty() {
+            return None;
+        }
+        Some((symbol(&method.module, &key), method.is_async))
     }
 
     fn emit_async_result(&mut self, function: &IrFunction, base: &str) -> Result<(), CodegenError> {
@@ -7268,5 +7323,88 @@ mod tests {
             fn main() -> i32 { twice(42) }
             "#);
         assert_eq!(code, 42);
+    }
+    #[test]
+    fn cancel_runs_user_async_drop() {
+        let (code, stdout) = run(r#"
+            module demo;
+            struct Resource { value: i32 }
+            impl Drop for Resource {
+                async fn drop(&mut self) {
+                    println_i32(self.value);
+                    await yield_now();
+                    println_i32(self.value + 1);
+                }
+            }
+            async fn work(resource: Resource) -> i32 {
+                await yield_now();
+                let _ = resource.value;
+                1
+            }
+            fn main() -> i32 {
+                let resource = Resource { value: 40 };
+                let task = spawn(work(resource));
+                cancel(task);
+                0
+            }
+            "#);
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "40\n41\n");
+    }
+
+    #[test]
+    fn completed_task_runs_user_async_drop() {
+        let (code, stdout) = run(r#"
+            module demo;
+            struct Resource { value: i32 }
+            impl Drop for Resource {
+                async fn drop(&mut self) {
+                    println_i32(self.value);
+                    await yield_now();
+                    println_i32(self.value + 1);
+                }
+            }
+            async fn work(resource: Resource) -> i32 {
+                await yield_now();
+                let _ = resource.value;
+                1
+            }
+            fn main() -> i32 {
+                let resource = Resource { value: 40 };
+                let task = spawn(work(resource));
+                let _ = await task;
+                0
+            }
+            "#);
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "40\n41\n");
+    }
+
+    #[test]
+    fn executor_shutdown_runs_user_async_drop() {
+        let (code, stdout) = run(r#"
+            module demo;
+            struct Resource { value: i32 }
+            impl Drop for Resource {
+                async fn drop(&mut self) {
+                    println_i32(self.value);
+                    await yield_now();
+                    println_i32(self.value + 1);
+                }
+            }
+            async fn work(resource: Resource) -> i32 {
+                await yield_now();
+                let _ = resource.value;
+                1
+            }
+            fn main() -> i32 {
+                let resource = Resource { value: 40 };
+                let _task = spawn(work(resource));
+                executor_shutdown();
+                0
+            }
+            "#);
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "40\n41\n");
     }
 }

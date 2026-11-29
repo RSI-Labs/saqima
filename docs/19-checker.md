@@ -197,7 +197,7 @@ assignment or move site; richer notes and fix-its are planned.
   projected through aggregates;
 - kill points for holder loans are computed in node order; exotic CFG joins may
   keep a loan live slightly longer than necessary (conservative);
-- two-phase borrows, user-defined drop glue and user-defined async destructors are not modeled yet.
+- two-phase borrows and general user-defined drop glue are not modeled yet; async destructors are limited to owned async-function parameters.
 
 ## 4b. Dynamic trait objects
 
@@ -813,6 +813,58 @@ async fn main() -> i32 {
 - Spawning an async method or an async block is not supported; only a direct
   free-function call is accepted.
 
+### User-defined async destructors
+
+`Drop` is a compiler-provided marker trait. A user impl supplies a
+`drop(&mut self)` method and may declare it `async`:
+
+```rust
+struct Resource { value: i32 }
+
+impl Drop for Resource {
+    async fn drop(&mut self) {
+        println_i32(self.value);
+        await yield_now();
+        println_i32(self.value + 1);
+    }
+}
+```
+
+Checking rules:
+
+- the impl must define `drop` exactly once (`SAQ1033`);
+- `drop` must take `&mut self`, return `()`, and have no method generics
+  (`SAQ1033`);
+- `Drop` obeys normal coherence and the orphan rule; an impl for an imported
+  type in another module is rejected (`SAQ1032`);
+- sync `fn drop` is accepted, but the state-machine path is the supported
+  async destructor.
+
+Codegen treats the method as an async function and generates
+`Resource__drop_create/poll/destroy`. A task's generated `destroy` function
+runs the destructor to completion for each owned async-function parameter,
+then frees the task state:
+
+- `cancel(task)` waits for the task to stop, runs the destructor, and frees;
+- `await task` destroys the completed task and runs the destructor;
+- `saq_executor_shutdown` cancels/joins outstanding tasks and runs their
+  destructors once.
+
+The destructor may suspend (`await yield_now()`), because destroy drives its
+poll function synchronously until ready. The drop state machine itself has only
+a borrowed `self` parameter, so its own destroy does not recurse.
+
+Limitations:
+
+- only owned parameters of async functions are dropped; locals and result
+  values with async destructors are not yet tracked;
+- moving an owned parameter out of the task is not yet tracked, so such a
+  parameter should remain in the task state when an async destructor runs;
+- generic async-drop impls are skipped by codegen;
+- destructor ordering between multiple owned parameters follows parameter
+  order, not reverse declaration order;
+- the async-drop ABI is internal and not part of the stable boundary.
+
 ### Runtime and executor
 
 Task handles are opaque pointers into `crates/saqima-codegen-llvm/runtime/tasks.c`.
@@ -851,8 +903,8 @@ executor_shutdown()  explicit shutdown, returns dropped states
 - no task-local storage or structured-concurrency scope;
 - no `Send`/`Sync` checking of spawned values; tasks may capture references;
 - a panic inside a task is not propagated as a typed error;
-- user-defined async destructors are not modeled; only compiler-generated task
-  state destruction runs on cancel/shutdown;
+- user-defined async destructors run only for owned async-function parameters;
+  locals/results and generic drop impls are not yet covered;
 - cancellation is cooperative at poll boundaries;
 - a worker blocking on another task relies on the pool having at least two
   workers; `SAQ_WORKERS` is clamped to a minimum of two.

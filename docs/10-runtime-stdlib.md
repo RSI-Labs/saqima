@@ -148,7 +148,8 @@ The LLVM backend lowers every `async fn` to a resumable state machine:
 - `poll` resumes the state machine and returns `0` (pending) or `1` (ready);
 - `await` on another async call polls a child task and propagates `Pending`;
 - `await yield_now()` suspends once;
-- `destroy` frees the state object;
+- `destroy` runs user-defined async destructors for owned async-function
+  parameters, then frees the state object;
 - a synchronous caller uses an inline create/poll/result/destroy bridge;
 - `spawn(work(...))` creates an opaque `Task<T>` handle and enqueues it on a
   work-stealing pool;
@@ -163,7 +164,10 @@ The LLVM backend lowers every `async fn` to a resumable state machine:
 
 At process exit the main wrapper calls `saq_executor_shutdown`: it stops new
 work, cancels live tasks, joins all workers and runs each remaining state
-destructor. This is the task-level async-drop path. The effect handler stack is
+destructor. This is the task-level async-drop path. A task's parameter fields
+with `impl Drop` are destroyed through their async drop state machine before
+the task state is freed. The same path runs for `cancel`, `await` cleanup and
+explicit executor shutdown. The effect handler stack is
 `thread_local`, so each worker/task has isolated handlers. A task may use
 effects if it installs its own `handle` scope; spawn rejects functions with
 unhandled exported effects.
@@ -197,8 +201,8 @@ executor_shutdown()  -> i32   stop/cancel/join; returns dropped states
 | async cancellation / task spawn | implemented (cooperative at poll boundaries) |
 | multi-thread executor | implemented (work-stealing pool) |
 | reactor/timer | planned |
-| task-level async drop | implemented (cancel/shutdown destroys state) |
-| user-defined async destructors | planned |
+| task-level async drop | implemented (cancel/await/shutdown destroys state) |
+| user-defined async destructors (`impl Drop { async fn drop }`) | implemented for owned async-function parameters (moves not tracked) |
 | stdlib modules | facade only |
 | panic strategy | planned |
 | allocator interface | planned |

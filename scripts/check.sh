@@ -117,6 +117,34 @@ set -e
 test "$thin_status" -eq 42
 file /tmp/saqima-check-thin-root/project-modules/obj/*.o | grep -q "LLVM bitcode"
 
+echo "==> user-defined async destructor smoke test"
+cat > /tmp/saqima-check-async-drop.sqi <<'EOF'
+module demo;
+struct Resource { value: i32 }
+impl Drop for Resource {
+    async fn drop(&mut self) {
+        println_i32(self.value);
+        await yield_now();
+        println_i32(self.value + 1);
+    }
+}
+async fn work(resource: Resource) -> i32 {
+    await yield_now();
+    let _ = resource.value;
+    1
+}
+fn main() -> i32 {
+    let resource = Resource { value: 40 };
+    let task = spawn(work(resource));
+    cancel(task);
+    0
+}
+EOF
+async_drop_output=$(cargo run --quiet -p saqima-cli -- run /tmp/saqima-check-async-drop.sqi \
+  --optimization release)
+printf '%s' "$async_drop_output" | grep -q "40"
+printf '%s' "$async_drop_output" | grep -q "41"
+
 echo "==> LSP workspace index and cancellation smoke test"
 rm -rf /tmp/saqima-check-lsp-workspace
 mkdir -p /tmp/saqima-check-lsp-workspace
