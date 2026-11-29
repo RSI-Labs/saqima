@@ -117,6 +117,29 @@ set -e
 test "$thin_status" -eq 42
 file /tmp/saqima-check-thin-root/project-modules/obj/*.o | grep -q "LLVM bitcode"
 
+echo "==> persisted/distributed ThinLTO index smoke test"
+rm -rf /tmp/saqima-check-lto-root /tmp/saqima-check-lto-index.json \
+  /tmp/saqima-check-lto-bin /tmp/saqima-check-lto-missing
+cargo run --quiet -p saqima-cli -- lto-index examples/project \
+  --optimization release --root /tmp/saqima-check-lto-root \
+  --output /tmp/saqima-check-lto-index.json
+cargo run --quiet -p saqima-cli -- lto-link /tmp/saqima-check-lto-index.json \
+  --root /tmp/saqima-check-lto-root --output /tmp/saqima-check-lto-bin
+set +e
+/tmp/saqima-check-lto-bin
+lto_status=$?
+set -e
+test "$lto_status" -eq 42
+rm -rf /tmp/saqima-check-lto-root/project-modules/obj
+if cargo run --quiet -p saqima-cli -- lto-link /tmp/saqima-check-lto-index.json \
+  --root /tmp/saqima-check-lto-root \
+  --output /tmp/saqima-check-lto-missing \
+  > /tmp/saqima-check-lto-missing.log 2>&1; then
+  echo "ThinLTO link without objects unexpectedly succeeded"
+  exit 1
+fi
+grep -q "is missing at" /tmp/saqima-check-lto-missing.log
+
 echo "==> user-defined async destructor smoke test"
 cat > /tmp/saqima-check-async-drop.sqi <<'EOF'
 module demo;

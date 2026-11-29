@@ -24,7 +24,7 @@ use saqima_common::{
 use saqima_db::ClientKind;
 use saqima_dbg::{DebugBuildOptions, DebugSession};
 use saqima_doc::generate as generate_docs;
-use saqima_driver::{debug_map_from_program, Compiler, CompilerFingerprint, Project};
+use saqima_driver::{debug_map_from_program, Compiler, CompilerFingerprint, Project, ThinLtoIndex};
 use saqima_format::format_source;
 use saqima_lint::{line_column, lint_source_with, LintOptions};
 use saqima_package::{
@@ -333,6 +333,28 @@ enum Command {
     Package {
         #[command(subcommand)]
         command: PackageCommand,
+    },
+    /// Build a project and persist its ThinLTO index (optionally upload objects).
+    LtoIndex {
+        path: PathBuf,
+        #[arg(long, default_value = "release")]
+        optimization: String,
+        #[arg(long, default_value = ".saqima/cache")]
+        root: PathBuf,
+        #[arg(long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        server: Option<String>,
+    },
+    /// Link a persisted ThinLTO index, importing missing bitcode objects.
+    LtoLink {
+        index: PathBuf,
+        #[arg(long, default_value = ".saqima/cache")]
+        root: PathBuf,
+        #[arg(long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        server: Option<String>,
     },
     /// Print the deterministic action key for a source file.
     ActionKey {
@@ -733,6 +755,25 @@ async fn main() -> Result<()> {
         Command::WorkerExec { payload, output } => run_worker_exec(&payload, &output),
         Command::Client { command } => run_client(command),
         Command::Package { command } => run_package(command),
+        Command::LtoIndex {
+            path,
+            optimization,
+            root,
+            output,
+            server,
+        } => run_lto_index(
+            &path,
+            &optimization,
+            &root,
+            output.as_deref(),
+            server.as_deref(),
+        ),
+        Command::LtoLink {
+            index,
+            root,
+            output,
+            server,
+        } => run_lto_link(&index, &root, output.as_deref(), server.as_deref()),
         Command::ActionKey {
             path,
             action,
@@ -2856,6 +2897,146 @@ fn run_test(path: &std::path::Path, options: &TestOptions, list: bool, json: boo
     Ok(())
 }
 
+fn run_lto_index(
+    path: &std::path::Path,
+    optimization: &str,
+    root: &std::path::Path,
+    output: Option<&std::path::Path>,
+    server: Option<&str>,
+) -> Result<()> {
+    let opt_level = parse_opt_level(optimization)?;
+    if matches!(opt_level, OptLevel::O0) {
+        anyhow::bail!("ThinLTO requires -O1 or higher");
+    }
+    let project = Project::load(path)?;
+    let check = project.check();
+    if !check.is_ok() {
+        for diagnostic in &check.diagnostics {
+            if diagnostic.is_error() {
+                eprintln!(
+                    "{:?}[{}]: {}",
+                    diagnostic.severity, diagnostic.code, diagnostic.message
+                );
+            }
+        }
+        anyhow::bail!("project type check failed");
+    }
+    let options = CodegenOptions {
+        opt_level,
+        debug_info: false,
+        target: "host".to_string(),
+        thin_lto: true,
+        ..CodegenOptions::default()
+    };
+    let module_cache = root.join("project-modules");
+    let build_output = root.join("lto-index-build");
+    let reuse = project.build_checked_cached(&check, &build_output, &options, &module_cache)?;
+    let digest = reuse
+        .thin_lto_index
+        .ok_or_else(|| anyhow::anyhow!("project did not produce a ThinLTO index"))?;
+    let index_path = module_cache
+        .join("thinlto")
+        .join(format!("{}.json", digest.to_hex()));
+    let index = ThinLtoIndex::load(&index_path)?;
+    let output = output
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| root.join("thinlto-index.json"));
+    index.store(&output)?;
+    println!("ThinLTO index: {}", output.display());
+    println!("digest: {digest}");
+    println!("modules: {}", index.modules.len());
+    for module in &index.modules {
+        println!(
+            "  {} object={} interface={}",
+            module.module, module.object_hash, module.interface_hash
+        );
+    }
+    if let Some(server) = server {
+        let manager = HttpGlobalManager::new(server);
+        for module in &index.modules {
+            let object_path = module_cache
+                .join("obj")
+                .join(format!("{}.o", module.cache_key.to_hex()));
+            let bytes = std::fs::read(&object_path)
+                .with_context(|| format!("reading {}", object_path.display()))?;
+            index.verify_object_bytes(module, &bytes)?;
+            manager.put_artifact_with_key(
+                &module.object_hash,
+                &bytes,
+                "bitcode",
+                0,
+                Some(&format!("thinlto:{}", module.object_hash)),
+            )?;
+        }
+        let bytes = std::fs::read(&index_path)?;
+        let index_content = ContentHash::new(hash_bytes(&bytes));
+        manager.put_artifact_with_key(
+            &index_content,
+            &bytes,
+            "thinlto-index",
+            0,
+            Some(&format!("thinlto-index:{}", index.digest)),
+        )?;
+        println!("uploaded: {} bitcode object(s)", index.modules.len());
+    }
+    Ok(())
+}
+
+fn run_lto_link(
+    index_path: &std::path::Path,
+    root: &std::path::Path,
+    output: Option<&std::path::Path>,
+    server: Option<&str>,
+) -> Result<()> {
+    let index = ThinLtoIndex::load(index_path)?;
+    let module_cache = root.join("project-modules");
+    let mut objects = std::collections::BTreeMap::new();
+    for module in &index.modules {
+        let object_path = module_cache
+            .join("obj")
+            .join(format!("{}.o", module.cache_key.to_hex()));
+        if !object_path.is_file() {
+            if let Some(server) = server {
+                let manager = HttpGlobalManager::new(server);
+                let bytes = manager.get_artifact(&module.object_hash)?;
+                index.verify_object_bytes(module, &bytes)?;
+                if let Some(parent) = object_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&object_path, &bytes)
+                    .with_context(|| format!("writing {}", object_path.display()))?;
+                println!("imported: {} {} bytes", module.module, bytes.len());
+            }
+        }
+        objects.insert(module.object_hash, object_path);
+    }
+    let opt_level = parse_opt_level(&index.optimization)?;
+    let options = CodegenOptions {
+        opt_level,
+        debug_info: false,
+        target: index.target.clone(),
+        thin_lto: true,
+        ..CodegenOptions::default()
+    };
+    let output = output
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| index_path.with_extension("bin"));
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    index.link_with_objects(
+        &objects,
+        &output,
+        &options,
+        &CompilerFingerprint::current().as_string(),
+    )?;
+    make_executable(&output)?;
+    println!("linked: {}", output.display());
+    Ok(())
+}
+
 fn run_action_key(path: &PathBuf, action: ActionArg, optimization: &str) -> Result<()> {
     let compiler = Compiler::new();
     let output = compiler.check_path(path)?;
@@ -3200,6 +3381,55 @@ mod tests {
         let source =
             std::fs::read_to_string(vendor.join("packages/math-1.2.0/files/src/lib.sqi")).unwrap();
         assert!(source.contains("pub fn add"), "{source}");
+    }
+
+    #[test]
+    fn lto_index_and_link_roundtrip_locally_and_reject_missing_objects() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("lib.sqi"),
+            "module lib;\npub fn base() -> i32 { 40 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            directory.path().join("main.sqi"),
+            "module app;\nimport lib;\nfn main() -> i32 { base() + 2 }\n",
+        )
+        .unwrap();
+        let root = directory.path().join("cache");
+        let index_path = directory.path().join("thinlto.json");
+        run_lto_index(directory.path(), "release", &root, Some(&index_path), None).unwrap();
+        let index = saqima_driver::ThinLtoIndex::load(&index_path).unwrap();
+        assert_eq!(index.modules.len(), 2);
+        assert_eq!(index.digest, index.compute_digest().unwrap());
+
+        let output = directory.path().join("bin");
+        run_lto_link(&index_path, &root, Some(&output), None).unwrap();
+        assert_eq!(
+            std::process::Command::new(&output).status().unwrap().code(),
+            Some(42)
+        );
+
+        std::fs::remove_dir_all(root.join("project-modules/obj")).unwrap();
+        assert!(run_lto_link(
+            &index_path,
+            &root,
+            Some(&directory.path().join("bin-missing")),
+            None
+        )
+        .is_err());
+
+        let mut tampered: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&index_path).unwrap()).unwrap();
+        tampered["modules"][0]["object_hash"] = serde_json::json!(ContentHash::new([3; 32]));
+        std::fs::write(&index_path, serde_json::to_vec_pretty(&tampered).unwrap()).unwrap();
+        assert!(run_lto_link(
+            &index_path,
+            &root,
+            Some(&directory.path().join("bin-tampered")),
+            None
+        )
+        .is_err());
     }
 
     #[cfg(target_os = "macos")]

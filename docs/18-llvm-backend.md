@@ -359,10 +359,70 @@ path:
 - Stable-boundary rules are unchanged: ThinLTO is internal, requires a matching
   compiler fingerprint, and is not part of the stable ABI.
 
-Current limits: ThinLTO requires `-O1` or higher, is unavailable for remote
-actions and the debug/O0 path, and there is no separate persisted ThinLTO index
-or distributed ThinLTO. The summaries live in the cached bitcode wrappers; the
-link step is not incremental at the native level.
+#### Persisted ThinLTO index
+
+Project builds persist a canonical JSON index next to the bitcode objects:
+
+```text
+<module-cache>/thinlto/<index-digest>.json
+```
+
+Each `ThinLtoModule` records:
+
+```text
+module           logical module name
+object_hash      BLAKE3 digest of the bitcode bytes (CAS identity)
+cache_key        local project-object-cache key
+interface_hash   public interface identity
+exports          fn/type names from the interface
+dependencies     imported module paths
+```
+
+The index also records schema version, target, optimization, compiler
+fingerprint/version, and a `digest` over the canonical index body. Loading
+rejects an unsupported schema, unsorted/duplicate modules, zero object hashes,
+and a digest that does not match the body. The index does not duplicate bitcode;
+the summaries remain inside each LLVM bitcode wrapper.
+
+#### Distributed link and import
+
+```text
+saq lto-index examples/project --optimization release   --root /tmp/lto-root --output /tmp/lto-index.json   [--server http://127.0.0.1:7878]
+
+saq lto-link /tmp/lto-index.json --root /tmp/lto-root   --output /tmp/lto-bin [--server http://127.0.0.1:7878]
+```
+
+`lto-index` builds the project with ThinLTO, writes the index, and with
+`--server` uploads every bitcode object and the index body to the Global Manager
+CAS under their content digests. `lto-link`:
+
+1. loads and validates the index;
+2. resolves each module to its local object-cache path;
+3. for missing objects, fetches them from the CAS by `object_hash`, verifies the
+   BLAKE3 digest before writing, and then links;
+4. rechecks target, optimization and compiler fingerprint against the current
+   link environment.
+
+Deleting `<root>/project-modules/obj` after `lto-index --server` and running
+`lto-link --server` therefore reconstructs the bitcode graph on another
+checkout, links it with `-flto=thin`, and produces the same executable.
+
+Negative cases fail closed:
+
+- a tampered index body changes `digest` and fails validation;
+- an index entry with a modified `object_hash` fails validation;
+- a missing object without `--server` fails with `is missing at ...`;
+- an imported object whose bytes do not hash to `object_hash` is rejected
+  before it is written or linked;
+- target, optimization or compiler-fingerprint mismatches are rejected before
+  clang runs;
+- a schema-version mismatch or corrupt JSON is rejected on load.
+
+Current limits: ThinLTO requires `-O1` or higher and is unavailable on the
+debug/O0 path. The index is JSON, not a binary format. Every ThinLTO link still
+passes all bitcode objects to libLTO; the index makes the object set portable
+across machines but does not make the native link itself incremental. Remote
+action execution still uses native object output, not ThinLTO.
 
 ## Determinism checklist
 
@@ -433,5 +493,5 @@ The IR-native tests live in `crates/saqima-codegen-llvm/src/typed.rs`.
 - frontend → interface → ActionKey → canonical IR → LLVM IR → executable: wired
   through `saq build`, project builds and the codegen query cache;
 - A fully independent IR type system and the full cross-version conformance
-  matrix: pending. DWARF/dSYM debug info, `saqdbg`, optional ThinLTO, and
-  stable-boundary old/current artifact linking are implemented.
+  matrix: pending. DWARF/dSYM debug info, `saqdbg`, persisted/distributed
+  ThinLTO, and stable-boundary old/current artifact linking are implemented.

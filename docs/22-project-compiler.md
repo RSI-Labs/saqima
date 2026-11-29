@@ -187,9 +187,15 @@ unchanged-module bundle is skipped because it would discard summaries. An
 unchanged object identity set still restores the cached executable. The reuse
 report uses `link_mode = "thin-lto"` (or `"reused"`).
 
+A persisted index is written to `<module-cache>/thinlto/<digest>.json` with each
+module's bitcode content digest, local cache key, interface hash, exports and
+dependencies. `saq lto-index` emits/uploads that index and its bitcode objects;
+`saq lto-link` imports missing objects by digest from the Global Manager CAS and
+links the result.
+
 `--thin-lto` requires `-O1` or higher, is rejected for remote actions, and is
-not combined with debug/O0 builds. There is no persisted ThinLTO index beyond
-the cached bitcode wrapper and no distributed ThinLTO.
+not combined with debug/O0 builds. The native ThinLTO link still consumes every
+bitcode object, so it is not incremental at the native level.
 
 ## Error handling
 

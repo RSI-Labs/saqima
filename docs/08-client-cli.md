@@ -99,6 +99,9 @@ saq worker --server URL [--kind KIND] [--endpoint URL]
                        [--sandbox] [--sandbox-root DIR] [--keep-sandbox]
                        [--cpu-limit-secs N] [--once] [--poll-ms N]
 saq run <path> [--optimization] [--thin-lto] [--query-db <db>] [-- program args]
+saq lto-index <project> [--optimization] [--root DIR] [--output FILE]
+                       [--server URL]
+saq lto-link <index.json> [--root DIR] [--output FILE] [--server URL]
 saq interface <path> [--artifact <file>]
 saq interface-check <artifact.smi> <source> [--json]
 saq abi <path> [--check] [--manifest-output <file>]
@@ -197,6 +200,14 @@ saq doc examples/doc.sqi --html --output /tmp/saqima-doc.html
 saq doc examples/doc.sqi --hash
 saq dbg examples/hello.sqi --batch --break saq_example_hello_add --run
 saq build examples/project --optimization release --thin-lto
+saq lto-index examples/project --optimization release \
+  --root /tmp/lto-root --output /tmp/lto-index.json
+saq lto-link /tmp/lto-index.json --root /tmp/lto-root --output /tmp/lto-bin
+saq lto-index examples/project --optimization release \
+  --root /tmp/lto-root --output /tmp/lto-index.json \
+  --server http://127.0.0.1:7878
+saq lto-link /tmp/lto-index.json --root /tmp/lto-root \
+  --output /tmp/lto-bin --server http://127.0.0.1:7878
 saq build examples/hello.sqi --optimization release --run
 saq build examples/project --optimization release --run
 saq check examples/project

@@ -30,6 +30,7 @@ use crate::debug_map_from_program;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::thin_lto::{ThinLtoIndex, ThinLtoModule};
 use crate::{CompilerFingerprint, QueryBodyCache};
 
 #[derive(Debug, Error)]
@@ -56,6 +57,8 @@ pub enum ProjectError {
     Query(#[from] QueryError),
     #[error("encoding error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("ThinLTO error: {0}")]
+    ThinLto(String),
 }
 
 #[derive(Debug, Clone)]
@@ -146,6 +149,8 @@ pub struct ProjectCodegenReuse {
     pub bundled_modules: BTreeSet<String>,
     /// A cached relocatable bundle was reused.
     pub bundle_reused: bool,
+    /// Persisted ThinLTO index, when `thin_lto` is enabled.
+    pub thin_lto_index: Option<ContentHash>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -169,7 +174,7 @@ impl ProjectObjectCache {
             path: root.join("obj"),
             source,
         })?;
-        for directory in ["links", "bundles"] {
+        for directory in ["links", "bundles", "thinlto"] {
             std::fs::create_dir_all(root.join(directory)).map_err(|source| ProjectError::Io {
                 path: root.join(directory),
                 source,
@@ -238,6 +243,16 @@ impl ProjectObjectCache {
         self.root
             .join("links")
             .join(format!("exe-{}.bin", link_key.to_hex()))
+    }
+
+    fn thin_lto_path(&self, digest: &ContentHash) -> PathBuf {
+        self.root
+            .join("thinlto")
+            .join(format!("{}.json", digest.to_hex()))
+    }
+
+    fn put_thin_lto_index(&self, index: &ThinLtoIndex) -> Result<PathBuf, ProjectError> {
+        index.store(&self.thin_lto_path(&index.digest))
     }
 
     fn bundle_path(&self, bundle_key: &ContentHash) -> PathBuf {
@@ -903,6 +918,68 @@ impl Project {
             .iter()
             .map(|(name, _, key)| (name.clone(), *key))
             .collect();
+        if options.thin_lto {
+            let modules = objects
+                .iter()
+                .map(|(name, _, key)| {
+                    let module = check
+                        .modules
+                        .iter()
+                        .find(|module| &module.name == name)
+                        .ok_or_else(|| {
+                            ProjectError::ThinLto(format!(
+                                "checked project is missing module `{name}`"
+                            ))
+                        })?;
+                    let mut exports = module
+                        .interface
+                        .items
+                        .iter()
+                        .filter_map(|item| match item {
+                            saqima_interface::InterfaceItem::Function { name, .. } => {
+                                Some(format!("fn:{name}"))
+                            }
+                            saqima_interface::InterfaceItem::Struct { name, .. } => {
+                                Some(format!("type:{name}"))
+                            }
+                            saqima_interface::InterfaceItem::Enum { name, .. } => {
+                                Some(format!("type:{name}"))
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    exports.sort();
+                    let mut dependencies = module
+                        .interface
+                        .dependencies
+                        .iter()
+                        .map(|dependency| dependency.path.clone())
+                        .collect::<Vec<_>>();
+                    dependencies.sort();
+                    dependencies.dedup();
+                    let object_bytes = std::fs::read(&cache.get_object(key).ok_or_else(|| {
+                        ProjectError::ThinLto(format!("object cache entry for `{name}` is missing"))
+                    })?)
+                    .map_err(|source| ProjectError::Io {
+                        path: cache.object_path(key),
+                        source,
+                    })?;
+                    let object_hash = ContentHash::new(saqima_common::hash_bytes(&object_bytes));
+                    Ok(ThinLtoModule {
+                        module: name.clone(),
+                        object_hash,
+                        cache_key: *key,
+                        interface_hash: module.interface_hash,
+                        exports,
+                        dependencies,
+                    })
+                })
+                .collect::<Result<Vec<_>, ProjectError>>()?;
+            let index =
+                ThinLtoIndex::new(modules, options, CompilerFingerprint::current().as_string())?;
+            cache.put_thin_lto_index(&index)?;
+            reuse.thin_lto_index = Some(index.digest);
+        }
         let link_key = ContentHash::new(hash_canonical_json(&(
             &object_keys,
             options,
@@ -2046,6 +2123,80 @@ mod tests {
         assert!(checked.is_ok(), "{:?}", checked.diagnostics);
         let status = Command::new(&output).status().unwrap();
         assert_eq!(status.code(), Some(42));
+    }
+
+    #[test]
+    fn persists_thin_lto_index_and_links_imported_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        write_three_module_project(dir.path());
+        let project = Project::load(dir.path()).unwrap();
+        let check = project.check();
+        assert!(check.is_ok(), "{:?}", check.diagnostics);
+        let cache = dir.path().join("module-cache");
+        let output = dir.path().join("app-indexed");
+        let options = CodegenOptions {
+            opt_level: OptLevel::O2,
+            thin_lto: true,
+            ..options()
+        };
+        let reuse = project
+            .build_checked_cached(&check, &output, &options, &cache)
+            .unwrap();
+        let digest = reuse.thin_lto_index.expect("persisted index");
+        let index_path = cache
+            .join("thinlto")
+            .join(format!("{}.json", digest.to_hex()));
+        assert!(index_path.is_file());
+        let index = ThinLtoIndex::load(&index_path).unwrap();
+        assert_eq!(index.modules.len(), 3);
+        assert_eq!(index.digest, digest);
+        assert!(index.modules.iter().all(|module| cache
+            .join("obj")
+            .join(format!("{}.o", module.cache_key.to_hex()))
+            .is_file()));
+
+        let imported = dir.path().join("imported");
+        std::fs::create_dir_all(&imported).unwrap();
+        let mut imported_objects = BTreeMap::new();
+        for module in &index.modules {
+            let object = cache
+                .join("obj")
+                .join(format!("{}.o", module.cache_key.to_hex()));
+            let destination = imported.join(format!("{}.o", module.object_hash.to_hex()));
+            std::fs::copy(&object, &destination).unwrap();
+            imported_objects.insert(module.object_hash, destination);
+        }
+        let imported_output = dir.path().join("app-imported");
+        index
+            .link_with_objects(
+                &imported_objects,
+                &imported_output,
+                &options,
+                &CompilerFingerprint::current().as_string(),
+            )
+            .unwrap();
+        assert_eq!(
+            Command::new(&imported_output).status().unwrap().code(),
+            Some(1)
+        );
+
+        let missing = imported_objects
+            .iter()
+            .filter(|(hash, _)| **hash != index.modules[0].object_hash)
+            .map(|(hash, path)| (*hash, path.clone()))
+            .collect::<BTreeMap<_, _>>();
+        assert!(index
+            .link_with_objects(
+                &missing,
+                &dir.path().join("app-missing"),
+                &options,
+                &CompilerFingerprint::current().as_string()
+            )
+            .is_err());
+
+        let mut tampered = index;
+        tampered.modules[0].object_hash = ContentHash::new([9; 32]);
+        assert!(tampered.validate().is_err());
     }
 
     #[test]

@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 536
+total tests: 542
 ```
 
 Coverage includes:
@@ -2356,35 +2356,106 @@ $ saq build examples/hello.sqi --optimization release --thin-lto \\
 Error: --thin-lto is not supported for remote actions yet
 ```
 
+### Persisted index
+
+Project codegen persists a canonical index under
+`<module-cache>/thinlto/<digest>.json`. Each module entry carries its bitcode
+content digest (`object_hash`), local object-cache key, interface hash, exports
+and dependencies. The index digest covers schema, target, optimization,
+compiler fingerprint/version and all module entries.
+
+```text
+$ saq lto-index examples/project --optimization release \
+      --root /tmp/lto-doc-root --output /tmp/lto-doc-index.json
+ThinLTO index: /tmp/lto-doc-index.json
+digest: 8efb3ae73f15ba76681bd1cf1bb90aa857408006657d8a255d2574c024cdf163
+modules: 2
+  app.main object=366213cf...4d3a interface=15d52b43...788a9
+  lib.math object=7ac365ac...ef9 interface=09c7e38c...11c7
+
+$ saq lto-link /tmp/lto-doc-index.json --root /tmp/lto-doc-root \
+      --output /tmp/lto-doc-bin
+linked: /tmp/lto-doc-bin
+$ /tmp/lto-doc-bin; echo $?
+42
+```
+
+The index is validated on every load: unsupported schema, duplicate/unsorted
+modules, zero object hashes, corrupt JSON, and a body/digest mismatch are
+rejected. A tampered object hash also changes the digest and fails validation.
+
+### Distributed import
+
+With `--server`, `lto-index` uploads each bitcode object and the index body to
+the Global Manager CAS under their content digests. After deleting the local
+object cache, `lto-link --server` imports the objects by digest, verifies each
+one before writing, and links:
+
+```text
+$ saq lto-index examples/project --optimization release \
+      --root /tmp/lto-dist2-root --output /tmp/lto-dist2-index.json \
+      --server http://127.0.0.1:18888
+...
+uploaded: 2 bitcode object(s)
+
+$ rm -rf /tmp/lto-dist2-root/project-modules/obj
+$ saq lto-link /tmp/lto-dist2-index.json --root /tmp/lto-dist2-root \
+      --output /tmp/lto-dist2-bin --server http://127.0.0.1:18888
+imported: app.main 9216 bytes
+imported: lib.math 5744 bytes
+linked: /tmp/lto-dist2-bin
+$ /tmp/lto-dist2-bin; echo $?
+42
+```
+
+Failure cases:
+
+```text
+$ saq lto-link /tmp/lto-doc-index.json --root /tmp/lto-doc-root \
+      --output /tmp/lto-doc-missing
+Error: ThinLTO error: ThinLTO object 366213cf...4d3a for module `app.main`
+       is missing at /tmp/lto-doc-root/project-modules/obj/c8196b5f...000.o
+```
+
+An imported object whose bytes do not hash to the index digest is rejected
+before it is written or linked (`distributed_object_import_requires_the_recorded_digest`).
+Target, optimization and compiler-fingerprint mismatches are rejected before
+clang runs.
+
 Evidence:
 
 ```text
-$ cargo test -p saqima-driver --quiet builds_thin_lto
-running 2 tests
-..
-test result: ok. 2 passed
+$ cargo test -p saqima-driver --quiet thin_lto
+running 7 tests
+.......
+test result: ok. 7 passed
+
+$ cargo test -p saqima-cli --quiet lto_index_and_link
+running 1 test
+.
+test result: ok. 1 passed
 ```
 
 Coverage:
 
 - `builds_thin_lto_project_through_direct_ir_link`
 - `builds_thin_lto_objects_and_relinks_changed_modules`
+- `persists_thin_lto_index_and_links_imported_objects`
+- `index_roundtrip_detects_tampering_and_duplicates`
+- `persisted_index_roundtrips_and_rejects_corruption`
+- `distributed_object_import_requires_the_recorded_digest`
+- `link_rejects_mismatched_compiler_target_and_missing_objects`
+- `lto_index_and_link_roundtrip_locally_and_reject_missing_objects`
 - `thin_lto_cli_rejects_debug_and_stub_backends`
 
-The test asserts bitcode objects, `mode=thin-lto`, one recompiled module after a
-private edit, and the updated executable result. `scripts/check.sh` adds:
+`scripts/check.sh` adds a persisted-index smoke test: `lto-index` writes the
+index, `lto-link` links and runs it (exit 42), then removing the object cache
+makes a server-less link fail with `is missing at`.
 
-```text
-==> ThinLTO smoke test
-project link: mode=thin-lto reused=false changed=2 bundled=0 ...
-```
-
-It also asserts the built project exits 42 and that cached objects are LLVM
-bitcode.
-
-Limitations: no persisted ThinLTO index beyond the cached bitcode wrappers, no
-distributed ThinLTO, no debug/O0 ThinLTO, and the final native link is not
-incremental. ThinLTO is internal and must not cross a stable-ABI boundary.
+Limitations: the index is JSON rather than a binary format; every ThinLTO link
+still passes all bitcode objects to libLTO, so the native link itself is not
+incremental; ThinLTO is unavailable on the debug/O0 path and for remote worker
+actions. ThinLTO is internal and must not cross a stable-ABI boundary.
 
 ## 4ae. Trait coherence and the orphan rule
 
@@ -3496,7 +3567,7 @@ running 1 test
 test result: ok. 1 passed
 
 $ cargo test --workspace --quiet
-tests=536
+tests=542
 ```
 
 Coverage:
@@ -3616,7 +3687,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 27 workspace crates
-~54,000 lines of Rust
+~54,800 lines of Rust
 ```
 
 ## 7. What this does not prove

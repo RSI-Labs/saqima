@@ -11,9 +11,11 @@
 //! project-level loading, module ordering and cross-module checking.
 
 pub mod project;
+pub mod thin_lto;
 
 pub use project::{Project, ProjectCheck, ProjectError, ProjectModule, ProjectModuleCheck};
 pub use saqima_query::QueryStats;
+pub use thin_lto::{ThinLtoIndex, ThinLtoModule};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
