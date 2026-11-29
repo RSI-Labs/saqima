@@ -163,6 +163,9 @@ pub struct TypedProgram {
     pub ffi_functions: BTreeMap<String, FnSig>,
     /// Local trait implementation keys (`Trait|SelfType`).
     pub trait_impls: BTreeSet<String>,
+    /// Transitive supertraits per trait, including the trait itself.
+    #[serde(default)]
+    pub trait_supertraits: BTreeMap<String, BTreeSet<String>>,
     /// Trait method signatures, keyed by trait then method.
     pub trait_methods: BTreeMap<String, BTreeMap<String, FnSig>>,
     /// Trait names visible in this module (local and imported).
@@ -192,6 +195,8 @@ pub struct Externals {
     pub generic_functions: BTreeMap<String, TypedFunction>,
     pub generic_methods: BTreeMap<String, TypedFunction>,
     pub trait_impls: BTreeSet<String>,
+    #[serde(default)]
+    pub trait_supertraits: BTreeMap<String, BTreeSet<String>>,
     pub trait_methods: BTreeMap<String, BTreeMap<String, FnSig>>,
     pub traits: BTreeSet<String>,
     pub trait_impl_modules: BTreeMap<String, String>,
@@ -216,6 +221,7 @@ impl Externals {
             && self.generic_functions.is_empty()
             && self.generic_methods.is_empty()
             && self.trait_impls.is_empty()
+            && self.trait_supertraits.is_empty()
             && self.trait_methods.is_empty()
             && self.traits.is_empty()
             && self.trait_impl_modules.is_empty()
@@ -280,6 +286,12 @@ impl Externals {
         }
         for implementation in &other.trait_impls {
             self.trait_impls.insert(implementation.clone());
+        }
+        for (trait_name, supertraits) in &other.trait_supertraits {
+            self.trait_supertraits
+                .entry(trait_name.clone())
+                .or_default()
+                .extend(supertraits.iter().cloned());
         }
         for trait_name in &other.traits {
             self.traits.insert(trait_name.clone());

@@ -18,7 +18,7 @@ use saqima_client::{
 use saqima_codegen_llvm::{
     compile_ir_text_to_executable, CodegenBackend, CodegenOptions, OptLevel, StubBackend,
 };
-use saqima_common::{hash_bytes, ContentHash};
+use saqima_common::{hash_bytes, hash_canonical_json, ContentHash};
 use saqima_db::ClientKind;
 use saqima_driver::{Compiler, CompilerFingerprint, Project};
 use saqima_package::{resolve_manifest, Manifest, RegistryIndex};
@@ -738,6 +738,11 @@ fn project_action_key(check: &saqima_driver::ProjectCheck, optimization: &str) -
         bytes.extend_from_slice(module.name.as_bytes());
         bytes.push(0);
         bytes.extend_from_slice(module.interface_hash.as_bytes());
+        bytes.push(0);
+        // Trait supertraits, FFI declarations and private bodies are not all in
+        // the interface hash. Include the checked program itself so a semantic
+        // change cannot restore a stale executable.
+        bytes.extend_from_slice(&hash_canonical_json(&module.program).unwrap_or_default());
         bytes.push(0);
     }
     // Interface hashes cover signatures, but a private body change must also

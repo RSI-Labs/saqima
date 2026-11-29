@@ -213,8 +213,9 @@ A trait is object safe when every method:
 - has no generic parameters;
 - does not mention `Self` in parameters or the return type.
 
-Traits with associated types are rejected as trait objects for now
-(`dyn Trait<Item = ...>` is not parsed). Unknown traits report `SAQ1019`.
+Supertraits are checked recursively for object safety. Traits with associated
+types are rejected as trait objects for now (`dyn Trait<Item = ...>` is not
+parsed). Unknown traits report `SAQ1019`.
 
 ### Coercion and upcasting
 
@@ -227,24 +228,37 @@ implements every listed trait:
 &mut User    -> &mut dyn A + B
 ```
 
-A trait object may be upcast to any subset of its traits:
+A trait object may be upcast to any subset of its **expanded** trait set
+(itself plus transitive supertraits):
 
 ```text
-&dyn A + B   -> &dyn A
-&dyn A + B   -> &dyn B
-&mut A + B   -> &mut dyn A
+trait Derived: Base {}
+&dyn Derived  -> &dyn Base
+&dyn A + B    -> &dyn A
+&mut A + B    -> &mut dyn A
 ```
 
-Adding a trait is rejected with `SAQ1025`. Coercion is inserted at `let`,
-assignment, call argument, struct/enum field and return sites, including
-implicit function-tail returns. A missing impl reports `SAQ1018`.
+Adding a trait, or downcasting from a supertrait to a child, is rejected with
+`SAQ1025`. Coercion is inserted at `let`, assignment, call argument,
+struct/enum field and return sites, including implicit function-tail returns.
+A missing impl reports `SAQ1018`.
+
+Supertrait closures are stored as:
+
+```text
+trait_supertraits: Trait -> { Trait, Base, ... }   // includes itself
+```
+
+`impl Derived for T` requires implementations of every supertrait (`SAQ1030`);
+unknown supertraits report `SAQ1019` and cycles report `SAQ1030`.
 
 ### Dynamic calls
 
-Calling `value.method()` on `&dyn A + B` searches the listed trait method
-tables. If exactly one trait provides the method, the call records that trait.
-If several do, the call is ambiguous and reports `SAQ1025`. A `&mut self`
-method requires `&mut dyn ...`; a shared receiver reports `SAQ1004`.
+Calling `value.method()` on `&dyn A + B` searches the expanded trait method
+tables, including supertraits. If exactly one trait provides the method, the
+call records that trait. If several do, the call is ambiguous and reports
+`SAQ1025`. A `&mut self` method requires `&mut dyn ...`; a shared receiver
+reports `SAQ1004`.
 
 The typed HIR uses:
 
@@ -274,6 +288,8 @@ A vtable is a private constant array with a searchable header:
   method name inside each group.
 - A dynamic call extracts the vtable, scans the header for the selected
   `trait_id`, then loads `base + method_index`.
+- A vtable for `&dyn Derived` includes the full supertrait closure (`Derived`,
+  `Base`), so an upcast to `&dyn Base` can find `Base` in the header.
 - Upcasting keeps the same data pointer and vtable pointer; the target type only
   restricts which traits are visible statically. No runtime allocation or
   composite rebuild is needed.
@@ -316,8 +332,7 @@ syntax and per-object bindings exist. GATs are not supported.
 ### Current limitations
 
 - no `dyn Trait<Item = ...>` / associated-type bindings on trait objects;
-- no generic associated types (GATs) and no supertrait upcasting beyond an
-  explicitly listed trait subset;
+- no generic associated types (GATs);
 - generic impls are not yet eligible for dynamic dispatch (bound checking and
   static monomorphization still use them);
 - trait objects are not allowed as enum payload fields.
@@ -639,8 +654,7 @@ saq build examples/project --query-db .saqima/query.db
 
 `--functions` prints the reuse lists and the graph edges. Project builds use the
 same incremental check and then `Project::build_checked`, so the check is not
-repeated. The project action key includes every function fingerprint (including
-private helpers), so a private body change produces a new executable.
+repeated. The project action key includes the checked program (bodies, supertrait metadata, FFI declarations) and every function fingerprint, so private body, trait or FFI changes produce a new executable.
 
 ### Limitations
 

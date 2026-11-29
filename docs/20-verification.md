@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (22 crates)
-total tests: 325
+total tests: 333
 ```
 
 Coverage includes:
@@ -46,7 +46,7 @@ Coverage includes:
 - project-level module loading, ordering, interface hashes, external symbols,
   imported methods/generic functions/generic methods, private-helper closure
   and cross-module linking;
-- canonical IR v6 serialization/hashing with a structured, span-free
+- canonical IR v7 serialization/hashing with a structured, span-free
   `IrProgram`, per-function IR hashes and a persistent query database shared by
   the driver and language server;
 - IR-native LLVM lowering: the backend consumes `CanonicalModule.program`,
@@ -60,6 +60,8 @@ Coverage includes:
 - remote worker registration/lease, action claim/heartbeat/complete, source
   action execution and remote artifact fetch;
 - C FFI declarations, ABI-safe type checking, raw symbol calls and linking;
+- supertrait declarations, closure validation, subset upcasting and expanded
+  vtables;
 - async task spawn on a work-stealing pool, join/result propagation,
   cooperative cancellation, global shutdown, task async drop and thread-local
   effect handler isolation;
@@ -103,7 +105,7 @@ interface object: 96ade09585d781dc6ba8c4401c31b788e3ec60b6678a543c029de05734d709
 action key: 49b637a4958d778b9925334a2e25d2c6fd08344556c09b44cea442e12938ca98
 backend: llvm (clang)
 cache: miss
-ir hash: 98ef156445a6f83768c024330598ecb45e21d236f9955368fe30b41915824fa9
+ir hash: c4d897b5eb62b90ffbff1bcb097fd72fd1789ca30ea419048ab117ae17ed46b5
 output: examples/hello
 exit code: 42
 ```
@@ -127,7 +129,7 @@ project: examples/project
 modules: 2
   lib.math  09c7e38c...
   app.main  15d52b43...
-project key: 9b9d3516...
+project key: <program-sensitive hash>
 output: examples/project.out
 exit code: 42
 ```
@@ -203,7 +205,7 @@ exit code: 42
 ```text
 $ saq run examples/dyn.sqi
 backend: llvm (clang)
-ir hash: 71ed95b840ecc393f38ad0e8ef27933c0bbf6fd7582384e46e9730e797c68842
+ir hash: 46b094203208793ebac5a6d4bf88714ef2b55797b29661b3f003f4e7f0c8f169
 output: examples/dyn
 exit code: 42
 ```
@@ -226,7 +228,7 @@ effect, propagates both effects through `combined`, and installs both handlers:
 ```text
 $ saq run examples/effects.sqi
 backend: llvm (clang)
-ir hash: f5f2a8228f191ef58040a6040460603c4d193104e43464baab7882a6758887ef
+ir hash: 4b0ec5a4164444291069faa6563e13fd7d34e90fca4c914cc945613603e187ad
 output: examples/effects
 exit code: 42
 ```
@@ -256,7 +258,7 @@ Cross-module effects are covered by `examples/project`: the library declares
 ```text
 $ saq run examples/async_state.sqi
 backend: llvm (clang)
-ir hash: 66e5944a6c839b9ada979ead5304fb3bb0186279417039d886f37b54892c8d71
+ir hash: 2115101e8e940eb77a58df93e1b7f34d29cf4d7d16a40fdad9df2cda073011ec
 output: examples/async_state
 exit code: 42
 ```
@@ -276,21 +278,21 @@ project links the state machine.
 `saq ir examples/hello.sqi` prints the versioned canonical IR:
 
 ```text
-saqima-ir v6
+saqima-ir v7
 module example.hello
 ...
-ir hash: 0bf40442434cf55c46068b2658e7b59b63e7911c90f3e6a3829150235b034a7e
+ir hash: 4a6a43ada97d1c04f0f9ecd550a9e7f3951aeadb9bf384bf0bd33c45ec6c3371
 ```
 
 The persistent query database memoizes checks across processes:
 
 ```text
 $ saq check examples/hello.sqi --query-db /tmp/saq-query.db
-canonical ir: v6 0bf40442...
+canonical ir: v7 4a6a43ad...
 query cache: hits=0 misses=1 entries=3
 
 $ saq check examples/hello.sqi --query-db /tmp/saq-query.db
-canonical ir: v6 0bf40442...
+canonical ir: v7 4a6a43ad...
 query cache: hits=1 misses=0 entries=3
 
 $ saq check /tmp/changed.sqi --query-db /tmp/saq-query.db
@@ -308,14 +310,14 @@ $ saq build examples/hello.sqi --root /tmp/root-b --query-db /tmp/q.db
 codegen cache: hit (hits=1 misses=0)
 
 $ saq query stats --db /tmp/q.db
-queries: entries=4 bytes=12506 hits=2
-  check: entries=1 bytes=5868 hits=1
+queries: entries=4 bytes=12552 hits=2
+  check: entries=1 bytes=5914 hits=1
   codegen: entries=1 bytes=5186 hits=1
   function-body: entries=2 bytes=1452 hits=0
 
 $ saq query evict --db /tmp/q.db --max-entries 2
 evicted: 2
-remaining: entries=2 bytes=11054
+remaining: entries=2 bytes=11100
 
 $ saq ir examples/hello.sqi --functions
 add b2fcc8cf915014aa5ecbbb593c625d126a899b20479045495d19f564e9a20fc9
@@ -353,8 +355,8 @@ function bodies: skipped=2 checked=1
   invalidated changing
 
 $ saq query stats --db /tmp/fn.db
-queries: entries=11 bytes=14396 hits=10
-  check: entries=2 bytes=10812 hits=1
+queries: entries=11 bytes=14488 hits=10
+  check: entries=2 bytes=10904 hits=1
   function: entries=4 bytes=967 hits=5
   function-body: entries=4 bytes=2297 hits=2
   function-index: entries=1 bytes=320 hits=2
@@ -372,8 +374,8 @@ function bodies: skipped=1 checked=2
   checked typecheck: base, caller
 
 $ saq query stats --db /tmp/deps.db
-queries: entries=12 bytes=14246 hits=4
-  check: entries=2 bytes=10512 hits=0
+queries: entries=12 bytes=14338 hits=4
+  check: entries=2 bytes=10604 hits=0
   function: entries=5 bytes=1193 hits=1
   function-body: entries=4 bytes=2220 hits=2
   function-index: entries=1 bytes=321 hits=1
@@ -403,13 +405,13 @@ module to `CanonicalModule` and emit from `program`. The legacy
 
 ```text
 $ saq ir examples/hello.sqi
-saqima-ir v6
+saqima-ir v7
 module example.hello
 ...
-ir hash: 0bf40442434cf55c46068b2658e7b59b63e7911c90f3e6a3829150235b034a7e
+ir hash: 4a6a43ada97d1c04f0f9ecd550a9e7f3951aeadb9bf384bf0bd33c45ec6c3371
 
 $ saq build examples/hello.sqi --optimization release --query-db /tmp/q.db
-canonical ir: v6 0bf40442...
+canonical ir: v7 4a6a43ad...
 codegen cache: miss (hits=0 misses=1)
 backend: llvm (clang)
 ```
@@ -437,7 +439,7 @@ through `&dyn Left + Right`, and upcasts to `&dyn Left`:
 
 ```text
 $ saq run examples/dyn_multi.sqi
-ir hash: d49b737628fafec312838a91915a3e8582143a77a6509d98ea27bce694c124f0
+ir hash: 6798e7dea6baf23289df4c7391f42e3327dd310dc12622d536603c3d7b9f63cf
 output: examples/dyn_multi
 exit code: 42
 ```
@@ -451,7 +453,7 @@ call scans the header for its trait. Ambiguous methods report `SAQ1025`.
 
 ```text
 $ saq run examples/associated.sqi
-ir hash: 8af3984723ef7f1fbd4092ef69e976768dc019cdde618328ebfbd5913b882123
+ir hash: 1305591665fb54f019c58f7dfec45848ff5c8c53595297ccb4bbe80ab43016b2
 output: examples/associated
 exit code: 42
 ```
@@ -469,7 +471,7 @@ results:
 
 ```text
 $ saq run examples/tasks.sqi
-ir hash: b275c94407562b1f8b9934698eed440d74e6fcbdd87c1e978d873fa51e93a750
+ir hash: 8a6c2c5bcd38923c077c373e50fee11698e421a851aa79de890c25496cbb0cb7
 output: examples/tasks
 exit code: 42
 ```
@@ -503,7 +505,7 @@ spawns two effectful tasks while the main thread has a different handler:
 
 ```text
 $ saq run examples/tasks_effects.sqi
-ir hash: da7f8cd9effc318365721dc19bc159180965314a0ced7b30acb1e798a1186f99
+ir hash: b97b7b512037c654cb05f37fcd669325f9a143ff78a20cd7facd20dcf52a0661
 output: examples/tasks_effects
 exit code: 6
 ```
@@ -523,7 +525,7 @@ the continuation twice:
 
 ```text
 $ saq run examples/multishot.sqi
-ir hash: 959d5b0ae34bbef904f9728c154e002d1b8a831b080de1b0dad0af24aac2f25b
+ir hash: 72e024408e7b5ea6de17fe401d5aa48ea7309afded189d3c862acb24134caad1
 output: examples/multishot
 exit code: 30
 ```
@@ -615,9 +617,9 @@ Query database:
 
 ```text
 $ saq query stats --db /tmp/proj-inc.db
-queries: entries=9 bytes=9531 hits=6
+queries: entries=9 bytes=9715 hits=6
   function-body: entries=5 bytes=1987 hits=1
-  project-check: entries=4 bytes=7544 hits=5
+  project-check: entries=4 bytes=7728 hits=5
 ```
 
 A public signature change invalidates the importer module and only the
@@ -647,7 +649,7 @@ Project builds use the same check and a graph-sensitive action key:
 ```text
 $ saq build /tmp/pa-proj --query-db /tmp/pa.db --output /tmp/pa-bin
 project cache: miss
-project key: 2939b9f6...
+project key: <program-sensitive hash>
 project reuse: modules reused=0 checked=2 functions reused=0 checked=2
 $ /tmp/pa-bin; echo $?
 1
@@ -655,7 +657,7 @@ $ /tmp/pa-bin; echo $?
 # edit lib.base body 1 -> 2
 $ saq build /tmp/pa-proj --query-db /tmp/pa.db --output /tmp/pa-bin
 project cache: miss
-project key: 05811fe1...
+project key: <program-sensitive hash>
 project reuse: modules reused=1 checked=1 functions reused=1 checked=1
 $ /tmp/pa-bin; echo $?
 2
@@ -913,7 +915,7 @@ Build and run:
 ```text
 $ saq build examples/ffi.sqi --optimization release \
       --root /tmp/ffi-root --output /tmp/ffi-bin --emit-ir
-canonical ir: v6 a5cd1e72...
+canonical ir: v7 d9193a8f...
 ir hash: cdaae212...
 output: /tmp/ffi-bin
 
@@ -947,6 +949,75 @@ build smoke test using `examples/ffi.sqi`.
 
 Not implemented yet: C header parsing, variadics, callbacks/function pointers,
 custom link libraries, C-exported Saqima definitions and ownership contracts.
+
+## 4q. Supertrait upcasting
+
+Traits may declare supertraits:
+
+```rust
+trait Base { fn base(&self) -> i32; }
+trait Derived: Base { fn derived(&self) -> i32; }
+```
+
+The checker computes a transitive closure:
+
+```text
+trait_supertraits:
+  Base    -> { Base }
+  Derived -> { Base, Derived }
+```
+
+Rules:
+
+- `impl Derived for T` requires an impl of every supertrait (`SAQ1030`);
+- unknown supertraits report `SAQ1019`;
+- supertrait cycles report `SAQ1030`;
+- `&dyn Derived` can upcast to `&dyn Base`;
+- unrelated upcasts and downcasts (`&dyn Base -> &dyn Derived`) report
+  `SAQ1025`;
+- method lookup on a trait object searches the expanded closure, including
+  supertrait methods.
+
+Vtables are built with the full closure. A concrete `Value` coerced to
+`&dyn Derived` gets a header containing both `Derived` and `Base`, so the
+zero-cost upcast to `&dyn Base` can still resolve `base()`.
+
+Codegen test program:
+
+```rust
+trait Base { fn base(&self) -> i32; }
+trait Derived: Base { fn derived(&self) -> i32; }
+struct Value { a: i32, b: i32 }
+impl Base for Value { fn base(&self) -> i32 { self.a } }
+impl Derived for Value { fn derived(&self) -> i32 { self.b } }
+
+fn read(value: &dyn Derived) -> i32 {
+    let base: &dyn Base = value;
+    base.base() + value.derived()
+}
+
+fn main() -> i32 {
+    let value = Value { a: 40, b: 2 };
+    read(&value)
+}
+```
+
+Result: exit 42.
+
+`builds_and_runs_cross_module_supertrait_upcast` proves the same across a
+project: `lib.traits` declares both traits, `app.main` implements them and
+upcasts, and the linked executable exits 42.
+
+Tests:
+
+- `checks_supertrait_upcast_and_methods`
+- `rejects_missing_supertrait_impl`
+- `rejects_upcast_to_unrelated_trait`
+- `rejects_downcast_from_supertrait`
+- `rejects_unknown_supertrait`
+- `rejects_supertrait_cycle`
+- `compiles_supertrait_upcast`
+- `builds_and_runs_cross_module_supertrait_upcast`
 
 ## 5. Global Manager end-to-end
 
@@ -1051,7 +1122,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 22 workspace crates
-~33,800 lines of Rust
+~34,200 lines of Rust
 ```
 
 ## 7. What this does not prove
@@ -1059,7 +1130,7 @@ all relative links resolve
 - explicit lifetime parameters/labels, higher-ranked lifetimes and two-phase
   borrows;
 - associated-type bindings on trait objects (`dyn Trait<Item = ...>`), GATs and
-  supertrait upcasting beyond an explicitly listed trait subset;
+  supertrait upcasting beyond the declared closure;
 - answer-type polymorphism, continuations that escape their handle, nested
   multi-shot fibers for different effects, and a stable cross-version
   continuation protocol;

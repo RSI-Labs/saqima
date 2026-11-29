@@ -330,7 +330,7 @@ The IR-native tests live in `crates/saqima-codegen-llvm/src/typed.rs`.
 
 | Milestone | Deliverable | Exit |
 |---|---|---|
-| P2a | canonical IR | serialized IR roundtrips; golden tests — done (v6) |
+| P2a | canonical IR | serialized IR roundtrips; golden tests — done (v7) |
 | P2b | LLVM hello world | `add` emits a valid object — done |
 | P2c | control flow and aggregates | if/match/loops/structs work — done |
 | P2d | calls and linking | two modules link and run — done |
@@ -352,11 +352,11 @@ The IR-native tests live in `crates/saqima-codegen-llvm/src/typed.rs`.
 
 - backend trait, options, target fields: implemented;
 - deterministic stub backend: implemented and tested;
-- canonical IR v6 with structured `IrProgram`: implemented, serialized and
+- canonical IR v7 with structured `IrProgram`: implemented, serialized and
   consumed directly by the LLVM emitter;
 - IR-native lowering for scalars, structs, enums (including struct/generic
   payloads and byte-buffer layouts), arrays, control flow, methods, traits,
-  generics, multi-trait dyn/upcasting, associated-type projections, effects,
+  generics, multi-trait dyn/supertrait upcasting, associated-type projections, effects,
   async state machines, work-stealing spawned tasks/cancellation, C FFI calls,
   matches, `?` and builtins: implemented and tested through the IR path;
 - object/executable emission and multi-module linking through `clang -x ir`:

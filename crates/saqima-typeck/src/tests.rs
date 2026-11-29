@@ -1766,3 +1766,101 @@ fn rejects_unknown_foreign_abi() {
         "SAQ1029",
     );
 }
+
+#[test]
+fn checks_supertrait_upcast_and_methods() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        trait Base { fn base(&self) -> i32; }
+        trait Derived: Base { fn derived(&self) -> i32; }
+        struct Value { a: i32, b: i32 }
+        impl Base for Value { fn base(&self) -> i32 { self.a } }
+        impl Derived for Value { fn derived(&self) -> i32 { self.b } }
+        fn read(value: &dyn Derived) -> i32 {
+            let base: &dyn Base = value;
+            base.base() + value.derived()
+        }
+        fn main() -> i32 {
+            let value = Value { a: 40, b: 2 };
+            read(&value)
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+    assert!(program.trait_supertraits["Derived"].contains("Base"));
+}
+
+#[test]
+fn rejects_missing_supertrait_impl() {
+    assert_error(
+        r#"
+        module demo;
+        trait Base { fn base(&self) -> i32; }
+        trait Derived: Base { fn derived(&self) -> i32; }
+        struct Value { a: i32 }
+        impl Derived for Value { fn derived(&self) -> i32 { self.a } }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1030",
+    );
+}
+
+#[test]
+fn rejects_upcast_to_unrelated_trait() {
+    assert_error(
+        r#"
+        module demo;
+        trait Left { fn left(&self) -> i32; }
+        trait Right { fn right(&self) -> i32; }
+        fn convert(value: &dyn Left) -> i32 {
+            let other: &dyn Right = value;
+            other.right()
+        }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1025",
+    );
+}
+
+#[test]
+fn rejects_downcast_from_supertrait() {
+    assert_error(
+        r#"
+        module demo;
+        trait Base { fn base(&self) -> i32; }
+        trait Derived: Base { fn derived(&self) -> i32; }
+        fn convert(value: &dyn Base) -> i32 {
+            let derived: &dyn Derived = value;
+            derived.derived()
+        }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1025",
+    );
+}
+
+#[test]
+fn rejects_unknown_supertrait() {
+    assert_error(
+        r#"
+        module demo;
+        trait Derived: Missing { fn value(&self) -> i32; }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1019",
+    );
+}
+
+#[test]
+fn rejects_supertrait_cycle() {
+    assert_error(
+        r#"
+        module demo;
+        trait Left: Right { fn left(&self) -> i32; }
+        trait Right: Left { fn right(&self) -> i32; }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1030",
+    );
+}

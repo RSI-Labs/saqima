@@ -1595,6 +1595,45 @@ mod tests {
     }
 
     #[test]
+    fn builds_and_runs_cross_module_supertrait_upcast() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            r#"
+            module lib.traits;
+            pub trait Base { fn base(&self) -> i32; }
+            pub trait Derived: Base { fn derived(&self) -> i32; }
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import lib.traits;
+            struct Value { a: i32, b: i32 }
+            impl Base for Value { fn base(&self) -> i32 { self.a } }
+            impl Derived for Value { fn derived(&self) -> i32 { self.b } }
+            fn read(value: &dyn Derived) -> i32 {
+                let base: &dyn Base = value;
+                base.base() + value.derived()
+            }
+            fn main() -> i32 {
+                let value = Value { a: 40, b: 2 };
+                read(&value)
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
     fn builds_and_runs_cross_module_c_ffi() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(

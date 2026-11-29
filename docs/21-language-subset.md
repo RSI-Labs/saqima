@@ -32,7 +32,7 @@ and compile to a native executable. It is the contract behind
 | references/pointers | yes | NLL liveness | partial | inferred regions; no explicit lifetime syntax yet |
 | closures/lambdas | parsed as function types | pending | pending | |
 | slices/tuples | parsed | pending | pending | |
-| `dyn Trait` | yes | object safety, multi-trait coercion/upcast | yes | `&dyn A + B`, subset upcasting, header vtables |
+| `dyn Trait` | yes | object safety, multi-trait + supertrait closure upcast | yes | `&dyn A + B`, `&dyn Derived -> &dyn Base`, header vtables |
 | contracts/FFI/unsafe | parsed | C ABI declarations + safety checks | `extern "C"`/`#[ffi(C)]`, raw symbol calls | unsafe blocks and C exports pending |
 
 ## Example
@@ -86,8 +86,8 @@ saq run examples/features.sqi
 - Trait bounds (`T: Trait`, `where T: Trait`) are checked at call sites and
   propagated through generic signatures. Generic impls cover concrete
   instantiations for bound checking.
-- `dyn A + B` supports multiple traits, subset upcasting and runtime vtable
-  header lookup. Ambiguous methods are rejected.
+- `dyn A + B` supports multiple traits, subset and supertrait-closure
+  upcasting, and runtime vtable header lookup. Ambiguous methods are rejected.
 - Traits may declare associated types; impls must bind them, and `T::Item` /
   `Self::Item` projections are resolved through impls and monomorphization.
 - Trait-bound method dispatch (`value.method()` inside `fn f<T: Trait>`) is

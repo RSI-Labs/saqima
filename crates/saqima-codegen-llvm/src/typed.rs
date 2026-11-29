@@ -2932,6 +2932,15 @@ entry:
         traits: &BTreeSet<String>,
         concrete: &Ty,
     ) -> Result<String, CodegenError> {
+        let mut expanded = BTreeSet::new();
+        for trait_name in traits {
+            if let Some(closure) = self.program.trait_supertraits.get(trait_name) {
+                expanded.extend(closure.iter().cloned());
+            } else {
+                expanded.insert(trait_name.clone());
+            }
+        }
+        let traits = &expanded;
         let trait_key = traits
             .iter()
             .map(|name| sanitize(name))
@@ -5686,6 +5695,27 @@ mod tests {
             fn main() -> i32 {
                 let user = User { id: 42 };
                 read(&user)
+            }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn compiles_supertrait_upcast() {
+        let (code, _) = run(r#"
+            module demo;
+            trait Base { fn base(&self) -> i32; }
+            trait Derived: Base { fn derived(&self) -> i32; }
+            struct Value { a: i32, b: i32 }
+            impl Base for Value { fn base(&self) -> i32 { self.a } }
+            impl Derived for Value { fn derived(&self) -> i32 { self.b } }
+            fn read(value: &dyn Derived) -> i32 {
+                let base: &dyn Base = value;
+                base.base() + value.derived()
+            }
+            fn main() -> i32 {
+                let value = Value { a: 40, b: 2 };
+                read(&value)
             }
             "#);
         assert_eq!(code, 42);

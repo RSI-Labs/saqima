@@ -152,7 +152,7 @@ saq run examples/project
 
 `check` prints each module, its interface hash and its diagnostics. `build`
 also uses a project action key made from module names + interface hashes +
-every function fingerprint + optimization + compiler version, so an unchanged
+the checked program + every function fingerprint + optimization + compiler version, so an unchanged
 project is restored from the local action cache without recompiling and a
 private body change cannot hit a stale executable.
 

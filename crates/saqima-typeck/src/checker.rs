@@ -39,8 +39,10 @@ pub fn check_module(module: &Module) -> CheckOutput {
 pub fn collect_exports(module: &Module) -> (Externals, Vec<Diagnostic>) {
     let mut checker = TypeChecker::new(module.clone());
     checker.collect_definitions();
+    checker.resolve_supertrait_closures();
     checker.collect_functions();
     checker.collect_methods();
+    checker.validate_supertrait_impls();
     let structs = checker
         .structs
         .iter()
@@ -74,6 +76,7 @@ pub fn collect_exports(module: &Module) -> (Externals, Vec<Diagnostic>) {
             generic_functions: BTreeMap::new(),
             generic_methods: BTreeMap::new(),
             trait_impls: checker.trait_impls.clone(),
+            trait_supertraits: checker.trait_supertraits.clone(),
             trait_methods: checker.trait_methods.clone(),
             traits: checker.traits.clone(),
             trait_impl_modules: checker.trait_impl_modules.clone(),
@@ -168,6 +171,7 @@ pub fn exports_from_program(program: &TypedProgram) -> Externals {
         generic_functions,
         generic_methods,
         trait_impls: program.trait_impls.clone(),
+        trait_supertraits: program.trait_supertraits.clone(),
         trait_methods: program.trait_methods.clone(),
         traits: program.traits.clone(),
         trait_impl_modules: program.trait_impl_modules.clone(),
@@ -204,6 +208,8 @@ pub struct TypeChecker {
     impl_type: Option<Ty>,
     effects: BTreeSet<String>,
     traits: BTreeSet<String>,
+    direct_supertraits: BTreeMap<String, BTreeSet<String>>,
+    trait_supertraits: BTreeMap<String, BTreeSet<String>>,
     trait_impls: BTreeSet<String>,
     trait_methods: BTreeMap<String, BTreeMap<String, FnSig>>,
     trait_impl_modules: BTreeMap<String, String>,
@@ -275,6 +281,8 @@ impl TypeChecker {
             impl_type: None,
             effects: externals.effects.clone(),
             traits: externals.traits.clone(),
+            direct_supertraits: BTreeMap::new(),
+            trait_supertraits: externals.trait_supertraits.clone(),
             trait_impls: externals.trait_impls.clone(),
             trait_methods: externals.trait_methods.clone(),
             trait_impl_modules: externals.trait_impl_modules.clone(),
@@ -320,8 +328,10 @@ impl TypeChecker {
 
     pub fn run(mut self) -> CheckOutput {
         self.collect_definitions();
+        self.resolve_supertrait_closures();
         self.collect_functions();
         self.collect_methods();
+        self.validate_supertrait_impls();
         self.world = self.world_fingerprints();
 
         let mut typed_functions = BTreeMap::new();
@@ -377,6 +387,7 @@ impl TypeChecker {
             external_method_bodies: BTreeMap::new(),
             ffi_functions: self.ffi_functions.clone(),
             trait_impls: self.trait_impls.clone(),
+            trait_supertraits: self.trait_supertraits.clone(),
             trait_methods: self.trait_methods.clone(),
             traits: self.traits.clone(),
             trait_impl_modules: self.trait_impl_modules.clone(),
@@ -461,6 +472,14 @@ impl TypeChecker {
                 }
                 Item::Trait(definition) => {
                     self.traits.insert(definition.name.name.clone());
+                    self.direct_supertraits.insert(
+                        definition.name.name.clone(),
+                        definition
+                            .supertraits
+                            .iter()
+                            .map(|path| path.as_string())
+                            .collect(),
+                    );
                     self.trait_assoc_types.insert(
                         definition.name.name.clone(),
                         definition
@@ -653,6 +672,122 @@ impl TypeChecker {
                 _ => {}
             }
         }
+    }
+
+    fn resolve_supertrait_closures(&mut self) {
+        let names: Vec<String> = self.direct_supertraits.keys().cloned().collect();
+        let mut state: BTreeMap<String, u8> = BTreeMap::new();
+        for name in names {
+            self.visit_supertrait(&name, &mut state);
+        }
+    }
+
+    fn visit_supertrait(
+        &mut self,
+        trait_name: &str,
+        state: &mut BTreeMap<String, u8>,
+    ) -> BTreeSet<String> {
+        if !self.direct_supertraits.contains_key(trait_name) {
+            return self
+                .trait_supertraits
+                .get(trait_name)
+                .cloned()
+                .unwrap_or_else(|| BTreeSet::from([trait_name.to_string()]));
+        }
+        match state.get(trait_name).copied() {
+            Some(2) => {
+                return self
+                    .trait_supertraits
+                    .get(trait_name)
+                    .cloned()
+                    .unwrap_or_else(|| BTreeSet::from([trait_name.to_string()]));
+            }
+            Some(1) => {
+                self.error(
+                    "SAQ1030",
+                    format!("supertrait cycle involving `{trait_name}`"),
+                    Span::empty(0),
+                );
+                return BTreeSet::from([trait_name.to_string()]);
+            }
+            _ => {}
+        }
+        state.insert(trait_name.to_string(), 1);
+        let direct = self
+            .direct_supertraits
+            .get(trait_name)
+            .cloned()
+            .unwrap_or_default();
+        let mut closure = BTreeSet::from([trait_name.to_string()]);
+        for supertrait in direct {
+            if !self.traits.contains(&supertrait) {
+                self.error(
+                    "SAQ1019",
+                    format!("trait `{trait_name}` declares unknown supertrait `{supertrait}`"),
+                    Span::empty(0),
+                );
+                continue;
+            }
+            let nested = self.visit_supertrait(&supertrait, state);
+            closure.extend(nested);
+        }
+        state.insert(trait_name.to_string(), 2);
+        self.trait_supertraits
+            .insert(trait_name.to_string(), closure.clone());
+        closure
+    }
+
+    fn validate_supertrait_impls(&mut self) {
+        let impls: Vec<(String, String)> = self
+            .trait_impls
+            .iter()
+            .filter_map(|key| {
+                key.split_once('|')
+                    .map(|(trait_name, self_ty)| (trait_name.to_string(), self_ty.to_string()))
+            })
+            .collect();
+        for (trait_name, self_ty) in impls {
+            let Some(closure) = self.trait_supertraits.get(&trait_name).cloned() else {
+                continue;
+            };
+            for supertrait in closure {
+                if supertrait == trait_name {
+                    continue;
+                }
+                if !self.trait_impl_exists(&supertrait, &self_ty) {
+                    self.error(
+                        "SAQ1030",
+                        format!(
+                            "impl of trait `{trait_name}` for `{self_ty}` requires an impl of supertrait `{supertrait}`"
+                        ),
+                        Span::empty(0),
+                    );
+                }
+            }
+        }
+    }
+
+    fn trait_impl_exists(&self, trait_name: &str, self_ty: &str) -> bool {
+        if self
+            .trait_impls
+            .contains(&format!("{trait_name}|{self_ty}"))
+        {
+            return true;
+        }
+        let head = self_ty.split('<').next().unwrap_or(self_ty);
+        self.trait_impls.contains(&format!("{trait_name}|{head}"))
+    }
+
+    fn expanded_traits(&self, traits: &BTreeSet<String>) -> BTreeSet<String> {
+        let mut expanded = BTreeSet::new();
+        for trait_name in traits {
+            if let Some(closure) = self.trait_supertraits.get(trait_name) {
+                expanded.extend(closure.iter().cloned());
+            } else {
+                expanded.insert(trait_name.clone());
+            }
+        }
+        expanded
     }
 
     fn collect_functions(&mut self) {
@@ -2643,7 +2778,8 @@ impl TypeChecker {
             let receiver = self.check_expr(base, None);
             if let Ty::Ref { inner, mutable } = receiver.ty.clone() {
                 if let Ty::Dyn(traits) = inner.as_ref() {
-                    let mut candidates: Vec<(String, FnSig)> = traits
+                    let expanded = self.expanded_traits(traits);
+                    let mut candidates: Vec<(String, FnSig)> = expanded
                         .iter()
                         .filter_map(|trait_name| {
                             self.trait_methods
@@ -4124,14 +4260,26 @@ impl TypeChecker {
     }
 
     fn trait_object_safety(&self, trait_name: &str) -> Result<(), String> {
+        let mut visited = BTreeSet::new();
+        self.trait_object_safety_inner(trait_name, &mut visited)
+    }
+
+    fn trait_object_safety_inner(
+        &self,
+        trait_name: &str,
+        visited: &mut BTreeSet<String>,
+    ) -> Result<(), String> {
+        if !visited.insert(trait_name.to_string()) {
+            return Ok(());
+        }
         if self
             .trait_assoc_types
             .get(trait_name)
             .is_some_and(|names| !names.is_empty())
         {
-            return Err(
-                "traits with associated types cannot be used as trait objects yet".to_string(),
-            );
+            return Err(format!(
+                "trait `{trait_name}` has associated types which cannot be used as a trait object yet"
+            ));
         }
         let methods = self
             .trait_methods
@@ -4152,6 +4300,13 @@ impl TypeChecker {
                 return Err(format!(
                     "method `{method_name}` mentions `Self` outside the receiver"
                 ));
+            }
+        }
+        if let Some(supertraits) = self.trait_supertraits.get(trait_name).cloned() {
+            for supertrait in supertraits {
+                if supertrait != trait_name {
+                    self.trait_object_safety_inner(&supertrait, visited)?;
+                }
             }
         }
         Ok(())
@@ -4188,7 +4343,8 @@ impl TypeChecker {
                     let traits: Vec<String> = expected_traits.iter().cloned().collect();
                     match value_inner.as_ref() {
                         Ty::Dyn(source_traits) => {
-                            if expected_traits.is_subset(source_traits) {
+                            let source_traits = self.expanded_traits(source_traits);
+                            if expected_traits.is_subset(&source_traits) {
                                 let span = value.span;
                                 return TypedExpr::new(
                                     TypedExprKind::DynCoerce {
@@ -4210,7 +4366,8 @@ impl TypeChecker {
                             );
                         }
                         concrete if matches!(concrete, Ty::Struct(_) | Ty::Generic(_, _)) => {
-                            let missing: Vec<&String> = expected_traits
+                            let required = self.expanded_traits(expected_traits);
+                            let missing: Vec<&String> = required
                                 .iter()
                                 .filter(|trait_name| {
                                     !self.type_implements_dyn(trait_name, concrete)
