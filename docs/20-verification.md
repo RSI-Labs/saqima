@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (22 crates)
-total tests: 268
+total tests: 275
 ```
 
 Coverage includes:
@@ -46,7 +46,7 @@ Coverage includes:
 - project-level module loading, ordering, interface hashes, external symbols,
   imported methods/generic functions/generic methods, private-helper closure
   and cross-module linking;
-- canonical IR v3 serialization/hashing with a structured, span-free
+- canonical IR v4 serialization/hashing with a structured, span-free
   `IrProgram`, per-function IR hashes and a persistent query database shared by
   the driver and language server;
 - IR-native LLVM lowering: the backend consumes `CanonicalModule.program`,
@@ -54,6 +54,8 @@ Coverage includes:
 - function-granular canonical value reuse with single-function invalidation;
 - per-function dependency hashing that skips unchanged body checks, re-checks
   callers on signature changes, and relocates reused spans;
+- async task spawn on a pthread executor, task handles, join/result propagation
+  and cooperative cancellation;
 - IR-keyed codegen memoization and LRU/byte-budget query eviction;
 - typed HIR → LLVM IR → executable compilation and execution;
 - interface extraction and interface hashing;
@@ -92,7 +94,7 @@ interface object: 96ade09585d781dc6ba8c4401c31b788e3ec60b6678a543c029de05734d709
 action key: 49b637a4958d778b9925334a2e25d2c6fd08344556c09b44cea442e12938ca98
 backend: llvm (clang)
 cache: miss
-ir hash: a37d80751c474d85a58fc39e75054c0d17f36ba3cccf1427319982868e7a0652
+ir hash: 2242e0ea378cd10268dc377733675a4035c006d3de5ee16ff0578be450520404
 output: examples/hello
 exit code: 42
 ```
@@ -192,7 +194,7 @@ exit code: 42
 ```text
 $ saq run examples/dyn.sqi
 backend: llvm (clang)
-ir hash: 5e2a7e171c612e888ad90ce9b81b1027533fa90ff06242ea0c7bcf4075e7edaf
+ir hash: c6f5ab188a3b0ee6f60f3b31a9dde994a58c76fc79466ca59298e5756f5f1a3d
 output: examples/dyn
 exit code: 42
 ```
@@ -215,7 +217,7 @@ effect, propagates both effects through `combined`, and installs both handlers:
 ```text
 $ saq run examples/effects.sqi
 backend: llvm (clang)
-ir hash: e80fa648f255366be7ff58bb27e373249d9ca4bd70e3e8d5d400cfdbcbdb39ef
+ir hash: a18cce2edf6264c7b0098658db8d5d2c537adcb97366a1ab0340179957abb743
 output: examples/effects
 exit code: 42
 ```
@@ -244,7 +246,7 @@ Cross-module effects are covered by `examples/project`: the library declares
 ```text
 $ saq run examples/async_state.sqi
 backend: llvm (clang)
-ir hash: 01d65a23c71c8dbba638a885a3f1503d3720e235332bf766dac6dadb0a14acac
+ir hash: 7d6055dda90d39eddefa79f5ac25451fcb53a3ba090acf07a5f9a2f87bc5c2ac
 output: examples/async_state
 exit code: 42
 ```
@@ -264,21 +266,21 @@ project links the state machine.
 `saq ir examples/hello.sqi` prints the versioned canonical IR:
 
 ```text
-saqima-ir v3
+saqima-ir v4
 module example.hello
 ...
-ir hash: ed56a11ddbed2307562f3f95350992410ecd0f2bcef52e8bf1307b84dfd6e966
+ir hash: 317d3a985db664a3a1ce2d401d58056bf009009942cf3fcb16a24a46dca7603d
 ```
 
 The persistent query database memoizes checks across processes:
 
 ```text
 $ saq check examples/hello.sqi --query-db /tmp/saq-query.db
-canonical ir: v3 ed56a11d...
+canonical ir: v4 317d3a98...
 query cache: hits=0 misses=1 entries=3
 
 $ saq check examples/hello.sqi --query-db /tmp/saq-query.db
-canonical ir: v3 ed56a11d...
+canonical ir: v4 317d3a98...
 query cache: hits=1 misses=0 entries=3
 
 $ saq check /tmp/changed.sqi --query-db /tmp/saq-query.db
@@ -296,14 +298,14 @@ $ saq build examples/hello.sqi --root /tmp/root-b --query-db /tmp/q.db
 codegen cache: hit (hits=1 misses=0)
 
 $ saq query stats --db /tmp/q.db
-queries: entries=4 bytes=11738 hits=2
+queries: entries=4 bytes=15222 hits=2
   check: entries=1 bytes=5782 hits=1
-  codegen: entries=1 bytes=4504 hits=1
+  codegen: entries=1 bytes=7988 hits=1
   function-body: entries=2 bytes=1452 hits=0
 
 $ saq query evict --db /tmp/q.db --max-entries 2
 evicted: 2
-remaining: entries=2 bytes=10286
+remaining: entries=2 bytes=13770
 
 $ saq ir examples/hello.sqi --functions
 add b2fcc8cf915014aa5ecbbb593c625d126a899b20479045495d19f564e9a20fc9
@@ -391,13 +393,13 @@ module to `CanonicalModule` and emit from `program`. The legacy
 
 ```text
 $ saq ir examples/hello.sqi
-saqima-ir v3
+saqima-ir v4
 module example.hello
 ...
-ir hash: ed56a11ddbed2307562f3f95350992410ecd0f2bcef52e8bf1307b84dfd6e966
+ir hash: 317d3a985db664a3a1ce2d401d58056bf009009942cf3fcb16a24a46dca7603d
 
 $ saq build examples/hello.sqi --optimization release --query-db /tmp/q.db
-canonical ir: v3 ed56a11d...
+canonical ir: v4 317d3a98...
 codegen cache: miss (hits=0 misses=1)
 backend: llvm (clang)
 ```
@@ -425,7 +427,7 @@ through `&dyn Left + Right`, and upcasts to `&dyn Left`:
 
 ```text
 $ saq run examples/dyn_multi.sqi
-ir hash: 7fb625f43be7db0ff882bb446bb87a7279131e06bba36849f2d7b66c76a9b02d
+ir hash: d25a0087fcb35026d27b73eba15ae1ec9f0b299908b11f026c5ae91b4ec56b6d
 output: examples/dyn_multi
 exit code: 42
 ```
@@ -439,7 +441,7 @@ call scans the header for its trait. Ambiguous methods report `SAQ1025`.
 
 ```text
 $ saq run examples/associated.sqi
-ir hash: edaeffb269c8ee1f33657e74b2e14cf02a2599e7e52717bb4fdef7d69ce59e4d
+ir hash: dc9a9238f72ad021e37e696f8cd6219d7e69ab8d4c5559706bfb96299d3f8bf5
 output: examples/associated
 exit code: 42
 ```
@@ -449,6 +451,44 @@ Tests also cover missing/unknown associated types (`SAQ1026`), a generic impl
 (`SAQ1018`), adding a trait during upcast (`SAQ1025`) and ambiguous methods.
 Trait objects with associated-type bindings (`dyn Trait<Item = ...>`) and GATs
 are not implemented.
+
+## 4j. Spawned async tasks and threaded executor
+
+`examples/tasks.sqi` spawns two async tasks, awaits both, and combines the
+results:
+
+```text
+$ saq run examples/tasks.sqi
+ir hash: 43277e4426b8a2f3610eef0599a0d232f9fb41784db56130398460d381602cd8
+output: examples/tasks
+exit code: 42
+```
+
+`spawn(work(args))` creates a `Task<T>` handle:
+
+```text
+{ pthread_t, state, poll, result, destroy, cancel, joined }
+```
+
+A pthread polls the state machine until ready or cancelled. `await task` joins,
+calls the generated result function, and destroys the handle. `cancel(task)`
+sets the cooperative cancel flag, joins the worker, destroys the state and
+frees the handle. `Task<T>` is not `Copy`; awaiting/cancelling consumes it, so a
+second use is a borrow error (`SAQ1013`).
+
+Tests cover:
+
+- `checks_async_task_spawn_and_join`
+- `compiles_spawned_tasks_with_threaded_executor`
+- `cancels_a_spawned_task_safely`
+- `rejects_spawning_a_sync_function`
+- `rejects_cancelling_a_non_task`
+- `rejects_spawning_an_effectful_task`
+- `await_moves_a_task_handle`
+
+Spawned tasks with effects are rejected until the handler stack is
+thread-local. There is no work-stealing pool, global executor shutdown, async
+drop or structured-concurrency scope.
 
 ## 5. Global Manager end-to-end
 
@@ -553,7 +593,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 22 workspace crates
-~29,200 lines of Rust
+~29,700 lines of Rust
 ```
 
 ## 7. What this does not prove
@@ -563,7 +603,8 @@ all relative links resolve
 - associated-type bindings on trait objects (`dyn Trait<Item = ...>`), GATs and
   supertrait upcasting beyond an explicitly listed trait subset;
 - multi-shot algebraic effects/continuations and a thread-safe handler stack;
-- async cancellation, task spawn, async drop and a threaded executor;
+- work-stealing pools, global executor shutdown, async drop, structured
+  concurrency scopes and effects inside spawned tasks;
 - a project-wide function dependency graph (dependencies within a module are
   per function, but the outer `check` query and cross-module propagation are
   module-level);

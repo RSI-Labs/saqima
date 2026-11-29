@@ -350,6 +350,9 @@ impl<'a> Builder<'a> {
                 }
             }
             TypedExprKind::DynCoerce { expr, .. } => self.emit_value(expr),
+            TypedExprKind::SpawnTask { call, .. } | TypedExprKind::CancelTask { task: call } => {
+                self.emit_value(call)
+            }
             TypedExprKind::EffectCall { args, .. } => {
                 for arg in args {
                     self.emit_value(arg);

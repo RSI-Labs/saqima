@@ -149,10 +149,16 @@ The LLVM backend lowers every `async fn` to a resumable state machine:
 - `await` on another async call polls a child task and propagates `Pending`;
 - `await yield_now()` suspends once;
 - `destroy` frees the state object;
-- a synchronous caller uses an inline create/poll/result/destroy bridge.
+- a synchronous caller uses an inline create/poll/result/destroy bridge;
+- `spawn(work(...))` creates a `Task<T>` handle backed by a pthread that polls
+  the state machine in a loop;
+- `await task` joins the thread, calls the generated result function and
+  destroys the handle;
+- `cancel(task)` sets a cooperative cancel flag, joins, destroys the state and
+  frees the handle.
 
-This is a real suspension/resumption model, but the v0 executor is the inline
-bridge: no task queue, no concurrent tasks and no cancellation yet.
+The v0 executor is one OS thread per task (no work-stealing pool). Effects in
+tasks are rejected until the effect handler stack becomes thread-local.
 
 ## Implementation status
 
@@ -165,6 +171,11 @@ bridge: no task queue, no concurrent tasks and no cancellation yet.
 | multi-shot algebraic effects | planned |
 | async state machines / poll / suspension | implemented |
 | inline blocking executor bridge | implemented |
+| `spawn` task handles + pthread executor | implemented |
+| task join / result propagation | implemented |
+| cooperative cancellation + safe destroy | implemented |
+| effects inside tasks | rejected until handler stack is thread-local |
+| work-stealing pool / global executor shutdown | planned |
 | async cancellation / task spawn | planned |
 | multi-thread executor | planned |
 | reactor/timer | planned |

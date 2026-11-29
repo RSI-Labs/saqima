@@ -1,6 +1,6 @@
 # 23 — Canonical IR
 
-Status: **v3 implemented**. Crate: `saqima-ir`.
+Status: **v4 implemented**. Crate: `saqima-ir`.
 
 ## Purpose
 
@@ -32,7 +32,7 @@ debugging.
 `saq ir examples/hello.sqi` prints:
 
 ```text
-saqima-ir v3
+saqima-ir v4
 module example.hello
 
 struct Point {
@@ -49,7 +49,7 @@ fn main() -> i32 {
   example.hello::add(40, 2)
 }
 
-ir hash: ed56a11ddbed2307562f3f95350992410ecd0f2bcef52e8bf1307b84dfd6e966
+ir hash: 317d3a985db664a3a1ce2d401d58056bf009009942cf3fcb16a24a46dca7603d
 ```
 
 The body text uses stable local IDs (`%v0`, `%v1`, ...), canonical type names

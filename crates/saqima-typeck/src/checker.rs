@@ -1983,11 +1983,16 @@ impl TypeChecker {
                 TypedExpr::new(TypedExprKind::Unit, Ty::Unit, *span)
             }
             Expr::Await { expr, span } => {
-                if !self.current_is_async() {
-                    self.error("SAQ1016", "`await` outside of an async function", *span);
-                }
                 let inner = self.check_expr(expr, None);
-                let ty = inner.ty.clone();
+                let ty = match &inner.ty {
+                    Ty::Task(result) => result.as_ref().clone(),
+                    _ => {
+                        if !self.current_is_async() {
+                            self.error("SAQ1016", "`await` outside of an async function", *span);
+                        }
+                        inner.ty.clone()
+                    }
+                };
                 TypedExpr::new(
                     TypedExprKind::Await {
                         expr: Box::new(inner),
@@ -2325,6 +2330,12 @@ impl TypeChecker {
         if let Expr::Path(path) = callee {
             if path.segments.len() == 1 {
                 let name = path.segments[0].name.clone();
+                if name == "spawn" {
+                    return self.check_spawn(args, span);
+                }
+                if name == "cancel" {
+                    return self.check_cancel(args, span);
+                }
                 if let Some(signature) = builtin_signature(&name) {
                     return self.check_builtin_call(name, signature, args, span);
                 }
@@ -3043,6 +3054,91 @@ impl TypeChecker {
                 args: checked,
             },
             signature.ret,
+            span,
+        )
+    }
+
+    fn check_spawn(&mut self, args: &[Expr], span: Span) -> TypedExpr {
+        if args.len() != 1 {
+            self.error(
+                "SAQ1005",
+                format!("`spawn` expects 1 argument, found {}", args.len()),
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        let Expr::Call {
+            callee,
+            args: call_args,
+            span: call_span,
+        } = &args[0]
+        else {
+            self.error(
+                "SAQ1027",
+                "`spawn` requires a direct async function call",
+                args[0].span(),
+            );
+            return TypedExpr::error(span);
+        };
+        let mut is_async = false;
+        if let Expr::Path(path) = callee.as_ref() {
+            if path.segments.len() == 1 {
+                if let Some(signature) = self.functions.get(&path.segments[0].name) {
+                    is_async = signature.is_async;
+                }
+            }
+        }
+        if !is_async {
+            self.error(
+                "SAQ1027",
+                "`spawn` requires a direct call to an async function",
+                args[0].span(),
+            );
+        } else if let Expr::Path(path) = callee.as_ref() {
+            if let Some(signature) = self.functions.get(&path.segments[0].name) {
+                if !signature.effects.is_empty() {
+                    self.error(
+                        "SAQ1027",
+                        "spawned tasks cannot use effects until the handler stack is thread-local",
+                        args[0].span(),
+                    );
+                }
+            }
+        }
+        let call = self.check_call(callee, call_args, *call_span, None);
+        let result_ty = call.ty.clone();
+        TypedExpr::new(
+            TypedExprKind::SpawnTask {
+                call: Box::new(call),
+                result_ty: result_ty.clone(),
+            },
+            Ty::Task(Box::new(result_ty)),
+            span,
+        )
+    }
+
+    fn check_cancel(&mut self, args: &[Expr], span: Span) -> TypedExpr {
+        if args.len() != 1 {
+            self.error(
+                "SAQ1005",
+                format!("`cancel` expects 1 argument, found {}", args.len()),
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        let task = self.check_expr(&args[0], None);
+        if !matches!(task.ty, Ty::Task(_)) {
+            self.error(
+                "SAQ1027",
+                format!("`cancel` expects `Task<T>`, found `{}`", task.ty.display()),
+                args[0].span(),
+            );
+        }
+        TypedExpr::new(
+            TypedExprKind::CancelTask {
+                task: Box::new(task),
+            },
+            Ty::Unit,
             span,
         )
     }
@@ -4188,6 +4284,7 @@ impl DependencyKeys {
             Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } | Ty::Array(inner, _) => {
                 self.add_ty(inner);
             }
+            Ty::Task(inner) => self.add_ty(inner),
             Ty::Fn { params, ret } => {
                 for param in params {
                     self.add_ty(param);
@@ -4398,6 +4495,11 @@ impl DependencyKeys {
                     self.add_expr(arg, checker);
                 }
             }
+            TypedExprKind::SpawnTask { call, result_ty } => {
+                self.add_ty(result_ty);
+                self.add_expr(call, checker);
+            }
+            TypedExprKind::CancelTask { task } => self.add_expr(task, checker),
             TypedExprKind::HandleEffect {
                 effect,
                 handler,

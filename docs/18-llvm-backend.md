@@ -193,6 +193,23 @@ Stable boundary:
 
 The backend must never expose the state machine type in a stable ABI symbol.
 
+### Task runtime
+
+`spawn(work(args))` lowers to:
+
+1. `work_create(args)` allocates the state machine;
+2. `saq_task_spawn(state, work_poll, work_result, work_destroy)` allocates a task
+   handle and starts a pthread;
+3. the thread polls until ready or cancelled;
+4. `await task` joins, calls the result function through the handle and destroys;
+5. `cancel(task)` sets the cancel flag, joins, destroys the state and frees the
+   handle.
+
+The handle layout is internal (`pthread_t`, state, poll, result, destroy,
+cancel, joined). The runtime definitions are emitted once per executable.
+`CodegenOptions.task_runtime` mirrors `effect_runtime`; project builds enable it
+only in the module containing `main`.
+
 ## Effects
 
 - Capability checks lower to calls into the runtime's effect context.
@@ -268,7 +285,7 @@ The IR-native tests live in `crates/saqima-codegen-llvm/src/typed.rs`.
 
 | Milestone | Deliverable | Exit |
 |---|---|---|
-| P2a | canonical IR | serialized IR roundtrips; golden tests — done (v3) |
+| P2a | canonical IR | serialized IR roundtrips; golden tests — done (v4) |
 | P2b | LLVM hello world | `add` emits a valid object — done |
 | P2c | control flow and aggregates | if/match/loops/structs work — done |
 | P2d | calls and linking | two modules link and run — done |
@@ -290,13 +307,13 @@ The IR-native tests live in `crates/saqima-codegen-llvm/src/typed.rs`.
 
 - backend trait, options, target fields: implemented;
 - deterministic stub backend: implemented and tested;
-- canonical IR v3 with structured `IrProgram`: implemented, serialized and
+- canonical IR v4 with structured `IrProgram`: implemented, serialized and
   consumed directly by the LLVM emitter;
 - IR-native lowering for scalars, structs, enums (including struct/generic
   payloads and byte-buffer layouts), arrays, control flow, methods, traits,
   generics, multi-trait dyn/upcasting, associated-type projections, effects,
-  async state machines, matches, `?` and builtins: implemented and tested
-  through the IR path;
+  async state machines, spawned tasks/threads/cancellation, matches, `?` and
+  builtins: implemented and tested through the IR path;
 - object/executable emission and multi-module linking through `clang -x ir`:
   implemented and tested;
 - frontend → interface → ActionKey → canonical IR → LLVM IR → executable: wired

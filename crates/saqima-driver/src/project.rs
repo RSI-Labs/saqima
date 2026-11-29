@@ -341,6 +341,7 @@ impl Project {
             };
             let mut module_options = options.clone();
             module_options.effect_runtime = program.functions.contains_key("main");
+            module_options.task_runtime = program.functions.contains_key("main");
             let canonical = CanonicalModule::from_typed(program);
             let ir =
                 emit_llvm_ir_from_canonical(&canonical, &module_options).map_err(codegen_error)?;

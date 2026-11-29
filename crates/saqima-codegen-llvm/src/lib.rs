@@ -56,6 +56,8 @@ pub struct CodegenOptions {
     pub emit_debug_symbols: bool,
     /// Emit the effect-runtime definitions (one module per executable).
     pub effect_runtime: bool,
+    /// Emit the async task/thread-runtime definitions (one module per executable).
+    pub task_runtime: bool,
 }
 
 impl Default for CodegenOptions {
@@ -68,6 +70,7 @@ impl Default for CodegenOptions {
             panic_abort: false,
             emit_debug_symbols: true,
             effect_runtime: true,
+            task_runtime: true,
         }
     }
 }

@@ -626,6 +626,8 @@ fn expr_text(expr: &TypedExpr) -> String {
         TypedExprKind::Block(block) => format!("{{ {} }}", block_text(block)),
         TypedExprKind::Cast { expr } => format!("({} as {})", expr_text(expr), expr.ty.display()),
         TypedExprKind::Await { expr } => format!("(await {})", expr_text(expr)),
+        TypedExprKind::SpawnTask { call, .. } => format!("spawn({})", expr_text(call)),
+        TypedExprKind::CancelTask { task } => format!("cancel({})", expr_text(task)),
         TypedExprKind::Try { expr } => format!("({}?)", expr_text(expr)),
         TypedExprKind::Return(value) => format!(
             "return{}",

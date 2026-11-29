@@ -1,6 +1,6 @@
 # 24 — Persistent Query Database
 
-Status: **schema v5 implemented**. Crate: `saqima-query`.
+Status: **schema v6 implemented**. Crate: `saqima-query`.
 
 ## Why a separate database
 
@@ -70,7 +70,7 @@ output.
 
 `last_seq` is a monotonic counter stored in `meta`. SQLite's `now` has
 one-second resolution, which is too coarse to define a deterministic LRU order
-inside one build or test. Opening a database created before schema v5 deletes
+inside one build or test. Opening a database created before schema v6 deletes
 rows whose `schema_version` no longer matches, because their key digests already
 include the old schema version and can never be addressed again.
 
@@ -228,14 +228,14 @@ maintenance.
 
 ```text
 $ saq query stats --db /tmp/saqima-query.db
-queries: entries=4 bytes=11738 hits=2
+queries: entries=4 bytes=15222 hits=2
   check: entries=1 bytes=5782 hits=1
-  codegen: entries=1 bytes=4504 hits=1
+  codegen: entries=1 bytes=7988 hits=1
   function-body: entries=2 bytes=1452 hits=0
 
 $ saq query evict --db /tmp/saqima-query.db --max-entries 2
 evicted: 2
-remaining: entries=2 bytes=10286
+remaining: entries=2 bytes=13770
 ```
 
 ## Driver integration

@@ -193,6 +193,13 @@ pub enum IrExprKind {
     Await {
         expr: Box<IrExpr>,
     },
+    SpawnTask {
+        call: Box<IrExpr>,
+        result_ty: Ty,
+    },
+    CancelTask {
+        task: Box<IrExpr>,
+    },
     Try {
         expr: Box<IrExpr>,
     },
@@ -485,6 +492,13 @@ impl From<&TypedExprKind> for IrExprKind {
             },
             TypedExprKind::Await { expr } => IrExprKind::Await {
                 expr: Box::new(IrExpr::from(expr.as_ref())),
+            },
+            TypedExprKind::SpawnTask { call, result_ty } => IrExprKind::SpawnTask {
+                call: Box::new(IrExpr::from(call.as_ref())),
+                result_ty: result_ty.clone(),
+            },
+            TypedExprKind::CancelTask { task } => IrExprKind::CancelTask {
+                task: Box::new(IrExpr::from(task.as_ref())),
             },
             TypedExprKind::Try { expr } => IrExprKind::Try {
                 expr: Box::new(IrExpr::from(expr.as_ref())),

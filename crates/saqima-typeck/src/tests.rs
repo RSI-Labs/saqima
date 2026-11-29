@@ -1463,3 +1463,88 @@ fn rejects_generic_projection_without_a_bound() {
         "SAQ1026",
     );
 }
+
+#[test]
+fn checks_async_task_spawn_and_join() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        async fn work(value: i32) -> i32 {
+            await yield_now();
+            value + 1
+        }
+        async fn main() -> i32 {
+            let first = spawn(work(40));
+            let second = spawn(work(1));
+            let a = await first;
+            let b = await second;
+            a + b - 1
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].ret, Ty::I32);
+}
+
+#[test]
+fn rejects_spawning_a_sync_function() {
+    assert_error(
+        r#"
+        module demo;
+        fn work(value: i32) -> i32 { value }
+        fn main() -> i32 {
+            let task = spawn(work(1));
+            let _ = task;
+            0
+        }
+        "#,
+        "SAQ1027",
+    );
+}
+
+#[test]
+fn rejects_cancelling_a_non_task() {
+    assert_error(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            cancel(1);
+            0
+        }
+        "#,
+        "SAQ1027",
+    );
+}
+
+#[test]
+fn rejects_spawning_an_effectful_task() {
+    assert_error(
+        r#"
+        module demo;
+        effect Network { fn get() -> i32; }
+        async fn work() -> i32 !{Network} { Network.get() }
+        fn main() -> i32 {
+            let task = spawn(work());
+            let _ = task;
+            0
+        }
+        "#,
+        "SAQ1027",
+    );
+}
+
+#[test]
+fn await_moves_a_task_handle() {
+    assert_error(
+        r#"
+        module demo;
+        async fn work() -> i32 { await yield_now(); 1 }
+        async fn main() -> i32 {
+            let task = spawn(work());
+            let first = await task;
+            let second = await task;
+            first + second
+        }
+        "#,
+        "SAQ1013",
+    );
+}

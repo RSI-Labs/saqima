@@ -29,6 +29,7 @@ pub enum Ty {
     Enum(String),
     Generic(String, Vec<Ty>),
     Dyn(BTreeSet<String>),
+    Task(Box<Ty>),
     Ref { mutable: bool, inner: Box<Ty> },
     Ptr { mutable: bool, inner: Box<Ty> },
     Fn { params: Vec<Ty>, ret: Box<Ty> },
@@ -128,6 +129,7 @@ impl Ty {
                 "dyn {}",
                 traits.iter().cloned().collect::<Vec<_>>().join(" + ")
             ),
+            Ty::Task(inner) => format!("Task<{}>", inner.display()),
             Ty::Ref { mutable, inner } => {
                 if *mutable {
                     format!("&mut {}", inner.display())

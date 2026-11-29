@@ -497,6 +497,13 @@ pub enum TypedExprKind {
     Await {
         expr: Box<TypedExpr>,
     },
+    SpawnTask {
+        call: Box<TypedExpr>,
+        result_ty: Ty,
+    },
+    CancelTask {
+        task: Box<TypedExpr>,
+    },
     Try {
         expr: Box<TypedExpr>,
     },
@@ -633,6 +640,7 @@ fn shift_expr(expr: &mut TypedExpr, delta: isize) {
         TypedExprKind::DynCoerce { expr, .. }
         | TypedExprKind::Cast { expr }
         | TypedExprKind::Await { expr }
+        | TypedExprKind::CancelTask { task: expr }
         | TypedExprKind::Try { expr }
         | TypedExprKind::Unary { expr, .. }
         | TypedExprKind::Field { base: expr, .. } => shift_expr(expr, delta),
@@ -688,6 +696,7 @@ fn shift_expr(expr: &mut TypedExpr, delta: isize) {
                 shift_expr(&mut arm.body, delta);
             }
         }
+        TypedExprKind::SpawnTask { call, .. } => shift_expr(call, delta),
         TypedExprKind::Block(block) => shift_block(block, delta),
         TypedExprKind::Return(value) => {
             if let Some(value) = value {

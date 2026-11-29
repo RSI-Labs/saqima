@@ -1,0 +1,14 @@
+module example.tasks;
+
+async fn work(value: i32) -> i32 {
+    await yield_now();
+    value + 1
+}
+
+async fn main() -> i32 {
+    let first = spawn(work(40));
+    let second = spawn(work(1));
+    let a = await first;
+    let b = await second;
+    a + b - 1
+}

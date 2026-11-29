@@ -43,6 +43,10 @@ echo "==> associated type smoke test"
 cargo run -p saqima-cli -- build examples/associated.sqi --optimization release \
   --output /tmp/saqima-check-associated
 
+echo "==> async task spawn smoke test"
+cargo run -p saqima-cli -- build examples/tasks.sqi --optimization release \
+  --output /tmp/saqima-check-tasks
+
 echo "==> effect handler smoke test"
 cargo run -p saqima-cli -- build examples/effects.sqi --optimization release \
   --output /tmp/saqima-check-effects

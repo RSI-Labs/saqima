@@ -305,6 +305,7 @@ impl<'a> Emitter<'a> {
         }
         self.out.push('\n');
         self.emit_effect_runtime();
+        self.emit_task_runtime();
 
         let functions: Vec<IrFunction> = self.resolved.values().cloned().collect();
         for function in &functions {
@@ -434,6 +435,126 @@ entry:
 
 "#,
         );
+    }
+
+    fn emit_task_runtime(&mut self) {
+        if !self.options.task_runtime {
+            self.out.push_str(
+                "declare ptr @saq_task_spawn(ptr, ptr, ptr, ptr)\n\
+                 declare ptr @saq_task_join(ptr)\n\
+                 declare ptr @saq_task_result_fn(ptr)\n\
+                 declare void @saq_task_destroy(ptr)\n\n",
+            );
+            return;
+        }
+        let thread_ty = if self.options.target.contains("linux") {
+            "i64"
+        } else {
+            "ptr"
+        };
+        self.out.push_str(&format!(
+            r#"%saq.task = type {{ {thread_ty}, ptr, ptr, ptr, ptr, i32, i32 }}
+
+declare i32 @pthread_create(ptr, ptr, ptr, ptr)
+declare i32 @pthread_join({thread_ty}, ptr)
+declare i32 @sched_yield()
+
+define ptr @saq_task_spawn(ptr %state, ptr %poll, ptr %result, ptr %destroy) {{
+entry:
+  %sizep = getelementptr %saq.task, ptr null, i32 1
+  %size = ptrtoint ptr %sizep to i64
+  %handle = call ptr @malloc(i64 %size)
+  %threadp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 0
+  %statep = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 1
+  store ptr %state, ptr %statep
+  %pollp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 2
+  store ptr %poll, ptr %pollp
+  %resultp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 3
+  store ptr %result, ptr %resultp
+  %destroyp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 4
+  store ptr %destroy, ptr %destroyp
+  %cancelp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 5
+  store i32 0, ptr %cancelp
+  %joinedp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 6
+  store i32 0, ptr %joinedp
+  %rc = call i32 @pthread_create(ptr %threadp, ptr null, ptr @saq_task_entry, ptr %handle)
+  %failed = icmp ne i32 %rc, 0
+  br i1 %failed, label %fail, label %ok
+fail:
+  call void @exit(i32 102)
+  unreachable
+ok:
+  ret ptr %handle
+}}
+
+define ptr @saq_task_entry(ptr %handle) {{
+entry:
+  %statep = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 1
+  %state = load ptr, ptr %statep
+  %pollp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 2
+  %poll = load ptr, ptr %pollp
+  %cancelp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 5
+  br label %loop
+loop:
+  %cancel = load i32, ptr %cancelp
+  %cancelled = icmp ne i32 %cancel, 0
+  br i1 %cancelled, label %done, label %poll_bb
+poll_bb:
+  %status = call i32 %poll(ptr %state)
+  %ready = icmp eq i32 %status, 1
+  br i1 %ready, label %done, label %wait
+wait:
+  %yield = call i32 @sched_yield()
+  br label %loop
+done:
+  ret ptr null
+}}
+
+define ptr @saq_task_join(ptr %handle) {{
+entry:
+  %threadp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 0
+  %thread = load {thread_ty}, ptr %threadp
+  %rc = call i32 @pthread_join({thread_ty} %thread, ptr null)
+  %joinedp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 6
+  store i32 1, ptr %joinedp
+  %statep = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 1
+  %state = load ptr, ptr %statep
+  ret ptr %state
+}}
+
+define ptr @saq_task_result_fn(ptr %handle) {{
+entry:
+  %resultp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 3
+  %result = load ptr, ptr %resultp
+  ret ptr %result
+}}
+
+define void @saq_task_destroy(ptr %handle) {{
+entry:
+  %cancelp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 5
+  store i32 1, ptr %cancelp
+  %joinedp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 6
+  %joined = load i32, ptr %joinedp
+  %not_joined = icmp eq i32 %joined, 0
+  br i1 %not_joined, label %join_bb, label %cleanup
+join_bb:
+  %threadp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 0
+  %thread = load {thread_ty}, ptr %threadp
+  %rc = call i32 @pthread_join({thread_ty} %thread, ptr null)
+  store i32 1, ptr %joinedp
+  br label %cleanup
+cleanup:
+  %statep = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 1
+  %state = load ptr, ptr %statep
+  %destroyp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 4
+  %destroy = load ptr, ptr %destroyp
+  call void %destroy(ptr %state)
+  call void @free(ptr %handle)
+  ret void
+}}
+
+"#,
+        ));
     }
 
     fn collect_instantiations(&mut self) -> Result<(), CodegenError> {
@@ -914,6 +1035,9 @@ entry:
         inner: &IrExpr,
         ctx: &mut AsyncCtx,
     ) -> Result<Option<Value>, CodegenError> {
+        if let Ty::Task(result_ty) = &inner.ty {
+            return Ok(Some(self.gen_join_task(inner, result_ty)?));
+        }
         if let IrExprKind::Builtin { name, args } = &inner.kind {
             if name == "yield_now" {
                 let site = ctx.next_site + 1;
@@ -998,6 +1122,84 @@ entry:
         }
 
         Ok(Some(self.gen_expr(inner)?))
+    }
+
+    fn gen_spawn_task(&mut self, call: &IrExpr, result_ty: &Ty) -> Result<Value, CodegenError> {
+        let IrExprKind::Call {
+            module,
+            function,
+            args,
+            type_args,
+        } = &call.kind
+        else {
+            return Err(CodegenError::Unsupported(
+                "`spawn` requires a call expression".into(),
+            ));
+        };
+        if !type_args.is_empty() {
+            return Err(CodegenError::Unsupported(
+                "generic spawn calls must be monomorphized first".into(),
+            ));
+        }
+        let values = args
+            .iter()
+            .map(|arg| self.gen_expr(arg))
+            .collect::<Result<Vec<_>, _>>()?;
+        let operands = values
+            .iter()
+            .map(|value| self.typed_operand(value))
+            .collect::<Result<Vec<_>, _>>()?
+            .join(", ");
+        let base = symbol(module, function);
+        let state = self.new_temp();
+        self.out.push_str(&format!(
+            "  {state} = call ptr @{base}_create({operands})\n"
+        ));
+        let result_fn = if *result_ty == Ty::Unit {
+            "null".to_string()
+        } else {
+            format!("@{base}_result")
+        };
+        let handle = self.new_temp();
+        self.out.push_str(&format!(
+            "  {handle} = call ptr @saq_task_spawn(ptr {state}, ptr @{base}_poll, ptr {result_fn}, ptr @{base}_destroy)\n"
+        ));
+        Ok(Value {
+            operand: handle,
+            ty: Ty::Task(Box::new(result_ty.clone())),
+        })
+    }
+
+    fn gen_join_task(&mut self, task: &IrExpr, result_ty: &Ty) -> Result<Value, CodegenError> {
+        let handle = self.gen_expr(task)?;
+        let state = self.new_temp();
+        self.out.push_str(&format!(
+            "  {state} = call ptr @saq_task_join(ptr {})\n",
+            handle.operand
+        ));
+        let result = if *result_ty == Ty::Unit {
+            None
+        } else {
+            let function = self.new_temp();
+            self.out.push_str(&format!(
+                "  {function} = call ptr @saq_task_result_fn(ptr {})\n",
+                handle.operand
+            ));
+            let llvm_ty = self.llvm_ty(result_ty)?;
+            let temp = self.new_temp();
+            self.out.push_str(&format!(
+                "  {temp} = call {llvm_ty} {function}(ptr {state})\n"
+            ));
+            Some(Value {
+                operand: temp,
+                ty: result_ty.clone(),
+            })
+        };
+        self.out.push_str(&format!(
+            "  call void @saq_task_destroy(ptr {})\n",
+            handle.operand
+        ));
+        Ok(result.unwrap_or_else(Value::unit))
     }
 
     fn gen_block_on_async(
@@ -1734,7 +1936,22 @@ entry:
             // evaluated call is the identity. The real task/state-machine
             // lowering is isolated behind the same typed node, so it can be
             // replaced without changing the frontend or the ABI plan.
-            IrExprKind::Await { expr: inner } => self.gen_expr(inner),
+            IrExprKind::SpawnTask { call, result_ty } => self.gen_spawn_task(call, result_ty),
+            IrExprKind::CancelTask { task } => {
+                let handle = self.gen_expr(task)?;
+                self.out.push_str(&format!(
+                    "  call void @saq_task_destroy(ptr {})\n",
+                    handle.operand
+                ));
+                Ok(Value::unit())
+            }
+            IrExprKind::Await { expr: inner } => {
+                if matches!(inner.ty, Ty::Task(_)) {
+                    self.gen_join_task(inner, &expr.ty)
+                } else {
+                    self.gen_expr(inner)
+                }
+            }
             IrExprKind::Try { expr: inner } => self.gen_try(inner, &expr.ty),
             IrExprKind::Return(value) => {
                 match value {
@@ -3072,6 +3289,7 @@ entry:
                 format!("[{len} x {}]", self.llvm_ty(element)?)
             }
             Ty::Dyn(_) => "{ ptr, ptr }".to_string(),
+            Ty::Task(_) => "ptr".to_string(),
             Ty::Ref { inner, .. } | Ty::Ptr { inner, .. }
                 if matches!(inner.as_ref(), Ty::Dyn(_)) =>
             {
@@ -3457,6 +3675,8 @@ fn rewrite_expr(expr: &mut IrExpr, resolver: &mut FunctionResolver) -> Result<()
         IrExprKind::Block(block) => rewrite_block(block, resolver)?,
         IrExprKind::Cast { expr } => rewrite_expr(expr, resolver)?,
         IrExprKind::Await { expr } | IrExprKind::Try { expr } => rewrite_expr(expr, resolver)?,
+        IrExprKind::SpawnTask { call, .. } => rewrite_expr(call, resolver)?,
+        IrExprKind::CancelTask { task } => rewrite_expr(task, resolver)?,
         IrExprKind::Return(value) => {
             if let Some(value) = value {
                 rewrite_expr(value, resolver)?;
@@ -3516,6 +3736,7 @@ fn type_size_align(program: &IrProgram, ty: &Ty) -> Result<(usize, usize), Codeg
         Ty::I32 | Ty::U32 | Ty::F32 | Ty::Char => (4, 4),
         Ty::I64 | Ty::U64 | Ty::Usize | Ty::Isize | Ty::F64 => (8, 8),
         Ty::Dyn(_) => (16, 8),
+        Ty::Task(_) => (8, 8),
         Ty::String | Ty::Str | Ty::Fn { .. } => (8, 8),
         Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } if matches!(inner.as_ref(), Ty::Dyn(_)) => {
             (16, 8)
@@ -3833,6 +4054,11 @@ fn collect_expr_types(expr: &IrExpr, queue: &mut Vec<Ty>) {
         IrExprKind::Block(block) => collect_block_types(block, queue),
         IrExprKind::Cast { expr } => collect_expr_types(expr, queue),
         IrExprKind::Await { expr } | IrExprKind::Try { expr } => collect_expr_types(expr, queue),
+        IrExprKind::SpawnTask { call, result_ty } => {
+            collect_expr_types(call, queue);
+            queue.push(result_ty.clone());
+        }
+        IrExprKind::CancelTask { task } => collect_expr_types(task, queue),
         IrExprKind::Return(Some(value)) => collect_expr_types(value, queue),
         IrExprKind::Return(None) => {}
         _ => {}
@@ -4025,6 +4251,11 @@ fn substitute_expr(expr: &mut IrExpr, substitution: &BTreeMap<String, Ty>) {
         IrExprKind::Await { expr } | IrExprKind::Try { expr } => {
             substitute_expr(expr, substitution)
         }
+        IrExprKind::SpawnTask { call, result_ty } => {
+            substitute_expr(call, substitution);
+            *result_ty = substitute_ty(result_ty, substitution);
+        }
+        IrExprKind::CancelTask { task } => substitute_expr(task, substitution),
         IrExprKind::Return(Some(value)) => substitute_expr(value, substitution),
         IrExprKind::Return(None) => {}
         _ => {}
@@ -4185,6 +4416,7 @@ fn ty_tag(ty: &Ty) -> String {
                 .collect::<Vec<_>>()
                 .join("_")
         ),
+        Ty::Task(inner) => format!("task_{}", ty_tag(inner)),
         Ty::Error => "error".to_string(),
     }
 }
@@ -4315,17 +4547,23 @@ fn async_await_kinds(block: &IrBlock) -> Vec<bool> {
                 init: Some(expr), ..
             } => {
                 if let IrExprKind::Await { expr } = &expr.kind {
-                    kinds.push(is_yield_inner(expr));
+                    if !matches!(expr.ty, Ty::Task(_)) {
+                        kinds.push(is_yield_inner(expr));
+                    }
                 }
             }
             IrStmt::Expr(expr) => {
                 if let IrExprKind::Await { expr } = &expr.kind {
-                    kinds.push(is_yield_inner(expr));
+                    if !matches!(expr.ty, Ty::Task(_)) {
+                        kinds.push(is_yield_inner(expr));
+                    }
                 }
             }
             IrStmt::Return(Some(expr)) => {
                 if let IrExprKind::Await { expr } = &expr.kind {
-                    kinds.push(is_yield_inner(expr));
+                    if !matches!(expr.ty, Ty::Task(_)) {
+                        kinds.push(is_yield_inner(expr));
+                    }
                 }
             }
             _ => {}
@@ -4333,7 +4571,9 @@ fn async_await_kinds(block: &IrBlock) -> Vec<bool> {
     }
     if let Some(tail) = &block.tail {
         if let IrExprKind::Await { expr } = &tail.kind {
-            kinds.push(is_yield_inner(expr));
+            if !matches!(expr.ty, Ty::Task(_)) {
+                kinds.push(is_yield_inner(expr));
+            }
         }
     }
     kinds
@@ -4567,6 +4807,7 @@ mod tests {
         let app_ir = dir.path().join("app.ll");
         let lib_options = CodegenOptions {
             effect_runtime: false,
+            task_runtime: false,
             ..options()
         };
         std::fs::write(
@@ -5144,6 +5385,42 @@ mod tests {
                 second
             }
             fn main() -> i32 { outer() }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn compiles_spawned_tasks_with_threaded_executor() {
+        let (code, _) = run(r#"
+            module demo;
+            async fn work(value: i32) -> i32 {
+                await yield_now();
+                value + 1
+            }
+            async fn main() -> i32 {
+                let first = spawn(work(40));
+                let second = spawn(work(1));
+                let a = await first;
+                let b = await second;
+                a + b - 1
+            }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn cancels_a_spawned_task_safely() {
+        let (code, _) = run(r#"
+            module demo;
+            async fn work(value: i32) -> i32 {
+                await yield_now();
+                value
+            }
+            async fn main() -> i32 {
+                let task = spawn(work(1));
+                cancel(task);
+                42
+            }
             "#);
         assert_eq!(code, 42);
     }

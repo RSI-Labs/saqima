@@ -473,20 +473,72 @@ before any body is loaded.
   canonical IR/codegen caches handle bodies);
 - only bodies with no diagnostics are stored.
 
-## 5. Async checking
+## 5. Async checking and tasks
 
 - `async fn` is typed with its declared return type; codegen wraps it in a
   state machine with `create`/`poll`/`destroy`/`result`.
-- `await` is only allowed in an async context.
+- `await` outside an async function is rejected, except when the operand is a
+  `Task<T>`: awaiting a task is a blocking join.
 - A synchronous call to an async function is allowed and lowered to an inline
-  blocking bridge; this keeps `main` simple in v0.
+  blocking bridge; this keeps `main` simple.
 - `await yield_now()` is the built-in suspension primitive.
 - The state object stores locals and child-task pointers, so locals survive
   suspension.
 - `return` inside async control flow is rejected by codegen until cleanup
   landing pads are implemented (`Unsupported` diagnostic).
-- Cancellation, task spawn, async drop and `Send` checking are not implemented.
-- Multi-threaded executors and task queues are future work.
+
+### Tasks
+
+```rust
+async fn work(value: i32) -> i32 {
+    await yield_now();
+    value + 1
+}
+
+async fn main() -> i32 {
+    let task = spawn(work(41));
+    await task
+}
+```
+
+- `spawn` requires a direct call to an **async function** (`SAQ1027`).
+- It returns `Task<T>`. `Task<T>` is not `Copy`; awaiting or cancelling moves
+  the handle, so a second use reports `SAQ1013`.
+- `await task` joins the worker thread and yields `T`.
+- `cancel(task)` requests cancellation, joins the worker, and destroys the
+  state (`SAQ1027` if the operand is not a task).
+- Spawned tasks cannot use effects yet. The effect handler stack is
+  process-global, so `spawn` of an effectful async function is rejected until
+  the stack is thread-local.
+- Spawning an async method or an async block is not supported; only a direct
+  free-function call is accepted.
+
+### Runtime and executor
+
+Each task handle has:
+
+```text
+{ pthread_t, state: ptr, poll: ptr, result: ptr, destroy: ptr, cancel: i32, joined: i32 }
+```
+
+- `saq_task_spawn` allocates the handle and creates a pthread whose entry
+  function repeatedly calls `poll(state)` until ready or cancelled.
+- `saq_task_join` joins the thread and returns the state pointer.
+- `saq_task_result_fn` returns the generated `result` function; the await site
+  performs the typed call.
+- `saq_task_destroy` sets the cancel flag, joins if needed, runs `destroy(state)`
+  and frees the handle. This is the cancellation-safe shutdown path.
+- `pthread_create`, `pthread_join` and `sched_yield` are used directly; the
+  runtime definitions are emitted once per executable.
+
+### Limitations
+
+- no work-stealing pool, task-local storage or global executor shutdown;
+- `crash`/panic inside a task is not propagated as a typed error yet;
+- effects inside tasks are rejected until the handler stack is thread-local;
+- no async drop, `Send` checking, spawn of methods/async blocks or structured
+  concurrency scopes;
+- cancellation is cooperative at poll boundaries.
 
 ## 6. Incrementality
 
@@ -503,7 +555,7 @@ before any body is loaded.
 - The LSP uses the same driver calls and returns `FunctionReuse` from
   `diagnostics_incremental`.
 - Diagnostics are not cached inside reused bodies; only clean bodies are
-  stored. Ownsership is re-run over the reassembled program with relocated
+  stored. Ownership is re-run over the reassembled program with relocated
   spans.
 
 ## 7. Testing

@@ -66,7 +66,7 @@ The skeleton covers the whole loop:
 source -> lexer -> parser -> typeck/effects/ownership -> .smi + ABI
                                               |
                                               v
-                                    canonical IR v3 -> LLVM IR -> clang
+                                    canonical IR v4 -> LLVM IR -> clang
                                               |
                                               v
                                     ActionKey -> local action cache
@@ -92,7 +92,7 @@ Implemented now:
 - `saqima-server` with register/heartbeat/artifact/root/GC/action/worker/stats
   endpoints, a dashboard and Prometheus metrics;
 - `saqima-client` with HTTP client, shared action lookup and offline local cache;
-- `saqima-ir` canonical IR v3 with a structured, span-free `IrProgram`;
+- `saqima-ir` canonical IR v4 with a structured, span-free `IrProgram`;
 - `saqima-query` persistent SQLite query database;
 - `saqima-codegen-llvm` lowering canonical IR to LLVM IR and executables via
   `clang`;
@@ -148,8 +148,8 @@ flowchart LR
 | Phase | Deliverable | Status |
 |---|---|---|
 | P0 | walking skeleton | done |
-| P1 | language core | partial: name/type/effect checking, NLL borrow/storage lifetimes, static/dynamic traits (`dyn A + B`, upcasting), associated types, runtime effect handlers, generics, async state machines; explicit lifetimes, dyn associated-type bindings and multi-shot effects pending |
-| P2 | native codegen | partial: canonical IR v3 → IR-native LLVM → clang executable; debug info, ThinLTO and formal ABI lowering pending |
+| P1 | language core | partial: name/type/effect checking, NLL lifetimes, static/dynamic traits (`dyn A + B`, upcasting), associated types, runtime effects, generics, async state machines and pthread tasks; explicit lifetimes, dyn associated-type bindings, work-stealing pools, async drop and multi-shot effects pending |
+| P2 | native codegen | partial: canonical IR v4 → IR-native LLVM → clang executable, async task runtime; debug info, ThinLTO and formal ABI lowering pending |
 | P3 | incremental compiler | partial: ActionKey, interface split, canonical IR, persistent check queries, function-granular value/body reuse, IR-keyed codegen cache and LRU/byte quotas; project-wide dependency graph pending |
 | P4 | multi-agent cache | partial: server/client, leases, roots, GC, actions, workers, dashboard; remote execution pending |
 | P5 | packages and tools | partial: manifest/lockfile/resolver, registry, LSP diagnostics; formatter, linter and completion/rename pending |
