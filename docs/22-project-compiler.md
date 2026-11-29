@@ -199,6 +199,8 @@ These are the next steps for the package/module infrastructure, tracked in
 - trait bounds across modules, including a generic impl (`impl<T> ...`);
 - dynamic dispatch across modules (`&dyn Trait` from an exported trait, both
   imported and locally defined implementors);
+- effects across modules: the library declares and uses an effect, the app
+  defines the handler and installs it with `handle`;
 - private generic helper called from an imported generic method;
 - building and executing a multi-module binary (exit 42);
 - missing imports;

@@ -72,6 +72,9 @@ pub fn collect_exports(module: &Module) -> (Externals, Vec<Diagnostic>) {
             trait_methods: checker.trait_methods.clone(),
             traits: checker.traits.clone(),
             trait_impl_modules: checker.trait_impl_modules.clone(),
+            effect_methods: checker.effect_methods.clone(),
+            effect_impls: checker.effect_impls.clone(),
+            effect_impl_modules: checker.effect_impl_modules.clone(),
             effects: checker.effects.clone(),
         },
         checker.diagnostics,
@@ -160,6 +163,9 @@ pub fn exports_from_program(program: &TypedProgram) -> Externals {
         trait_methods: program.trait_methods.clone(),
         traits: program.traits.clone(),
         trait_impl_modules: program.trait_impl_modules.clone(),
+        effect_methods: program.effect_methods.clone(),
+        effect_impls: program.effect_impls.clone(),
+        effect_impl_modules: program.effect_impl_modules.clone(),
         effects: program.effects.clone(),
     }
 }
@@ -190,6 +196,11 @@ pub struct TypeChecker {
     trait_impls: BTreeSet<String>,
     trait_methods: BTreeMap<String, BTreeMap<String, FnSig>>,
     trait_impl_modules: BTreeMap<String, String>,
+    effect_methods: BTreeMap<String, BTreeMap<String, FnSig>>,
+    effect_impls: BTreeSet<String>,
+    effect_impl_modules: BTreeMap<String, String>,
+    handled_effects: Vec<BTreeSet<String>>,
+    handle_depth: usize,
     diagnostics: Vec<Diagnostic>,
     current: Option<CurrentFn>,
     scopes: Vec<BTreeMap<String, LocalId>>,
@@ -244,6 +255,11 @@ impl TypeChecker {
             trait_impls: externals.trait_impls.clone(),
             trait_methods: externals.trait_methods.clone(),
             trait_impl_modules: externals.trait_impl_modules.clone(),
+            effect_methods: externals.effect_methods.clone(),
+            effect_impls: externals.effect_impls.clone(),
+            effect_impl_modules: externals.effect_impl_modules.clone(),
+            handled_effects: Vec::new(),
+            handle_depth: 0,
             diagnostics: Vec::new(),
             current: None,
             scopes: Vec::new(),
@@ -313,6 +329,9 @@ impl TypeChecker {
             trait_methods: self.trait_methods.clone(),
             traits: self.traits.clone(),
             trait_impl_modules: self.trait_impl_modules.clone(),
+            effect_methods: self.effect_methods.clone(),
+            effect_impls: self.effect_impls.clone(),
+            effect_impl_modules: self.effect_impl_modules.clone(),
         });
 
         if let Some(program) = &program {
@@ -448,6 +467,50 @@ impl TypeChecker {
             }
             self.impl_type = None;
             self.trait_methods
+                .insert(definition.name.name.clone(), methods);
+        }
+
+        // Effect operation signatures. Operations are static: no receiver.
+        for item in &items {
+            let Item::Effect(definition) = item else {
+                continue;
+            };
+            let mut methods = BTreeMap::new();
+            for method in &definition.methods {
+                if !method.generics.is_empty() {
+                    self.error(
+                        "SAQ1023",
+                        "generic effect operations are not supported yet",
+                        method.span,
+                    );
+                }
+                let generics = generic_names(&method.generics);
+                let params = method
+                    .params
+                    .iter()
+                    .map(|param| self.resolve_type(&param.ty, &generics))
+                    .collect();
+                let ret = method
+                    .ret
+                    .as_ref()
+                    .map(|ty| self.resolve_type(ty, &generics))
+                    .unwrap_or(Ty::Unit);
+                methods.insert(
+                    method.name.name.clone(),
+                    FnSig {
+                        module: self.module_name.clone(),
+                        name: format!("{}::{}", definition.name.name, method.name.name),
+                        params,
+                        ret,
+                        effects: BTreeSet::new(),
+                        generic_params: generics,
+                        generic_bounds: BTreeMap::new(),
+                        is_async: method.is_async,
+                        is_public: true,
+                    },
+                );
+            }
+            self.effect_methods
                 .insert(definition.name.name.clone(), methods);
         }
 
@@ -619,26 +682,40 @@ impl TypeChecker {
                 );
                 continue;
             }
+            let mut impl_effect = None;
             if let Some(trait_path) = &block.trait_path {
                 let trait_name = trait_path.as_string();
-                if !self.traits.contains(&trait_name) {
+                if self.effects.contains(&trait_name) {
+                    impl_effect = Some(trait_name.clone());
+                    let exact = format!("{}|{}", trait_name, type_key(&self_type));
+                    self.effect_impls.insert(exact.clone());
+                    self.effect_impl_modules
+                        .insert(exact, self.module_name.clone());
+                    if let Ty::Generic(name, _) = &self_type {
+                        let head = format!("{trait_name}|{name}");
+                        self.effect_impls.insert(head.clone());
+                        self.effect_impl_modules
+                            .insert(head, self.module_name.clone());
+                    }
+                } else if self.traits.contains(&trait_name) {
+                    let exact = format!("{}|{}", trait_name, type_key(&self_type));
+                    self.trait_impls.insert(exact.clone());
+                    self.trait_impl_modules
+                        .insert(exact, self.module_name.clone());
+                    if let Ty::Generic(name, _) = &self_type {
+                        // A generic impl also covers every concrete instantiation
+                        // of its head type for the purpose of bound checking.
+                        let head = format!("{trait_name}|{name}");
+                        self.trait_impls.insert(head.clone());
+                        self.trait_impl_modules
+                            .insert(head, self.module_name.clone());
+                    }
+                } else {
                     self.error(
                         "SAQ1019",
-                        format!("unknown trait `{trait_name}`"),
+                        format!("unknown trait or effect `{trait_name}`"),
                         trait_path.span,
                     );
-                }
-                let exact = format!("{}|{}", trait_name, type_key(&self_type));
-                self.trait_impls.insert(exact.clone());
-                self.trait_impl_modules
-                    .insert(exact, self.module_name.clone());
-                if let Ty::Generic(name, _) = &self_type {
-                    // A generic impl also covers every concrete instantiation
-                    // of its head type for the purpose of bound checking.
-                    let head = format!("{trait_name}|{name}");
-                    self.trait_impls.insert(head.clone());
-                    self.trait_impl_modules
-                        .insert(head, self.module_name.clone());
                 }
             }
 
@@ -702,6 +779,48 @@ impl TypeChecker {
                         format!("duplicate method `{key}`"),
                         function.name.span,
                     );
+                }
+            }
+            if let Some(effect_name) = &impl_effect {
+                let operations = self
+                    .effect_methods
+                    .get(effect_name)
+                    .cloned()
+                    .unwrap_or_default();
+                for (method, operation) in &operations {
+                    let key = format!("{type_name}::{method}");
+                    let Some((_, signature)) = self.method_defs.get(&key).cloned() else {
+                        self.error(
+                            "SAQ1023",
+                            format!("handler `{type_name}` is missing effect operation `{method}`"),
+                            block.span,
+                        );
+                        continue;
+                    };
+                    let receiver_ok = matches!(signature.params.first(), Some(Ty::Ref { .. }));
+                    let params_ok = signature.params.len() == operation.params.len() + 1
+                        && signature
+                            .params
+                            .iter()
+                            .skip(1)
+                            .zip(&operation.params)
+                            .all(|(actual, expected)| actual == expected);
+                    if !signature.generic_params.is_empty() {
+                        self.error(
+                            "SAQ1023",
+                            "generic effect handlers are not supported yet",
+                            block.span,
+                        );
+                    }
+                    if !receiver_ok || !params_ok || signature.ret != operation.ret {
+                        self.error(
+                            "SAQ1023",
+                            format!(
+                                "handler method `{key}` does not match effect operation `{effect_name}::{method}`"
+                            ),
+                            block.span,
+                        );
+                    }
                 }
             }
             self.impl_type = None;
@@ -1094,6 +1213,13 @@ impl TypeChecker {
                     stmts.push(TypedStmt::Expr(expr));
                 }
                 Stmt::Return(value, span) => {
+                    if self.handle_depth > 0 {
+                        self.error(
+                            "SAQ1024",
+                            "`return` inside a `handle` body is not supported yet",
+                            *span,
+                        );
+                    }
                     let ret = self.current_ret();
                     let value = value.as_ref().map(|expr| {
                         let value = self.check_expr(expr, Some(&ret));
@@ -1327,6 +1453,64 @@ impl TypeChecker {
                 self.check_for(pattern, iter, body, *span);
                 TypedExpr::new(TypedExprKind::Unit, Ty::Unit, *span)
             }
+            Expr::Handle {
+                effect,
+                handler,
+                body,
+                span,
+            } => {
+                let effect_name = effect.as_string();
+                if !self.effects.contains(&effect_name) {
+                    self.error(
+                        "SAQ1019",
+                        format!("unknown effect `{effect_name}`"),
+                        effect.span,
+                    );
+                }
+                let handler = self.check_expr(handler, None);
+                let handler_type = match &handler.ty {
+                    Ty::Struct(name) | Ty::Generic(name, _) => Some(name.clone()),
+                    _ => None,
+                };
+                if let Some(type_name) = &handler_type {
+                    let exact = format!("{}|{}", effect_name, handler.ty.display());
+                    let head = format!("{effect_name}|{type_name}");
+                    if !self.effect_impls.contains(&exact) && !self.effect_impls.contains(&head) {
+                        self.error(
+                            "SAQ1023",
+                            format!(
+                                "handler type `{type_name}` does not implement effect `{effect_name}`"
+                            ),
+                            handler.span,
+                        );
+                    }
+                } else {
+                    self.error(
+                        "SAQ1023",
+                        format!(
+                            "effect handler must be a struct value, found `{}`",
+                            handler.ty.display()
+                        ),
+                        handler.span,
+                    );
+                }
+                self.handled_effects
+                    .push(BTreeSet::from([effect_name.clone()]));
+                self.handle_depth += 1;
+                let body = self.check_block(body);
+                self.handle_depth = self.handle_depth.saturating_sub(1);
+                self.handled_effects.pop();
+                let ty = body.ty.clone();
+                TypedExpr::new(
+                    TypedExprKind::HandleEffect {
+                        effect: effect_name,
+                        handler: Box::new(handler),
+                        body,
+                    },
+                    ty,
+                    *span,
+                )
+            }
             Expr::Block(block) => {
                 let block = self.check_block(block);
                 let ty = block.ty.clone();
@@ -1436,6 +1620,13 @@ impl TypeChecker {
                 )
             }
             Expr::Return(value, span) => {
+                if self.handle_depth > 0 {
+                    self.error(
+                        "SAQ1024",
+                        "`return` inside a `handle` body is not supported yet",
+                        *span,
+                    );
+                }
                 let ret = self.current_ret();
                 let value = value.as_ref().map(|expr| {
                     let value = self.check_expr(expr, Some(&ret));
@@ -1680,6 +1871,14 @@ impl TypeChecker {
                     return self.check_user_call(&name, signature, &path.args, args, span);
                 }
             }
+            if path.segments.len() == 2 && self.effects.contains(&path.segments[0].name) {
+                return self.check_effect_call(
+                    &path.segments[0].name,
+                    &path.segments[1].name,
+                    args,
+                    span,
+                );
+            }
             if path.segments.len() == 2 {
                 let enum_name = path.segments[0].name.clone();
                 let variant_name = path.segments[1].name.clone();
@@ -1805,6 +2004,11 @@ impl TypeChecker {
         }
 
         if let Expr::Field { base, field, .. } = callee {
+            if let Expr::Path(path) = base.as_ref() {
+                if path.segments.len() == 1 && self.effects.contains(&path.segments[0].name) {
+                    return self.check_effect_call(&path.segments[0].name, &field.name, args, span);
+                }
+            }
             let receiver = self.check_expr(base, None);
             if let Ty::Ref { inner, mutable } = receiver.ty.clone() {
                 if let Ty::Dyn(trait_name) = inner.as_ref() {
@@ -2289,6 +2493,74 @@ impl TypeChecker {
                 type_args,
             },
             ret,
+            span,
+        )
+    }
+
+    fn check_effect_call(
+        &mut self,
+        effect: &str,
+        method: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> TypedExpr {
+        let Some(signature) = self
+            .effect_methods
+            .get(effect)
+            .and_then(|methods| methods.get(method))
+            .cloned()
+        else {
+            self.error(
+                "SAQ1002",
+                format!("effect `{effect}` has no operation `{method}`"),
+                span,
+            );
+            return TypedExpr::error(span);
+        };
+        if args.len() != signature.params.len() {
+            self.error(
+                "SAQ1005",
+                format!(
+                    "effect operation `{effect}::{method}` expects {} argument(s), found {}",
+                    signature.params.len(),
+                    args.len()
+                ),
+                span,
+            );
+        }
+        let mut checked = Vec::new();
+        for (index, arg) in args.iter().enumerate() {
+            let expected = signature.params.get(index).cloned();
+            let mut value = self.check_expr(arg, expected.as_ref());
+            if let Some(expected) = &expected {
+                if matches!(value.kind, TypedExprKind::Int(_)) && expected.is_integer() {
+                    value.ty = expected.clone();
+                }
+                value = self.coerce_to(value, expected);
+                if !compatible(expected, &value.ty) {
+                    self.error(
+                        "SAQ1004",
+                        format!(
+                            "argument {} of `{effect}::{method}` expects `{}`, found `{}`",
+                            index + 1,
+                            expected.display(),
+                            value.ty.display()
+                        ),
+                        value.span,
+                    );
+                }
+            }
+            checked.push(value);
+        }
+        let effects = BTreeSet::from([effect.to_string()]);
+        self.record_effects(&effects, span);
+        TypedExpr::new(
+            TypedExprKind::EffectCall {
+                effect: effect.to_string(),
+                method: method.to_string(),
+                args: checked,
+            },
+            signature.ret,
             span,
         )
     }
@@ -3200,6 +3472,13 @@ impl TypeChecker {
         let mut missing = Vec::new();
         if let Some(current) = &mut self.current {
             for effect in effects {
+                if self
+                    .handled_effects
+                    .iter()
+                    .any(|handled| handled.contains(effect))
+                {
+                    continue;
+                }
                 current.inferred_effects.insert(effect.clone());
                 if current.is_public && !current.declared_effects.contains(effect) {
                     missing.push(effect.clone());

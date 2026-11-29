@@ -260,6 +260,80 @@ an importing module can build a vtable for a type implemented in another module.
   uses them);
 - trait objects are not allowed as enum payload fields.
 
+## 4c. Runtime effect handlers
+
+Effects are capability interfaces. An effect declaration names operations:
+
+```rust
+effect Network {
+    fn get(url: String) -> i32;
+}
+```
+
+Effectful functions declare or infer `!{Network}`. A handler is an ordinary
+struct implementing the effect:
+
+```rust
+struct MockNetwork { value: i32 }
+
+impl Network for MockNetwork {
+    fn get(&self, url: String) -> i32 { self.value }
+}
+```
+
+and is installed with a scoped `handle` expression:
+
+```rust
+handle Network with MockNetwork { value: 42 } {
+    fetch()
+}
+```
+
+### Checking rules
+
+- Effect operations are called as `Network.get(...)` or `Network::get(...)`.
+- An effect operation records its effect on the current function. Public
+  functions must declare it (`SAQ1012`); private functions infer it.
+- A `handle` scope masks its effect: operations inside no longer propagate to
+  the enclosing function, so a pure function can handle an effectful body.
+- Nested handlers of the same effect shadow inner-to-outer at runtime.
+- Handler methods must be `&self` / `&mut self`, have the same parameter types
+  as the declaration, and return the declared type (`SAQ1023`). Missing
+  operations are rejected too.
+- `return` inside a `handle` body is rejected (`SAQ1024`) until a cleanup
+  landing pad is implemented.
+
+### Runtime lowering
+
+The internal ABI is a dynamic handler stack:
+
+```text
+frame = { effect_id: i32, context: ptr, vtable: ptr }
+```
+
+- `effect_id` is a deterministic 31-bit hash of the effect name.
+- `handle` pushes a frame, stores the handler value on the stack, runs the body
+  and pops the frame.
+- An effect operation calls `saq_effect_context(effect_id)` and
+  `saq_effect_slot(effect_id, slot)`, then performs an indirect call with the
+  handler context as the first argument.
+- Vtable slots are sorted by operation name; handler methods receive `&self`
+  as that context pointer.
+- A missing handler prints `missing effect handler id N` and exits with status
+  101. The type checker prevents this from being the intended path, but a
+  public effectful `main` can still reach it if the program installs no handler.
+- Runtime definitions are emitted once per executable (the module containing
+  `main` in project builds); other modules emit declarations.
+
+### Limitations
+
+- handlers are single-shot capability handlers: no continuation capture,
+  resume or multi-shot algebraic effects;
+- the handler stack is process-global and single-threaded in v0;
+- nested handlers cannot be removed early, and `return` cannot cross a handler;
+- effect IDs are hashed, not registry-assigned; a stable registry is part of
+  the ABI roadmap.
+
 ## 5. Async checking
 
 - `async fn` returns an internal future type.
@@ -307,8 +381,8 @@ an importing module can build a vtable for a type implemented in another module.
 - Name resolution: implemented for module-local names.
 - Type checking: implemented for primitives, structs, enums, methods, static
   traits, generics and the executable expression subset.
-- Effects: implemented as declared/inferred sets with public enforcement;
-  runtime handlers are pending.
+- Effects: declared/inferred sets with public enforcement, handler masking and
+  runtime `handle` dispatch; multi-shot algebraic effects are pending.
 - Borrow checking: implemented as NLL liveness, move/maybe-moved and
   storage-lifetime analysis; explicit lifetime syntax is pending.
 - Query database: pending (P3); the current checker runs per module.

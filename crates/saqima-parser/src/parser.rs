@@ -1459,6 +1459,7 @@ impl Parser {
             TokenKind::While => self.parse_while(),
             TokenKind::Loop => self.parse_loop(),
             TokenKind::For => self.parse_for(),
+            TokenKind::Handle => self.parse_handle(),
             TokenKind::Await => {
                 let start = self.bump().span.start;
                 let expr = self.parse_unary()?;
@@ -1607,6 +1608,21 @@ impl Parser {
         Ok(Expr::For {
             pattern,
             iter: Box::new(iter),
+            body,
+            span: Span::new(start, end),
+        })
+    }
+
+    fn parse_handle(&mut self) -> Result<Expr, ParseError> {
+        let start = self.expect(&TokenKind::Handle)?.span.start;
+        let effect = self.parse_path(false)?;
+        self.expect(&TokenKind::With)?;
+        let handler = self.parse_expr()?;
+        let body = self.parse_block()?;
+        let end = body.span.end;
+        Ok(Expr::Handle {
+            effect,
+            handler: Box::new(handler),
             body,
             span: Span::new(start, end),
         })

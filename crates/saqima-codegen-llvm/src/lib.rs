@@ -51,6 +51,8 @@ pub struct CodegenOptions {
     pub cpu_features: Vec<String>,
     pub panic_abort: bool,
     pub emit_debug_symbols: bool,
+    /// Emit the effect-runtime definitions (one module per executable).
+    pub effect_runtime: bool,
 }
 
 impl Default for CodegenOptions {
@@ -62,6 +64,7 @@ impl Default for CodegenOptions {
             cpu_features: Vec::new(),
             panic_abort: false,
             emit_debug_symbols: true,
+            effect_runtime: true,
         }
     }
 }

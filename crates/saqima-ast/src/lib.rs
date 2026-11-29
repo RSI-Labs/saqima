@@ -452,6 +452,12 @@ pub enum Expr {
         body: Block,
         span: Span,
     },
+    Handle {
+        effect: Path,
+        handler: Box<Expr>,
+        body: Block,
+        span: Span,
+    },
     Block(Block),
     AsyncBlock {
         block: Block,
@@ -504,6 +510,7 @@ impl Expr {
             | Expr::While { span, .. }
             | Expr::Loop { span, .. }
             | Expr::For { span, .. }
+            | Expr::Handle { span, .. }
             | Expr::AsyncBlock { span, .. }
             | Expr::Await { span, .. }
             | Expr::Try { span, .. }

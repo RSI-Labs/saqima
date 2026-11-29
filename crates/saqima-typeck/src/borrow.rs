@@ -350,6 +350,15 @@ impl<'a> Builder<'a> {
                 }
             }
             TypedExprKind::DynCoerce { expr, .. } => self.emit_value(expr),
+            TypedExprKind::EffectCall { args, .. } => {
+                for arg in args {
+                    self.emit_value(arg);
+                }
+            }
+            TypedExprKind::HandleEffect { handler, body, .. } => {
+                self.emit_value(handler);
+                self.walk_block(body, false);
+            }
             TypedExprKind::Binary { lhs, rhs, .. } => {
                 self.emit_value(lhs);
                 self.emit_value(rhs);

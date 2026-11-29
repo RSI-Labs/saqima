@@ -17,7 +17,7 @@ and compile to a native executable. It is the contract behind
 | `impl Trait for Type` | yes | static dispatch | yes | methods are statically dispatched by receiver type |
 | `trait` declarations | yes | collected, not checked for coherence | n/a | dynamic dispatch pending |
 | generics | yes | inference + monomorphization + trait bounds | yes | generic structs/enums/functions/methods; imported bodies; bounds checked and propagated |
-| `effect` + `!{...}` | yes | declared/inferred, public enforcement | metadata only | runtime handlers pending |
+| `effect` + `!{...}` | yes | declared/inferred, public enforcement, handler masking | yes | dynamic handler stack, `handle Effect with Handler { ... }`, vtable dispatch |
 | `let` / `var` | yes | yes | yes | local inference |
 | `if` / `else` | yes | yes | yes | |
 | `while` / `loop` | yes | yes | yes | `break` / `continue` |
@@ -94,8 +94,13 @@ saq run examples/features.sqi
 - Public functions must declare every effect their body uses.
 - Private functions infer their effects, and callers see the inferred set.
 - Effect metadata is emitted into `.smi` and the ABI descriptor.
-- Runtime handler dispatch is not implemented; effects are a checking contract
-  in v0.
+- `handle Effect with Handler { ... }` installs a handler; the handled effect
+  is masked inside the body, so a pure function can handle an effectful call.
+- Handlers are structs implementing the effect (`impl Effect for Handler`)
+  with `&self` / `&mut self` operations.
+- Runtime dispatch is through a single-threaded handler stack and
+  module-private vtables. Missing handlers trap with exit code 101.
+- Multi-shot algebraic effects and continuations are not implemented.
 
 ### Async
 
@@ -112,7 +117,7 @@ saq run examples/features.sqi
 3. Multi-trait objects (`dyn A + B`), trait upcasting, trait coherence and
    generic impls as dynamic-dispatch targets.
 4. Nested enum payloads in codegen.
-5. Real async state machines and runtime.
+5. Real async state machines and runtime; multi-shot algebraic effects.
 6. Canonical IR serialization and a persistent query database.
 7. Formatter, linter and completion/rename in the LSP.
 8. HTTP registry and remote workers.

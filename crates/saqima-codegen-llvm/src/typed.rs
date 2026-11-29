@@ -237,6 +237,7 @@ impl<'a> Emitter<'a> {
                 .push_str(&format!("declare {ret} @{symbol}({params})\n"));
         }
         self.out.push('\n');
+        self.emit_effect_runtime();
 
         let functions: Vec<TypedFunction> = self.resolved.values().cloned().collect();
         for function in &functions {
@@ -247,6 +248,121 @@ impl<'a> Emitter<'a> {
         self.emit_globals();
 
         Ok(self.out.clone())
+    }
+
+    fn emit_effect_runtime(&mut self) {
+        if !self.options.effect_runtime {
+            self.out.push_str(
+                "declare void @saq_effect_push(i32, ptr, ptr)\n\
+                 declare void @saq_effect_pop()\n\
+                 declare ptr @saq_effect_context(i32)\n\
+                 declare ptr @saq_effect_slot(i32, i32)\n\
+                 declare void @saq_effect_missing(i32)\n\n",
+            );
+            return;
+        }
+        self.out.push_str(
+            r#"%saq_effect_frame = type { i32, ptr, ptr }
+
+@saq_effect_stack = internal global [64 x %saq_effect_frame] zeroinitializer
+@saq_effect_depth = internal global i32 0
+
+define void @saq_effect_push(i32 %id, ptr %ctx, ptr %vtable) {
+entry:
+  %depth = load i32, ptr @saq_effect_depth
+  %full = icmp sge i32 %depth, 64
+  br i1 %full, label %full_bb, label %store_bb
+full_bb:
+  call void @saq_effect_missing(i32 %id)
+  unreachable
+store_bb:
+  %idx = sext i32 %depth to i64
+  %frame = getelementptr inbounds [64 x %saq_effect_frame], ptr @saq_effect_stack, i64 0, i64 %idx
+  %id_slot = getelementptr inbounds %saq_effect_frame, ptr %frame, i32 0, i32 0
+  store i32 %id, ptr %id_slot
+  %ctx_slot = getelementptr inbounds %saq_effect_frame, ptr %frame, i32 0, i32 1
+  store ptr %ctx, ptr %ctx_slot
+  %vt_slot = getelementptr inbounds %saq_effect_frame, ptr %frame, i32 0, i32 2
+  store ptr %vtable, ptr %vt_slot
+  %next = add i32 %depth, 1
+  store i32 %next, ptr @saq_effect_depth
+  ret void
+}
+
+define void @saq_effect_pop() {
+entry:
+  %depth = load i32, ptr @saq_effect_depth
+  %next = sub i32 %depth, 1
+  store i32 %next, ptr @saq_effect_depth
+  ret void
+}
+
+define ptr @saq_effect_context(i32 %id) {
+entry:
+  %depth = load i32, ptr @saq_effect_depth
+  br label %loop
+loop:
+  %i = phi i32 [ %depth, %entry ], [ %prev, %next ]
+  %done = icmp sle i32 %i, 0
+  br i1 %done, label %missing, label %check
+check:
+  %prev = sub i32 %i, 1
+  %idx = sext i32 %prev to i64
+  %frame = getelementptr inbounds [64 x %saq_effect_frame], ptr @saq_effect_stack, i64 0, i64 %idx
+  %id_slot = getelementptr inbounds %saq_effect_frame, ptr %frame, i32 0, i32 0
+  %stored = load i32, ptr %id_slot
+  %match = icmp eq i32 %stored, %id
+  br i1 %match, label %found, label %next
+next:
+  br label %loop
+found:
+  %ctx_slot = getelementptr inbounds %saq_effect_frame, ptr %frame, i32 0, i32 1
+  %ctx = load ptr, ptr %ctx_slot
+  ret ptr %ctx
+missing:
+  call void @saq_effect_missing(i32 %id)
+  unreachable
+}
+
+define ptr @saq_effect_slot(i32 %id, i32 %slot) {
+entry:
+  %depth = load i32, ptr @saq_effect_depth
+  br label %loop
+loop:
+  %i = phi i32 [ %depth, %entry ], [ %prev, %next ]
+  %done = icmp sle i32 %i, 0
+  br i1 %done, label %missing, label %check
+check:
+  %prev = sub i32 %i, 1
+  %idx = sext i32 %prev to i64
+  %frame = getelementptr inbounds [64 x %saq_effect_frame], ptr @saq_effect_stack, i64 0, i64 %idx
+  %id_slot = getelementptr inbounds %saq_effect_frame, ptr %frame, i32 0, i32 0
+  %stored = load i32, ptr %id_slot
+  %match = icmp eq i32 %stored, %id
+  br i1 %match, label %found, label %next
+next:
+  br label %loop
+found:
+  %vt_slot = getelementptr inbounds %saq_effect_frame, ptr %frame, i32 0, i32 2
+  %vtable = load ptr, ptr %vt_slot
+  %slot_idx = sext i32 %slot to i64
+  %entry_ptr = getelementptr inbounds ptr, ptr %vtable, i64 %slot_idx
+  %function = load ptr, ptr %entry_ptr
+  ret ptr %function
+missing:
+  call void @saq_effect_missing(i32 %id)
+  unreachable
+}
+
+define void @saq_effect_missing(i32 %id) {
+entry:
+  call i32 (ptr, ...) @printf(ptr @.fmt_effect_missing, i32 %id)
+  call void @exit(i32 101)
+  unreachable
+}
+
+"#,
+        );
     }
 
     fn collect_instantiations(&mut self) -> Result<(), CodegenError> {
@@ -491,6 +607,12 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_globals(&mut self) {
+        if self.options.effect_runtime {
+            self.globals.push(
+                "@.fmt_effect_missing = private unnamed_addr constant [30 x i8] c\"missing effect handler id %d\\0A\\00\""
+                    .to_string(),
+            );
+        }
         for global in &self.vtable_globals {
             self.globals.push(global.clone());
         }
@@ -826,6 +948,16 @@ impl<'a> Emitter<'a> {
                     ty: expr.ty.clone(),
                 })
             }
+            TypedExprKind::EffectCall {
+                effect,
+                method,
+                args,
+            } => self.gen_effect_call(effect, method, args, &expr.ty),
+            TypedExprKind::HandleEffect {
+                effect,
+                handler,
+                body,
+            } => self.gen_handle(effect, handler, body, &expr.ty),
             TypedExprKind::Builtin { name, args } => self.gen_builtin(name, args),
             TypedExprKind::Binary { op, lhs, rhs } => {
                 let lhs = self.gen_expr(lhs)?;
@@ -2031,6 +2163,166 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    fn effect_method_names(&self, effect: &str) -> Result<Vec<String>, CodegenError> {
+        let methods = self.program.effect_methods.get(effect).ok_or_else(|| {
+            CodegenError::Unsupported(format!("effect `{effect}` is not visible to this module"))
+        })?;
+        Ok(methods.keys().cloned().collect())
+    }
+
+    fn effect_vtable_for(&mut self, effect: &str, handler: &Ty) -> Result<String, CodegenError> {
+        let key = format!("effect.{}.{}", sanitize(effect), ty_tag(handler));
+        let global = format!("@evtable.{key}");
+        if self.vtables.contains_key(&key) {
+            return Ok(global);
+        }
+        let methods = self.effect_method_names(effect)?;
+        let type_name = concrete_type_name(handler).ok_or_else(|| {
+            CodegenError::Unsupported(format!(
+                "effect handler must be a struct, found `{}`",
+                handler.display()
+            ))
+        })?;
+        let exact = format!("{effect}|{}", handler.display());
+        let head = format!("{effect}|{type_name}");
+        let module = self
+            .program
+            .effect_impl_modules
+            .get(&exact)
+            .or_else(|| self.program.effect_impl_modules.get(&head))
+            .cloned()
+            .unwrap_or_else(|| self.program.module.clone());
+        let mut entries = Vec::new();
+        for method in &methods {
+            let method_key = format!("{type_name}::{method}");
+            let symbol = if self.program.methods.contains_key(&method_key) {
+                symbol(&self.program.module, &method_key)
+            } else if let Some(function) = self
+                .program
+                .external_method_bodies
+                .values()
+                .find(|function| function.module == module && function.name == method_key)
+            {
+                symbol(&function.module, &function.name)
+            } else {
+                return Err(CodegenError::Unsupported(format!(
+                    "effect handler `{}` is missing method `{method_key}`",
+                    handler.display()
+                )));
+            };
+            entries.push(format!("ptr @{symbol}"));
+        }
+        self.vtable_globals.push(format!(
+            "{global} = private unnamed_addr constant [{} x ptr] [{}]",
+            entries.len(),
+            entries.join(", ")
+        ));
+        self.vtables.insert(key, global.clone());
+        Ok(global)
+    }
+
+    fn gen_effect_call(
+        &mut self,
+        effect: &str,
+        method: &str,
+        args: &[TypedExpr],
+        result_ty: &Ty,
+    ) -> Result<Value, CodegenError> {
+        let methods = self.effect_method_names(effect)?;
+        let index = methods
+            .iter()
+            .position(|candidate| candidate == method)
+            .ok_or_else(|| {
+                CodegenError::Unsupported(format!("effect `{effect}` has no operation `{method}`"))
+            })?;
+        let id = effect_id(effect);
+        let context = self.new_temp();
+        self.out.push_str(&format!(
+            "  {context} = call ptr @saq_effect_context(i32 {id})\n"
+        ));
+        let function = self.new_temp();
+        self.out.push_str(&format!(
+            "  {function} = call ptr @saq_effect_slot(i32 {id}, i32 {index})\n"
+        ));
+        let values = args
+            .iter()
+            .map(|arg| self.gen_expr(arg))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut operands = vec![format!("ptr {context}")];
+        for value in &values {
+            operands.push(self.typed_operand(value)?);
+        }
+        let operands = operands.join(", ");
+        if *result_ty == Ty::Unit {
+            self.out
+                .push_str(&format!("  call void {function}({operands})\n"));
+            Ok(Value::unit())
+        } else {
+            let ret = self.llvm_ty(result_ty)?;
+            let temp = self.new_temp();
+            self.out
+                .push_str(&format!("  {temp} = call {ret} {function}({operands})\n"));
+            Ok(Value {
+                operand: temp,
+                ty: result_ty.clone(),
+            })
+        }
+    }
+
+    fn gen_handle(
+        &mut self,
+        effect: &str,
+        handler: &TypedExpr,
+        body: &TypedBlock,
+        ty: &Ty,
+    ) -> Result<Value, CodegenError> {
+        let handler_value = self.gen_expr(handler)?;
+        let handler_ty = self.llvm_ty(&handler_value.ty)?;
+        let context = self.new_temp();
+        self.out
+            .push_str(&format!("  {context} = alloca {handler_ty}\n"));
+        self.out.push_str(&format!(
+            "  store {handler_ty} {}, ptr {context}\n",
+            handler_value.operand
+        ));
+        let vtable = self.effect_vtable_for(effect, &handler_value.ty)?;
+        let id = effect_id(effect);
+        self.out.push_str(&format!(
+            "  call void @saq_effect_push(i32 {id}, ptr {context}, ptr {vtable})\n"
+        ));
+        let result_slot = if *ty == Ty::Unit {
+            None
+        } else {
+            let slot = self.new_temp();
+            let llvm_ty = self.llvm_ty(ty)?;
+            self.out.push_str(&format!("  {slot} = alloca {llvm_ty}\n"));
+            Some((slot, llvm_ty))
+        };
+        self.terminated = false;
+        let body_value = self.emit_block_value(body)?;
+        if !self.terminated {
+            if let (Some((slot, llvm_ty)), Some(value)) = (&result_slot, body_value) {
+                self.out.push_str(&format!(
+                    "  store {llvm_ty} {}, ptr {slot}\n",
+                    value.operand
+                ));
+            }
+            self.out.push_str("  call void @saq_effect_pop()\n");
+        }
+        self.terminated = false;
+        if let Some((slot, llvm_ty)) = result_slot {
+            let temp = self.new_temp();
+            self.out
+                .push_str(&format!("  {temp} = load {llvm_ty}, ptr {slot}\n"));
+            Ok(Value {
+                operand: temp,
+                ty: ty.clone(),
+            })
+        } else {
+            Ok(Value::unit())
+        }
+    }
+
     fn gen_place(&mut self, expr: &TypedExpr) -> Result<String, CodegenError> {
         match &expr.kind {
             TypedExprKind::Local(id) => {
@@ -2413,6 +2705,15 @@ fn rewrite_expr(expr: &mut TypedExpr, resolver: &mut FunctionResolver) -> Result
             }
         }
         TypedExprKind::DynCoerce { expr, .. } => rewrite_expr(expr, resolver)?,
+        TypedExprKind::EffectCall { args, .. } => {
+            for arg in args {
+                rewrite_expr(arg, resolver)?;
+            }
+        }
+        TypedExprKind::HandleEffect { handler, body, .. } => {
+            rewrite_expr(handler, resolver)?;
+            rewrite_block(body, resolver)?;
+        }
         TypedExprKind::Binary { lhs, rhs, .. } => {
             rewrite_expr(lhs, resolver)?;
             rewrite_expr(rhs, resolver)?;
@@ -2776,6 +3077,15 @@ fn collect_expr_types(expr: &TypedExpr, queue: &mut Vec<Ty>) {
             }
         }
         TypedExprKind::DynCoerce { expr, .. } => collect_expr_types(expr, queue),
+        TypedExprKind::EffectCall { args, .. } => {
+            for arg in args {
+                collect_expr_types(arg, queue);
+            }
+        }
+        TypedExprKind::HandleEffect { handler, body, .. } => {
+            collect_expr_types(handler, queue);
+            collect_block_types(body, queue);
+        }
         TypedExprKind::Binary { lhs, rhs, .. } => {
             collect_expr_types(lhs, queue);
             collect_expr_types(rhs, queue);
@@ -2953,6 +3263,15 @@ fn substitute_expr(expr: &mut TypedExpr, substitution: &BTreeMap<String, Ty>) {
             }
         }
         TypedExprKind::DynCoerce { expr, .. } => substitute_expr(expr, substitution),
+        TypedExprKind::EffectCall { args, .. } => {
+            for arg in args {
+                substitute_expr(arg, substitution);
+            }
+        }
+        TypedExprKind::HandleEffect { handler, body, .. } => {
+            substitute_expr(handler, substitution);
+            *body = substitute_block(body, substitution);
+        }
         TypedExprKind::Binary { lhs, rhs, .. } => {
             substitute_expr(lhs, substitution);
             substitute_expr(rhs, substitution);
@@ -3131,6 +3450,11 @@ fn bit_width(ty: &Ty) -> u32 {
         Ty::I128 | Ty::U128 => 128,
         _ => 0,
     }
+}
+
+fn effect_id(name: &str) -> u32 {
+    let hash = saqima_common::hash_bytes(name.as_bytes());
+    u32::from_le_bytes([hash[0], hash[1], hash[2], hash[3]]) & 0x7fff_ffff
 }
 
 fn generic_type_key(name: &str, args: &[Ty]) -> String {
@@ -3599,6 +3923,61 @@ mod tests {
             }
             "#);
         assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn compiles_runtime_effect_handlers() {
+        let (code, _) = run(r#"
+            module demo;
+            effect Network { fn get(url: String) -> i32; }
+            struct Mock { value: i32 }
+            impl Network for Mock {
+                fn get(&self, url: String) -> i32 { self.value }
+            }
+            fn fetch() -> i32 !{Network} { Network.get("x") }
+            fn main() -> i32 {
+                handle Network with Mock { value: 42 } {
+                    fetch()
+                }
+            }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn compiles_nested_effect_handlers() {
+        let (code, _) = run(r#"
+            module demo;
+            effect Network { fn get(url: String) -> i32; }
+            struct Outer { value: i32 }
+            struct Inner { value: i32 }
+            impl Network for Outer { fn get(&self, url: String) -> i32 { self.value } }
+            impl Network for Inner { fn get(&self, url: String) -> i32 { self.value } }
+            fn main() -> i32 {
+                handle Network with Outer { value: 1 } {
+                    handle Network with Inner { value: 42 } {
+                        Network.get("x")
+                    }
+                }
+            }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn missing_effect_handler_traps_at_runtime() {
+        let (code, stdout) = run(r#"
+            module demo;
+            effect Network { fn get(url: String) -> i32; }
+            struct Mock { value: i32 }
+            impl Network for Mock {
+                fn get(&self, url: String) -> i32 { self.value }
+            }
+            fn fetch() -> i32 !{Network} { Network.get("x") }
+            fn main() -> i32 { fetch() }
+            "#);
+        assert_ne!(code, 0);
+        assert!(stdout.contains("missing effect handler"));
     }
 
     #[test]

@@ -120,6 +120,12 @@ pub struct TypedProgram {
     pub traits: BTreeSet<String>,
     /// Defining module for each trait implementation key.
     pub trait_impl_modules: BTreeMap<String, String>,
+    /// Effect operation signatures, keyed by effect then operation.
+    pub effect_methods: BTreeMap<String, BTreeMap<String, FnSig>>,
+    /// Effect implementation keys (`Effect|HandlerType`).
+    pub effect_impls: BTreeSet<String>,
+    /// Defining module for each effect implementation key.
+    pub effect_impl_modules: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -134,6 +140,9 @@ pub struct Externals {
     pub trait_methods: BTreeMap<String, BTreeMap<String, FnSig>>,
     pub traits: BTreeSet<String>,
     pub trait_impl_modules: BTreeMap<String, String>,
+    pub effect_methods: BTreeMap<String, BTreeMap<String, FnSig>>,
+    pub effect_impls: BTreeSet<String>,
+    pub effect_impl_modules: BTreeMap<String, String>,
     pub effects: BTreeSet<String>,
 }
 
@@ -149,6 +158,9 @@ impl Externals {
             && self.trait_methods.is_empty()
             && self.traits.is_empty()
             && self.trait_impl_modules.is_empty()
+            && self.effect_methods.is_empty()
+            && self.effect_impls.is_empty()
+            && self.effect_impl_modules.is_empty()
             && self.effects.is_empty()
     }
 
@@ -216,6 +228,18 @@ impl Externals {
         }
         for (key, module) in &other.trait_impl_modules {
             self.trait_impl_modules.insert(key.clone(), module.clone());
+        }
+        for (effect, methods) in &other.effect_methods {
+            let entry = self.effect_methods.entry(effect.clone()).or_default();
+            for (name, signature) in methods {
+                entry.insert(name.clone(), signature.clone());
+            }
+        }
+        for implementation in &other.effect_impls {
+            self.effect_impls.insert(implementation.clone());
+        }
+        for (key, module) in &other.effect_impl_modules {
+            self.effect_impl_modules.insert(key.clone(), module.clone());
         }
         Ok(())
     }
@@ -339,6 +363,16 @@ pub enum TypedExprKind {
     DynCoerce {
         expr: Box<TypedExpr>,
         trait_name: String,
+    },
+    EffectCall {
+        effect: String,
+        method: String,
+        args: Vec<TypedExpr>,
+    },
+    HandleEffect {
+        effect: String,
+        handler: Box<TypedExpr>,
+        body: TypedBlock,
     },
     Builtin {
         name: String,

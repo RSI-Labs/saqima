@@ -11,5 +11,6 @@
 /examples/*.out
 /examples/borrows
 /examples/dyn
+/examples/effects
 /examples/features
 /examples/hello

@@ -24,6 +24,10 @@ pub trait Describe {
     fn describe(&self) -> i32;
 }
 
+pub effect Telemetry {
+    fn record(event: String) -> i32;
+}
+
 impl Describe for Pair<i32> {
     fn describe(&self) -> i32 {
         self.first + self.second
@@ -73,6 +77,10 @@ pub fn describe<T: Describe>(value: T) -> i32 {
 
 pub fn describe_dyn(value: &dyn Describe) -> i32 {
     value.describe()
+}
+
+pub fn trace() -> i32 !{Telemetry} {
+    Telemetry.record("tick")
 }
 
 pub fn identity<T>(value: T) -> T {

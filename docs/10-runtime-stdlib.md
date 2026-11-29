@@ -154,6 +154,8 @@ does not change the frontend or the module boundary.
 | `block_on` thread executor | implemented |
 | capability set | implemented |
 | effect context | implemented |
+| runtime effect handler stack / vtable dispatch | implemented (single-threaded, single-shot) |
+| multi-shot algebraic effects | planned |
 | eager async/await lowering | implemented (no suspension) |
 | multi-thread executor | planned |
 | reactor/timer | planned |

@@ -12,6 +12,16 @@ impl Describe for Local {
     }
 }
 
+struct TelemetryHandler {
+    value: i32,
+}
+
+impl Telemetry for TelemetryHandler {
+    fn record(&self, event: String) -> i32 {
+        self.value
+    }
+}
+
 fn main() -> i32 {
     let pair: Pair<i32> = make_pair(40, 2);
     let base = twice(pair.first());
@@ -33,5 +43,9 @@ fn main() -> i32 {
     let local = Local { id: 5 };
     let dynamic_local = describe_dyn(&local);
     let _ = dynamic_pair + dynamic_local;
+    let traced = handle Telemetry with TelemetryHandler { value: 7 } {
+        trace()
+    };
+    let _ = traced;
     counter.add(extra + echoed)
 }

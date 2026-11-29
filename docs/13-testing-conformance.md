@@ -186,9 +186,10 @@ Release gates:
 cargo test --workspace
 ```
 
-The workspace includes 198 tests across 20 crates, covering lexer, parser,
+The workspace includes 208 tests across 20 crates, covering lexer, parser,
 type/effect/ownership checking, generic structs/enums/methods and generic
-receivers, trait-bound solving, dynamic `&dyn` dispatch and vtables,
+receivers, trait-bound solving, dynamic `&dyn` dispatch and vtables, runtime effect
+ handlers and vtable dispatch,
  enum struct/nested payload layouts, LLVM compilation and execution, project ordering/interface hashes/
 cross-module imported methods, generics, generic layouts and private-helper
 closure, interface hashing, ABI

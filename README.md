@@ -38,6 +38,7 @@ Rust workspace that proves the architecture end to end:
 - `saq` CLI, including `build`, `run`, `lsp`, `abi` and `package resolve`;
 - NLL borrow checking with liveness, alias classes and storage lifetimes;
 - static trait bounds and dynamic `&dyn Trait` dispatch with private vtables;
+- runtime effect handlers with `handle Effect with Handler { ... }`;
 - project-level multi-module loading, ordering, interface hashes and linking;
 - runtime `block_on` and capability vocabulary;
 - LSP diagnostics and JSON-RPC framing.

@@ -1173,3 +1173,126 @@ fn checks_dyn_coercion_in_let_and_return() {
     );
     assert_eq!(program.functions["main"].body.ty, Ty::I32);
 }
+
+#[test]
+fn checks_effect_handlers() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        effect Network { fn get(url: String) -> i32; }
+        struct Mock { value: i32 }
+        impl Network for Mock {
+            fn get(&self, url: String) -> i32 { self.value }
+        }
+        fn fetch() -> i32 !{Network} { Network.get("https://example.com") }
+        fn main() -> i32 {
+            handle Network with Mock { value: 42 } {
+                fetch()
+            }
+        }
+        "#,
+    );
+    assert!(program.functions["main"].effects.is_empty());
+    assert!(program.functions["fetch"].effects.contains("Network"));
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}
+
+#[test]
+fn nested_effect_handlers_shadow() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        effect Network { fn get(url: String) -> i32; }
+        struct Outer { value: i32 }
+        struct Inner { value: i32 }
+        impl Network for Outer { fn get(&self, url: String) -> i32 { self.value } }
+        impl Network for Inner { fn get(&self, url: String) -> i32 { self.value } }
+        fn main() -> i32 {
+            handle Network with Outer { value: 1 } {
+                handle Network with Inner { value: 42 } {
+                    Network.get("x")
+                }
+            }
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}
+
+#[test]
+fn rejects_unhandled_public_effect() {
+    assert_error(
+        r#"
+        module demo;
+        effect Network { fn get(url: String) -> i32; }
+        pub fn fetch() -> i32 { Network.get("x") }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1012",
+    );
+}
+
+#[test]
+fn rejects_mismatched_handler_method() {
+    assert_error(
+        r#"
+        module demo;
+        effect Network { fn get(url: String) -> i32; }
+        struct Mock { value: i32 }
+        impl Network for Mock {
+            fn get(&self, url: String) -> bool { true }
+        }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1023",
+    );
+}
+
+#[test]
+fn rejects_handler_missing_operation() {
+    assert_error(
+        r#"
+        module demo;
+        effect Network { fn get(url: String) -> i32; }
+        struct Mock { value: i32 }
+        impl Network for Mock {}
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1023",
+    );
+}
+
+#[test]
+fn rejects_handle_with_non_implementing_type() {
+    assert_error(
+        r#"
+        module demo;
+        effect Network { fn get(url: String) -> i32; }
+        struct Plain { value: i32 }
+        fn main() -> i32 {
+            handle Network with Plain { value: 1 } {
+                Network.get("x")
+            }
+        }
+        "#,
+        "SAQ1023",
+    );
+}
+
+#[test]
+fn rejects_return_inside_handle_body() {
+    assert_error(
+        r#"
+        module demo;
+        effect Network { fn get(url: String) -> i32; }
+        struct Mock { value: i32 }
+        impl Network for Mock { fn get(&self, url: String) -> i32 { self.value } }
+        fn main() -> i32 {
+            handle Network with Mock { value: 1 } {
+                return 1;
+            }
+        }
+        "#,
+        "SAQ1024",
+    );
+}

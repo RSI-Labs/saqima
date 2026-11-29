@@ -89,7 +89,7 @@ Status values:
 | Part III | structs/enums/traits/generics | docs/04, 19, 22 | static and dynamic trait dispatch (`&dyn`), generics and trait bounds done; associated types/upcasting pending |
 | Part IV | functions/closures | docs/04 | parser done; semantics planned |
 | Part V | ownership/lifetimes/unsafe | docs/04, 19 | NLL borrow/storage lifetimes implemented; explicit lifetime syntax, drop glue and unsafe checking pending |
-| Part VI | effects/handlers | docs/04, 05 | syntax; checker/handlers planned |
+| Part VI | effects/handlers | docs/04, 05, 19, 22 | effect checking, propagation, masking and runtime handler stack done; multi-shot algebraic effects pending |
 | Part VII | async/threads/tasks/processes | docs/04, 05, 10 | syntax + handle ABI; runtime planned |
 | Part VIII | control flow/patterns/defer | docs/04, crates/saqima-parser | parser done; typeck planned |
 | Part IX | modules/packages | docs/04, 09, 22 | project multi-module builds, generic structs/enums/methods and receivers, trait bounds, enum struct payloads, imported bodies, private helper closure, manifest, resolver and registry done |
@@ -103,7 +103,7 @@ Status values:
 | Part XVII | diagnostics/LSP/agent interface | docs/03, 11, crates/saqima-lsp | diagnostics + JSON-RPC done; navigation stubs |
 | Part XVIII | runtime/platform | docs/10, crates/saqima-runtime | block_on done |
 | Part XIX | versioning | docs/05, crates/saqima-common | constants done |
-| Part XX | testing/conformance | docs/13 | 198 tests; full conformance suites planned |
+| Part XX | testing/conformance | docs/13 | 208 tests; full conformance suites planned |
 | Part XXI | example program | examples/hello.sqi | subset done |
 | Part XXII | roadmap | docs/14 | done |
 | Part XXIII | decisions/deferred | docs/16 | done |

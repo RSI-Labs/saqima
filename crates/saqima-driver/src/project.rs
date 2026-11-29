@@ -336,7 +336,9 @@ impl Project {
             let Some(program) = &module.program else {
                 continue;
             };
-            let ir = emit_llvm_ir(program, options).map_err(codegen_error)?;
+            let mut module_options = options.clone();
+            module_options.effect_runtime = program.functions.contains_key("main");
+            let ir = emit_llvm_ir(program, &module_options).map_err(codegen_error)?;
             let path = temp.join(format!(
                 "saqima-{}-{}.ll",
                 std::process::id(),
@@ -461,6 +463,7 @@ mod tests {
             pub enum Choice<T> { None, Some(T) }
             pub enum Outcome { Empty, Pair(Pair<i32>), Labeled(Pair<i32>, i32) }
             pub trait Describe { fn describe(&self) -> i32; }
+            pub effect Telemetry { fn record(event: String) -> i32; }
             impl Describe for Pair<i32> {
                 fn describe(&self) -> i32 { self.first + self.second }
             }
@@ -495,6 +498,9 @@ mod tests {
             pub fn describe_dyn(value: &dyn Describe) -> i32 {
                 value.describe()
             }
+            pub fn trace() -> i32 !{Telemetry} {
+                Telemetry.record("tick")
+            }
             pub fn identity<T>(value: T) -> T { value }
             pub fn twice<T>(value: T) -> T { identity(value) }
             "#,
@@ -508,6 +514,10 @@ mod tests {
             struct Local { id: i32 }
             impl Describe for Local {
                 fn describe(&self) -> i32 { self.id }
+            }
+            struct TelemetryHandler { value: i32 }
+            impl Telemetry for TelemetryHandler {
+                fn record(&self, event: String) -> i32 { self.value }
             }
             fn main() -> i32 {
                 let pair: Pair<i32> = make_pair(40, 2);
@@ -530,6 +540,10 @@ mod tests {
                 let local = Local { id: 5 };
                 let dynamic_local = describe_dyn(&local);
                 let _ = dynamic_pair + dynamic_local;
+                let traced = handle Telemetry with TelemetryHandler { value: 7 } {
+                    trace()
+                };
+                let _ = traced;
                 counter.add(extra + echoed)
             }
             "#,

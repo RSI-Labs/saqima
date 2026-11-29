@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (20 crates)
-total tests: 198
+total tests: 208
 ```
 
 Coverage includes:
@@ -40,8 +40,8 @@ Coverage includes:
   definite-initialization checks;
 - structs, generic structs/enums, struct/nested generic enum payloads, arrays,
   `for`, inherent and generic methods, generic receivers, static trait dispatch,
-  trait-bound solving/dispatch, dynamic `&dyn` / `&mut dyn` dispatch, generic
-  inference and the `?` operator;
+  trait-bound solving/dispatch, dynamic `&dyn` / `&mut dyn` dispatch, runtime
+  effect handlers, generic inference and the `?` operator;
 - project-level module loading, ordering, interface hashes, external symbols,
   imported methods/generic functions/generic methods, private-helper closure
   and cross-module linking;
@@ -97,16 +97,16 @@ source hash → interface hash → action key → LLVM IR → executable → act
 $ saq check examples/project
 project: examples/project
 modules: 2
-  lib.math  d148ded7eeb2d10fbc17afe7b32a8a45f30e9fc159da999ad0848412b961b9c6  0 diagnostic(s)
-  app.main  aece71bd11600982a178a00e07dc9afb91a82ac4531a2d311e2ed3ab4d3a9c32  0 diagnostic(s)
+  lib.math  548bfa18b82e513c7f7df7e1bf887184dff43ad0468cc60c7b946d4535d88bbc  0 diagnostic(s)
+  app.main  600c95a185d9fc4d405f66348ddb13dcbdf9509dff6d7469b59eff5b0767b99c  0 diagnostic(s)
 
 $ saq build examples/project --optimization release --run
 project cache: miss
 project: examples/project
 modules: 2
-  lib.math  d148ded7...
-  app.main  aece71bd...
-project key: 3581d309...
+  lib.math  548bfa18...
+  app.main  600c95a1...
+project key: e213d179...
 output: examples/project.out
 exit code: 42
 ```
@@ -196,6 +196,35 @@ cannot call a `&mut self` method; `&mut dyn` can. Non-object-safe traits
 Cross-module dynamic dispatch is covered by `examples/project`: the exported
 trait and an imported implementor are coerced in the app module, while the
 dynamic call lives in the library module.
+
+## 4e. Runtime effect handlers
+
+`examples/effects.sqi` declares two effects, implements one handler struct per
+effect, propagates both effects through `combined`, and installs both handlers:
+
+```text
+$ saq run examples/effects.sqi
+backend: llvm (clang)
+ir hash: e80fa648f255366be7ff58bb27e373249d9ca4bd70e3e8d5d400cfdbcbdb39ef
+output: examples/effects
+exit code: 42
+```
+
+The runtime uses a process-global handler stack (`{ effect_id, context,
+vtable }`). `handle` pushes/pops, effect operations look up the innermost
+matching effect, and vtable slots are sorted by operation name. A program that
+calls an effect without installing a handler traps:
+
+```text
+missing effect handler id <N>
+exit status 101
+```
+
+This is covered by `missing_effect_handler_traps_at_runtime`.
+
+Cross-module effects are covered by `examples/project`: the library declares
+`Telemetry` and calls it from `trace`, while the app defines
+`TelemetryHandler`, implements the effect and installs the handler.
 
 ## 5. Global Manager end-to-end
 
@@ -300,7 +329,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 35 markdown files checked
 all relative links resolve
 20 workspace crates
-~22,600 lines of Rust
+~23,450 lines of Rust
 ```
 
 ## 7. What this does not prove
@@ -309,6 +338,7 @@ all relative links resolve
   borrows;
 - nested enum payloads, associated types, multi-trait objects and trait
   upcasting;
+- multi-shot algebraic effects/continuations and a thread-safe handler stack;
 - real async suspension (v0 executes async functions eagerly);
 - persistent query-database reuse across processes;
 - remote worker execution;

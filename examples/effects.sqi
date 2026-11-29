@@ -1,0 +1,49 @@
+module example.effects;
+
+effect Network {
+    fn get(url: String) -> i32;
+}
+
+effect Clock {
+    fn now() -> i32;
+}
+
+struct MockNetwork {
+    value: i32,
+}
+
+struct MockClock {
+    value: i32,
+}
+
+impl Network for MockNetwork {
+    fn get(&self, url: String) -> i32 {
+        self.value
+    }
+}
+
+impl Clock for MockClock {
+    fn now(&self) -> i32 {
+        self.value
+    }
+}
+
+fn fetch() -> i32 !{Network} {
+    Network.get("https://example.com")
+}
+
+fn time() -> i32 !{Clock} {
+    Clock.now()
+}
+
+fn combined() -> i32 !{Network, Clock} {
+    fetch() + time()
+}
+
+fn main() -> i32 {
+    handle Network with MockNetwork { value: 40 } {
+        handle Clock with MockClock { value: 2 } {
+            combined()
+        }
+    }
+}
