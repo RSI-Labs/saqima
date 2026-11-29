@@ -44,7 +44,7 @@ Rust workspace that proves the architecture end to end:
 - versioned canonical IR, per-function hashes and a persistent SQLite query database with per-function dependency body-check skipping, function-granular reuse, project-wide module/function dependency caches, IR-keyed codegen caching and LRU quotas;
 - project-level multi-module loading, ordering, interface hashes and linking;
 - runtime `block_on` and capability vocabulary;
-- LSP diagnostics, JSON-RPC framing, formatting, lint quick fixes and document-local definition/completion/rename.
+- LSP diagnostics, JSON-RPC framing, formatting, lint quick fixes, document-local definition/completion/rename and hover/signature help.
 
 The full plan is in [`PLAN.md`](PLAN.md) and [`docs/`](docs/README.md).
 The original design drafts live in [`draft/`](draft/).

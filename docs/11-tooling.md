@@ -76,15 +76,20 @@ never block on a full project build.
 - `textDocument/rename` / `textDocument/prepareRename` validate identifiers and
   return a `WorkspaceEdit`. Module symbols rename by name across the file;
   locals are restricted to their enclosing function.
+- `textDocument/hover` uses checked typed HIR for local/parameter types and
+  function/method/struct/enum/field/variant signatures.
+- `textDocument/signatureHelp` walks typed call expressions, returns the
+  signature label and active argument (receiver parameters are skipped for
+  methods; `(` and `,` are advertised triggers).
 - `read_message` / `write_message` implement `Content-Length` framing.
 - `initialize` advertises `definitionProvider`, `completionProvider`,
   `renameProvider` (`prepareProvider`) and the formatting/code-action
   capabilities.
 
 The symbol index is document-local and name-based: there is no project-wide
-index, type-directed member completion, cross-file definition, or
-shadowing-sensitive local rename yet. Semantic tokens, hover type information,
-signature help and cancellation are still planned.
+index or cross-file definition yet. Hover and signature help require the
+document to type-check; incomplete code falls back to completion keywords but
+not typed hover. Semantic tokens and cancellation are still planned.
 
 ## Formatter (`saqfmt`)
 
@@ -278,11 +283,11 @@ status it can poll.
 |---|---|
 | LSP diagnostics + framing | implemented |
 | JSON-RPC initialize / didOpen / didChange / shutdown | implemented |
-| hover | stubbed (returns null) |
+| hover / signature help | implemented from typed HIR |
 | definition / completion / rename | implemented (document-local AST index) |
 | formatting (`textDocument/formatting`) | implemented |
 | lint quick fixes (`textDocument/codeAction`) | implemented |
-| semantic tokens / signature help / cancellation | planned |
+| semantic tokens / cancellation | planned |
 | formatter (`saq fmt` / `saqfmt`) | implemented |
 | linter (`saq lint` / `saqlint`) | implemented (4 AST rules) |
 | test runner (`saq test` / `saqtest`) | implemented |

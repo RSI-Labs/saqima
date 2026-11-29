@@ -100,10 +100,10 @@ Status values:
 | Part XIV | contracts/verification/security | docs/04, 12 | deferred |
 | Part XV | FFI | docs/05, 18, 20 | `extern "C"`/`#[ffi(C)]` declarations, ABI-safe scalar/pointer checking, raw LLVM calls and linker resolution done; headers, callbacks, variadics and C exports pending |
 | Part XVI | toolchain | docs/08, 11, crates/saqima-cli, saqima-format, saqima-lint, saqima-test, saqima-doc | build/run/check/lsp/abi/package resolve plus `saqfmt`/`saqlint`/`saq test`/`saqdoc` |
-| Part XVII | diagnostics/LSP/agent interface | docs/03, 11, crates/saqima-lsp | diagnostics, JSON-RPC, formatting, lint quick fixes and document-local definition/completion/rename done; hover types/workspace index pending |
+| Part XVII | diagnostics/LSP/agent interface | docs/03, 11, crates/saqima-lsp | diagnostics, JSON-RPC, formatting, lint quick fixes, document-local definition/completion/rename and hover/signature help done; workspace index/semantic tokens pending |
 | Part XVIII | runtime/platform | docs/10, crates/saqima-runtime | block_on done |
 | Part XIX | versioning | docs/05, crates/saqima-common | constants done |
-| Part XX | testing/conformance | docs/13 | 413 tests; full conformance suites planned |
+| Part XX | testing/conformance | docs/13 | 418 tests; full conformance suites planned |
 | Part XXI | example program | examples/hello.sqi | subset done |
 | Part XXII | roadmap | docs/14 | done |
 | Part XXIII | decisions/deferred | docs/16 | done |

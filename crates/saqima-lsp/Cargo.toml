@@ -13,6 +13,7 @@ saqima-interface = { path = "../saqima-interface" }
 saqima-lexer = { path = "../saqima-lexer" }
 saqima-lint = { path = "../saqima-lint" }
 saqima-parser = { path = "../saqima-parser" }
+saqima-typeck = { path = "../saqima-typeck" }
 serde.workspace = true
 serde_json.workspace = true
 

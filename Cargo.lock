@@ -1123,6 +1123,7 @@ dependencies = [
  "saqima-lexer",
  "saqima-lint",
  "saqima-parser",
+ "saqima-typeck",
  "serde",
  "serde_json",
  "tempfile",

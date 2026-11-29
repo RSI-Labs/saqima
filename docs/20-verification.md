@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (26 crates)
-total tests: 413
+total tests: 418
 ```
 
 Coverage includes:
@@ -78,6 +78,7 @@ Coverage includes:
   lockfile baseline comparison;
 - generic impl dynamic-dispatch targets with per-instantiation vtable
   specialization;
+- LSP hover types and signature help from checked typed HIR;
 - async task spawn on a work-stealing pool, join/result propagation,
   cooperative cancellation, global shutdown, task async drop and thread-local
   effect handler isolation;
@@ -1425,8 +1426,8 @@ verifies the changed document is formatted on the next request, observes a
 
 `scripts/check.sh` adds an LSP capability smoke test: it sends `initialize` and
 `exit` over framed stdio and verifies `documentFormattingProvider`,
-`codeActionProvider`, `completionProvider` and `renameProvider` are
-advertised.
+`codeActionProvider`, `completionProvider`, `renameProvider` and
+`signatureHelpProvider` are advertised.
 
 Limitations:
 
@@ -1859,6 +1860,72 @@ parameters remain non-object-safe; GATs still cannot appear in trait objects;
 generic impls are still monomorphized per concrete receiver rather than through
 a runtime dictionary.
 
+## 4z. LSP hover types and signature help
+
+Hover uses the checked `TypedProgram`; the document-local symbol index only
+identifies the name under the cursor:
+
+```text
+let value = 1;        hover -> let value: i32
+add(value, 2)         hover -> fn add(a: i32, b: i32) -> i32
+struct Point { x }    hover -> struct Point { x: i32 }
+```
+
+The returned markdown is a `saqima` code block with the symbol's source range.
+Locals/parameters read `TypedFunction.locals`; functions/methods read checked
+signatures and effects; structs/enums show fields/variants.
+
+Signature help walks typed call expressions to find the innermost call
+containing the cursor:
+
+```json
+{
+  "signatures": [{
+    "label": "fn add(a: i32, b: i32) -> i32",
+    "parameters": [{ "label": "a: i32" }, { "label": "b: i32" }]
+  }],
+  "activeSignature": 0,
+  "activeParameter": 1
+}
+```
+
+Method calls skip the receiver in both the label and parameter list. Effect
+operations and common builtins are covered. `initialize` advertises
+`hoverProvider` and:
+
+```json
+"signatureHelpProvider": { "triggerCharacters": ["(", ","] }
+```
+
+Evidence:
+
+```text
+$ cargo test -p saqima-lsp --quiet
+running 23 tests
+.......................
+test result: ok. 23 passed
+```
+
+New coverage:
+
+- `hover_shows_local_and_function_types`
+- `hover_shows_struct_fields_and_handles_unknown_symbols`
+- `signature_help_tracks_the_active_argument`
+- `signature_help_skips_method_receivers`
+- `json_rpc_hover_and_signature_help`
+
+The JSON-RPC test drives `initialize`, `didOpen`, `textDocument/hover`,
+`textDocument/signatureHelp`, `shutdown` and checks the capability and result
+shapes.
+
+`scripts/check.sh` now also verifies `signatureHelpProvider`.
+
+Limitations: hover/signature help require a type-checkable document; hover is
+name/type based and does not infer arbitrary expression types at the cursor;
+signature help does not resolve cross-file imports or methods selected through
+generic specialization; semantic tokens and completion resolve remain future
+work.
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -1962,7 +2029,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 26 workspace crates
-~41,900 lines of Rust
+~42,600 lines of Rust
 ```
 
 ## 7. What this does not prove

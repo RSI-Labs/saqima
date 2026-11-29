@@ -116,6 +116,7 @@ printf '%s' "$lsp_output" | grep -q documentFormattingProvider
 printf '%s' "$lsp_output" | grep -q codeActionProvider
 printf '%s' "$lsp_output" | grep -q completionProvider
 printf '%s' "$lsp_output" | grep -q renameProvider
+printf '%s' "$lsp_output" | grep -q signatureHelpProvider
 
 echo "==> formatter and linter smoke test"
 cargo run -p saqima-cli -- fmt examples/features.sqi > /tmp/saqima-check-formatted.sqi

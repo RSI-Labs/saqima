@@ -14,6 +14,7 @@ use saqima_common::Diagnostic;
 use saqima_driver::{Compiler, DriverError, FunctionReuse};
 use saqima_lint::{lint_source_with, LintOptions, PARSE_ERROR};
 
+mod hover;
 mod symbols;
 use serde_json::{json, Value};
 
@@ -112,6 +113,50 @@ impl LanguageServer {
                 }))
             })
             .collect()
+    }
+
+    /// Hover type/signature information for the symbol at `position`.
+    pub fn hover(&self, uri: &str, line: usize, character: usize) -> Option<Value> {
+        let source = self.document(uri)?;
+        let offset = symbols::offset_at(&source, line, character);
+        let (name, span) = symbols::identifier_at(&source, offset)?;
+        let index = symbols::SymbolIndex::build(&source)?;
+        let definition = index.resolve(&name, offset)?;
+        let checked = self.compiler.check_source(&source, uri);
+        let text = checked
+            .typed
+            .as_ref()
+            .and_then(|program| hover::hover(program, &name, offset, definition.kind))
+            .unwrap_or_else(|| definition.detail.clone());
+        Some(json!({
+            "contents": {
+                "kind": "markdown",
+                "value": format!("```saqima\n{text}\n```"),
+            },
+            "range": span_to_range(&source, span),
+        }))
+    }
+
+    /// Signature help for the innermost call at `position`.
+    pub fn signature_help(&self, uri: &str, line: usize, character: usize) -> Option<Value> {
+        let source = self.document(uri)?;
+        let offset = symbols::offset_at(&source, line, character);
+        let checked = self.compiler.check_source(&source, uri);
+        let program = checked.typed.as_ref()?;
+        let help = hover::signature_help(program, offset)?;
+        let parameters: Vec<Value> = help
+            .parameters
+            .iter()
+            .map(|parameter| json!({ "label": parameter }))
+            .collect();
+        Some(json!({
+            "signatures": [{
+                "label": help.label,
+                "parameters": parameters,
+            }],
+            "activeSignature": 0,
+            "activeParameter": help.active_parameter,
+        }))
     }
 
     /// Completion items for the identifier prefix at `position`.
@@ -399,6 +444,9 @@ pub fn run_loop<R: BufRead, W: Write>(
                                 "completionProvider": {
                                     "triggerCharacters": [".", ":"]
                                 },
+                                "signatureHelpProvider": {
+                                    "triggerCharacters": ["(", ","]
+                                },
                                 "renameProvider": {
                                     "prepareProvider": true
                                 },
@@ -450,9 +498,29 @@ pub fn run_loop<R: BufRead, W: Write>(
                 }
             }
             Some("textDocument/hover") => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let (line, character) = lsp_position(&message, "/params/position");
+                let result = server.hover(uri, line, character).unwrap_or(Value::Null);
                 send(
                     writer,
-                    &json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null }),
+                    &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                )?;
+            }
+            Some("textDocument/signatureHelp") => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let (line, character) = lsp_position(&message, "/params/position");
+                let result = server
+                    .signature_help(uri, line, character)
+                    .unwrap_or(Value::Null);
+                send(
+                    writer,
+                    &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
                 )?;
             }
             Some("textDocument/definition") => {
@@ -654,6 +722,162 @@ mod tests {
         let line_start = before.rfind('\n').map(|index| index + 1).unwrap_or(0);
         let character = source[line_start..offset].encode_utf16().count();
         (line, character)
+    }
+
+    #[test]
+    fn hover_shows_local_and_function_types() {
+        let server = LanguageServer::new();
+        let uri = "file:///hover.sqi";
+        server.set_document(uri, SYMBOLS_SOURCE);
+        let (line, character) = position_of(SYMBOLS_SOURCE, "value, 2", 0);
+        let hover = server.hover(uri, line, character).expect("local hover");
+        let text = hover["contents"]["value"].as_str().unwrap();
+        assert!(text.contains("let value: i32"), "{text}");
+
+        let (line, character) = position_of(SYMBOLS_SOURCE, "add(value", 0);
+        let hover = server.hover(uri, line, character).expect("function hover");
+        let text = hover["contents"]["value"].as_str().unwrap();
+        assert!(text.contains("fn add"), "{text}");
+        assert!(text.contains("i32"), "{text}");
+    }
+
+    #[test]
+    fn hover_shows_struct_fields_and_handles_unknown_symbols() {
+        let server = LanguageServer::new();
+        let uri = "file:///hover-struct.sqi";
+        let source = "module demo;\nstruct Point { x: i32 }\nfn main() -> i32 { let p = Point { x: 1 }; p.x }\n";
+        server.set_document(uri, source);
+        let (line, character) = position_of(source, "Point {", 0);
+        let hover = server.hover(uri, line, character).expect("struct hover");
+        assert!(hover["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("struct Point"));
+        let (line, character) = position_of(source, "module", 0);
+        assert!(server.hover(uri, line, character).is_none());
+        assert!(server.hover("file:///missing.sqi", 0, 0).is_none());
+    }
+
+    #[test]
+    fn signature_help_tracks_the_active_argument() {
+        let server = LanguageServer::new();
+        let uri = "file:///signature.sqi";
+        server.set_document(uri, SYMBOLS_SOURCE);
+        let needle = "add(value, ";
+        let (line, character) = position_of(SYMBOLS_SOURCE, needle, needle.len());
+        let help = server
+            .signature_help(uri, line, character)
+            .expect("signature help");
+        assert_eq!(help["activeParameter"], 1);
+        assert!(help["signatures"][0]["label"]
+            .as_str()
+            .unwrap()
+            .contains("fn add"));
+        assert_eq!(
+            help["signatures"][0]["parameters"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let (line, character) = position_of(SYMBOLS_SOURCE, "let value", 4);
+        assert!(server.signature_help(uri, line, character).is_none());
+        assert!(server.signature_help("file:///missing.sqi", 0, 0).is_none());
+    }
+
+    #[test]
+    fn signature_help_skips_method_receivers() {
+        let server = LanguageServer::new();
+        let uri = "file:///method-signature.sqi";
+        let source = "module demo;\nstruct Counter { value: i32 }\nimpl Counter { fn add(&mut self, delta: i32) -> i32 { self.value = self.value + delta; self.value } }\nfn main() -> i32 { let mut c = Counter { value: 1 }; c.add(2) }\n";
+        server.set_document(uri, source);
+        let needle = "c.add(";
+        let (line, character) = position_of(source, needle, needle.len());
+        let help = server
+            .signature_help(uri, line, character)
+            .expect("method signature");
+        assert!(help["signatures"][0]["label"]
+            .as_str()
+            .unwrap()
+            .contains("delta: i32"));
+        assert_eq!(
+            help["signatures"][0]["parameters"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn json_rpc_hover_and_signature_help() {
+        let mut input = Vec::new();
+        write_message(
+            &mut input,
+            br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        )
+        .unwrap();
+        let open = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": "file:///hover.sqi", "text": SYMBOLS_SOURCE } }
+        });
+        write_message(&mut input, serde_json::to_vec(&open).unwrap().as_slice()).unwrap();
+        let value_position = position_of(SYMBOLS_SOURCE, "value, 2", 0);
+        let hover = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/hover",
+            "params": {
+                "textDocument": { "uri": "file:///hover.sqi" },
+                "position": { "line": value_position.0, "character": value_position.1 },
+            }
+        });
+        write_message(&mut input, serde_json::to_vec(&hover).unwrap().as_slice()).unwrap();
+        let needle = "add(value, ";
+        let call_position = position_of(SYMBOLS_SOURCE, needle, needle.len());
+        let signature = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "textDocument/signatureHelp",
+            "params": {
+                "textDocument": { "uri": "file:///hover.sqi" },
+                "position": { "line": call_position.0, "character": call_position.1 },
+            }
+        });
+        write_message(
+            &mut input,
+            serde_json::to_vec(&signature).unwrap().as_slice(),
+        )
+        .unwrap();
+        write_message(
+            &mut input,
+            br#"{"jsonrpc":"2.0","id":4,"method":"shutdown","params":null}"#,
+        )
+        .unwrap();
+        write_message(
+            &mut input,
+            br#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        )
+        .unwrap();
+
+        let mut reader = std::io::Cursor::new(input);
+        let mut output = Vec::new();
+        run_loop(&LanguageServer::new(), &mut reader, &mut output).unwrap();
+        let messages = decode_messages(output);
+        let init = response(&messages, 1);
+        assert!(init["result"]["capabilities"]["hoverProvider"]
+            .as_bool()
+            .unwrap());
+        assert!(init["result"]["capabilities"]["signatureHelpProvider"].is_object());
+        let hover = response(&messages, 2);
+        assert!(hover["result"]["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("let value: i32"));
+        let signature = response(&messages, 3);
+        assert_eq!(signature["result"]["activeParameter"], 1);
     }
 
     #[test]
