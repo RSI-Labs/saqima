@@ -101,7 +101,7 @@ Implemented now:
 - `saqima-driver`, `saqima-cli` (build/run/check/lsp/abi/package resolve);
 - `saqima-runtime` (`block_on`, capabilities) and `saqima-lsp` JSON-RPC loop.
 
-Not implemented yet: a project-wide function dependency graph, explicit lifetime
+Not implemented yet: a cross-package dependency graph, explicit lifetime
 syntax, aggregate continuation values, remote worker execution, formatter, linter,
 debug info/ThinLTO and cross-compiler-version ABI conformance.
 
@@ -150,7 +150,7 @@ flowchart LR
 | P0 | walking skeleton | done |
 | P1 | language core | partial: name/type/effect checking, NLL lifetimes, static/dynamic traits (`dyn A + B`, upcasting), associated types, thread-local runtime effects, generics, async state machines and pthread tasks; explicit lifetimes, dyn associated-type bindings, work-stealing pools, async drop, aggregate continuation values and answer-type polymorphism pending |
 | P2 | native codegen | partial: canonical IR v5 → IR-native LLVM → clang executable, async task runtime; debug info, ThinLTO and formal ABI lowering pending |
-| P3 | incremental compiler | partial: ActionKey, interface split, canonical IR, persistent check queries, function-granular value/body reuse, IR-keyed codegen cache and LRU/byte quotas; project-wide dependency graph pending |
+| P3 | incremental compiler | partial: ActionKey, interface split, canonical IR, persistent check queries, function-granular value/body reuse, project-wide module/function dependency cache, IR-keyed codegen cache and LRU/byte quotas; cross-package graph and per-module object cache pending |
 | P4 | multi-agent cache | partial: server/client, leases, roots, GC, actions, workers, dashboard; remote execution pending |
 | P5 | packages and tools | partial: manifest/lockfile/resolver, registry, LSP diagnostics; formatter, linter and completion/rename pending |
 | P6 | stable ABI | design + compatibility checker; conformance matrix and cross-version artifacts pending |
@@ -177,5 +177,6 @@ The script runs formatting, clippy with `-D warnings`, the full workspace test
 suite, and the compiler/package/action-key smoke tests. The expected tail is
 `OK`.
 
-The next engineering step is a project-wide function dependency graph, which
-turns the per-module check cache into a fully incremental project compiler.
+The next engineering step is per-module project codegen caching and a
+cross-package dependency graph, which extend the project check cache to the
+artifact and package layers.

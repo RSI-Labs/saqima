@@ -150,7 +150,7 @@ impl CompilerFingerprint {
     }
 }
 
-fn body_query_key(key: &FunctionBodyKey, fingerprint: &str) -> QueryKey {
+pub(crate) fn body_query_key(key: &FunctionBodyKey, fingerprint: &str) -> QueryKey {
     QueryKey::new(
         "function-body",
         format!("{}#{}", key.module, key.function),
@@ -159,12 +159,30 @@ fn body_query_key(key: &FunctionBodyKey, fingerprint: &str) -> QueryKey {
     )
 }
 
-struct QueryBodyCache {
+pub(crate) struct QueryBodyCache {
     query: Arc<Mutex<QueryDatabase>>,
     fingerprint: String,
     hits: Arc<AtomicU64>,
     misses: Arc<AtomicU64>,
     errors: Arc<AtomicU64>,
+}
+
+impl QueryBodyCache {
+    pub(crate) fn new(
+        query: Arc<Mutex<QueryDatabase>>,
+        fingerprint: String,
+        hits: Arc<AtomicU64>,
+        misses: Arc<AtomicU64>,
+        errors: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            query,
+            fingerprint,
+            hits,
+            misses,
+            errors,
+        }
+    }
 }
 
 impl FunctionBodyCache for QueryBodyCache {

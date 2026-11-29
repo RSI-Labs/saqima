@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (22 crates)
-total tests: 294
+total tests: 299
 ```
 
 Coverage includes:
@@ -54,6 +54,8 @@ Coverage includes:
 - function-granular canonical value reuse with single-function invalidation;
 - per-function dependency hashing that skips unchanged body checks, re-checks
   callers on signature changes, and relocates reused spans;
+- project-wide module/function caches, export-surface hashing, cross-module
+  invalidation and a function call graph used by the project action key;
 - async task spawn on a pthread executor, task handles, join/result propagation,
   cooperative cancellation and thread-local effect handler isolation;
 - stackful multi-shot continuations with immutable fiber snapshots, `resume`,
@@ -573,6 +575,98 @@ different effect are not captured across the inner fiber. The runtime is
 `crates/saqima-codegen-llvm/runtime/multishot.c`, compiled and linked by clang;
 it is an internal runtime, not a stable cross-version continuation protocol.
 
+## 4l. Project-wide incremental dependency graph
+
+`Project::check_incremental` caches modules by source plus the exported surface
+of direct dependencies, and caches function bodies by their recorded
+dependencies. The project graph records every `module::function` node, a
+source-span fingerprint and cross-module call edges.
+
+Three modules (`lib`, `app`, `other`; `app` imports `lib`):
+
+```text
+$ saq check /tmp/proj-inc --query-db /tmp/proj-inc.db --functions
+project reuse: modules reused=0 checked=3 functions reused=0 checked=4
+  checked app::main
+  checked lib::base
+  checked lib::helper
+  checked other::value
+  graph app::main -> lib::base
+  graph lib::base -> lib::helper
+  graph lib::helper -> -
+  graph other::value -> -
+
+$ saq check /tmp/proj-inc --query-db /tmp/proj-inc.db --functions
+project reuse: modules reused=3 checked=0 functions reused=4 checked=0
+
+# edit only lib's private helper body: 1 -> 2
+$ saq check /tmp/proj-inc --query-db /tmp/proj-inc.db --functions
+project reuse: modules reused=2 checked=1 functions reused=3 checked=1
+  reused app::main
+  reused lib::base
+  reused other::value
+  checked lib::helper
+```
+
+Query database:
+
+```text
+$ saq query stats --db /tmp/proj-inc.db
+queries: entries=9 bytes=9455 hits=6
+  function-body: entries=5 bytes=1987 hits=1
+  project-check: entries=4 bytes=7468 hits=5
+```
+
+A public signature change invalidates the importer module and only the
+dependent bodies:
+
+```text
+# lib.base: i32 -> i64, app.caller still passes i32
+project reuse: modules reused=0 checked=2 functions reused=2 checked=2
+  reused app::main
+  reused app::unrelated
+  checked app::caller
+  checked lib::base
+Error[SAQ1004]: argument 1 of `base` expects `i64`, found `i32`
+Error[SAQ1011]: function `caller` returns `i32`, but its body has type `i64`
+```
+
+A struct layout change cannot be hidden by a cached importer program:
+
+```text
+# lib.P changes from { x } to { y }; app still reads p.x
+assert!(!check.is_ok());
+assert!(check.reuse.modules_checked.contains("app"));
+```
+
+Project builds use the same check and a graph-sensitive action key:
+
+```text
+$ saq build /tmp/pa-proj --query-db /tmp/pa.db --output /tmp/pa-bin
+project cache: miss
+project key: 2939b9f6...
+project reuse: modules reused=0 checked=2 functions reused=0 checked=2
+$ /tmp/pa-bin; echo $?
+1
+
+# edit lib.base body 1 -> 2
+$ saq build /tmp/pa-proj --query-db /tmp/pa.db --output /tmp/pa-bin
+project cache: miss
+project key: 05811fe1...
+project reuse: modules reused=1 checked=1 functions reused=1 checked=1
+$ /tmp/pa-bin; echo $?
+2
+```
+
+Tests cover:
+
+- `incremental_project_check_reuses_unchanged_modules`
+- `private_body_change_skips_importers_and_reuses_sibling_bodies`
+- `imported_signature_change_rechecks_only_dependent_functions`
+- `exported_layout_change_invalidates_stale_importer_program`
+- `public_generic_body_change_rechecks_importer_module`
+- `builds_and_runs_cross_module_multishot`
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -676,7 +770,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 22 workspace crates
-~31,000 lines of Rust
+~31,700 lines of Rust
 ```
 
 ## 7. What this does not prove
@@ -690,9 +784,9 @@ all relative links resolve
   continuation protocol;
 - work-stealing pools, global executor shutdown, async drop, structured
   concurrency scopes and resuming a fiber on another thread/task;
-- a project-wide function dependency graph (dependencies within a module are
-  per function, but the outer `check` query and cross-module propagation are
-  module-level);
+- a cross-package/registry-level dependency graph, and per-module object
+  caching during project codegen (the check is incremental; codegen still emits
+  every module);
 - a fully independent canonical IR type system (`IrProgram` shares `Ty`,
   layout and signature types with `saqima-typeck`);
 - remote worker execution;

@@ -545,11 +545,113 @@ before any body is loaded.
 
 - the dependency set is conservative (it may include an impl that the body did
   not need), but it never includes unrelated functions;
-- dependency validation is per module environment plus used externals; a
-  project-wide AST-level dependency graph is future work;
+- dependency validation is per module environment plus used externals; the
+  project layer adds export-surface hashing and a cross-module function graph
+  (section 4e) on top of it;
 - callee body changes do not invalidate callers (correct for type checking; the
   canonical IR/codegen caches handle bodies);
 - only bodies with no diagnostics are stored.
+
+## 4e. Project-wide function dependency graph
+
+`Project::check_incremental(Arc<Mutex<QueryDatabase>>)` adds a project layer on
+top of the per-module checker and body cache.
+
+### Module cache
+
+For each module in topological order:
+
+```text
+project-check key
+  module       module name
+  input_hash   BLAKE3(canonical_json(
+                 source_hash,
+                 {direct dependency -> BLAKE3(Externals)},
+                 {direct dependency -> recursive InterfaceHash}
+               ))
+  compiler     compiler fingerprint
+```
+
+The value stores the interface, diagnostics, typed program and the dependency's
+public `Externals`. A hit skips the type checker entirely. Export hashes make a
+public signature, struct layout, trait impl or generic body change visible to
+every importer; a private body change does not invalidate importers. The
+codegen closure (`external_function_bodies` / `external_method_bodies`) is
+recomputed after every pass, so a cached program never carries stale bodies.
+
+### Function cache and graph
+
+When a module misses, `ProjectBodyCache` reuses the existing `function-body`
+rows. Each body records dependency keys such as:
+
+```text
+fn:lib:base                 imported function signature
+type:lib:Point              imported struct/enum layout
+trait:Describe              trait methods
+trait-impl:Describe|Point   impl presence
+```
+
+A changed imported signature or layout therefore invalidates only bodies that
+recorded it, even though the importer module must be re-entered. Unrelated
+bodies and modules are reused.
+
+After checking, the project builds:
+
+```text
+ProjectGraph
+  "module::function" -> {
+      module, name,
+      fingerprint = BLAKE3(module::name + source span),
+      dependencies = { "module::function" called by the body }
+  }
+```
+
+This includes local and cross-module call edges. `ProjectReuse` reports
+`modules_reused`, `modules_checked`, `functions_reused` and `functions_checked`.
+
+### Invalidation examples
+
+```text
+lib private helper body changed
+  lib module: checked (source changed)
+  lib::base: reused (body + dependency signature unchanged)
+  lib::helper: checked
+  app/other modules: reused
+
+lib public signature changed
+  lib: checked
+  app: checked (export surface changed)
+  app::caller: checked (recorded fn:lib:base)
+  app::unrelated: reused
+  app::main: reused
+
+lib public struct field changed
+  app: checked
+  app::main: checked (recorded type:lib:P) -> missing-field error is reported
+```
+
+### CLI
+
+```text
+saq check examples/project --query-db .saqima/query.db --functions
+saq build examples/project --query-db .saqima/query.db
+```
+
+`--functions` prints the reuse lists and the graph edges. Project builds use the
+same incremental check and then `Project::build_checked`, so the check is not
+repeated. The project action key includes every function fingerprint (including
+private helpers), so a private body change produces a new executable.
+
+### Limitations
+
+- the graph is per project; cross-package/registry-level dependencies are not
+  included yet;
+- module invalidation is export-surface granular (the function cache narrows
+  the body re-check, but a module with any export change re-runs its checker);
+- project codegen still emits every module's IR; there is no per-module object
+  cache;
+- a project query database is required for incremental reuse; `Project::check`
+  remains a full rebuild path.
 
 ## 5. Async checking and tasks
 
@@ -671,4 +773,4 @@ Each task handle has:
   answers, escaping continuations and a stable cross-version protocol are pending.
 - Borrow checking: implemented as NLL liveness, move/maybe-moved and
   storage-lifetime analysis; explicit lifetime syntax is pending.
-- Query database: persistent SQLite check memoization, per-function dependency hashing with skipped body checks, function-granular canonical value reuse, IR-keyed codegen caching and LRU/byte quotas (P3); project-wide dependency graph pending.
+- Query database: persistent SQLite check memoization, per-function dependency hashing with skipped body checks, function-granular canonical value reuse, IR-keyed codegen caching and LRU/byte quotas; project-wide module/function dependency cache (P3); cross-package graph pending.

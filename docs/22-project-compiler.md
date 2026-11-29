@@ -152,8 +152,26 @@ saq run examples/project
 
 `check` prints each module, its interface hash and its diagnostics. `build`
 also uses a project action key made from module names + interface hashes +
-optimization + compiler version, so an unchanged project is restored from the
-local action cache without recompiling.
+every function fingerprint + optimization + compiler version, so an unchanged
+project is restored from the local action cache without recompiling and a
+private body change cannot hit a stale executable.
+
+## Incremental project checks
+
+`Project::check_incremental` accepts a query database and caches:
+
+- one `project-check` row per module, keyed by source plus the exported surface
+  and recursive interface hash of direct dependencies;
+- `function-body` rows for the module's typed bodies, keyed by body source and
+  guarded by the checker's per-function dependency map.
+
+The cached module stores the typed program but not the project-wide codegen
+closure; the closure is rebuilt after each pass. The project graph records
+`module::function` nodes, source-span fingerprints and call edges, and drives
+`ProjectReuse` (`modules_reused`, `modules_checked`, `functions_reused`,
+`functions_checked`). A private body edit reuses importers and sibling bodies; a
+public signature or struct layout edit re-enters importers and re-checks only
+bodies that recorded the changed item.
 
 ## Error handling
 
@@ -176,11 +194,14 @@ All errors carry the module/path context; the CLI exits non-zero.
    payloads are supported; nested enum payloads and 128-bit fields are rejected.
 4. Generic type arguments must be inferable from annotations, constructor
    arguments or receivers. Trait bounds are checked and propagate through
-   generic signatures, but there is no higher-kinded type or associated types.
+   generic signatures. Associated types are supported for static dispatch;
+   GATs and `dyn Trait<Item = ...>` bindings are not.
 5. The body closure is project-wide; a standalone module with hand-written
    externals would need the same closure provided explicitly.
-6. There is no separate package/interface artifact on disk yet; the project
-   compiler keeps interfaces in memory and feeds the build cache key.
+6. There is no separate package/interface artifact on disk yet; project
+   interfaces are persisted in the query database and feed the build cache key.
+   Project codegen still emits every module; there is no per-module object
+   cache.
 7. Project builds are local; the Global Manager shared-cache path is currently
    used by single-file builds.
 

@@ -43,6 +43,15 @@ echo "==> associated type smoke test"
 cargo run -p saqima-cli -- build examples/associated.sqi --optimization release \
   --output /tmp/saqima-check-associated
 
+echo "==> project query reuse smoke test"
+rm -rf /tmp/saqima-check-project-query /tmp/saqima-check-project-query.db \
+  /tmp/saqima-check-project-query.db-shm /tmp/saqima-check-project-query.db-wal
+cp -R examples/project_multishot /tmp/saqima-check-project-query
+cargo run -p saqima-cli -- check /tmp/saqima-check-project-query \
+  --query-db /tmp/saqima-check-project-query.db --functions
+cargo run -p saqima-cli -- check /tmp/saqima-check-project-query \
+  --query-db /tmp/saqima-check-project-query.db --functions
+
 echo "==> async task spawn smoke test"
 cargo run -p saqima-cli -- build examples/tasks.sqi --optimization release \
   --output /tmp/saqima-check-tasks

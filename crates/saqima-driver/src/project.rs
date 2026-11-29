@@ -8,17 +8,26 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
 
 use saqima_ast::Module;
 use saqima_codegen_llvm::{
     emit_llvm_ir_from_canonical, link_llvm_ir, CodegenError, CodegenOptions,
 };
-use saqima_common::{hash_str, ContentHash, Diagnostic, Span};
+use saqima_common::{hash_canonical_json, hash_str, ContentHash, Diagnostic, Span};
 use saqima_interface::ModuleInterface;
 use saqima_ir::CanonicalModule;
 use saqima_parser::parse_module;
-use saqima_typeck::{collect_exports, exports_from_program, Externals, TypeChecker, TypedProgram};
+use saqima_query::{QueryDatabase, QueryError, QueryKey};
+use saqima_typeck::{
+    collect_exports, exports_from_program, Externals, TypeChecker, TypedBlock, TypedExpr,
+    TypedExprKind, TypedProgram, TypedStmt,
+};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::{CompilerFingerprint, QueryBodyCache};
 
 #[derive(Debug, Error)]
 pub enum ProjectError {
@@ -40,6 +49,10 @@ pub enum ProjectError {
     TypeCheck(String),
     #[error("code generation failed: {0}")]
     Codegen(String),
+    #[error("query database error: {0}")]
+    Query(#[from] QueryError),
+    #[error("encoding error: {0}")]
+    Json(#[from] serde_json::Error),
 }
 
 #[derive(Debug, Clone)]
@@ -62,12 +75,73 @@ pub struct ProjectModuleCheck {
     pub interface_hash: ContentHash,
     pub program: Option<TypedProgram>,
     pub diagnostics: Vec<Diagnostic>,
+    /// Public surface used by importers. Persisted in the project query cache
+    /// so a dependent module can compute its environment hash without checking
+    /// the dependency again.
+    pub exports: Externals,
+}
+
+/// A function-level node in the project-wide dependency graph.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectFunction {
+    pub module: String,
+    pub name: String,
+    /// Hash of the function's source span (signature and body).
+    pub fingerprint: ContentHash,
+    /// `module::function` keys of functions this body calls.
+    pub dependencies: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectGraph {
+    pub functions: BTreeMap<String, ProjectFunction>,
+}
+
+impl ProjectGraph {
+    pub fn dependencies_of(&self, key: &str) -> Option<&BTreeSet<String>> {
+        self.functions
+            .get(key)
+            .map(|function| &function.dependencies)
+    }
+}
+
+/// Module- and function-level reuse observed by an incremental project check.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectReuse {
+    pub modules_reused: BTreeSet<String>,
+    pub modules_checked: BTreeSet<String>,
+    pub functions_reused: BTreeSet<String>,
+    pub functions_checked: BTreeSet<String>,
+}
+
+impl ProjectReuse {
+    pub fn module_reused(&self, module: &str) -> bool {
+        self.modules_reused.contains(module)
+    }
+
+    pub fn function_reused(&self, module: &str, function: &str) -> bool {
+        self.functions_reused
+            .contains(&format!("{module}::{function}"))
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct ProjectCheck {
     pub modules: Vec<ProjectModuleCheck>,
     pub diagnostics: Vec<Diagnostic>,
+    /// Project-wide function calls, including cross-module edges.
+    pub graph: ProjectGraph,
+    /// Present for an incremental check backed by a query database.
+    pub reuse: Option<ProjectReuse>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedProjectModule {
+    interface: ModuleInterface,
+    interface_hash: ContentHash,
+    diagnostics: Vec<Diagnostic>,
+    program: Option<TypedProgram>,
+    exports: Externals,
 }
 
 impl ProjectCheck {
@@ -202,9 +276,33 @@ impl Project {
     }
 
     pub fn check(&self) -> ProjectCheck {
+        self.check_with_cache(None)
+            .expect("non-incremental project check cannot fail")
+    }
+
+    /// Check the project with a persistent module/function cache.
+    ///
+    /// The cache key for a module covers its source plus the exported surface
+    /// of its direct dependencies. Function bodies are additionally cached by
+    /// the checker's per-function dependency map, so changing one imported
+    /// signature only re-checks the bodies that recorded it.
+    pub fn check_incremental(
+        &self,
+        database: Arc<Mutex<QueryDatabase>>,
+    ) -> Result<ProjectCheck, ProjectError> {
+        self.check_with_cache(Some(database))
+    }
+
+    fn check_with_cache(
+        &self,
+        database: Option<Arc<Mutex<QueryDatabase>>>,
+    ) -> Result<ProjectCheck, ProjectError> {
+        let fingerprint = CompilerFingerprint::current().as_string();
         let mut modules = Vec::new();
         let mut globals = Vec::new();
         let mut exports_by_name: BTreeMap<String, Externals> = BTreeMap::new();
+        let mut interface_hashes: BTreeMap<String, ContentHash> = BTreeMap::new();
+        let mut reuse = ProjectReuse::default();
 
         for name in &self.order {
             let Some(module) = self.modules.get(name) else {
@@ -212,6 +310,8 @@ impl Project {
             };
             let mut externals = Externals::default();
             let mut diagnostics = Vec::new();
+            let mut dependency_export_hashes = BTreeMap::new();
+            let mut dependency_interfaces = BTreeMap::new();
             for dependency in self.dependencies.get(name).into_iter().flatten() {
                 let dependency_exports = exports_by_name
                     .get(dependency)
@@ -225,9 +325,17 @@ impl Project {
                 if let Err(message) = externals.merge(&dependency_exports) {
                     diagnostics.push(Diagnostic::error("SAQ2001", message, Span::empty(0)));
                 }
+                if database.is_some() {
+                    dependency_export_hashes.insert(
+                        dependency.clone(),
+                        ContentHash::new(hash_canonical_json(&dependency_exports)?),
+                    );
+                    if let Some(hash) = interface_hashes.get(dependency) {
+                        dependency_interfaces.insert(dependency.clone(), *hash);
+                    }
+                }
             }
-            let checked = TypeChecker::with_externals(module.ast.clone(), externals).run();
-            diagnostics.extend(checked.diagnostics);
+
             let interface = module
                 .interface
                 .clone()
@@ -235,12 +343,110 @@ impl Project {
             let interface_hash = module
                 .interface_hash
                 .unwrap_or_else(|| interface.interface_content_hash());
+
+            let mut cache_key = None;
+            let mut cached_module = None;
+            if let Some(database) = &database {
+                let input_hash = ContentHash::new(hash_canonical_json(&(
+                    ContentHash::new(hash_str(&module.source)),
+                    &dependency_export_hashes,
+                    &dependency_interfaces,
+                ))?);
+                let key = QueryKey::new(
+                    "project-check",
+                    name.clone(),
+                    input_hash,
+                    fingerprint.clone(),
+                );
+                let bytes = database
+                    .lock()
+                    .ok()
+                    .and_then(|mut database| database.get(&key).ok().flatten());
+                if let Some(bytes) = bytes {
+                    if let Ok(cached) = serde_json::from_slice::<CachedProjectModule>(&bytes) {
+                        if cached.interface_hash == interface_hash
+                            && cached
+                                .program
+                                .as_ref()
+                                .map(|program| program.module == *name)
+                                .unwrap_or(true)
+                        {
+                            cached_module = Some(cached);
+                        }
+                    }
+                }
+                cache_key = Some(key);
+            }
+
+            if let Some(cached) = cached_module {
+                diagnostics.extend(cached.diagnostics);
+                let exports = cached.exports;
+                exports_by_name.insert(name.clone(), exports.clone());
+                interface_hashes.insert(name.clone(), interface_hash);
+                if let Some(program) = &cached.program {
+                    for function in program.functions.keys().chain(program.methods.keys()) {
+                        reuse.functions_reused.insert(format!("{name}::{function}"));
+                    }
+                }
+                reuse.modules_reused.insert(name.clone());
+                globals.extend(diagnostics.clone());
+                modules.push(ProjectModuleCheck {
+                    name: name.clone(),
+                    path: module.path.clone(),
+                    interface,
+                    interface_hash,
+                    program: cached.program,
+                    diagnostics,
+                    exports,
+                });
+                continue;
+            }
+
+            let mut checker = TypeChecker::with_externals(module.ast.clone(), externals)
+                .with_source(module.source.clone());
+            if let Some(database) = &database {
+                let cache = QueryBodyCache::new(
+                    Arc::clone(database),
+                    fingerprint.clone(),
+                    Arc::new(AtomicU64::new(0)),
+                    Arc::new(AtomicU64::new(0)),
+                    Arc::new(AtomicU64::new(0)),
+                );
+                checker = checker.with_body_cache(Box::new(cache));
+            }
+            let checked = checker.run();
+            diagnostics.extend(checked.diagnostics);
+            for function in &checked.reused_bodies {
+                reuse.functions_reused.insert(format!("{name}::{function}"));
+            }
+            for function in &checked.rechecked_bodies {
+                reuse
+                    .functions_checked
+                    .insert(format!("{name}::{function}"));
+            }
             let exports = checked
                 .program
                 .as_ref()
                 .map(exports_from_program)
                 .unwrap_or_else(|| module.exports.clone());
-            exports_by_name.insert(name.clone(), exports);
+            exports_by_name.insert(name.clone(), exports.clone());
+            interface_hashes.insert(name.clone(), interface_hash);
+            if let Some(key) = &cache_key {
+                let cached = CachedProjectModule {
+                    interface: interface.clone(),
+                    interface_hash,
+                    diagnostics: diagnostics.clone(),
+                    program: checked.program.clone(),
+                    exports: exports.clone(),
+                };
+                let bytes = serde_json::to_vec(&cached)?;
+                if let Some(database) = &database {
+                    if let Ok(mut database) = database.lock() {
+                        let _ = database.put(key, &bytes);
+                    }
+                }
+            }
+            reuse.modules_checked.insert(name.clone());
             globals.extend(diagnostics.clone());
             modules.push(ProjectModuleCheck {
                 name: name.clone(),
@@ -249,51 +455,51 @@ impl Project {
                 interface_hash,
                 program: checked.program,
                 diagnostics,
+                exports,
             });
         }
 
-        // Codegen closure: every module gets the bodies of every other module.
-        // This lets an imported generic body call private generic helpers and
-        // lets the importer emit the declarations it needs for non-generic
-        // helpers, without exposing those names to type checking.
-        let mut all_functions = BTreeMap::new();
-        let mut all_methods = BTreeMap::new();
-        for module in &modules {
-            if let Some(program) = &module.program {
-                for function in program.functions.values() {
-                    all_functions.insert(
-                        format!("{}::{}", function.module, function.name),
-                        function.clone(),
-                    );
-                }
-                for function in program.methods.values() {
-                    all_methods.insert(
-                        format!("{}::{}", function.module, function.name),
-                        function.clone(),
-                    );
-                }
-            }
-        }
-        for module in &mut modules {
-            if let Some(program) = &mut module.program {
-                let local_prefix = format!("{}::", program.module);
-                program.external_function_bodies = all_functions
-                    .iter()
-                    .filter(|(key, _)| !key.starts_with(&local_prefix))
-                    .map(|(key, function)| (key.clone(), function.clone()))
-                    .collect();
-                program.external_method_bodies = all_methods
-                    .iter()
-                    .filter(|(key, _)| !key.starts_with(&local_prefix))
-                    .map(|(key, function)| (key.clone(), function.clone()))
-                    .collect();
-            }
-        }
-
-        ProjectCheck {
+        fill_codegen_closure(&mut modules);
+        let graph = self.build_graph(&modules);
+        Ok(ProjectCheck {
             modules,
             diagnostics: globals,
+            graph,
+            reuse: database.is_some().then_some(reuse),
+        })
+    }
+
+    fn build_graph(&self, modules: &[ProjectModuleCheck]) -> ProjectGraph {
+        let mut graph = ProjectGraph::default();
+        for checked in modules {
+            let Some(program) = &checked.program else {
+                continue;
+            };
+            let source = self
+                .modules
+                .get(&checked.name)
+                .map(|module| module.source.as_str())
+                .unwrap_or("");
+            for function in program.functions.values().chain(program.methods.values()) {
+                let key = format!("{}::{}", function.module, function.name);
+                let span_text = source
+                    .get(function.span.start..function.span.end)
+                    .unwrap_or("");
+                let fingerprint = ContentHash::new(hash_str(&format!("{key}:{span_text}")));
+                let mut dependencies = BTreeSet::new();
+                collect_block_dependencies(&function.body, &function.module, &mut dependencies);
+                graph.functions.insert(
+                    key,
+                    ProjectFunction {
+                        module: function.module.clone(),
+                        name: function.name.clone(),
+                        fingerprint,
+                        dependencies,
+                    },
+                );
+            }
         }
+        graph
     }
 
     /// Check, lower every module and link one executable.
@@ -303,6 +509,19 @@ impl Project {
         options: &CodegenOptions,
     ) -> Result<ProjectCheck, ProjectError> {
         let check = self.check();
+        self.build_checked(&check, output, options)?;
+        Ok(check)
+    }
+
+    /// Lower and link an already checked project. This is the path used by the
+    /// CLI after an incremental check so the graph/cache result is not
+    /// recomputed.
+    pub fn build_checked(
+        &self,
+        check: &ProjectCheck,
+        output: &Path,
+        options: &CodegenOptions,
+    ) -> Result<(), ProjectError> {
         if !check.is_ok() {
             let messages = check
                 .diagnostics
@@ -373,7 +592,193 @@ impl Project {
             let _ = std::fs::remove_file(path);
         }
         result?;
-        Ok(check)
+        Ok(())
+    }
+}
+
+fn fill_codegen_closure(modules: &mut [ProjectModuleCheck]) {
+    // Codegen closure: every module gets the bodies of every other module.
+    // This lets an imported generic body call private generic helpers and lets
+    // the importer emit the declarations it needs for non-generic helpers,
+    // without exposing those names to type checking.
+    let mut all_functions = BTreeMap::new();
+    let mut all_methods = BTreeMap::new();
+    for module in modules.iter() {
+        if let Some(program) = &module.program {
+            for function in program.functions.values() {
+                all_functions.insert(
+                    format!("{}::{}", function.module, function.name),
+                    function.clone(),
+                );
+            }
+            for function in program.methods.values() {
+                all_methods.insert(
+                    format!("{}::{}", function.module, function.name),
+                    function.clone(),
+                );
+            }
+        }
+    }
+    for module in modules.iter_mut() {
+        if let Some(program) = &mut module.program {
+            let local_prefix = format!("{}::", program.module);
+            program.external_function_bodies = all_functions
+                .iter()
+                .filter(|(key, _)| !key.starts_with(&local_prefix))
+                .map(|(key, function)| (key.clone(), function.clone()))
+                .collect();
+            program.external_method_bodies = all_methods
+                .iter()
+                .filter(|(key, _)| !key.starts_with(&local_prefix))
+                .map(|(key, function)| (key.clone(), function.clone()))
+                .collect();
+        }
+    }
+}
+
+fn collect_block_dependencies(block: &TypedBlock, module: &str, out: &mut BTreeSet<String>) {
+    for stmt in &block.stmts {
+        match stmt {
+            TypedStmt::Let { init, .. } => {
+                if let Some(init) = init {
+                    collect_expr_dependencies(init, module, out);
+                }
+            }
+            TypedStmt::Expr(expr) => collect_expr_dependencies(expr, module, out),
+            TypedStmt::While { cond, body, .. } => {
+                collect_expr_dependencies(cond, module, out);
+                collect_block_dependencies(body, module, out);
+            }
+            TypedStmt::Loop { body, .. } => collect_block_dependencies(body, module, out),
+            TypedStmt::For { iter, body, .. } => {
+                collect_expr_dependencies(iter, module, out);
+                collect_block_dependencies(body, module, out);
+            }
+            TypedStmt::Return(value, _) => {
+                if let Some(value) = value {
+                    collect_expr_dependencies(value, module, out);
+                }
+            }
+            TypedStmt::Break(_) | TypedStmt::Continue(_) => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        collect_expr_dependencies(tail, module, out);
+    }
+}
+
+fn collect_expr_dependencies(expr: &TypedExpr, module: &str, out: &mut BTreeSet<String>) {
+    match &expr.kind {
+        TypedExprKind::Call {
+            module: callee_module,
+            function,
+            args,
+            ..
+        } => {
+            if !callee_module.is_empty() {
+                out.insert(format!("{callee_module}::{function}"));
+            } else if function != "<indirect>" && !function.contains("::") {
+                out.insert(format!("{module}::{function}"));
+            }
+            for arg in args {
+                collect_expr_dependencies(arg, module, out);
+            }
+        }
+        TypedExprKind::Function(name) => {
+            out.insert(format!("{module}::{name}"));
+        }
+        TypedExprKind::DynamicCall { receiver, args, .. } => {
+            collect_expr_dependencies(receiver, module, out);
+            for arg in args {
+                collect_expr_dependencies(arg, module, out);
+            }
+        }
+        TypedExprKind::DynCoerce { expr, .. }
+        | TypedExprKind::Cast { expr }
+        | TypedExprKind::Await { expr }
+        | TypedExprKind::Try { expr }
+        | TypedExprKind::Unary { expr, .. }
+        | TypedExprKind::Field { base: expr, .. } => {
+            collect_expr_dependencies(expr, module, out);
+        }
+        TypedExprKind::HandleEffect { handler, body, .. } => {
+            collect_expr_dependencies(handler, module, out);
+            collect_block_dependencies(body, module, out);
+        }
+        TypedExprKind::EffectCall { args, .. } | TypedExprKind::Builtin { args, .. } => {
+            for arg in args {
+                collect_expr_dependencies(arg, module, out);
+            }
+        }
+        TypedExprKind::SpawnTask { call, .. } => {
+            collect_expr_dependencies(call, module, out);
+        }
+        TypedExprKind::CancelTask { task } | TypedExprKind::Resume { value: task } => {
+            collect_expr_dependencies(task, module, out);
+        }
+        TypedExprKind::Binary { lhs, rhs, .. } => {
+            collect_expr_dependencies(lhs, module, out);
+            collect_expr_dependencies(rhs, module, out);
+        }
+        TypedExprKind::Assign { target, value } => {
+            collect_expr_dependencies(target, module, out);
+            collect_expr_dependencies(value, module, out);
+        }
+        TypedExprKind::Index { base, index } => {
+            collect_expr_dependencies(base, module, out);
+            collect_expr_dependencies(index, module, out);
+        }
+        TypedExprKind::Array(items) => {
+            for item in items {
+                collect_expr_dependencies(item, module, out);
+            }
+        }
+        TypedExprKind::StructInit { fields, .. } => {
+            for (_, value) in fields {
+                collect_expr_dependencies(value, module, out);
+            }
+        }
+        TypedExprKind::EnumInit { fields, .. } => {
+            for value in fields {
+                collect_expr_dependencies(value, module, out);
+            }
+        }
+        TypedExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            collect_expr_dependencies(cond, module, out);
+            collect_block_dependencies(then_block, module, out);
+            if let Some(else_branch) = else_branch {
+                collect_expr_dependencies(else_branch, module, out);
+            }
+        }
+        TypedExprKind::Match { scrutinee, arms } => {
+            collect_expr_dependencies(scrutinee, module, out);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    collect_expr_dependencies(guard, module, out);
+                }
+                collect_expr_dependencies(&arm.body, module, out);
+            }
+        }
+        TypedExprKind::Block(block) => collect_block_dependencies(block, module, out),
+        TypedExprKind::Return(value) => {
+            if let Some(value) = value {
+                collect_expr_dependencies(value, module, out);
+            }
+        }
+        TypedExprKind::Unit
+        | TypedExprKind::Int(_)
+        | TypedExprKind::Float(_)
+        | TypedExprKind::Bool(_)
+        | TypedExprKind::Char(_)
+        | TypedExprKind::Str(_)
+        | TypedExprKind::Local(_)
+        | TypedExprKind::Break
+        | TypedExprKind::Continue
+        | TypedExprKind::Error => {}
     }
 }
 
@@ -619,6 +1024,237 @@ mod tests {
         assert!(checked.is_ok());
         let status = Command::new(&output).status().unwrap();
         assert_eq!(status.code(), Some(42));
+    }
+
+    fn incremental_database() -> Arc<Mutex<QueryDatabase>> {
+        Arc::new(Mutex::new(QueryDatabase::open_in_memory().unwrap()))
+    }
+
+    fn write_three_module_project(root: &Path) {
+        std::fs::write(
+            root.join("lib.sqi"),
+            r#"
+            module lib;
+            fn helper() -> i32 { 1 }
+            pub fn base() -> i32 { helper() }
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("other.sqi"),
+            r#"
+            module other;
+            pub fn value() -> i32 { 7 }
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("main.sqi"),
+            r#"
+            module app;
+            import lib;
+            fn main() -> i32 { base() }
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn incremental_project_check_reuses_unchanged_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        write_three_module_project(dir.path());
+        let database = incremental_database();
+
+        let first = Project::load(dir.path())
+            .unwrap()
+            .check_incremental(Arc::clone(&database))
+            .unwrap();
+        assert!(first.is_ok(), "{:?}", first.diagnostics);
+        let reuse = first.reuse.as_ref().unwrap();
+        assert_eq!(
+            reuse.modules_checked,
+            BTreeSet::from(["app".to_string(), "lib".to_string(), "other".to_string()])
+        );
+        assert!(reuse.modules_reused.is_empty());
+        assert!(first
+            .graph
+            .dependencies_of("app::main")
+            .unwrap()
+            .contains("lib::base"));
+
+        let second = Project::load(dir.path())
+            .unwrap()
+            .check_incremental(Arc::clone(&database))
+            .unwrap();
+        assert!(second.is_ok());
+        let reuse = second.reuse.as_ref().unwrap();
+        assert!(reuse.modules_checked.is_empty());
+        assert_eq!(
+            reuse.modules_reused,
+            BTreeSet::from(["app".to_string(), "lib".to_string(), "other".to_string()])
+        );
+        assert!(reuse.functions_checked.is_empty());
+        assert!(reuse.function_reused("app", "main"));
+        assert!(reuse.function_reused("lib", "base"));
+    }
+
+    #[test]
+    fn private_body_change_skips_importers_and_reuses_sibling_bodies() {
+        let dir = tempfile::tempdir().unwrap();
+        write_three_module_project(dir.path());
+        let database = incremental_database();
+        Project::load(dir.path())
+            .unwrap()
+            .check_incremental(Arc::clone(&database))
+            .unwrap();
+
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            r#"
+            module lib;
+            fn helper() -> i32 { 2 }
+            pub fn base() -> i32 { helper() }
+            "#,
+        )
+        .unwrap();
+        let check = Project::load(dir.path())
+            .unwrap()
+            .check_incremental(Arc::clone(&database))
+            .unwrap();
+        assert!(check.is_ok(), "{:?}", check.diagnostics);
+        let reuse = check.reuse.as_ref().unwrap();
+        assert_eq!(reuse.modules_checked, BTreeSet::from(["lib".to_string()]));
+        assert!(reuse.module_reused("app"));
+        assert!(reuse.module_reused("other"));
+        assert!(reuse.functions_checked.contains("lib::helper"));
+        assert!(reuse.functions_reused.contains("lib::base"));
+        assert!(reuse.function_reused("app", "main"));
+    }
+
+    #[test]
+    fn imported_signature_change_rechecks_only_dependent_functions() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            "module lib; pub fn base(a: i32) -> i32 { a + 1 }",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app;
+            import lib;
+            fn caller(a: i32) -> i32 { base(a) }
+            fn unrelated() -> i32 { 2 }
+            fn main() -> i32 { caller(1) + unrelated() }
+            "#,
+        )
+        .unwrap();
+        let database = incremental_database();
+        let first = Project::load(dir.path())
+            .unwrap()
+            .check_incremental(Arc::clone(&database))
+            .unwrap();
+        assert!(first.is_ok(), "{:?}", first.diagnostics);
+
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            "module lib; pub fn base(a: i64) -> i64 { a + 1 }",
+        )
+        .unwrap();
+        let check = Project::load(dir.path())
+            .unwrap()
+            .check_incremental(Arc::clone(&database))
+            .unwrap();
+        assert!(!check.is_ok());
+        let reuse = check.reuse.as_ref().unwrap();
+        assert!(reuse.modules_checked.contains("app"));
+        assert!(reuse.functions_checked.contains("app::caller"));
+        assert!(reuse.functions_reused.contains("app::unrelated"));
+    }
+
+    #[test]
+    fn exported_layout_change_invalidates_stale_importer_program() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            "module lib; pub struct P { pub x: i32 } pub fn make() -> P { P { x: 1 } }",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app;
+            import lib;
+            fn main() -> i32 { let p = make(); p.x }
+            "#,
+        )
+        .unwrap();
+        let database = incremental_database();
+        let first = Project::load(dir.path())
+            .unwrap()
+            .check_incremental(Arc::clone(&database))
+            .unwrap();
+        assert!(first.is_ok(), "{:?}", first.diagnostics);
+
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            "module lib; pub struct P { pub y: i32 } pub fn make() -> P { P { y: 1 } }",
+        )
+        .unwrap();
+        let check = Project::load(dir.path())
+            .unwrap()
+            .check_incremental(Arc::clone(&database))
+            .unwrap();
+        assert!(!check.is_ok());
+        assert!(check
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.is_error()));
+        assert!(check
+            .reuse
+            .as_ref()
+            .unwrap()
+            .modules_checked
+            .contains("app"));
+    }
+
+    #[test]
+    fn public_generic_body_change_rechecks_importer_module() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            "module lib; pub fn identity<T>(value: T) -> T { value }",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app;
+            import lib;
+            fn main() -> i32 { identity(1) }
+            "#,
+        )
+        .unwrap();
+        let database = incremental_database();
+        Project::load(dir.path())
+            .unwrap()
+            .check_incremental(Arc::clone(&database))
+            .unwrap();
+
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            "module lib; pub fn identity<T>(value: T) -> T { let copy = value; copy }",
+        )
+        .unwrap();
+        let check = Project::load(dir.path())
+            .unwrap()
+            .check_incremental(Arc::clone(&database))
+            .unwrap();
+        assert!(check.is_ok(), "{:?}", check.diagnostics);
+        let reuse = check.reuse.as_ref().unwrap();
+        assert!(reuse.modules_checked.contains("app"));
+        assert!(reuse.function_reused("app", "main"));
     }
 
     #[test]

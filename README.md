@@ -40,7 +40,7 @@ Rust workspace that proves the architecture end to end:
 - static trait bounds, multi-trait `&dyn A + B` dispatch/upcasting and associated-type projections;
 - thread-local runtime effect handlers, one-shot and stackful cross-function/module multi-shot (`resume`);
 - async functions as resumable state machines with `spawn`/`await`/`cancel`, pthread task handles, join/result propagation and cooperative cancellation;
-- versioned canonical IR, per-function hashes and a persistent SQLite query database with per-function dependency body-check skipping, function-granular reuse, IR-keyed codegen caching and LRU quotas;
+- versioned canonical IR, per-function hashes and a persistent SQLite query database with per-function dependency body-check skipping, function-granular reuse, project-wide module/function dependency caches, IR-keyed codegen caching and LRU quotas;
 - project-level multi-module loading, ordering, interface hashes and linking;
 - runtime `block_on` and capability vocabulary;
 - LSP diagnostics and JSON-RPC framing.

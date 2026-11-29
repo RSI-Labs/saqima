@@ -5,6 +5,7 @@
 //! future IDE.
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -376,13 +377,7 @@ fn run_check(
     functions: bool,
 ) -> Result<()> {
     if path.is_dir() {
-        if query_db.is_some() {
-            anyhow::bail!("--query-db is currently supported for single-file checks");
-        }
-        if functions {
-            anyhow::bail!("--functions is currently supported for single-file checks");
-        }
-        return run_project_check(path, json);
+        return run_project_check(path, json, query_db, functions);
     }
     let compiler = match query_db {
         Some(path) => Compiler::open_query_database(path)?,
@@ -523,9 +518,20 @@ fn run_ir(path: &PathBuf, json: bool, functions: bool) -> Result<()> {
     Ok(())
 }
 
-fn run_project_check(path: &PathBuf, json: bool) -> Result<()> {
+fn run_project_check(
+    path: &PathBuf,
+    json: bool,
+    query_db: Option<&std::path::Path>,
+    functions: bool,
+) -> Result<()> {
     let project = Project::load(path)?;
-    let check = project.check();
+    let check = match query_db {
+        Some(path) => {
+            let database = QueryDatabase::open(path)?;
+            project.check_incremental(Arc::new(Mutex::new(database)))?
+        }
+        None => project.check(),
+    };
     if json {
         let modules = check
             .modules
@@ -545,6 +551,8 @@ fn run_project_check(path: &PathBuf, json: bool) -> Result<()> {
             serde_json::to_string_pretty(&serde_json::json!({
                 "modules": modules,
                 "diagnostics": &check.diagnostics,
+                "reuse": &check.reuse,
+                "graph": &check.graph,
             }))?
         );
     } else {
@@ -564,6 +572,36 @@ fn run_project_check(path: &PathBuf, json: bool) -> Result<()> {
                 );
             }
         }
+        if let Some(reuse) = &check.reuse {
+            println!(
+                "project reuse: modules reused={} checked={} functions reused={} checked={}",
+                reuse.modules_reused.len(),
+                reuse.modules_checked.len(),
+                reuse.functions_reused.len(),
+                reuse.functions_checked.len()
+            );
+            if functions {
+                for key in &reuse.functions_reused {
+                    println!("  reused {key}");
+                }
+                for key in &reuse.functions_checked {
+                    println!("  checked {key}");
+                }
+            }
+        }
+        if functions {
+            for (key, function) in &check.graph.functions {
+                let dependencies = function.dependencies.iter().cloned().collect::<Vec<_>>();
+                println!(
+                    "  graph {key} -> {}",
+                    if dependencies.is_empty() {
+                        "-".to_string()
+                    } else {
+                        dependencies.join(", ")
+                    }
+                );
+            }
+        }
         if check.diagnostics.is_empty() {
             println!("diagnostics: none");
         }
@@ -580,10 +618,17 @@ fn run_project_build(
     output_path: Option<&std::path::Path>,
     run: bool,
     root: &std::path::Path,
+    query_db: Option<&std::path::Path>,
     program_args: &[String],
 ) -> Result<()> {
     let project = Project::load(path)?;
-    let check = project.check();
+    let check = match query_db {
+        Some(path) => {
+            let database = QueryDatabase::open(path)?;
+            project.check_incremental(Arc::new(Mutex::new(database)))?
+        }
+        None => project.check(),
+    };
     if !check.is_ok() {
         for diagnostic in &check.diagnostics {
             eprintln!(
@@ -617,7 +662,7 @@ fn run_project_build(
         make_executable(&executable)?;
         println!("project cache: hit ({})", cached.display());
     } else {
-        project.build(&executable, &options)?;
+        project.build_checked(&check, &executable, &options)?;
         action_cache.put_file(&project_key, &executable)?;
         println!("project cache: miss");
     }
@@ -628,6 +673,15 @@ fn run_project_build(
         println!("  {}  {}", module.name, module.interface_hash);
     }
     println!("project key: {project_key}");
+    if let Some(reuse) = &check.reuse {
+        println!(
+            "project reuse: modules reused={} checked={} functions reused={} checked={}",
+            reuse.modules_reused.len(),
+            reuse.modules_checked.len(),
+            reuse.functions_reused.len(),
+            reuse.functions_checked.len()
+        );
+    }
     println!("output: {}", executable.display());
     if run {
         run_program(&executable, program_args)?;
@@ -642,6 +696,19 @@ fn project_action_key(check: &saqima_driver::ProjectCheck, optimization: &str) -
         bytes.push(0);
         bytes.extend_from_slice(module.interface_hash.as_bytes());
         bytes.push(0);
+    }
+    // Interface hashes cover signatures, but a private body change must also
+    // produce a new executable. The project graph fingerprints every function
+    // source span, including private helpers.
+    for (key, function) in &check.graph.functions {
+        bytes.extend_from_slice(key.as_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(function.fingerprint.as_bytes());
+        bytes.push(0);
+        for dependency in &function.dependencies {
+            bytes.extend_from_slice(dependency.as_bytes());
+            bytes.push(0);
+        }
     }
     bytes.extend_from_slice(optimization.as_bytes());
     bytes.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
@@ -662,13 +729,18 @@ fn run_build(
     program_args: &[String],
 ) -> Result<()> {
     if path.is_dir() {
-        if query_db.is_some() {
-            anyhow::bail!("--query-db is currently supported for single-file builds");
-        }
         if matches!(backend, BackendArg::Stub) {
             anyhow::bail!("project builds require the LLVM backend");
         }
-        return run_project_build(path, optimization, output_path, run, root, program_args);
+        return run_project_build(
+            path,
+            optimization,
+            output_path,
+            run,
+            root,
+            query_db,
+            program_args,
+        );
     }
     let compiler = match query_db {
         Some(path) => Compiler::open_query_database(path)?,

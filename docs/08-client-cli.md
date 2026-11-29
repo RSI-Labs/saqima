@@ -123,7 +123,15 @@ bridge and async callers propagate `Pending`. `--server`
 enables shared action lookup and publication through the Global Manager.
 When `<path>` is a directory, `check`/`build`/`run` use the project compiler:
 modules are loaded, ordered, checked and linked together (see
-[`22-project-compiler.md`](22-project-compiler.md)).
+[`22-project-compiler.md`](22-project-compiler.md)). Project checks accept
+`--query-db`, which enables module/function incremental reuse and prints:
+
+```text
+project reuse: modules reused=2 checked=1 functions reused=3 checked=1
+```
+
+`--functions` additionally prints the project function graph and the reused /
+checked function lists.
 
 ### Output conventions
 
@@ -142,6 +150,8 @@ saq check examples/hello.sqi
 saq build examples/hello.sqi --optimization release --run
 saq build examples/project --optimization release --run
 saq check examples/project
+saq check examples/project --query-db /tmp/project-query.db --functions
+saq build examples/project --query-db /tmp/project-query.db
 saq abi examples/hello.sqi --check
 saq check examples/hello.sqi --json
 saq check examples/hello.sqi --query-db /tmp/saqima-query.db

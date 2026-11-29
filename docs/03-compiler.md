@@ -149,13 +149,13 @@ the changed interface; even then, B's own `InterfaceHash` may remain unchanged.
 | `saqima-parser` | parser | done |
 | `saqima-interface` | `.smi` model + interface hash | done |
 | `saqima-abi` | ABI descriptors + compatibility | done |
-| `saqima-driver` | check/interface/ABI/action-key driver | done |
+| `saqima-driver` | check/interface/ABI/action-key driver, project module/function incremental cache | done |
 | `saqima-build` | action keys, actions, queue | done |
 | `saqima-codegen-llvm` | typed HIR → LLVM IR → clang executable; deterministic stub | done for the executable subset |
 | `saqima-typeck` | name resolution, type/effect checking, NLL ownership/lifetimes | done for the 0.1 subset |
 | future `saqima-hir` | dedicated typed HIR/MIR layer | planned; `saqima-typeck::TypedProgram` is the current HIR |
 | `saqima-ir` | canonical IR v5 with structured `IrProgram`, hashing and per-function hashes | done; IR-native backend consumes it |
-| `saqima-query` | persistent SQLite query database | schema v10: check, function-body deps, canonical functions, IR-keyed codegen, LRU/byte quotas |
+| `saqima-query` | persistent SQLite query database | schema v10: check, function-body deps, project-check module cache, canonical functions, IR-keyed codegen, LRU/byte quotas |
 
 ## LLVM backend plan
 

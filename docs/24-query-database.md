@@ -34,6 +34,7 @@ The two kinds currently populated by the driver use different input identities:
 | `function-body` | function body source hash | checked `TypedFunction` + per-function dependency map |
 | `function` | `CanonicalFunction` hash | one canonical function body |
 | `function-index` | `ContentHash::ZERO` (pointer row) | last module IR hash + name-to-hash map |
+| `project-check` | source + direct dependency export/interface hashes | cached module interface, diagnostics, typed program and exports |
 
 `codegen` is deliberately keyed by canonical IR rather than source: a
 whitespace-only or comment-only edit misses `check` but hits `codegen`, because
@@ -211,8 +212,65 @@ clients.
 **Limitation:** dependency collection is conservative. It records every world
 item the typed body mentions plus impls involving used traits/types, so an
 unrelated impl edge can force a re-check. It never records unrelated functions
-or types. The whole-module `check` key is still the outer cache, and a
-project-wide dependency graph is future work.
+or types. Project-wide module/body invalidation is described below.
+
+## Project check cache
+
+`Project::check_incremental` uses the same database for project-wide
+invalidation. A `project-check` row is keyed by:
+
+```text
+source_hash
+{direct dependency -> BLAKE3(Externals)}
+{direct dependency -> recursive InterfaceHash}
+compiler fingerprint
+```
+
+The value is `{ interface, interface_hash, diagnostics, TypedProgram, Externals }`.
+A hit skips the module's checker. A public signature, layout, trait impl or
+exported generic body change alters the importer key; a private body change
+does not. Cached programs never store the codegen body closure; it is rebuilt
+after every pass.
+
+Function bodies are cached separately under `function-body`. A module miss
+re-enters the checker, but bodies whose recorded dependencies still match are
+reused. `ProjectReuse` reports the split; the CLI prints it:
+
+```text
+$ saq check /tmp/proj-inc --query-db /tmp/proj-inc.db --functions
+project reuse: modules reused=0 checked=3 functions reused=0 checked=4
+  checked app::main
+  checked lib::base
+  checked lib::helper
+  checked other::value
+  graph app::main -> lib::base
+  graph lib::base -> lib::helper
+
+$ saq check /tmp/proj-inc --query-db /tmp/proj-inc.db --functions
+project reuse: modules reused=3 checked=0 functions reused=4 checked=0
+
+# edit only lib's private helper body
+$ saq check /tmp/proj-inc --query-db /tmp/proj-inc.db --functions
+project reuse: modules reused=2 checked=1 functions reused=3 checked=1
+  reused app::main
+  reused lib::base
+  reused other::value
+  checked lib::helper
+```
+
+The `project-check` rows dominate the database:
+
+```text
+queries: entries=9 bytes=9455 hits=6
+  function-body: entries=5 bytes=1987 hits=1
+  project-check: entries=4 bytes=7468 hits=5
+```
+
+A public signature change misses the importer module and re-checks only the
+bodies that recorded the imported signature. A struct layout change re-checks
+the bodies that recorded the type, so a stale cached program cannot hide a
+missing-field error. The project action key used by `saq build` includes every
+function fingerprint, so private body edits also invalidate the executable.
 
 ## Eviction and quotas
 
@@ -363,8 +421,11 @@ per-kind stats, kind pruning and old-schema cleanup.
 
 ## Current limitations
 
-- Dependency collection is conservative; the whole-module `check` key is still
-  the outer cache and a project-wide dependency graph is not implemented.
+- Dependency collection is conservative, and a module with any export change
+  re-enters its checker even when its bodies are reused.
+- The project graph is per project; cross-package/registry dependency nodes are
+  not implemented.
+- Project codegen still emits every module; there is no per-module object cache.
 - A body is cached only when it produced no diagnostics. A body with a
   non-fatal warning is re-checked rather than replaying cached diagnostics.
 - The backend consumes `CanonicalModule.program`; the cached artifact is still
