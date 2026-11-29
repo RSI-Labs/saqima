@@ -26,7 +26,8 @@ use saqima_abi::{
 };
 use saqima_build::{ActionKey, ActionKeyBuilder, ActionKind};
 use saqima_codegen_llvm::{
-    emit_llvm_ir, emit_llvm_ir_from_canonical, CodegenOptions, CodegenUnit, FunctionDef,
+    emit_llvm_ir, emit_llvm_ir_from_canonical, CodegenOptions, CodegenUnit, DebugFunction,
+    DebugMap, FunctionDef,
 };
 use saqima_common::{
     hash_canonical_json, ContentHash, Diagnostic, INTERFACE_FORMAT_VERSION, MODULE_ABI_VERSION,
@@ -41,6 +42,37 @@ use saqima_typeck::{
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// Build a DWARF source map from typed spans. The map contains one entry per
+/// function/method and is attached to `CodegenOptions` by debug-aware callers.
+pub fn debug_map_from_program(
+    program: &TypedProgram,
+    source: &str,
+    file: impl Into<String>,
+) -> DebugMap {
+    let mut functions = std::collections::BTreeMap::new();
+    for function in program.functions.values().chain(program.methods.values()) {
+        functions.insert(
+            function.name.clone(),
+            DebugFunction {
+                name: function.name.clone(),
+                line: source_line(source, function.span.start),
+            },
+        );
+    }
+    DebugMap {
+        file: file.into(),
+        functions,
+    }
+}
+
+fn source_line(source: &str, offset: usize) -> u32 {
+    source[..offset.min(source.len())]
+        .bytes()
+        .filter(|byte| *byte == b'\n')
+        .count() as u32
+        + 1
+}
 
 #[derive(Debug, Error)]
 pub enum DriverError {

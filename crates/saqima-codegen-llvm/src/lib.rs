@@ -47,6 +47,20 @@ impl OptLevel {
     }
 }
 
+/// Source location for one generated function.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DebugFunction {
+    pub name: String,
+    pub line: u32,
+}
+
+/// Optional source map supplied when debug info is requested.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DebugMap {
+    pub file: String,
+    pub functions: std::collections::BTreeMap<String, DebugFunction>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodegenOptions {
     pub opt_level: OptLevel,
@@ -63,6 +77,10 @@ pub struct CodegenOptions {
     /// `main`, which is the normal executable path. The test runner points this
     /// at a `#[test]` function.
     pub entry_function: Option<String>,
+    /// Source map used to emit DWARF locations. `None` disables debug metadata
+    /// even when `debug_info` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debug_map: Option<DebugMap>,
 }
 
 impl Default for CodegenOptions {
@@ -77,6 +95,7 @@ impl Default for CodegenOptions {
             effect_runtime: true,
             task_runtime: true,
             entry_function: None,
+            debug_map: None,
         }
     }
 }

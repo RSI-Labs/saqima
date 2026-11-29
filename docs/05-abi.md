@@ -29,6 +29,19 @@ property of a **boundary**, not of every function.
 A module can be compatible at one layer and incompatible at another. The
 compatibility manifest records all four.
 
+## Debug information is not ABI
+
+Debug info is an internal, non-semantic artifact. It may contain absolute source
+paths, function symbols and local variable names, and it changes when formatting
+or a private helper changes. It MUST NOT be part of an interface hash, stable
+module ABI digest or compatibility decision.
+
+Debug builds attach a `DebugMap` derived from the checked program to
+`CodegenOptions`; the map is part of the codegen/action cache key but not the
+canonical IR identity. A consumer of a stable ABI can ignore DWARF entirely.
+On macOS the linker/debugger artifact is a `dSYM` bundle next to the executable
+(`<executable>.dSYM`), not a stable ABI file.
+
 ## The stable boundary subset
 
 ### Allowed

@@ -28,8 +28,8 @@ The script runs:
 ## 2. Test totals
 
 ```text
-test result: ok ... (26 crates)
-total tests: 433
+test result: ok ... (27 crates)
+total tests: 440
 ```
 
 Coverage includes:
@@ -84,6 +84,8 @@ Coverage includes:
   upcasting;
 - incremental project linking with executable reuse and cached unchanged-module
   relocatable bundles;
+- DWARF debug info with local variables, macOS dSYM generation and LLDB
+  breakpoint/stack/variable verification through `saqdbg`;
 - async task spawn on a work-stealing pool, join/result propagation,
   cooperative cancellation, global shutdown, task async drop and thread-local
   effect handler isolation;
@@ -2090,6 +2092,150 @@ parameters still requires a generic method, which remains non-object-safe;
 bindings are not a runtime dictionary, and GAT trait objects are monomorphized
 per bound argument.
 
+## 4ac. DWARF debug info and the LLDB debugger
+
+Debug builds attach a source map to codegen. The LLVM IR contains compile
+unit, subprogram, local-variable and location metadata:
+
+```text
+$ saq build examples/hello.sqi --optimization debug \\
+      --root /tmp/dbg-root --output /tmp/dbg-hello --emit-ir
+...
+dSYM: /tmp/dbg-hello.dSYM
+
+$ grep -E "DICompileUnit|DISubprogram|#dbg_declare|llvm.dbg.cu" \\
+      /tmp/dbg-hello.ll | head
+!llvm.dbg.cu = !{!1}
+!1 = distinct !DICompileUnit(language: DW_LANG_C_plus_plus, file: !0, producer: "saqima 0.1.0", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)
+!5 = distinct !DISubprogram(name: "add", linkageName: "saq_example_hello_add", scope: !0, file: !0, line: 10, type: !4, scopeLine: 10, spFlags: DISPFlagDefinition, unit: !1)
+...
+  #dbg_declare(ptr %v0, !8, !DIExpression(), !6)
+```
+
+Entry/prologue instructions use the function line; body instructions use
+`line + 1`, so a source breakpoint lands after parameters are stored.
+
+### DWARF artifact
+
+macOS executables keep a debug map; `dsymutil` produces the adjacent bundle.
+`saq build` reports it and `dwarfdump` shows subprograms and locals:
+
+```text
+$ dwarfdump --debug-info /tmp/dbg-hello.dSYM | sed -n '1,42p'
+0x0000000b: DW_TAG_compile_unit
+              DW_AT_producer ("saqima 0.1.0")
+              DW_AT_name ("examples/hello.sqi")
+0x00000026:   DW_TAG_subprogram
+                DW_AT_linkage_name ("saq_example_hello_add")
+                DW_AT_name ("add")
+                DW_AT_decl_line (10)
+                DW_AT_type (0x... "i32")
+0x00000043:     DW_TAG_variable
+                  DW_AT_location (DW_OP_fbreg +12)
+                  DW_AT_name ("a")
+                  DW_AT_decl_line (10)
+                  DW_AT_type (0x... "i32")
+0x00000051:     DW_TAG_variable
+                  DW_AT_name ("b")
+0x0000005f:     DW_TAG_variable
+                  DW_AT_name ("result")
+```
+
+### LLDB verification
+
+Source breakpoint, backtrace, locals and expression evaluation:
+
+```text
+$ lldb --batch -o "breakpoint set --file hello.sqi --line 11" \\
+      -o run -o "bt 3" -o "frame variable" -o "expr a + b" \\
+      -o quit /tmp/dbg-hello
+Breakpoint 1: where = dbg-hello`saq_example_hello_add + 12 at hello.sqi:11
+* thread #1 ... stop reason = breakpoint 1.1
+    frame #0: ... dbg-hello`saq_example_hello_add at hello.sqi:11
+-> 11  let result = a + b;
+(lldb) bt 3
+  * frame #0: ... saq_example_hello_add at hello.sqi:11
+    frame #1: ... saq_example_hello_main at hello.sqi:16
+    frame #2: ... main + 12
+(lldb) frame variable
+(int) a = 40
+(int) b = 2
+(int) result = 0
+(lldb) expr a + b
+(int) $0 = 42
+```
+
+### Multi-module project
+
+`saq build <dir> --optimization debug` derives one debug map per module. The
+dSYM contains both compile units:
+
+```text
+project link: mode=full reused=false changed=2 bundled=0 ...
+  lib  be130fbe...
+  app  cb66726b...
+output: /tmp/dbg-proj-bin
+dSYM: /tmp/dbg-proj-bin.dSYM
+
+$ lldb --batch -o "breakpoint set -n saq_lib_add" -o run \\
+      -o "bt 3" -o quit /tmp/dbg-proj-bin
+Breakpoint 1: where = dbg-proj-bin`saq_lib_add + 4 at lib.sqi:2
+  * frame #0: ... saq_lib_add at lib.sqi:2
+    frame #1: ... saq_app_main at main.sqi:4
+    frame #2: ... main + 12
+```
+
+### `saqdbg`
+
+```text
+$ saqdbg --batch --break saq_example_hello_add --run \\
+      --output /tmp/saqima-check-debug examples/hello.sqi
+debug executable: /tmp/saqima-check-debug
+dSYM: /tmp/saqima-check-debug.dSYM
+Breakpoint 1: where = ... at hello.sqi:10
+Process ... stopped
+  * frame #0: ... saq_example_hello_add at hello.sqi:10
+  * frame #1: ... saq_example_hello_main at hello.sqi:16
+```
+
+`saq dbg` exposes the same flow through the main CLI; `--batch`, `--break`,
+`--run`, `--output`, `--root` and `-- program-args` are supported. The debug
+map is part of the codegen/object/link keys but not canonical IR, interfaces or
+the stable ABI.
+
+Evidence:
+
+```text
+$ cargo test -p saqima-dbg --quiet
+running 3 tests
+...
+test result: ok. 3 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet debug_info
+running 1 test
+.
+test result: ok. 1 passed
+```
+
+New coverage:
+
+- `debug_info_emits_dwarf_metadata_and_locations`
+- `builds_debug_executable_and_runs_lldb_breakpoint`
+- `rejects_missing_and_invalid_inputs`
+- `lldb_args_include_breakpoint_run_and_quit`
+- `dbg_cli_builds_dsym_and_stops_at_a_breakpoint`
+- `dbg_cli_rejects_invalid_source`\n- `debug_link_cache_copies_dsym_to_each_output`
+
+`scripts/check.sh` adds a debug smoke test that builds through `saq dbg`,
+checks `Breakpoint 1`, `hello.sqi:10` and DWARF `DW_TAG_subprogram` /
+`DW_TAG_variable` entries in the dSYM.
+
+Limitations: source locations are function-granular (`line` and `line + 1`),
+not per statement; struct member/array element DI metadata is shallow; source
+paths are not remapped; Windows PDB, split DWARF and Saqima-aware async/await
+pretty printers are not implemented; the final static link still reads module
+objects/bundles.
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -2192,8 +2338,8 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 ```text
 37 markdown files checked
 all relative links resolve
-26 workspace crates
-~43,900 lines of Rust
+27 workspace crates
+~44,900 lines of Rust
 ```
 
 ## 7. What this does not prove

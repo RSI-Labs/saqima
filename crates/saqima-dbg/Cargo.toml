@@ -1,0 +1,21 @@
+[package]
+name = "saqima-dbg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "saqima_dbg"
+path = "src/lib.rs"
+
+[[bin]]
+name = "saqdbg"
+path = "src/main.rs"
+
+[dependencies]
+saqima-codegen-llvm = { path = "../saqima-codegen-llvm" }
+saqima-driver = { path = "../saqima-driver" }
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

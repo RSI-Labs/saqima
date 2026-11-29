@@ -82,5 +82,5 @@ crates/saqima-runtime        block_on + capabilities          tested
 crates/saqima-lsp            diagnostics + JSON-RPC           tested
 ```
 
-Run `cargo test --workspace` for the evidence. The current suite has 433 tests
-across 26 crates, including compilation and execution of native binaries.
+Run `cargo test --workspace` for the evidence. The current suite has 440 tests
+across 27 crates, including compilation and execution of native binaries.

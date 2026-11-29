@@ -105,6 +105,18 @@ cargo run --quiet -p saqima-cli -- test examples/tests.sqi \
 cargo run --quiet -p saqima-cli -- test examples/tests.sqi \
   --cache-root /tmp/saqima-check-test-cache
 
+echo "==> debug info and LLDB smoke test"
+if command -v dwarfdump >/dev/null 2>&1 && command -v lldb >/dev/null 2>&1; then
+  rm -rf /tmp/saqima-check-debug /tmp/saqima-check-debug.dSYM
+  cargo run --quiet -p saqima-cli -- dbg examples/hello.sqi --batch \
+    --break saq_example_hello_add --run \
+    --output /tmp/saqima-check-debug > /tmp/saqima-check-debug.log 2>&1
+  grep -q "Breakpoint 1" /tmp/saqima-check-debug.log
+  grep -q "hello.sqi:10" /tmp/saqima-check-debug.log
+  dwarfdump --debug-info /tmp/saqima-check-debug.dSYM | grep -q "DW_TAG_subprogram"
+  dwarfdump --debug-info /tmp/saqima-check-debug.dSYM | grep -q "DW_TAG_variable"
+fi
+
 echo "==> LSP capability smoke test"
 lsp_init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
 lsp_exit='{"jsonrpc":"2.0","method":"exit","params":null}'

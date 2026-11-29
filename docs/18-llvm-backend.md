@@ -252,12 +252,43 @@ supported v0 surface.
 
 ## Debug info
 
-- DWARF on Linux/macOS, CodeView/PDB on Windows.
-- Every MIR instruction carries a source span; the backend emits
-  `DILocation`.
-- Compile unit paths are remapped to a stable prefix.
-- macOS: emit `.dSYM` via `dsymutil` and cache it as a separate artifact.
-- Split DWARF is an option for large projects.
+Debug builds (`-O0` / `saq build --optimization debug`) attach a
+`DebugMap { file, functions: name -> line }` to `CodegenOptions`. The emitter
+produces:
+
+```text
+!DICompileUnit / !DIFile / !DIBasicType / !DISubprogram
+!DILocalVariable + #dbg_declare for every local
+!DILocation for function entry and body lines
+!llvm.dbg.cu and !llvm.module.flags
+```
+
+- Function entry and prologue use `DISubprogram.line`; body instructions use
+  `line + 1` so a source-line breakpoint lands after parameters are stored.
+- `#dbg_declare` debug records (LLVM 18+) replace the legacy intrinsic.
+- Types are emitted for primitives, pointers/references, arrays, structs,
+  enums, `dyn` objects, tasks and type parameters. Struct field/array element
+  member metadata is intentionally shallow in v0.
+- Debug metadata is emitted only when `debug_map` is present; `debug_info`
+  without a map still emits unlocated IR.
+- The debug map participates in codegen/object/link keys, not canonical IR.
+
+macOS specifics:
+
+- `clang -g` compiles module objects with DWARF; `ld64` stores a debug map.
+- Unchanged modules are merged with `clang -r` before the final link so the
+  linker keeps `OSO` stabs for them.
+- Runtime C files are compiled with `-g0` so dsymutil does not require their
+  temporary objects.
+- `dsymutil <exe> -o <exe>.dSYM` runs while module objects still exist.
+  The final executable keeps only a debug map; LLDB reads DWARF from the dSYM.
+- Frame/local values are visible through `frame variable`; `dwarf` variable
+  locations use frame-base offsets under `-O0`.
+
+Lossless source spans are not in `IrProgram`: v0 maps at function granularity
+(`line` and `line + 1`), not per statement/expression. DWARF across compiler
+versions, Windows CodeView/PDB and split DWARF remain future work. A formal
+`saqdbg` wrapper is implemented in `crates/saqima-dbg`.
 
 ## Target machine
 
@@ -371,5 +402,5 @@ The IR-native tests live in `crates/saqima-codegen-llvm/src/typed.rs`.
   implemented and tested;
 - frontend → interface → ActionKey → canonical IR → LLVM IR → executable: wired
   through `saq build`, project builds and the codegen query cache;
-- debug info, ThinLTO, a fully independent IR type system and cross-version ABI
-  lowering: pending.
+- ThinLTO, a fully independent IR type system and cross-version ABI lowering:
+  pending. DWARF/dSYM debug info and `saqdbg` integration are implemented.

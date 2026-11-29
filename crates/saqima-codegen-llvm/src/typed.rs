@@ -11,7 +11,7 @@
 //! producing silently wrong code.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use saqima_ast::{BinOp, UnOp};
@@ -85,6 +85,22 @@ pub fn compile_ir_text_to_executable(
     options: &CodegenOptions,
     output: &Path,
 ) -> Result<(), CodegenError> {
+    if options.debug_info && options.emit_debug_symbols && cfg!(target_os = "macos") {
+        // ld64 keeps a debug map in the executable and reads DWARF from the
+        // object files. Keep a temporary object alive until dsymutil has run.
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let object = output.with_extension(format!("debug-{}-{unique}.o", std::process::id()));
+        let ir_path = output.with_extension("ll");
+        std::fs::write(&ir_path, ir).map_err(|error| CodegenError::Io(error.to_string()))?;
+        compile_ir_text_to_object(ir, options, &object)?;
+        let result = link_object_files(std::slice::from_ref(&object), output, options);
+        let _ = std::fs::remove_file(&object);
+        let _ = std::fs::remove_file(object.with_extension("ll"));
+        return result;
+    }
     let ir_path = output.with_extension("ll");
     std::fs::write(&ir_path, ir).map_err(|error| CodegenError::Io(error.to_string()))?;
     let (multishot_path, tasks_path) = write_runtimes(output)?;
@@ -99,6 +115,7 @@ pub fn compile_ir_text_to_executable(
         .arg("-o")
         .arg(output)
         .arg(opt_flag(options.opt_level))
+        .arg(debug_flag(options))
         .arg("-pthread")
         .arg("-Wno-override-module")
         .output()
@@ -122,6 +139,7 @@ pub fn link_llvm_ir(
     if ir_files.is_empty() {
         return Err(CodegenError::Unsupported("no LLVM IR inputs".into()));
     }
+    let output_path = output;
     let mut command = Command::new(clang_binary());
     command.arg("-x").arg("ir");
     for file in ir_files {
@@ -137,6 +155,7 @@ pub fn link_llvm_ir(
         .arg("-o")
         .arg(output)
         .arg(opt_flag(options.opt_level))
+        .arg(debug_flag(options))
         .arg("-pthread")
         .arg("-Wno-override-module");
     let output = command
@@ -149,7 +168,7 @@ pub fn link_llvm_ir(
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
-    Ok(())
+    emit_dsym(output_path, options)
 }
 
 /// Merge object files into a single relocatable object.
@@ -174,6 +193,7 @@ pub fn link_relocatable_objects(
         .arg("-o")
         .arg(output)
         .arg(opt_flag(options.opt_level))
+        .arg(debug_flag(options))
         .arg("-Wno-override-module")
         .arg("-Wno-unused-command-line-argument");
     let result = command
@@ -202,18 +222,52 @@ pub fn link_object_files(
         return Err(CodegenError::Unsupported("no object inputs".into()));
     }
     let (multishot_path, tasks_path) = write_runtimes(output)?;
+    let debug = options.debug_info && options.emit_debug_symbols && cfg!(target_os = "macos");
+    let runtime_objects = if debug {
+        Some((
+            compile_runtime_object(&multishot_path, &output.with_extension("multishot.o"))?,
+            compile_runtime_object(&tasks_path, &output.with_extension("tasks.o"))?,
+        ))
+    } else {
+        None
+    };
+    // ld64 only writes the debug map (OSO stabs) for the inputs of a `-r`
+    // merged object reliably; bundle module objects first so dsymutil can
+    // resolve DWARF from the original object files.
+    let debug_bundle = if debug {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let bundle =
+            output.with_extension(format!("debug-bundle-{}-{unique}.o", std::process::id()));
+        link_relocatable_objects(object_files, &bundle, options)?;
+        Some(bundle)
+    } else {
+        None
+    };
     let mut command = Command::new(clang_binary());
-    for object in object_files {
-        command.arg(object);
+    if let Some(bundle) = &debug_bundle {
+        command.arg(bundle);
+    } else {
+        for object in object_files {
+            command.arg(object);
+        }
+    }
+    if let Some((multishot_object, tasks_object)) = &runtime_objects {
+        command.arg(multishot_object).arg(tasks_object);
+    } else {
+        command
+            .arg("-x")
+            .arg("c")
+            .arg(&multishot_path)
+            .arg(&tasks_path);
     }
     command
-        .arg("-x")
-        .arg("c")
-        .arg(&multishot_path)
-        .arg(&tasks_path)
         .arg("-o")
         .arg(output)
         .arg(opt_flag(options.opt_level))
+        .arg(debug_flag(options))
         .arg("-pthread")
         .arg("-Wno-override-module");
     let result = command
@@ -226,7 +280,36 @@ pub fn link_object_files(
             String::from_utf8_lossy(&result.stderr).trim()
         )));
     }
-    Ok(())
+    let result = emit_dsym(output, options);
+    if let Some((multishot_object, tasks_object)) = &runtime_objects {
+        let _ = std::fs::remove_file(multishot_object);
+        let _ = std::fs::remove_file(tasks_object);
+    }
+    if let Some(bundle) = &debug_bundle {
+        let _ = std::fs::remove_file(bundle);
+    }
+    result
+}
+
+fn compile_runtime_object(source: &Path, output: &Path) -> Result<PathBuf, CodegenError> {
+    let result = Command::new(clang_binary())
+        .arg("-c")
+        .arg(source)
+        .arg("-o")
+        .arg(output)
+        .arg("-O0")
+        .arg("-g0")
+        .arg("-Wno-unused-command-line-argument")
+        .output()
+        .map_err(|error| CodegenError::Io(error.to_string()))?;
+    if !result.status.success() {
+        return Err(CodegenError::ClangFailed(format!(
+            "clang runtime exited with {}: {}",
+            result.status,
+            String::from_utf8_lossy(&result.stderr).trim()
+        )));
+    }
+    Ok(output.to_path_buf())
 }
 
 /// Compile a typed program to a relocatable object using the system `clang`.
@@ -255,6 +338,7 @@ pub fn compile_ir_text_to_object(
         .arg("-o")
         .arg(output)
         .arg(opt_flag(options.opt_level))
+        .arg(debug_flag(options))
         .arg("-Wno-override-module")
         .output()
         .map_err(|error| CodegenError::Io(error.to_string()))?;
@@ -274,6 +358,39 @@ fn clang_binary() -> String {
 
 fn opt_flag(opt: OptLevel) -> String {
     format!("-O{}", opt.as_str())
+}
+
+fn debug_flag(options: &CodegenOptions) -> &'static str {
+    if options.debug_info && options.emit_debug_symbols {
+        "-g"
+    } else {
+        "-g0"
+    }
+}
+
+/// Produce a `.dSYM` bundle on macOS. `ld64` stores a debug map, not DWARF,
+/// inside executables; dsymutil resolves the map against the object files.
+fn emit_dsym(executable: &Path, options: &CodegenOptions) -> Result<(), CodegenError> {
+    if !(options.debug_info && options.emit_debug_symbols && cfg!(target_os = "macos")) {
+        return Ok(());
+    }
+    let mut dsym_name = executable.as_os_str().to_os_string();
+    dsym_name.push(".dSYM");
+    let dsym = std::path::PathBuf::from(dsym_name);
+    let output = Command::new("dsymutil")
+        .arg(executable)
+        .arg("-o")
+        .arg(&dsym)
+        .output()
+        .map_err(|error| CodegenError::Io(format!("dsymutil: {error}")))?;
+    if !output.status.success() {
+        return Err(CodegenError::ClangFailed(format!(
+            "dsymutil exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -332,6 +449,11 @@ struct Emitter<'a> {
     terminated: bool,
     deferred_functions: Vec<String>,
     next_continuation: usize,
+    debug_metadata: Vec<String>,
+    next_metadata: usize,
+    debug_file: Option<usize>,
+    debug_cu: Option<usize>,
+    debug_types: BTreeMap<String, usize>,
 }
 
 impl<'a> Emitter<'a> {
@@ -355,6 +477,11 @@ impl<'a> Emitter<'a> {
             terminated: false,
             deferred_functions: Vec::new(),
             next_continuation: 0,
+            debug_metadata: Vec::new(),
+            next_metadata: 0,
+            debug_file: None,
+            debug_cu: None,
+            debug_types: BTreeMap::new(),
         }
     }
 
@@ -369,6 +496,11 @@ impl<'a> Emitter<'a> {
         self.out
             .push_str(&format!("target triple = \"{triple}\"\n\n"));
 
+        if self.options.debug_info {
+            if let Some(map) = self.options.debug_map.clone() {
+                self.emit_debug_header(&map);
+            }
+        }
         self.emit_struct_types()?;
         self.resolved = resolve_program(self.program)?;
         self.collect_instantiations()?;
@@ -376,8 +508,9 @@ impl<'a> Emitter<'a> {
         self.emit_async_type_defs()?;
 
         self.out.push_str(
-            "declare i32 @printf(ptr, ...)\ndeclare void @exit(i32)\ndeclare ptr @malloc(i64)\ndeclare void @free(ptr)\n\n",
+            "declare i32 @printf(ptr, ...)\ndeclare void @exit(i32)\ndeclare ptr @malloc(i64)\ndeclare void @free(ptr)\n",
         );
+        self.out.push('\n');
 
         let external_signatures: Vec<saqima_typeck::FnSig> =
             if !self.program.external_function_bodies.is_empty()
@@ -456,6 +589,7 @@ impl<'a> Emitter<'a> {
         }
         self.emit_main_wrapper()?;
         self.emit_globals();
+        self.emit_debug_tail();
 
         Ok(self.out.clone())
     }
@@ -1292,11 +1426,186 @@ entry:
         Ok(result.unwrap_or_else(Value::unit))
     }
 
+    fn new_metadata(&mut self, text: String) -> usize {
+        let id = self.next_metadata;
+        self.next_metadata += 1;
+        self.debug_metadata.push(format!("!{id} = {text}"));
+        id
+    }
+
+    fn emit_debug_header(&mut self, map: &crate::DebugMap) {
+        let file = map.file.replace('\\', "\\\\").replace('"', "\\\"");
+        let file_id = self.new_metadata(format!("!DIFile(filename: \"{file}\", directory: \"\")"));
+        let cu_id = self.new_metadata(format!(
+            "distinct !DICompileUnit(language: DW_LANG_C_plus_plus, file: !{file_id}, producer: \"saqima {}\", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)",
+            env!("CARGO_PKG_VERSION")
+        ));
+        self.debug_file = Some(file_id);
+        self.debug_cu = Some(cu_id);
+    }
+
+    fn emit_debug_tail(&mut self) {
+        let Some(cu) = self.debug_cu else {
+            return;
+        };
+        let dwarf = self.new_metadata("!{i32 7, !\"Dwarf Version\", i32 4}".to_string());
+        let version = self.new_metadata("!{i32 7, !\"Debug Info Version\", i32 3}".to_string());
+        self.out.push_str(&format!(
+            "!llvm.dbg.cu = !{{!{cu}}}\n!llvm.module.flags = !{{!{dwarf}, !{version}}}\n"
+        ));
+        for metadata in &self.debug_metadata {
+            self.out.push_str(metadata);
+            self.out.push('\n');
+        }
+    }
+
+    fn debug_function_line(&self, function: &IrFunction) -> u32 {
+        self.options
+            .debug_map
+            .as_ref()
+            .and_then(|map| map.functions.get(&function.name))
+            .map(|function| function.line)
+            .unwrap_or(1)
+    }
+
+    fn debug_function_metadata(
+        &mut self,
+        function: &IrFunction,
+    ) -> Result<Option<(usize, usize, usize)>, CodegenError> {
+        if self.debug_file.is_none() {
+            return Ok(None);
+        }
+        let Some(debug_function) = self
+            .options
+            .debug_map
+            .as_ref()
+            .and_then(|map| map.functions.get(&function.name).cloned())
+        else {
+            return Ok(None);
+        };
+        let file = self.debug_file.expect("debug header");
+        let mut types = Vec::new();
+        if function.ret != Ty::Unit {
+            types.push(format!("!{}", self.debug_type_metadata(&function.ret)?));
+        } else {
+            types.push("null".to_string());
+        }
+        for param in &function.params {
+            types.push(format!("!{}", self.debug_type_metadata(&param.ty)?));
+        }
+        let tuple = self.new_metadata(format!("!{{{}}}", types.join(", ")));
+        let subroutine = self.new_metadata(format!("!DISubroutineType(types: !{tuple})"));
+        let symbol = symbol(&self.program.module, &function.name);
+        let line = debug_function.line;
+        let subprogram = self.new_metadata(format!(
+            "distinct !DISubprogram(name: \"{}\", linkageName: \"{}\", scope: !{file}, file: !{file}, line: {line}, type: !{subroutine}, scopeLine: {line}, spFlags: DISPFlagDefinition, unit: !{})",
+            escape_debug_string(&function.name),
+            escape_debug_string(&symbol),
+            self.debug_cu.unwrap_or(0),
+        ));
+        let location = self.new_metadata(format!(
+            "!DILocation(line: {line}, column: 0, scope: !{subprogram})"
+        ));
+        let body_location = self.new_metadata(format!(
+            "!DILocation(line: {}, column: 0, scope: !{subprogram})",
+            line.saturating_add(1)
+        ));
+        Ok(Some((subprogram, location, body_location)))
+    }
+
+    fn debug_type_metadata(&mut self, ty: &Ty) -> Result<usize, CodegenError> {
+        let key = ty.display();
+        if let Some(id) = self.debug_types.get(&key) {
+            return Ok(*id);
+        }
+        let file = self.debug_file.unwrap_or(0);
+        let id = match ty {
+            Ty::Unit => self.new_metadata(
+                "!DIBasicType(name: \"void\", size: 0, encoding: DW_ATE_signed)".to_string(),
+            ),
+            Ty::Bool => self.new_metadata(
+                "!DIBasicType(name: \"bool\", size: 8, encoding: DW_ATE_boolean)".to_string(),
+            ),
+            Ty::I8 => self.debug_basic("i8", 8, "DW_ATE_signed"),
+            Ty::I16 => self.debug_basic("i16", 16, "DW_ATE_signed"),
+            Ty::I32 => self.debug_basic("i32", 32, "DW_ATE_signed"),
+            Ty::I64 => self.debug_basic("i64", 64, "DW_ATE_signed"),
+            Ty::I128 => self.debug_basic("i128", 128, "DW_ATE_signed"),
+            Ty::U8 => self.debug_basic("u8", 8, "DW_ATE_unsigned"),
+            Ty::U16 => self.debug_basic("u16", 16, "DW_ATE_unsigned"),
+            Ty::U32 => self.debug_basic("u32", 32, "DW_ATE_unsigned"),
+            Ty::U64 => self.debug_basic("u64", 64, "DW_ATE_unsigned"),
+            Ty::U128 => self.debug_basic("u128", 128, "DW_ATE_unsigned"),
+            Ty::Usize => self.debug_basic("usize", 64, "DW_ATE_unsigned"),
+            Ty::Isize => self.debug_basic("isize", 64, "DW_ATE_signed"),
+            Ty::F32 => self.debug_basic("f32", 32, "DW_ATE_float"),
+            Ty::F64 => self.debug_basic("f64", 64, "DW_ATE_float"),
+            Ty::Char => self.debug_basic("char", 32, "DW_ATE_signed"),
+            Ty::Str => self.debug_basic("str", 0, "DW_ATE_signed"),
+            Ty::String => self.new_metadata(format!(
+                "!DICompositeType(tag: DW_TAG_structure_type, name: \"String\", scope: !{file}, file: !{file}, flags: DIFlagPublic)"
+            )),
+            Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => {
+                let base = self.debug_type_metadata(inner)?;
+                self.new_metadata(format!(
+                    "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: !{base}, size: 64)"
+                ))
+            }
+            Ty::Fn { .. } => self.new_metadata(
+                "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: null, size: 64)".to_string(),
+            ),
+            Ty::Array(element, len) => {
+                let base = self.debug_type_metadata(element)?;
+                let (size, _) = type_size_align(self.program, ty)?;
+                let _ = len;
+                self.new_metadata(format!(
+                    "!DICompositeType(tag: DW_TAG_array_type, baseType: !{base}, size: {}, flags: DIFlagPublic)",
+                    size * 8
+                ))
+            }
+            Ty::Struct(name) | Ty::Generic(name, _) | Ty::Enum(name) => {
+                let tag = if matches!(ty, Ty::Enum(_)) {
+                    "DW_TAG_enumeration_type"
+                } else {
+                    "DW_TAG_structure_type"
+                };
+                self.new_metadata(format!(
+                    "!DICompositeType(tag: {tag}, name: \"{}\", scope: !{file}, file: !{file}, flags: DIFlagPublic)",
+                    escape_debug_string(name)
+                ))
+            }
+            Ty::Dyn { traits, .. } => self.new_metadata(format!(
+                "!DICompositeType(tag: DW_TAG_structure_type, name: \"dyn {}\", scope: !{file}, file: !{file}, flags: DIFlagPublic)",
+                escape_debug_string(&traits.iter().cloned().collect::<Vec<_>>().join(" + "))
+            )),
+            Ty::Task(_) => self.new_metadata(format!(
+                "!DICompositeType(tag: DW_TAG_structure_type, name: \"Task\", scope: !{file}, file: !{file}, flags: DIFlagPublic)"
+            )),
+            Ty::Param(name) => self.new_metadata(format!(
+                "!DICompositeType(tag: DW_TAG_structure_type, name: \"{}\", scope: !{file}, file: !{file}, flags: DIFlagPublic)",
+                escape_debug_string(name)
+            )),
+            Ty::Never | Ty::Error => self.debug_basic("void", 0, "DW_ATE_signed"),
+        };
+        self.debug_types.insert(key, id);
+        Ok(id)
+    }
+
+    fn debug_basic(&mut self, name: &str, size: u32, encoding: &str) -> usize {
+        self.new_metadata(format!(
+            "!DIBasicType(name: \"{name}\", size: {size}, encoding: {encoding})"
+        ))
+    }
+
     fn emit_function(&mut self, function: &IrFunction) -> Result<(), CodegenError> {
         self.locals.clear();
         self.break_targets.clear();
         self.current_ret = Some(function.ret.clone());
         self.terminated = false;
+        let debug = self.debug_function_metadata(function)?;
+        let debug_entry = debug.as_ref().map(|(_, location, _)| *location);
+        let debug_body = debug.as_ref().map(|(_, _, location)| *location);
+        let function_start = self.out.len();
 
         let ret_ty = self.llvm_ret_ty(&function.ret)?;
         let params = function
@@ -1307,8 +1616,11 @@ entry:
             .collect::<Result<Vec<String>, CodegenError>>()?
             .join(", ");
         let symbol = symbol(&self.program.module, &function.name);
+        let dbg = debug
+            .map(|(subprogram, _, _)| format!(" !dbg !{subprogram}"))
+            .unwrap_or_default();
         self.out
-            .push_str(&format!("define {ret_ty} @{symbol}({params}) {{\n"));
+            .push_str(&format!("define {ret_ty} @{symbol}({params}){dbg} {{\n"));
         self.out.push_str("entry:\n");
 
         for local in &function.locals {
@@ -1316,6 +1628,23 @@ entry:
             let name = format!("%v{}", local.id.0);
             self.out.push_str(&format!("  {name} = alloca {ty}\n"));
             self.locals.insert(local.id, (name, local.ty.clone()));
+        }
+        if let Some((subprogram, location, _)) = debug {
+            let file = self.debug_file.unwrap_or(0);
+            for local in &function.locals {
+                let Some((slot, ty)) = self.locals.get(&local.id).cloned() else {
+                    continue;
+                };
+                let type_id = self.debug_type_metadata(&ty)?;
+                let variable = self.new_metadata(format!(
+                    "!DILocalVariable(name: \"{}\", scope: !{subprogram}, file: !{file}, line: {line}, type: !{type_id})",
+                    escape_debug_string(&local.name),
+                    line = self.debug_function_line(function),
+                ));
+                self.out.push_str(&format!(
+                    "  #dbg_declare(ptr {slot}, !{variable}, !DIExpression(), !{location})\n"
+                ));
+            }
         }
 
         for (index, _param) in function.params.iter().enumerate() {
@@ -1332,6 +1661,7 @@ entry:
                 .push_str(&format!("  store {llvm_ty} %arg{index}, ptr {slot}\n"));
         }
 
+        let body_start = self.out.len();
         let tail = self.emit_block_value(&function.body)?;
         if !self.terminated {
             match (&function.ret, tail) {
@@ -1345,8 +1675,49 @@ entry:
                 (_, None) => self.out.push_str("  unreachable\n"),
             }
         }
+        self.attach_debug_to_calls(function_start, body_start, debug_entry, debug_body);
         self.out.push_str("}\n\n");
         Ok(())
+    }
+
+    fn attach_debug_to_calls(
+        &mut self,
+        start: usize,
+        body_start: usize,
+        entry: Option<usize>,
+        body: Option<usize>,
+    ) {
+        if entry.is_none() && body.is_none() {
+            return;
+        }
+        let text = self.out[start..].to_string();
+        let mut updated = String::with_capacity(text.len());
+        let mut offset = start;
+        for line in text.split_inclusive('\n') {
+            let location = if offset >= body_start {
+                body.or(entry)
+            } else {
+                entry.or(body)
+            };
+            let trimmed = line.trim_start();
+            let instruction = line.starts_with("  ")
+                && !trimmed.starts_with('#')
+                && !trimmed.starts_with('}')
+                && !trimmed.starts_with(';')
+                && !trimmed.is_empty();
+            if let (Some(location), true) = (location, instruction) {
+                if !line.contains("!dbg") {
+                    updated.push_str(line.trim_end_matches('\n'));
+                    updated.push_str(&format!(", !dbg !{location}\n"));
+                    offset += line.len();
+                    continue;
+                }
+            }
+            updated.push_str(line);
+            offset += line.len();
+        }
+        self.out.truncate(start);
+        self.out.push_str(&updated);
     }
 
     fn emit_main_wrapper(&mut self) -> Result<(), CodegenError> {
@@ -5316,6 +5687,10 @@ fn sanitize(value: &str) -> String {
         .collect()
 }
 
+fn escape_debug_string(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 fn escape_llvm_string(value: &str) -> String {
     let mut out = String::new();
     for byte in value.as_bytes() {
@@ -5391,6 +5766,64 @@ mod tests {
             result.status.code().unwrap_or(-1),
             String::from_utf8_lossy(&result.stdout).to_string(),
         )
+    }
+
+    #[test]
+    fn debug_info_emits_dwarf_metadata_and_locations() {
+        let source = r#"
+            module demo;
+            fn twice(value: i32) -> i32 {
+                let doubled = value * 2;
+                doubled
+            }
+            fn main() -> i32 {
+                let result = twice(21);
+                result
+            }
+            "#;
+        let program = typed(source);
+        let mut map = crate::DebugMap {
+            file: "demo.sqi".to_string(),
+            functions: std::collections::BTreeMap::new(),
+        };
+        map.functions.insert(
+            "twice".to_string(),
+            crate::DebugFunction {
+                name: "twice".to_string(),
+                line: 3,
+            },
+        );
+        map.functions.insert(
+            "main".to_string(),
+            crate::DebugFunction {
+                name: "main".to_string(),
+                line: 7,
+            },
+        );
+        let debug_options = CodegenOptions {
+            debug_info: true,
+            debug_map: Some(map),
+            ..options()
+        };
+        let ir = emit_llvm_ir(&program, &debug_options).unwrap();
+        assert!(ir.contains("!DICompileUnit("));
+        assert!(ir.contains("!DISubprogram(name: \"twice\""));
+        assert!(ir.contains("!DISubprogram(name: \"main\""));
+        assert!(ir.contains("!DILocation(line: 3"));
+        assert!(ir.contains("#dbg_declare"));
+        assert!(ir.contains("!llvm.dbg.cu"));
+        assert!(ir.contains("!llvm.module.flags"));
+        assert!(ir.contains("!DIBasicType(name: \"i32\""));
+
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("debug");
+        compile_ir_text_to_executable(&ir, &debug_options, &output).unwrap();
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+
+        let without_map = emit_llvm_ir(&program, &options()).unwrap();
+        assert!(!without_map.contains("DICompileUnit"));
+        assert!(!without_map.contains("llvm.dbg.declare"));
     }
 
     #[test]

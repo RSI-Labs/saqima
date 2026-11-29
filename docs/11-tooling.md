@@ -238,12 +238,43 @@ name-resolved references yet, no doc examples/tests, no package aggregation, and
 no publish step. The JSON model is stable enough to be consumed by an external
 site generator.
 
-## Debugger
+## Debugger (`saqdbg`)
 
-- DWARF on Linux/macOS, PDB on Windows.
-- `saqdbg` wraps LLDB/GDB with Saqima-aware pretty printers.
-- Async tasks show their state, await point and cancellation status.
-- Source maps are cached and reproducible.
+`saqima-dbg` builds a debug executable (single file or project) and launches
+LLDB. Source maps are generated from checked function spans; on macOS the build
+also emits `<exe>.dSYM`.
+
+```text
+saqdbg [--break FN] [--run] [--batch] [--output PATH] [--root DIR]
+       <file-or-project> [-- program args]
+saq dbg <file-or-project> [--break FN] [--run] [--batch] [--output PATH]
+```
+
+Examples:
+
+```text
+saqdbg --batch --break saq_example_hello_add --run examples/hello.sqi
+saq dbg examples/hello.sqi --batch --break saq_example_hello_add \
+  --run --output /tmp/hello.debug
+```
+
+The wrapper:
+
+- sets `SAQ_DEBUGGER` or uses `/usr/bin/lldb` on macOS / `lldb` elsewhere;
+- issues `breakpoint set -n <symbol>`, `run`, `bt` and `frame variable` in
+  batch mode;
+- forwards program arguments after `--`;
+- reports missing sources, check errors and debugger failures as non-zero exits.
+
+Current debug information:
+
+- `DISubprogram` plus function entry/body `DILocation`s;
+- every local/parameter has `DILocalVariable` and `#dbg_declare`;
+- primitive/pointer/array/struct/enum/dyn/task/type-parameter DI types;
+- source file names are the paths passed to the compiler (not remapped);
+- async tasks appear as ordinary `Task` values; there are no Saqima-aware
+  pretty printers for await state/cancellation yet;
+- WinDbg/PDB and split DWARF are not implemented.
 
 ## Agent interface
 
@@ -298,5 +329,5 @@ status it can poll.
 | linter (`saq lint` / `saqlint`) | implemented (4 AST rules) |
 | test runner (`saq test` / `saqtest`) | implemented |
 | docs (`saq doc` / `saqdoc`) | implemented |
-| debugger | planned |
+| debugger (`saqdbg` + LLDB) | implemented (DWARF + dSYM on macOS) |
 | agent HTTP API | partial (build/artifacts via Global Manager) |

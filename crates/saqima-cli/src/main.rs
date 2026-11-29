@@ -20,8 +20,9 @@ use saqima_codegen_llvm::{
 };
 use saqima_common::{hash_bytes, hash_canonical_json, ContentHash};
 use saqima_db::ClientKind;
+use saqima_dbg::{DebugBuildOptions, DebugSession};
 use saqima_doc::generate as generate_docs;
-use saqima_driver::{Compiler, CompilerFingerprint, Project};
+use saqima_driver::{debug_map_from_program, Compiler, CompilerFingerprint, Project};
 use saqima_format::format_source;
 use saqima_lint::{line_column, lint_source_with, LintOptions};
 use saqima_package::{resolve_manifest, Lockfile, Manifest, PackageGraph, RegistryIndex};
@@ -133,6 +134,22 @@ enum Command {
         list: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// Build a debug executable and launch LLDB.
+    Dbg {
+        path: PathBuf,
+        #[arg(long = "break")]
+        breakpoint: Option<String>,
+        #[arg(long)]
+        run: bool,
+        #[arg(long)]
+        batch: bool,
+        #[arg(long)]
+        output: Option<PathBuf>,
+        #[arg(long, default_value = ".saqima/cache")]
+        root: PathBuf,
+        #[arg(last = true)]
+        args: Vec<String>,
     },
     /// Generate public-interface documentation as JSON or HTML.
     Doc {
@@ -413,6 +430,15 @@ async fn main() -> Result<()> {
         Command::Abi { path, check } => run_abi(&path, check),
         Command::Hash { path } => run_hash(&path),
         Command::Fmt { path, check, write } => run_fmt(&path, check, write),
+        Command::Dbg {
+            path,
+            breakpoint,
+            run,
+            batch,
+            output,
+            root,
+            args,
+        } => run_dbg(&path, breakpoint, run, batch, output, &root, &args),
         Command::Doc {
             path,
             html,
@@ -783,9 +809,14 @@ fn run_project_build(
     let executable = output_path
         .map(PathBuf::from)
         .unwrap_or_else(|| default_output_path(path));
-    let project_key = project_action_key(&check, optimization);
+    let project_key = project_action_key(&check, optimization, &options);
     let action_cache = ActionCache::new(root.join("project-build"))?;
-    if let Some(cached) = action_cache.get(&project_key) {
+    let cached = if options.debug_info {
+        None
+    } else {
+        action_cache.get(&project_key)
+    };
+    if let Some(cached) = cached {
         std::fs::copy(&cached, &executable).with_context(|| {
             format!(
                 "restoring cached project {} -> {}",
@@ -837,16 +868,28 @@ fn run_project_build(
         );
     }
     println!("output: {}", executable.display());
+    if options.debug_info {
+        let dsym = PathBuf::from(format!("{}.dSYM", executable.display()));
+        if dsym.exists() {
+            println!("dSYM: {}", dsym.display());
+        }
+    }
     if run {
         run_program(&executable, program_args)?;
     }
     Ok(())
 }
 
-fn project_action_key(check: &saqima_driver::ProjectCheck, optimization: &str) -> ContentHash {
+fn project_action_key(
+    check: &saqima_driver::ProjectCheck,
+    optimization: &str,
+    options: &CodegenOptions,
+) -> ContentHash {
     let mut bytes = Vec::new();
     for module in &check.modules {
         bytes.extend_from_slice(module.name.as_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(module.path.display().to_string().as_bytes());
         bytes.push(0);
         bytes.extend_from_slice(module.interface_hash.as_bytes());
         bytes.push(0);
@@ -870,6 +913,9 @@ fn project_action_key(check: &saqima_driver::ProjectCheck, optimization: &str) -
         }
     }
     bytes.extend_from_slice(optimization.as_bytes());
+    if let Ok(options) = hash_canonical_json(options) {
+        bytes.extend_from_slice(&options);
+    }
     bytes.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
     ContentHash::new(hash_bytes(&bytes))
 }
@@ -928,20 +974,43 @@ fn run_build(
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("source did not produce a valid interface"))?;
     let opt_level = parse_opt_level(optimization)?;
-    let options = CodegenOptions {
+    let mut options = CodegenOptions {
         opt_level,
         debug_info: matches!(opt_level, OptLevel::O0),
         target: compiler.fingerprint.target.triple.clone(),
         ..CodegenOptions::default()
     };
+    let source = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    if options.debug_info {
+        if let Some(program) = &output.typed {
+            let source_text = String::from_utf8_lossy(&source);
+            options.debug_map = Some(debug_map_from_program(
+                program,
+                &source_text,
+                path.display().to_string(),
+            ));
+        }
+    }
 
     let cache = LocalCache::new(root)?;
-    let source = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let source_hash = cache.put(&source)?;
     let interface_hash = interface.interface_content_hash();
     let interface_object = cache.put(&interface.to_bytes()?)?;
+    let codegen_flags = match &options.debug_map {
+        Some(map) => vec![format!(
+            "debug-map:{}",
+            ContentHash::new(hash_canonical_json(map).unwrap_or_default())
+        )],
+        None => Vec::new(),
+    };
     let key = compiler
-        .action_key(ActionKind::Codegen, &output, optimization, &[], &[])
+        .action_key(
+            ActionKind::Codegen,
+            &output,
+            optimization,
+            &[],
+            &codegen_flags,
+        )
         .ok_or_else(|| anyhow::anyhow!("could not compute action key"))?;
 
     println!("module: {}", output.module);
@@ -1050,7 +1119,14 @@ fn run_build(
             }
 
             let action_cache = ActionCache::new(root.join("build"))?;
-            if let Some(cached) = action_cache.get(&action_key) {
+            // The executable cache stores only the binary; debug builds also
+            // need the adjacent dSYM, so regenerate them through codegen.
+            let cached = if options.debug_info {
+                None
+            } else {
+                action_cache.get(&action_key)
+            };
+            if let Some(cached) = cached {
                 std::fs::copy(&cached, &executable).with_context(|| {
                     format!(
                         "restoring cached build {} -> {}",
@@ -1081,6 +1157,12 @@ fn run_build(
                 }
                 println!("ir hash: {ir_hash}");
                 println!("output: {}", executable.display());
+                if options.debug_info {
+                    let dsym = PathBuf::from(format!("{}.dSYM", executable.display()));
+                    if dsym.exists() {
+                        println!("dSYM: {}", dsym.display());
+                    }
+                }
                 if emit_ir {
                     println!("ir: {}", executable.with_extension("ll").display());
                 }
@@ -1406,12 +1488,21 @@ fn execute_remote_spec(spec: &ActionSpec) -> Result<Vec<u8>> {
         anyhow::bail!("remote type check failed:\n{diagnostics}");
     }
     let optimization = parse_opt_level(&spec.optimization)?;
-    let options = CodegenOptions {
+    let mut options = CodegenOptions {
         opt_level: optimization,
         debug_info: matches!(optimization, OptLevel::O0),
         target: fingerprint.target.triple.clone(),
         ..CodegenOptions::default()
     };
+    if options.debug_info {
+        if let Some(program) = &output.typed {
+            options.debug_map = Some(debug_map_from_program(
+                program,
+                &spec.source,
+                spec.module.clone(),
+            ));
+        }
+    }
     let ir = compiler.emit_llvm_ir(&output, &options)?;
     let directory = std::env::temp_dir().join(format!(
         "saq-remote-{}-{}",
@@ -1704,6 +1795,40 @@ fn run_lint(path: &std::path::Path, json: bool, deny: bool, allow: &[String]) ->
     Ok(())
 }
 
+fn run_dbg(
+    path: &std::path::Path,
+    breakpoint: Option<String>,
+    run: bool,
+    batch: bool,
+    output: Option<PathBuf>,
+    root: &std::path::Path,
+    args: &[String],
+) -> Result<()> {
+    let session = DebugSession::build(
+        path,
+        &DebugBuildOptions {
+            output,
+            root: root.to_path_buf(),
+        },
+    )
+    .map_err(|error| anyhow::anyhow!(error.to_string()))?
+    .with_breakpoint_opt(breakpoint)
+    .with_run(run)
+    .with_batch(batch)
+    .with_program_args(args.to_vec());
+    println!("debug executable: {}", session.executable.display());
+    if let Some(dsym) = &session.dsym {
+        println!("dSYM: {}", dsym.display());
+    }
+    let status = session
+        .launch()
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    if !status.success() {
+        anyhow::bail!("debugger exited with {status}");
+    }
+    Ok(())
+}
+
 fn run_doc(
     path: &std::path::Path,
     html: bool,
@@ -1940,6 +2065,48 @@ mod tests {
             baseline: None,
             json: false,
         })
+        .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dbg_cli_builds_dsym_and_stops_at_a_breakpoint() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("debug.sqi");
+        std::fs::write(
+            &source,
+            "module demo;\nfn add(a: i32, b: i32) -> i32 {\n    let result = a + b;\n    result\n}\nfn main() -> i32 { add(40, 2) }\n",
+        )
+        .unwrap();
+        let output = directory.path().join("debug-bin");
+        run_dbg(
+            &source,
+            Some("saq_demo_add".to_string()),
+            true,
+            true,
+            Some(output.clone()),
+            &directory.path().join("cache"),
+            &[],
+        )
+        .unwrap();
+        assert!(output.is_file());
+        assert!(directory.path().join("debug-bin.dSYM").is_dir());
+    }
+
+    #[test]
+    fn dbg_cli_rejects_invalid_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("bad.sqi");
+        std::fs::write(&source, "module demo; fn main( {").unwrap();
+        assert!(run_dbg(
+            &source,
+            None,
+            false,
+            true,
+            Some(directory.path().join("bad-bin")),
+            &directory.path().join("cache"),
+            &[],
+        )
         .is_err());
     }
 

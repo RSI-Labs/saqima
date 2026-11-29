@@ -25,6 +25,8 @@ use saqima_typeck::{
     collect_exports, exports_from_program, Externals, TypeChecker, TypedBlock, TypedExpr,
     TypedExprKind, TypedProgram, TypedStmt,
 };
+
+use crate::debug_map_from_program;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -291,6 +293,10 @@ impl ProjectObjectCache {
             path: path.clone(),
             source,
         })?;
+        let dsym = dsym_path(output);
+        if dsym.is_dir() {
+            copy_dsym(&dsym, &dsym_path(&path))?;
+        }
         Ok(path)
     }
 
@@ -761,9 +767,7 @@ impl Project {
             let Some(program) = &module.program else {
                 continue;
             };
-            let mut module_options = options.clone();
-            module_options.effect_runtime = program.functions.contains_key("main");
-            module_options.task_runtime = program.functions.contains_key("main");
+            let module_options = module_codegen_options(options, module, program);
             let canonical = CanonicalModule::from_typed(program);
             let ir =
                 emit_llvm_ir_from_canonical(&canonical, &module_options).map_err(codegen_error)?;
@@ -850,9 +854,7 @@ impl Project {
             let Some(program) = &module.program else {
                 continue;
             };
-            let mut module_options = options.clone();
-            module_options.effect_runtime = program.functions.contains_key("main");
-            module_options.task_runtime = program.functions.contains_key("main");
+            let module_options = module_codegen_options(options, module, program);
             let canonical = CanonicalModule::from_typed(program);
             let ir_key = ContentHash::new(hash_canonical_json(&(
                 canonical.content_hash(),
@@ -924,6 +926,10 @@ impl Project {
                 path: output.to_path_buf(),
                 source,
             })?;
+            let cached_dsym = dsym_path(&cached);
+            if cached_dsym.is_dir() {
+                copy_dsym(&cached_dsym, &dsym_path(output))?;
+            }
             reuse.link_reused = true;
             reuse.link_mode = "reused".to_string();
             reuse.changed_modules.clear();
@@ -984,6 +990,61 @@ impl Project {
         cache.write_link_manifest(&output_id, &object_keys)?;
         Ok(reuse)
     }
+}
+
+fn copy_dsym(from: &Path, to: &Path) -> Result<(), ProjectError> {
+    fn copy_directory(from: &Path, to: &Path) -> std::io::Result<()> {
+        if to.exists() {
+            std::fs::remove_dir_all(to)?;
+        }
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            let target = to.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                copy_directory(&entry.path(), &target)?;
+            } else {
+                std::fs::copy(entry.path(), &target)?;
+            }
+        }
+        Ok(())
+    }
+    if to.exists() {
+        std::fs::remove_dir_all(to).map_err(|source| ProjectError::Io {
+            path: to.to_path_buf(),
+            source,
+        })?;
+    }
+    copy_directory(from, to).map_err(|source| ProjectError::Io {
+        path: to.to_path_buf(),
+        source,
+    })
+}
+
+fn dsym_path(executable: &Path) -> PathBuf {
+    let mut name = executable.as_os_str().to_os_string();
+    name.push(".dSYM");
+    PathBuf::from(name)
+}
+
+fn module_codegen_options(
+    options: &CodegenOptions,
+    module: &ProjectModuleCheck,
+    program: &TypedProgram,
+) -> CodegenOptions {
+    let mut module_options = options.clone();
+    module_options.effect_runtime = program.functions.contains_key("main");
+    module_options.task_runtime = program.functions.contains_key("main");
+    if module_options.debug_info {
+        if let Ok(source) = std::fs::read_to_string(&module.path) {
+            module_options.debug_map = Some(debug_map_from_program(
+                program,
+                &source,
+                module.path.display().to_string(),
+            ));
+        }
+    }
+    module_options
 }
 
 fn fill_codegen_closure(modules: &mut [ProjectModuleCheck]) {
@@ -1827,6 +1888,34 @@ mod tests {
             Command::new(&second_output).status().unwrap().code(),
             Some(1)
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn debug_link_cache_copies_dsym_to_each_output() {
+        let dir = tempfile::tempdir().unwrap();
+        write_three_module_project(dir.path());
+        let project = Project::load(dir.path()).unwrap();
+        let check = project.check();
+        let cache = dir.path().join("module-cache");
+        let options = CodegenOptions {
+            debug_info: true,
+            ..options()
+        };
+        let first = dir.path().join("debug-first");
+        project
+            .build_checked_cached(&check, &first, &options, &cache)
+            .unwrap();
+        assert!(dsym_path(&first).is_dir());
+        assert!(dsym_path(&first).join("Contents/Resources/DWARF").is_dir());
+
+        let second = dir.path().join("debug-second");
+        let reuse = project
+            .build_checked_cached(&check, &second, &options, &cache)
+            .unwrap();
+        assert!(reuse.link_reused);
+        assert!(dsym_path(&second).is_dir());
+        assert_eq!(Command::new(&second).status().unwrap().code(), Some(1));
     }
 
     #[test]

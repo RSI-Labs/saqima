@@ -285,7 +285,15 @@ pub fn run_source(
                         break;
                     }
                     let test = &validated[index];
-                    let outcome = run_one(&compiler, &checked, test, options, cache.as_ref());
+                    let outcome = run_one(
+                        &compiler,
+                        &checked,
+                        test,
+                        options,
+                        cache.as_ref(),
+                        source,
+                        fallback_module,
+                    );
                     if let Ok(mut slot) = results[index].lock() {
                         *slot = Some(outcome);
                     }
@@ -337,6 +345,8 @@ fn run_one(
     test: &TestItem,
     options: &TestOptions,
     cache: Option<&ActionCache>,
+    source: &str,
+    fallback_module: &str,
 ) -> TestOutcome {
     let mut outcome = TestOutcome {
         module: test.module.clone(),
@@ -392,12 +402,21 @@ fn run_one(
         }
     };
     let executable = directory.path().join("test.bin");
-    let codegen_options = CodegenOptions {
+    let mut codegen_options = CodegenOptions {
         opt_level: options.opt_level,
         debug_info: options.debug_info,
         entry_function: Some(test.name.clone()),
         ..CodegenOptions::default()
     };
+    if codegen_options.debug_info {
+        if let Some(program) = &checked.typed {
+            codegen_options.debug_map = Some(saqima_driver::debug_map_from_program(
+                program,
+                source,
+                fallback_module,
+            ));
+        }
+    }
     let ir = match compiler.emit_llvm_ir(checked, &codegen_options) {
         Ok(ir) => ir,
         Err(error) => {
