@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (22 crates)
-total tests: 245
+total tests: 248
 ```
 
 Coverage includes:
@@ -49,8 +49,8 @@ Coverage includes:
 - canonical IR serialization/hashing, per-function IR hashes and a persistent
   query database shared by the driver and language server;
 - function-granular canonical value reuse with single-function invalidation;
-- function-environment hashing that skips unchanged body checks while relocating
-  their spans;
+- per-function dependency hashing that skips unchanged body checks, re-checks
+  callers on signature changes, and relocates reused spans;
 - IR-keyed codegen memoization and LRU/byte-budget query eviction;
 - typed HIR → LLVM IR → executable compilation and execution;
 - interface extraction and interface hashing;
@@ -293,10 +293,10 @@ $ saq build examples/hello.sqi --root /tmp/root-b --query-db /tmp/q.db
 codegen cache: hit (hits=1 misses=0)
 
 $ saq query stats --db /tmp/q.db
-queries: entries=4 bytes=9977 hits=2
+queries: entries=4 bytes=10128 hits=2
   check: entries=1 bytes=4172 hits=1
   codegen: entries=1 bytes=4504 hits=1
-  function-body: entries=2 bytes=1301 hits=0
+  function-body: entries=2 bytes=1452 hits=0
 
 $ saq query evict --db /tmp/q.db --max-entries 2
 evicted: 2
@@ -307,7 +307,7 @@ add b2fcc8cf915014aa5ecbbb593c625d126a899b20479045495d19f564e9a20fc9
 main 14fb5bdf0e6b9861a427278e2ab2cf0c16d471420051339d03f97698c225fb9c
 ```
 
-Function-environment hashing skips type checking for unchanged bodies. A
+Per-function dependency hashing skips type checking for unchanged bodies. A
 length-changing edit in `changing` shifts every later span, yet `main` and
 `stable` are reused:
 
@@ -338,18 +338,36 @@ function bodies: skipped=2 checked=1
   invalidated changing
 
 $ saq query stats --db /tmp/fn.db
-queries: entries=11 bytes=10674 hits=10
+queries: entries=11 bytes=10890 hits=10
   check: entries=2 bytes=7306 hits=1
   function: entries=4 bytes=967 hits=5
-  function-body: entries=4 bytes=2081 hits=2
+  function-body: entries=4 bytes=2297 hits=2
   function-index: entries=1 bytes=320 hits=2
+```
+
+A signature change invalidates the changed function and its callers, but not
+unrelated functions:
+
+```text
+# base: i32 -> i64
+$ saq check /tmp/deps.sqi --query-db /tmp/deps.db --functions
+function cache: reused=1 invalidated=2 removed=0 bytes=507
+function bodies: skipped=1 checked=2
+  skipped typecheck: unrelated
+  checked typecheck: base, caller
+
+$ saq query stats --db /tmp/deps.db
+queries: entries=12 bytes=10862 hits=4
+  check: entries=2 bytes=7128 hits=0
+  function: entries=5 bytes=1193 hits=1
+  function-body: entries=4 bytes=2220 hits=2
+  function-index: entries=1 bytes=321 hits=1
 ```
 
 `Compiler::cached_function` retrieves and hash-verifies a reused canonical
 value. `LanguageServer::diagnostics_incremental` returns both body and canonical
-reuse reports. The environment hash is module-wide: a signature/type/trait/effect
-change re-checks every body (see
-[`24-query-database.md`](24-query-database.md)).
+reuse reports. Dependency collection is per function; the outer `check` query is
+still module-level (see [`24-query-database.md`](24-query-database.md)).
 
 The driver tests additionally drop and reopen the database to prove
 cross-process persistence, check that a whitespace-only edit still hits
@@ -470,8 +488,9 @@ all relative links resolve
   upcasting;
 - multi-shot algebraic effects/continuations and a thread-safe handler stack;
 - async cancellation, task spawn, async drop and a threaded executor;
-- finer-grained function dependency hashing (the current environment hash
-  invalidates every body when any signature/type/trait/effect changes);
+- a project-wide function dependency graph (dependencies within a module are
+  per function, but the outer `check` query and cross-module propagation are
+  module-level);
 - a backend that consumes `CanonicalModule` directly (codegen is IR-keyed, but
   still emits from typed HIR);
 - remote worker execution;

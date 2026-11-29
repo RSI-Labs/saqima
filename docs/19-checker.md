@@ -334,43 +334,82 @@ frame = { effect_id: i32, context: ptr, vtable: ptr }
 - effect IDs are hashed, not registry-assigned; a stable registry is part of
   the ABI roadmap.
 
-## 4d. Function body cache and environment hashing
+## 4d. Function body cache and per-function dependency hashing
 
-The checker can skip a function body when two hashes match:
+The checker can skip a function body when its source is unchanged and every
+world item it used still has the same fingerprint:
 
 ```text
-body_hash         = BLAKE3(source slice of the FnDef)
-environment_hash  = BLAKE3(canonical JSON of every body-check input)
+body_hash    = BLAKE3(source slice of the FnDef)
+dependencies = { world_key -> ContentHash observed at check time }
 ```
 
-`environment_hash` is computed after signature/type/trait/effect collection and
-covers:
+`body_hash` uses the source slice, not the AST with absolute spans. Inserting or
+deleting text earlier in the file therefore does not invalidate later unchanged
+bodies.
 
-- module name;
-- structs and enums (fields, generics, bounds);
-- all function signatures, including private ones;
-- method signatures (`impl` receiver and parameters);
-- imported signatures, generic bodies and method tables;
-- trait names, impl keys, method signatures and defining modules;
-- effect names, operation signatures, impl keys and defining modules.
+### World fingerprints
 
-The source slice, not the AST with absolute spans, is hashed. Editing earlier in
-the file therefore does not invalidate later unchanged bodies even when every
-span shifts. A reused `TypedFunction` is validated against the current
-signature, relocated to the new function span, and inserted into the typed
-program. No diagnostics are cached: only bodies that produced no diagnostics
-are stored.
+After signature/type/trait/effect collection the checker builds:
 
-The driver persists `(body_hash, environment_hash)` under
-`kind = "function-body"` in SQLite. `CheckOutput.reused_bodies` and
-`rechecked_bodies` report the split, and `FunctionReuse.bodies_skipped` /
-`bodies_checked` expose it through `saq check --functions` and
-`LanguageServer::diagnostics_incremental`.
+| key | fingerprint |
+|---|---|
+| `type:Name` | `StructInfo` / `EnumInfo` (fields, generics, bounds, visibility) |
+| `fn:module:name` | `FnSig` (params, return, effects, generics, bounds) |
+| `method:module:Type::method` | method `FnSig` or imported generic signature |
+| `trait:Name` | trait method signatures |
+| `effect:Name` | effect operation signatures |
+| `trait-impl:Trait\|Type` | presence marker |
+| `effect-impl:Effect\|Type` | presence marker |
 
-This is conservative at the environment boundary: adding or changing any
-signature/type/trait/effect invalidates every body in the module. A body-only
-edit reuses all other bodies. Finer-grained dependency hashing (per function
-environment) is future work.
+Imported signatures, generic bodies and methods are part of the same map.
+
+### Dependency collection
+
+After a body is checked, `DependencyKeys` walks the typed function and records:
+
+- every type in parameters, locals, expression types and type arguments;
+- every `Call` key plus the callee's signature types and generic-bound traits;
+- every `DynamicCall` / `DynCoerce` trait and `EffectCall` effect;
+- struct/enum names in patterns, initializers and type annotations;
+- trait/effect impl presence for used traits and concrete types.
+
+A loaded body is reused only when its signature still matches and every stored
+dependency key resolves to the same fingerprint in the current world. The
+driver cache validates dependencies before returning a row and counts a
+mismatch as a miss; the checker verifies again defensively.
+
+### Invalidation behavior
+
+```text
+body-only edit
+  changed body: re-check
+  every other body: reuse
+
+base signature change
+  base: re-check (own signature/source changed)
+  caller: re-check (recorded fn:module:base)
+  unrelated: reuse (no dependency on base)
+
+struct P layout change
+  functions using P: re-check (recorded type:P and impl presence)
+  unrelated: reuse
+```
+
+`CheckOutput.reused_bodies` / `rechecked_bodies` and
+`FunctionReuse.bodies_skipped` / `bodies_checked` expose the split. The
+whole-module `check` query is still the outer cache: an identical source hits it
+before any body is loaded.
+
+### Limitations
+
+- the dependency set is conservative (it may include an impl that the body did
+  not need), but it never includes unrelated functions;
+- dependency validation is per module environment plus used externals; a
+  project-wide AST-level dependency graph is future work;
+- callee body changes do not invalidate callers (correct for type checking; the
+  canonical IR/codegen caches handle bodies);
+- only bodies with no diagnostics are stored.
 
 ## 5. Async checking
 
@@ -391,10 +430,11 @@ environment) is future work.
 
 - The whole-module `check` query is keyed by source content, compiler
   fingerprint and schema.
-- Inside a check, each function body is keyed by its body hash plus the module
-  environment hash. Unchanged bodies are loaded instead of checked.
-- A signature/type/trait/effect change invalidates every body; a body-only
-  change reuses the rest.
+- Inside a check, each function body is keyed by its body hash and stores the
+  fingerprints of the world items it used. Unchanged bodies are loaded instead
+  of checked.
+- A signature/type/trait/effect change invalidates only bodies that recorded
+  that item; unrelated bodies are reused.
 - Canonical function values are additionally content-addressed for IR-level
   reuse and invalidation reports.
 - IR-keyed codegen caching and LRU/byte quotas live in `saqima-query`.
@@ -436,4 +476,4 @@ environment) is future work.
   runtime `handle` dispatch; multi-shot algebraic effects are pending.
 - Borrow checking: implemented as NLL liveness, move/maybe-moved and
   storage-lifetime analysis; explicit lifetime syntax is pending.
-- Query database: persistent SQLite check memoization, function-environment hashing with skipped body checks, function-granular canonical value reuse, IR-keyed codegen caching and LRU/byte quotas (P3); finer-grained dependency hashing pending.
+- Query database: persistent SQLite check memoization, per-function dependency hashing with skipped body checks, function-granular canonical value reuse, IR-keyed codegen caching and LRU/byte quotas (P3); project-wide dependency graph pending.

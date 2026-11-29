@@ -91,25 +91,40 @@ pub struct TypedFunction {
 /// Identity of one function body check.
 ///
 /// `body_hash` is a hash of the function source (or AST when no source is
-/// available). `environment_hash` covers every signature, type declaration,
-/// trait/effect table and imported symbol that body checking can observe.
-/// `FunctionReuse` is only possible when both match.
+/// available). Dependencies are stored in the cache value and checked against
+/// the current world after loading, so a changed signature only invalidates
+/// bodies that recorded it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FunctionBodyKey {
     pub module: String,
     pub function: String,
     pub body_hash: ContentHash,
-    pub environment_hash: ContentHash,
     pub compiler: String,
+}
+
+/// A cached typed body plus the world items it depended on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CachedFunctionBody {
+    pub function: TypedFunction,
+    /// Dependency key (`fn:module:name`, `type:Name`, `trait:Trait`, ...) to
+    /// the fingerprint observed when the body was checked.
+    pub dependencies: BTreeMap<String, ContentHash>,
 }
 
 /// Cache hook used by the driver's persistent query database.
 ///
-/// Implementations must be cheap on a miss and must not panic. A returned
-/// function is validated again by the checker, so a stale entry is harmless.
+/// Implementations must be cheap on a miss and must not panic. A returned body
+/// is validated against the current signature and dependency fingerprints, so
+/// a stale entry is harmless.
 pub trait FunctionBodyCache {
-    fn load(&self, key: &FunctionBodyKey) -> Option<TypedFunction>;
-    fn store(&self, key: &FunctionBodyKey, function: &TypedFunction);
+    /// Load a body whose recorded dependencies all match `world`. A mismatch
+    /// is a miss; the caller re-checks and overwrites the row.
+    fn load(
+        &self,
+        key: &FunctionBodyKey,
+        world: &BTreeMap<String, ContentHash>,
+    ) -> Option<CachedFunctionBody>;
+    fn store(&self, key: &FunctionBodyKey, body: &CachedFunctionBody);
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

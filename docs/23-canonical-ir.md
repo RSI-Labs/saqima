@@ -86,7 +86,7 @@ Unchanged functions keep the same hash when another function changes, which is
 the identity used by the function-granular query layer. Each function is stored
 under its own content hash, so reverting a function or editing a sibling reuses
 the existing canonical value. The checker's typed body cache is a separate
-layer keyed by body + environment hashes; see
+layer keyed by body hashes and per-function dependency maps; see
 [`24-query-database.md`](24-query-database.md).
 
 ## Integration

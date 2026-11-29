@@ -1,6 +1,6 @@
 # 24 — Persistent Query Database
 
-Status: **schema v2 implemented**. Crate: `saqima-query`.
+Status: **schema v3 implemented**. Crate: `saqima-query`.
 
 ## Why a separate database
 
@@ -31,7 +31,7 @@ The two kinds currently populated by the driver use different input identities:
 |---|---|---|
 | `check` | source content | interface, ABI, typed HIR, canonical IR, diagnostics |
 | `codegen` | `BLAKE3(ir_hash, CodegenOptions)` | textual LLVM IR |
-| `function-body` | `BLAKE3(body_hash, environment_hash)` | checked `TypedFunction` body |
+| `function-body` | function body source hash | checked `TypedFunction` + per-function dependency map |
 | `function` | `CanonicalFunction` hash | one canonical function body |
 | `function-index` | `ContentHash::ZERO` (pointer row) | last module IR hash + name-to-hash map |
 
@@ -70,10 +70,9 @@ output.
 
 `last_seq` is a monotonic counter stored in `meta`. SQLite's `now` has
 one-second resolution, which is too coarse to define a deterministic LRU order
-inside one build or test. Opening a database created before schema v2 adds the
-column and deletes rows whose `schema_version` no longer matches, because their
-key digests already include the old schema version and can never be addressed
-again.
+inside one build or test. Opening a database created before schema v3 deletes
+rows whose `schema_version` no longer matches, because their key digests already
+include the old schema version and can never be addressed again.
 
 ## Function-granular reuse
 
@@ -84,9 +83,8 @@ There are two layers: typed body checking and canonical IR values.
 `TypeChecker` computes, after signature/type/trait/effect collection:
 
 ```text
-body_hash        = BLAKE3(source slice of the FnDef)
-environment_hash = BLAKE3(module name, structs, enums, all function/method
-                          signatures, externals, traits, impls and effects)
+body_hash    = BLAKE3(source slice of the FnDef)
+dependencies = { world_key -> ContentHash observed at check time }
 ```
 
 The source slice is used instead of AST spans, so an earlier edit that shifts
@@ -97,16 +95,22 @@ The driver persists each body as:
 
 ```text
 key:   kind=function-body, module="demo.reuse#stable"
-       input_hash=BLAKE3(body_hash, environment_hash)
+       input_hash=body_hash
        compiler="<driver fingerprint>;<saqima-typeck version>"
-value: TypedFunction JSON
+value: { function: TypedFunction, dependencies: map<world_key, hash> }
 ```
 
-On a hit the checker validates the cached signature (name, params, return type,
-generics, async/public flags), relocates every span to the current function
-position, and inserts the body into the typed program. Locals and expressions
-keep their stable local IDs. Ownership checking then runs over the assembled
-program with current spans.
+World keys include `type:Name`, `fn:module:name`, `method:module:Type::method`,
+`trait:Name`, `effect:Name`, `trait-impl:Trait|Type` and
+`effect-impl:Effect|Type`. Imported signatures and generic methods use the same
+namespace.
+
+On lookup the driver validates every recorded dependency against the current
+world before returning the row; a mismatch is a miss and is counted as one. The
+checker then validates the signature (name, params, return type, generics,
+async/public flags), relocates every span to the current function position, and
+inserts the body. A body-only edit reuses all other bodies. A signature change
+re-checks the changed function and its callers, but not unrelated functions.
 
 `FunctionReuse.bodies_skipped` and `bodies_checked` report the split.
 `Compiler::body_cache_hits`, `body_cache_misses` and `body_cache_errors` expose
@@ -166,15 +170,34 @@ function bodies: skipped=2 checked=1
   invalidated changing
 
 $ saq query stats --db /tmp/fn.db
-queries: entries=11 bytes=10674 hits=10
+queries: entries=11 bytes=10890 hits=10
   check: entries=2 bytes=7306 hits=1
   function: entries=4 bytes=967 hits=5
-  function-body: entries=4 bytes=2081 hits=2
+  function-body: entries=4 bytes=2297 hits=2
   function-index: entries=1 bytes=320 hits=2
 ```
 
 The second check is a whole-module check-cache hit, so no body is loaded.
 The third check is a check miss that still skips two of three bodies.
+
+A signature change invalidates the changed function and its callers, not
+unrelated functions:
+
+```text
+# base: i32 -> i64
+$ saq check /tmp/deps.sqi --query-db /tmp/deps.db --functions
+function cache: reused=1 invalidated=2 removed=0 bytes=507
+function bodies: skipped=1 checked=2
+  skipped typecheck: unrelated
+  checked typecheck: base, caller
+
+$ saq query stats --db /tmp/deps.db
+queries: entries=12 bytes=10862 hits=4
+  check: entries=2 bytes=7128 hits=0
+  function: entries=5 bytes=1193 hits=1
+  function-body: entries=4 bytes=2220 hits=2
+  function-index: entries=1 bytes=321 hits=1
+```
 
 Reverting `changing` reuses both its typed body and canonical value without
 writing, because both keys are content hashes. `Compiler::cached_function`
@@ -185,10 +208,11 @@ diff/outline view.
 `LanguageServer::diagnostics_incremental` exposes the same report to editor
 clients.
 
-**Limitation:** the environment hash is module-wide. Adding or changing any
-signature, struct/enum layout, trait impl or effect invalidates every body in
-the module. A body-only edit reuses the rest. Per-function dependency hashing
-would allow narrower invalidation and is future work.
+**Limitation:** dependency collection is conservative. It records every world
+item the typed body mentions plus impls involving used traits/types, so an
+unrelated impl edge can force a re-check. It never records unrelated functions
+or types. The whole-module `check` key is still the outer cache, and a
+project-wide dependency graph is future work.
 
 ## Eviction and quotas
 
@@ -204,10 +228,10 @@ maintenance.
 
 ```text
 $ saq query stats --db /tmp/saqima-query.db
-queries: entries=4 bytes=9977 hits=2
+queries: entries=4 bytes=10128 hits=2
   check: entries=1 bytes=4172 hits=1
   codegen: entries=1 bytes=4504 hits=1
-  function-body: entries=2 bytes=1301 hits=0
+  function-body: entries=2 bytes=1452 hits=0
 
 $ saq query evict --db /tmp/saqima-query.db --max-entries 2
 evicted: 2
@@ -296,9 +320,13 @@ main 14fb5bdf0e6b9861a427278e2ab2cf0c16d471420051339d03f97698c225fb9c
 
 `function_body_cache_skips_unchanged_bodies` checks that a longer edit in one
 body skips the other two and relocates the reused `main` span.
-`function_body_cache_rechecks_when_the_environment_changes` checks the negative
-case: adding a function invalidates every body.
-`function_body_cache_does_not_hide_environment_errors` changes a struct layout
+`function_body_cache_reuses_bodies_when_an_unrelated_function_is_added` checks
+that adding a function reuses existing bodies.
+`signature_change_invalidates_only_dependent_bodies` and
+`type_change_invalidates_only_users_of_the_type` check narrow invalidation.
+`removing_a_trait_impl_invalidates_bound_callers` checks the impl-presence
+dependency.
+`function_body_cache_does_not_hide_layout_errors` changes a struct layout
 while keeping the function source identical, proving a stale body cannot hide a
 missing field. `reused_body_relocates_borrow_diagnostics` prepends source text
 and asserts a reused body's `SAQ1020` span moves by the same delta. Canonical-value tests cover
@@ -334,8 +362,8 @@ per-kind stats, kind pruning and old-schema cleanup.
 
 ## Current limitations
 
-- The environment hash is module-wide: any signature/type/trait/effect change
-  re-checks every body. Per-function dependency hashing is not implemented.
+- Dependency collection is conservative; the whole-module `check` key is still
+  the outer cache and a project-wide dependency graph is not implemented.
 - A body is cached only when it produced no diagnostics. A body with a
   non-fatal warning is re-checked rather than replaying cached diagnostics.
 - The LLVM backend consumes typed HIR, not `CanonicalModule` directly. The
@@ -363,7 +391,10 @@ per-kind stats, kind pruning and old-schema cleanup.
 Driver and LSP tests cover:
 - only the changed body being re-checked;
 - unchanged and reverted bodies being reused;
-- environment changes re-checking every body;
+- signature changes re-checking the function and its callers only;
+- type changes re-checking only users of that type;
+- trait impl removal re-checking bound callers;
+- unrelated function additions reusing existing bodies;
 - span relocation after a length-changing edit;
 - removed-function reporting;
 - function value retrieval and hash verification.

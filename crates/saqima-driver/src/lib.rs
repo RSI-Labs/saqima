@@ -35,7 +35,7 @@ use saqima_ir::{CanonicalFunction, CanonicalModule};
 use saqima_parser::parse_module;
 use saqima_query::{QueryDatabase, QueryError, QueryKey};
 use saqima_typeck::{
-    Externals, FunctionBodyCache, FunctionBodyKey, TypeChecker, TypedFunction, TypedProgram,
+    CachedFunctionBody, Externals, FunctionBodyCache, FunctionBodyKey, TypeChecker, TypedProgram,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -152,10 +152,7 @@ fn body_query_key(key: &FunctionBodyKey, fingerprint: &str) -> QueryKey {
     QueryKey::new(
         "function-body",
         format!("{}#{}", key.module, key.function),
-        ContentHash::new(
-            hash_canonical_json(&(key.body_hash, key.environment_hash))
-                .expect("function body key must serialize"),
-        ),
+        key.body_hash,
         format!("{fingerprint};{}", key.compiler),
     )
 }
@@ -169,7 +166,11 @@ struct QueryBodyCache {
 }
 
 impl FunctionBodyCache for QueryBodyCache {
-    fn load(&self, key: &FunctionBodyKey) -> Option<TypedFunction> {
+    fn load(
+        &self,
+        key: &FunctionBodyKey,
+        world: &BTreeMap<String, ContentHash>,
+    ) -> Option<CachedFunctionBody> {
         let query_key = body_query_key(key, &self.fingerprint);
         let mut database = match self.query.lock() {
             Ok(database) => database,
@@ -179,10 +180,17 @@ impl FunctionBodyCache for QueryBodyCache {
             }
         };
         match database.get(&query_key) {
-            Ok(Some(bytes)) => match serde_json::from_slice::<TypedFunction>(&bytes) {
-                Ok(function) if function.module == key.module && function.name == key.function => {
+            Ok(Some(bytes)) => match serde_json::from_slice::<CachedFunctionBody>(&bytes) {
+                Ok(body)
+                    if body.function.module == key.module
+                        && body.function.name == key.function
+                        && body
+                            .dependencies
+                            .iter()
+                            .all(|(dependency, hash)| world.get(dependency) == Some(hash)) =>
+                {
                     self.hits.fetch_add(1, Ordering::Relaxed);
-                    Some(function)
+                    Some(body)
                 }
                 Ok(_) | Err(_) => {
                     self.errors.fetch_add(1, Ordering::Relaxed);
@@ -202,9 +210,9 @@ impl FunctionBodyCache for QueryBodyCache {
         }
     }
 
-    fn store(&self, key: &FunctionBodyKey, function: &TypedFunction) {
+    fn store(&self, key: &FunctionBodyKey, body: &CachedFunctionBody) {
         let query_key = body_query_key(key, &self.fingerprint);
-        let bytes = match serde_json::to_vec(function) {
+        let bytes = match serde_json::to_vec(body) {
             Ok(bytes) => bytes,
             Err(_) => {
                 self.errors.fetch_add(1, Ordering::Relaxed);
@@ -1011,7 +1019,7 @@ mod tests {
     }
 
     #[test]
-    fn function_body_cache_rechecks_when_the_environment_changes() {
+    fn function_body_cache_reuses_bodies_when_an_unrelated_function_is_added() {
         let compiler = Compiler::open_query_database_in_memory().unwrap();
         let first = "module demo.reuse; fn a() -> i32 { 1 } fn b() -> i32 { 2 }";
         compiler.check_incremental(first, "fallback");
@@ -1022,17 +1030,72 @@ mod tests {
         let (output, report) = compiler.check_incremental(added, "fallback");
         assert!(output.diagnostics.is_empty());
         let report = report.expect("function report");
-        assert!(report.bodies_skipped.is_empty());
         assert_eq!(
-            report.bodies_checked,
-            BTreeSet::from(["a".to_string(), "b".to_string(), "c".to_string()])
+            report.bodies_skipped,
+            BTreeSet::from(["a".to_string(), "b".to_string()])
         );
-        assert_eq!(compiler.body_cache_hits(), 0);
-        assert_eq!(compiler.body_cache_misses(), 5);
+        assert_eq!(report.bodies_checked, BTreeSet::from(["c".to_string()]));
+        assert_eq!(compiler.body_cache_hits(), 2);
+        assert_eq!(compiler.body_cache_misses(), 3);
     }
 
     #[test]
-    fn function_body_cache_does_not_hide_environment_errors() {
+    fn signature_change_invalidates_only_dependent_bodies() {
+        let compiler = Compiler::open_query_database_in_memory().unwrap();
+        let first = r#"
+            module demo.reuse;
+            fn base(a: i32) -> i32 { a + 1 }
+            fn caller() -> i32 { let _ = base(1); 2 }
+            fn unrelated() -> i32 { 2 }
+        "#;
+        let (output, _) = compiler.check_incremental(first, "fallback");
+        assert!(output.is_ok(), "{:?}", output.diagnostics);
+
+        // `base` changes its signature; `caller` depends on it through a call,
+        // while `unrelated` has no dependency on either body.
+        let changed = first.replace(
+            "fn base(a: i32) -> i32 { a + 1 }",
+            "fn base(a: i64) -> i64 { a + 1 }",
+        );
+        let (output, report) = compiler.check_incremental(&changed, "fallback");
+        assert!(output.is_ok(), "{:?}", output.diagnostics);
+        let report = report.expect("function report");
+        assert_eq!(
+            report.bodies_skipped,
+            BTreeSet::from(["unrelated".to_string()])
+        );
+        assert_eq!(
+            report.bodies_checked,
+            BTreeSet::from(["base".to_string(), "caller".to_string()])
+        );
+    }
+
+    #[test]
+    fn type_change_invalidates_only_users_of_the_type() {
+        let compiler = Compiler::open_query_database_in_memory().unwrap();
+        let first = r#"
+            module demo.reuse;
+            struct P { x: i32 }
+            fn read(p: P) -> i32 { p.x }
+            fn unrelated() -> i32 { 2 }
+        "#;
+        let (output, _) = compiler.check_incremental(first, "fallback");
+        assert!(output.is_ok(), "{:?}", output.diagnostics);
+
+        // Adding a field changes `P`'s fingerprint but not `read`'s source.
+        let changed = first.replace("struct P { x: i32 }", "struct P { x: i32, z: i32 }");
+        let (output, report) = compiler.check_incremental(&changed, "fallback");
+        assert!(output.is_ok(), "{:?}", output.diagnostics);
+        let report = report.expect("function report");
+        assert_eq!(
+            report.bodies_skipped,
+            BTreeSet::from(["unrelated".to_string()])
+        );
+        assert_eq!(report.bodies_checked, BTreeSet::from(["read".to_string()]));
+    }
+
+    #[test]
+    fn function_body_cache_does_not_hide_layout_errors() {
         let compiler = Compiler::open_query_database_in_memory().unwrap();
         let good = "module demo.reuse; struct P { x: i32 } fn f(p: P) -> i32 { p.x }";
         let (output, _) = compiler.check_incremental(good, "fallback");
@@ -1076,6 +1139,35 @@ mod tests {
             .expect("lifetime diagnostic")
             .start;
         assert_eq!(second_span, first_span + delta);
+        assert!(compiler.body_cache_hits() >= 1);
+    }
+
+    #[test]
+    fn removing_a_trait_impl_invalidates_bound_callers() {
+        let compiler = Compiler::open_query_database_in_memory().unwrap();
+        let first = r#"
+            module demo.reuse;
+            trait Show { fn show(&self) -> i32; }
+            struct Number { value: i32 }
+            impl Show for Number { fn show(&self) -> i32 { self.value } }
+            fn relay<T: Show>(value: T) -> i32 { value.show() }
+            fn caller() -> i32 { relay(Number { value: 1 }) }
+            fn unrelated() -> i32 { 2 }
+        "#;
+        let (output, _) = compiler.check_incremental(first, "fallback");
+        assert!(output.is_ok(), "{:?}", output.diagnostics);
+
+        let changed = first.replace(
+            "impl Show for Number { fn show(&self) -> i32 { self.value } }",
+            "",
+        );
+        let (output, _) = compiler.check_incremental(&changed, "fallback");
+        assert!(!output.is_ok());
+        assert!(output
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "SAQ1018"));
+        // `unrelated` has no dependency on the trait, impl, relay or caller.
         assert!(compiler.body_cache_hits() >= 1);
     }
 

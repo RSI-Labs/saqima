@@ -155,7 +155,7 @@ the changed interface; even then, B's own `InterfaceHash` may remain unchanged.
 | `saqima-typeck` | name resolution, type/effect checking, NLL ownership/lifetimes | done for the 0.1 subset |
 | future `saqima-hir` | dedicated typed HIR/MIR layer | planned; `saqima-typeck::TypedProgram` is the current HIR |
 | `saqima-ir` | versioned canonical IR projection, hashing and per-function hashes | v1 done; backend migration pending |
-| `saqima-query` | persistent SQLite query database | schema v2: check + IR-keyed codegen, LRU/byte quotas |
+| `saqima-query` | persistent SQLite query database | schema v3: check, function-body deps, canonical functions, IR-keyed codegen, LRU/byte quotas |
 
 ## LLVM backend plan
 

@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use saqima_ast::*;
 use saqima_common::{hash_canonical_json, hash_str, ContentHash, Diagnostic, Span};
+use serde::Serialize;
 
 use crate::hir::*;
 use crate::Ty;
@@ -214,6 +215,7 @@ pub struct TypeChecker {
     external_methods: BTreeMap<String, FnSig>,
     source: Option<String>,
     body_cache: Option<Box<dyn FunctionBodyCache>>,
+    world: BTreeMap<String, ContentHash>,
     reused_bodies: BTreeSet<String>,
     rechecked_bodies: BTreeSet<String>,
 }
@@ -277,6 +279,7 @@ impl TypeChecker {
             externals,
             source: None,
             body_cache: None,
+            world: BTreeMap::new(),
             reused_bodies: BTreeSet::new(),
             rechecked_bodies: BTreeSet::new(),
         }
@@ -299,7 +302,7 @@ impl TypeChecker {
         self.collect_definitions();
         self.collect_functions();
         self.collect_methods();
-        let environment_hash = self.function_environment_hash();
+        self.world = self.world_fingerprints();
 
         let mut typed_functions = BTreeMap::new();
         let mut function_order = Vec::new();
@@ -320,12 +323,8 @@ impl TypeChecker {
             let Some(signature) = self.functions.get(&function.name.name).cloned() else {
                 continue;
             };
-            if let Some(typed) = self.check_or_reuse_body(
-                function,
-                &function.name.name,
-                &signature,
-                environment_hash,
-            ) {
+            if let Some(typed) = self.check_or_reuse_body(function, &function.name.name, &signature)
+            {
                 function_order.push(typed.name.clone());
                 typed_functions.insert(typed.name.clone(), typed);
             }
@@ -337,9 +336,7 @@ impl TypeChecker {
             if function.body.is_none() {
                 continue;
             }
-            if let Some(typed) =
-                self.check_or_reuse_body(&function, &key, &signature, environment_hash)
-            {
+            if let Some(typed) = self.check_or_reuse_body(&function, &key, &signature) {
                 typed_methods.insert(key, typed);
             }
         }
@@ -1080,41 +1077,66 @@ impl TypeChecker {
     // Function bodies
     // -----------------------------------------------------------------
 
-    /// Hash every body-check input except the function body itself.
-    fn function_environment_hash(&self) -> ContentHash {
-        let methods: BTreeMap<String, FnSig> = self
-            .method_defs
-            .iter()
-            .map(|(key, (_, signature))| (key.clone(), signature.clone()))
-            .collect();
-        let environment = (
-            &self.module_name,
-            &self.structs,
-            &self.enums,
-            &self.functions,
-            &methods,
-            &self.external_methods,
-            &self.externals,
-            &self.traits,
-            &self.trait_impls,
-            &self.trait_methods,
-            &self.trait_impl_modules,
-            &self.effects,
-            &self.effect_methods,
-            &self.effect_impls,
-            &self.effect_impl_modules,
-        );
-        ContentHash::new(
-            hash_canonical_json(&environment).expect("function environment must serialize"),
-        )
+    /// Fingerprint every world item that a function body can depend on.
+    fn world_fingerprints(&self) -> BTreeMap<String, ContentHash> {
+        let mut world = BTreeMap::new();
+        for (name, info) in &self.structs {
+            world.insert(format!("type:{name}"), fingerprint(info));
+        }
+        for (name, info) in &self.enums {
+            world.insert(format!("type:{name}"), fingerprint(info));
+        }
+        for (name, signature) in &self.functions {
+            world.insert(
+                format!("fn:{}:{name}", signature.module),
+                fingerprint(signature),
+            );
+        }
+        for (key, (_, signature)) in &self.method_defs {
+            world.insert(
+                format!("method:{}:{key}", signature.module),
+                fingerprint(signature),
+            );
+        }
+        for (key, signature) in &self.external_methods {
+            world.insert(
+                format!("method:{}:{key}", signature.module),
+                fingerprint(signature),
+            );
+        }
+        for (name, function) in &self.externals.generic_functions {
+            world.insert(
+                format!("fn:{}:{name}", function.module),
+                typed_signature_fingerprint(function),
+            );
+        }
+        for (key, function) in &self.externals.generic_methods {
+            world.insert(
+                format!("method:{}:{key}", function.module),
+                typed_signature_fingerprint(function),
+            );
+        }
+        for trait_name in self.traits.iter().chain(self.trait_methods.keys()) {
+            let methods = self.trait_methods.get(trait_name);
+            world.insert(
+                format!("trait:{trait_name}"),
+                fingerprint(&(trait_name, methods)),
+            );
+        }
+        for effect in self.effects.iter().chain(self.effect_methods.keys()) {
+            let methods = self.effect_methods.get(effect);
+            world.insert(format!("effect:{effect}"), fingerprint(&(effect, methods)));
+        }
+        for key in &self.trait_impls {
+            world.insert(format!("trait-impl:{key}"), presence_fingerprint(key));
+        }
+        for key in &self.effect_impls {
+            world.insert(format!("effect-impl:{key}"), presence_fingerprint(key));
+        }
+        world
     }
 
-    fn body_cache_key(
-        &self,
-        function: &FnDef,
-        key: &str,
-        environment_hash: ContentHash,
-    ) -> Option<FunctionBodyKey> {
+    fn body_cache_key(&self, function: &FnDef, key: &str) -> Option<FunctionBodyKey> {
         let body_hash = match self.source.as_ref() {
             Some(source) => {
                 let text = source.get(function.span.start..function.span.end)?;
@@ -1129,7 +1151,6 @@ impl TypeChecker {
             module: self.module_name.clone(),
             function: key.to_string(),
             body_hash,
-            environment_hash,
             compiler: format!("saqima-typeck {}", env!("CARGO_PKG_VERSION")),
         })
     }
@@ -1150,25 +1171,32 @@ impl TypeChecker {
                 .all(|(param, ty)| param.ty == *ty)
     }
 
+    fn dependencies_match(&self, dependencies: &BTreeMap<String, ContentHash>) -> bool {
+        dependencies
+            .iter()
+            .all(|(key, hash)| self.world.get(key) == Some(hash))
+    }
+
     fn check_or_reuse_body(
         &mut self,
         function: &FnDef,
         key: &str,
         signature: &FnSig,
-        environment_hash: ContentHash,
     ) -> Option<TypedFunction> {
         function.body.as_ref()?;
-        let cache_key = self.body_cache_key(function, key, environment_hash);
+        let cache_key = self.body_cache_key(function, key);
         if let Some(cache_key) = &cache_key {
             let cached = self
                 .body_cache
                 .as_ref()
-                .and_then(|cache| cache.load(cache_key));
-            if let Some(mut typed) = cached {
-                if self.cached_body_matches(&typed, key, signature) {
-                    shift_function_spans(&mut typed, function.span);
+                .and_then(|cache| cache.load(cache_key, &self.world));
+            if let Some(mut cached) = cached {
+                if self.cached_body_matches(&cached.function, key, signature)
+                    && self.dependencies_match(&cached.dependencies)
+                {
+                    shift_function_spans(&mut cached.function, function.span);
                     self.reused_bodies.insert(key.to_string());
-                    return Some(typed);
+                    return Some(cached.function);
                 }
             }
         }
@@ -1178,10 +1206,49 @@ impl TypeChecker {
         let typed = self.check_function(function, key, signature)?;
         if self.diagnostics.len() == diagnostics_before {
             if let (Some(cache_key), Some(cache)) = (&cache_key, self.body_cache.as_ref()) {
-                cache.store(cache_key, &typed);
+                let dependencies = self.function_dependencies(&typed, signature);
+                cache.store(
+                    cache_key,
+                    &CachedFunctionBody {
+                        function: typed.clone(),
+                        dependencies,
+                    },
+                );
             }
         }
         Some(typed)
+    }
+
+    fn function_dependencies(
+        &self,
+        typed: &TypedFunction,
+        signature: &FnSig,
+    ) -> BTreeMap<String, ContentHash> {
+        let mut keys = DependencyKeys::default();
+        for ty in &signature.params {
+            keys.add_ty(ty);
+        }
+        keys.add_ty(&signature.ret);
+        for bounds in signature.generic_bounds.values() {
+            for bound in bounds {
+                keys.add_trait(bound);
+            }
+        }
+        for param in &typed.params {
+            keys.add_ty(&param.ty);
+        }
+        for local in &typed.locals {
+            keys.add_ty(&local.ty);
+        }
+        keys.add_block(&typed.body, self);
+        keys.expand_impls(&self.trait_impls, &self.effect_impls);
+
+        let mut dependencies = BTreeMap::new();
+        for key in keys.world {
+            let hash = self.world.get(&key).copied().unwrap_or(ContentHash::ZERO);
+            dependencies.insert(key, hash);
+        }
+        dependencies
     }
 
     fn check_function(
@@ -3710,6 +3777,397 @@ fn contains_self(ty: &Ty) -> bool {
         Ty::Fn { params, ret } => params.iter().any(contains_self) || contains_self(ret),
         Ty::Generic(_, args) => args.iter().any(contains_self),
         _ => false,
+    }
+}
+
+fn fingerprint<T: Serialize>(value: &T) -> ContentHash {
+    ContentHash::new(hash_canonical_json(value).expect("world fingerprint must serialize"))
+}
+
+fn typed_signature_fingerprint(function: &TypedFunction) -> ContentHash {
+    fingerprint(&(
+        &function.module,
+        &function.name,
+        &function.params,
+        &function.ret,
+        &function.effects,
+        &function.generic_params,
+        &function.generic_bounds,
+        function.is_async,
+        function.is_public,
+    ))
+}
+
+fn presence_fingerprint(key: &str) -> ContentHash {
+    ContentHash::new(hash_str(&format!("present:{key}")))
+}
+
+#[derive(Default)]
+struct DependencyKeys {
+    world: BTreeSet<String>,
+    types: BTreeSet<String>,
+    traits: BTreeSet<String>,
+    effects: BTreeSet<String>,
+}
+
+impl DependencyKeys {
+    fn add_trait(&mut self, name: &str) {
+        self.traits.insert(name.to_string());
+        self.world.insert(format!("trait:{name}"));
+    }
+
+    fn add_effect(&mut self, name: &str) {
+        self.effects.insert(name.to_string());
+        self.world.insert(format!("effect:{name}"));
+    }
+
+    fn add_type_name(&mut self, name: &str) {
+        self.types.insert(name.to_string());
+        self.world.insert(format!("type:{name}"));
+    }
+
+    fn add_ty(&mut self, ty: &Ty) {
+        self.types.insert(ty.display());
+        match ty {
+            Ty::Struct(name) | Ty::Enum(name) => self.add_type_name(name),
+            Ty::Generic(name, args) => {
+                self.add_type_name(name);
+                for arg in args {
+                    self.add_ty(arg);
+                }
+            }
+            Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } | Ty::Array(inner, _) => {
+                self.add_ty(inner);
+            }
+            Ty::Fn { params, ret } => {
+                for param in params {
+                    self.add_ty(param);
+                }
+                self.add_ty(ret);
+            }
+            Ty::Dyn(name) => self.add_trait(name),
+            Ty::Unit
+            | Ty::Bool
+            | Ty::I8
+            | Ty::I16
+            | Ty::I32
+            | Ty::I64
+            | Ty::I128
+            | Ty::U8
+            | Ty::U16
+            | Ty::U32
+            | Ty::U64
+            | Ty::U128
+            | Ty::Usize
+            | Ty::Isize
+            | Ty::F32
+            | Ty::F64
+            | Ty::Char
+            | Ty::String
+            | Ty::Str
+            | Ty::Param(_)
+            | Ty::Never
+            | Ty::Error => {}
+        }
+    }
+
+    fn add_signature(&mut self, params: &[Ty], ret: &Ty, bounds: &BTreeMap<String, Vec<String>>) {
+        for param in params {
+            self.add_ty(param);
+        }
+        self.add_ty(ret);
+        for values in bounds.values() {
+            for bound in values {
+                self.add_trait(bound);
+            }
+        }
+    }
+
+    fn add_call(&mut self, checker: &TypeChecker, module: &str, function: &str) {
+        if module.is_empty() && function.matches("::").count() == 2 {
+            if let Some(trait_name) = function.split("::").nth(1) {
+                self.add_trait(trait_name);
+            }
+        } else if function.contains("::") {
+            self.world.insert(format!("method:{module}:{function}"));
+            if let Some((type_name, _)) = function.split_once("::") {
+                self.add_type_name(type_name);
+            }
+        } else {
+            self.world.insert(format!("fn:{module}:{function}"));
+        }
+
+        if let Some(signature) = checker.functions.get(function) {
+            self.add_signature(&signature.params, &signature.ret, &signature.generic_bounds);
+        }
+        if let Some((_, signature)) = checker.method_defs.get(function) {
+            self.add_signature(&signature.params, &signature.ret, &signature.generic_bounds);
+        }
+        if let Some(signature) = checker.external_methods.get(function) {
+            self.add_signature(&signature.params, &signature.ret, &signature.generic_bounds);
+        }
+        if let Some(signature) = checker.externals.generic_functions.get(function) {
+            self.add_signature(
+                &signature
+                    .params
+                    .iter()
+                    .map(|param| param.ty.clone())
+                    .collect::<Vec<_>>(),
+                &signature.ret,
+                &signature.generic_bounds,
+            );
+        }
+        if let Some(signature) = checker.externals.generic_methods.get(function) {
+            self.add_signature(
+                &signature
+                    .params
+                    .iter()
+                    .map(|param| param.ty.clone())
+                    .collect::<Vec<_>>(),
+                &signature.ret,
+                &signature.generic_bounds,
+            );
+        }
+    }
+
+    fn expand_impls(&mut self, trait_impls: &BTreeSet<String>, effect_impls: &BTreeSet<String>) {
+        for key in trait_impls {
+            let Some((trait_name, self_ty)) = key.split_once('|') else {
+                continue;
+            };
+            if self.traits.contains(trait_name) || self.type_matches(self_ty) {
+                self.world.insert(format!("trait-impl:{key}"));
+            }
+        }
+        for key in effect_impls {
+            let Some((effect, self_ty)) = key.split_once('|') else {
+                continue;
+            };
+            if self.effects.contains(effect) || self.type_matches(self_ty) {
+                self.world.insert(format!("effect-impl:{key}"));
+            }
+        }
+    }
+
+    fn type_matches(&self, impl_ty: &str) -> bool {
+        self.types
+            .iter()
+            .any(|ty| ty == impl_ty || ty.split('<').next().is_some_and(|head| head == impl_ty))
+    }
+
+    fn add_block(&mut self, block: &TypedBlock, checker: &TypeChecker) {
+        self.add_ty(&block.ty);
+        for stmt in &block.stmts {
+            self.add_stmt(stmt, checker);
+        }
+        if let Some(tail) = &block.tail {
+            self.add_expr(tail, checker);
+        }
+    }
+
+    fn add_stmt(&mut self, stmt: &TypedStmt, checker: &TypeChecker) {
+        match stmt {
+            TypedStmt::Let { init, .. } => {
+                if let Some(init) = init {
+                    self.add_expr(init, checker);
+                }
+            }
+            TypedStmt::Expr(expr) => self.add_expr(expr, checker),
+            TypedStmt::While { cond, body, .. } => {
+                self.add_expr(cond, checker);
+                self.add_block(body, checker);
+            }
+            TypedStmt::Loop { body, .. } => self.add_block(body, checker),
+            TypedStmt::For { iter, body, .. } => {
+                self.add_expr(iter, checker);
+                self.add_block(body, checker);
+            }
+            TypedStmt::Return(value, _) => {
+                if let Some(value) = value {
+                    self.add_expr(value, checker);
+                }
+            }
+            TypedStmt::Break(_) | TypedStmt::Continue(_) => {}
+        }
+    }
+
+    fn add_expr(&mut self, expr: &TypedExpr, checker: &TypeChecker) {
+        self.add_ty(&expr.ty);
+        match &expr.kind {
+            TypedExprKind::Call {
+                module,
+                function,
+                args,
+                type_args,
+            } => {
+                self.add_call(checker, module, function);
+                for ty in type_args {
+                    self.add_ty(ty);
+                }
+                for arg in args {
+                    self.add_expr(arg, checker);
+                }
+            }
+            TypedExprKind::DynamicCall {
+                trait_name,
+                receiver,
+                args,
+                ..
+            } => {
+                self.add_trait(trait_name);
+                self.add_expr(receiver, checker);
+                for arg in args {
+                    self.add_expr(arg, checker);
+                }
+            }
+            TypedExprKind::DynCoerce { expr, trait_name } => {
+                self.add_trait(trait_name);
+                self.add_expr(expr, checker);
+            }
+            TypedExprKind::EffectCall { effect, args, .. } => {
+                self.add_effect(effect);
+                for arg in args {
+                    self.add_expr(arg, checker);
+                }
+            }
+            TypedExprKind::HandleEffect {
+                effect,
+                handler,
+                body,
+            } => {
+                self.add_effect(effect);
+                self.add_expr(handler, checker);
+                self.add_block(body, checker);
+            }
+            TypedExprKind::Builtin { args, .. } => {
+                for arg in args {
+                    self.add_expr(arg, checker);
+                }
+            }
+            TypedExprKind::Binary { lhs, rhs, .. } => {
+                self.add_expr(lhs, checker);
+                self.add_expr(rhs, checker);
+            }
+            TypedExprKind::Unary { expr, .. }
+            | TypedExprKind::Cast { expr }
+            | TypedExprKind::Await { expr }
+            | TypedExprKind::Try { expr } => self.add_expr(expr, checker),
+            TypedExprKind::Assign { target, value } => {
+                self.add_expr(target, checker);
+                self.add_expr(value, checker);
+            }
+            TypedExprKind::Field { base, .. } => self.add_expr(base, checker),
+            TypedExprKind::Index { base, index } => {
+                self.add_expr(base, checker);
+                self.add_expr(index, checker);
+            }
+            TypedExprKind::Array(items) => {
+                for item in items {
+                    self.add_expr(item, checker);
+                }
+            }
+            TypedExprKind::StructInit {
+                name,
+                type_args,
+                fields,
+            } => {
+                self.add_type_name(name);
+                for ty in type_args {
+                    self.add_ty(ty);
+                }
+                for (_, value) in fields {
+                    self.add_expr(value, checker);
+                }
+            }
+            TypedExprKind::EnumInit {
+                enum_name,
+                type_args,
+                fields,
+                ..
+            } => {
+                self.add_type_name(enum_name);
+                for ty in type_args {
+                    self.add_ty(ty);
+                }
+                for value in fields {
+                    self.add_expr(value, checker);
+                }
+            }
+            TypedExprKind::If {
+                cond,
+                then_block,
+                else_branch,
+            } => {
+                self.add_expr(cond, checker);
+                self.add_block(then_block, checker);
+                if let Some(else_branch) = else_branch {
+                    self.add_expr(else_branch, checker);
+                }
+            }
+            TypedExprKind::Match { scrutinee, arms } => {
+                self.add_expr(scrutinee, checker);
+                for arm in arms {
+                    self.add_pattern(&arm.pattern);
+                    if let Some(guard) = &arm.guard {
+                        self.add_expr(guard, checker);
+                    }
+                    self.add_expr(&arm.body, checker);
+                }
+            }
+            TypedExprKind::Block(block) => self.add_block(block, checker),
+            TypedExprKind::Return(value) => {
+                if let Some(value) = value {
+                    self.add_expr(value, checker);
+                }
+            }
+            TypedExprKind::Function(name) => {
+                if name.contains("::") {
+                    self.world
+                        .insert(format!("method:{}:{name}", checker.module_name));
+                } else {
+                    self.world
+                        .insert(format!("fn:{}:{name}", checker.module_name));
+                }
+                for key in checker.world.keys() {
+                    if key.ends_with(&format!(":{name}")) {
+                        self.world.insert(key.clone());
+                    }
+                }
+            }
+            TypedExprKind::Unit
+            | TypedExprKind::Int(_)
+            | TypedExprKind::Float(_)
+            | TypedExprKind::Bool(_)
+            | TypedExprKind::Char(_)
+            | TypedExprKind::Str(_)
+            | TypedExprKind::Local(_)
+            | TypedExprKind::Break
+            | TypedExprKind::Continue
+            | TypedExprKind::Error => {}
+        }
+    }
+
+    fn add_pattern(&mut self, pattern: &TypedPattern) {
+        match pattern {
+            TypedPattern::EnumVariant {
+                enum_name, fields, ..
+            } => {
+                self.add_type_name(enum_name);
+                for field in fields {
+                    self.add_pattern(field);
+                }
+            }
+            TypedPattern::Struct { name, fields } => {
+                self.add_type_name(name);
+                for (_, field) in fields {
+                    self.add_pattern(field);
+                }
+            }
+            TypedPattern::Wildcard
+            | TypedPattern::Int(_)
+            | TypedPattern::Bool(_)
+            | TypedPattern::Binding(_) => {}
+        }
     }
 }
 
