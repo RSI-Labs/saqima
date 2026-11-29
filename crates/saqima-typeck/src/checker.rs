@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use saqima_ast::*;
-use saqima_common::{Diagnostic, Span};
+use saqima_common::{hash_canonical_json, hash_str, ContentHash, Diagnostic, Span};
 
 use crate::hir::*;
 use crate::Ty;
@@ -10,6 +10,10 @@ use crate::Ty;
 pub struct CheckOutput {
     pub program: Option<TypedProgram>,
     pub diagnostics: Vec<Diagnostic>,
+    /// Bodies loaded from the function body cache instead of being checked.
+    pub reused_bodies: BTreeSet<String>,
+    /// Bodies checked in this run (cache misses or invalid entries).
+    pub rechecked_bodies: BTreeSet<String>,
 }
 
 impl CheckOutput {
@@ -208,6 +212,10 @@ pub struct TypeChecker {
     loop_depth: usize,
     externals: Externals,
     external_methods: BTreeMap<String, FnSig>,
+    source: Option<String>,
+    body_cache: Option<Box<dyn FunctionBodyCache>>,
+    reused_bodies: BTreeSet<String>,
+    rechecked_bodies: BTreeSet<String>,
 }
 
 impl TypeChecker {
@@ -267,13 +275,31 @@ impl TypeChecker {
             loop_depth: 0,
             external_methods: externals.methods.clone(),
             externals,
+            source: None,
+            body_cache: None,
+            reused_bodies: BTreeSet::new(),
+            rechecked_bodies: BTreeSet::new(),
         }
+    }
+
+    /// Provide the source text so function body hashes are independent of
+    /// absolute byte offsets.
+    pub fn with_source(mut self, source: impl Into<String>) -> Self {
+        self.source = Some(source.into());
+        self
+    }
+
+    /// Enable persistent body reuse.
+    pub fn with_body_cache(mut self, cache: Box<dyn FunctionBodyCache>) -> Self {
+        self.body_cache = Some(cache);
+        self
     }
 
     pub fn run(mut self) -> CheckOutput {
         self.collect_definitions();
         self.collect_functions();
         self.collect_methods();
+        let environment_hash = self.function_environment_hash();
 
         let mut typed_functions = BTreeMap::new();
         let mut function_order = Vec::new();
@@ -294,7 +320,12 @@ impl TypeChecker {
             let Some(signature) = self.functions.get(&function.name.name).cloned() else {
                 continue;
             };
-            if let Some(typed) = self.check_function(function, &function.name.name, &signature) {
+            if let Some(typed) = self.check_or_reuse_body(
+                function,
+                &function.name.name,
+                &signature,
+                environment_hash,
+            ) {
                 function_order.push(typed.name.clone());
                 typed_functions.insert(typed.name.clone(), typed);
             }
@@ -306,7 +337,9 @@ impl TypeChecker {
             if function.body.is_none() {
                 continue;
             }
-            if let Some(typed) = self.check_function(&function, &key, &signature) {
+            if let Some(typed) =
+                self.check_or_reuse_body(&function, &key, &signature, environment_hash)
+            {
                 typed_methods.insert(key, typed);
             }
         }
@@ -348,6 +381,8 @@ impl TypeChecker {
         CheckOutput {
             program,
             diagnostics: self.diagnostics,
+            reused_bodies: self.reused_bodies,
+            rechecked_bodies: self.rechecked_bodies,
         }
     }
 
@@ -1044,6 +1079,110 @@ impl TypeChecker {
     // -----------------------------------------------------------------
     // Function bodies
     // -----------------------------------------------------------------
+
+    /// Hash every body-check input except the function body itself.
+    fn function_environment_hash(&self) -> ContentHash {
+        let methods: BTreeMap<String, FnSig> = self
+            .method_defs
+            .iter()
+            .map(|(key, (_, signature))| (key.clone(), signature.clone()))
+            .collect();
+        let environment = (
+            &self.module_name,
+            &self.structs,
+            &self.enums,
+            &self.functions,
+            &methods,
+            &self.external_methods,
+            &self.externals,
+            &self.traits,
+            &self.trait_impls,
+            &self.trait_methods,
+            &self.trait_impl_modules,
+            &self.effects,
+            &self.effect_methods,
+            &self.effect_impls,
+            &self.effect_impl_modules,
+        );
+        ContentHash::new(
+            hash_canonical_json(&environment).expect("function environment must serialize"),
+        )
+    }
+
+    fn body_cache_key(
+        &self,
+        function: &FnDef,
+        key: &str,
+        environment_hash: ContentHash,
+    ) -> Option<FunctionBodyKey> {
+        let body_hash = match self.source.as_ref() {
+            Some(source) => {
+                let text = source.get(function.span.start..function.span.end)?;
+                ContentHash::new(hash_str(text))
+            }
+            // Without source text the AST hash is still deterministic, but it
+            // includes absolute spans and therefore invalidates bodies after
+            // an earlier length-changing edit.
+            None => ContentHash::new(hash_canonical_json(function).ok()?),
+        };
+        Some(FunctionBodyKey {
+            module: self.module_name.clone(),
+            function: key.to_string(),
+            body_hash,
+            environment_hash,
+            compiler: format!("saqima-typeck {}", env!("CARGO_PKG_VERSION")),
+        })
+    }
+
+    fn cached_body_matches(&self, typed: &TypedFunction, key: &str, signature: &FnSig) -> bool {
+        typed.module == self.module_name
+            && typed.name == key
+            && typed.ret == signature.ret
+            && typed.is_async == signature.is_async
+            && typed.is_public == signature.is_public
+            && typed.generic_params == signature.generic_params
+            && typed.generic_bounds == signature.generic_bounds
+            && typed.params.len() == signature.params.len()
+            && typed
+                .params
+                .iter()
+                .zip(&signature.params)
+                .all(|(param, ty)| param.ty == *ty)
+    }
+
+    fn check_or_reuse_body(
+        &mut self,
+        function: &FnDef,
+        key: &str,
+        signature: &FnSig,
+        environment_hash: ContentHash,
+    ) -> Option<TypedFunction> {
+        function.body.as_ref()?;
+        let cache_key = self.body_cache_key(function, key, environment_hash);
+        if let Some(cache_key) = &cache_key {
+            let cached = self
+                .body_cache
+                .as_ref()
+                .and_then(|cache| cache.load(cache_key));
+            if let Some(mut typed) = cached {
+                if self.cached_body_matches(&typed, key, signature) {
+                    shift_function_spans(&mut typed, function.span);
+                    self.reused_bodies.insert(key.to_string());
+                    return Some(typed);
+                }
+            }
+        }
+
+        self.rechecked_bodies.insert(key.to_string());
+        let diagnostics_before = self.diagnostics.len();
+        let typed = self.check_function(function, key, signature)?;
+        if self.diagnostics.len() == diagnostics_before {
+            if let (Some(cache_key), Some(cache)) = (&cache_key, self.body_cache.as_ref()) {
+                cache.store(cache_key, &typed);
+            }
+        }
+        Some(typed)
+    }
 
     fn check_function(
         &mut self,

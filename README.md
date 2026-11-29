@@ -40,7 +40,7 @@ Rust workspace that proves the architecture end to end:
 - static trait bounds and dynamic `&dyn Trait` dispatch with private vtables;
 - runtime effect handlers with `handle Effect with Handler { ... }`;
 - async functions as resumable state machines with `poll`/`destroy` and an inline executor;
-- versioned canonical IR, per-function hashes and a persistent SQLite query database with function-granular reuse, IR-keyed codegen caching and LRU quotas;
+- versioned canonical IR, per-function hashes and a persistent SQLite query database with function-environment body-check skipping, function-granular reuse, IR-keyed codegen caching and LRU quotas;
 - project-level multi-module loading, ordering, interface hashes and linking;
 - runtime `block_on` and capability vocabulary;
 - LSP diagnostics and JSON-RPC framing.

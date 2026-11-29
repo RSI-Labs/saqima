@@ -146,6 +146,7 @@ saq abi examples/hello.sqi --check
 saq check examples/hello.sqi --json
 saq check examples/hello.sqi --query-db /tmp/saqima-query.db
 saq check examples/hello.sqi --query-db /tmp/saqima-query.db --functions
+# prints canonical function reuse and function-body skip/check counts
 saq ir examples/hello.sqi
 saq ir examples/hello.sqi --functions
 saq build examples/hello.sqi --query-db /tmp/saqima-query.db

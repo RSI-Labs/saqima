@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (22 crates)
-total tests: 241
+total tests: 245
 ```
 
 Coverage includes:
@@ -49,6 +49,8 @@ Coverage includes:
 - canonical IR serialization/hashing, per-function IR hashes and a persistent
   query database shared by the driver and language server;
 - function-granular canonical value reuse with single-function invalidation;
+- function-environment hashing that skips unchanged body checks while relocating
+  their spans;
 - IR-keyed codegen memoization and LRU/byte-budget query eviction;
 - typed HIR → LLVM IR → executable compilation and execution;
 - interface extraction and interface hashing;
@@ -270,14 +272,14 @@ The persistent query database memoizes checks across processes:
 ```text
 $ saq check examples/hello.sqi --query-db /tmp/saq-query.db
 canonical ir: v1 824e9757...
-query cache: hits=0 misses=1 entries=1
+query cache: hits=0 misses=1 entries=3
 
 $ saq check examples/hello.sqi --query-db /tmp/saq-query.db
 canonical ir: v1 824e9757...
-query cache: hits=1 misses=0 entries=1
+query cache: hits=1 misses=0 entries=3
 
 $ saq check /tmp/changed.sqi --query-db /tmp/saq-query.db
-query cache: hits=0 misses=1 entries=2
+query cache: hits=0 misses=1 entries=5
 ```
 
 Codegen is keyed by canonical IR plus `CodegenOptions`, so a fresh CAS root
@@ -291,52 +293,62 @@ $ saq build examples/hello.sqi --root /tmp/root-b --query-db /tmp/q.db
 codegen cache: hit (hits=1 misses=0)
 
 $ saq query stats --db /tmp/q.db
-queries: entries=2 bytes=8676 hits=4
-  check: entries=1 bytes=4172 hits=3
+queries: entries=4 bytes=9977 hits=2
+  check: entries=1 bytes=4172 hits=1
   codegen: entries=1 bytes=4504 hits=1
+  function-body: entries=2 bytes=1301 hits=0
 
-$ saq query evict --db /tmp/q.db --max-entries 1
-evicted: 1
-remaining: entries=1 bytes=4504
+$ saq query evict --db /tmp/q.db --max-entries 2
+evicted: 2
+remaining: entries=2 bytes=8676
 
 $ saq ir examples/hello.sqi --functions
 add b2fcc8cf915014aa5ecbbb593c625d126a899b20479045495d19f564e9a20fc9
 main 14fb5bdf0e6b9861a427278e2ab2cf0c16d471420051339d03f97698c225fb9c
 ```
 
-Function rows make invalidation visible. Checking an unchanged module reuses all
-functions; editing one body invalidates only that function:
+Function-environment hashing skips type checking for unchanged bodies. A
+length-changing edit in `changing` shifts every later span, yet `main` and
+`stable` are reused:
 
 ```text
 $ saq check /tmp/reuse.sqi --query-db /tmp/fn.db --functions
 function cache: reused=0 invalidated=3 removed=0 bytes=709
+function bodies: skipped=0 checked=3
+  checked typecheck: changing, main, stable
   invalidated changing
   invalidated main
   invalidated stable
 
 $ saq check /tmp/reuse.sqi --query-db /tmp/fn.db --functions
 function cache: reused=3 invalidated=0 removed=0 bytes=0
+function bodies: skipped=0 checked=0
   reused changing
   reused main
   reused stable
 
-# edit only `changing`: a * 2 -> a * 3
+# edit only `changing`: a * 2 -> a * 200
 $ saq check /tmp/reuse.sqi --query-db /tmp/fn.db --functions
-function cache: reused=2 invalidated=1 removed=0 bytes=256
+function cache: reused=2 invalidated=1 removed=0 bytes=258
+function bodies: skipped=2 checked=1
+  skipped typecheck: main, stable
+  checked typecheck: changing
   reused main
   reused stable
   invalidated changing
 
 $ saq query stats --db /tmp/fn.db
-queries: entries=7 bytes=8587 hits=8
-  check: entries=2 bytes=7302 hits=1
-  function: entries=4 bytes=965 hits=5
+queries: entries=11 bytes=10674 hits=10
+  check: entries=2 bytes=7306 hits=1
+  function: entries=4 bytes=967 hits=5
+  function-body: entries=4 bytes=2081 hits=2
   function-index: entries=1 bytes=320 hits=2
 ```
 
-`Compiler::cached_function` retrieves and hash-verifies a reused body.
-`LanguageServer::diagnostics_incremental` returns the same report. This is
-canonical-value reuse; the checker still analyzes the module (see
+`Compiler::cached_function` retrieves and hash-verifies a reused canonical
+value. `LanguageServer::diagnostics_incremental` returns both body and canonical
+reuse reports. The environment hash is module-wide: a signature/type/trait/effect
+change re-checks every body (see
 [`24-query-database.md`](24-query-database.md)).
 
 The driver tests additionally drop and reopen the database to prove
@@ -458,8 +470,8 @@ all relative links resolve
   upcasting;
 - multi-shot algebraic effects/continuations and a thread-safe handler stack;
 - async cancellation, task spawn, async drop and a threaded executor;
-- skipping type checking for unchanged function bodies (canonical values are
-  reused, but the checker still runs per module);
+- finer-grained function dependency hashing (the current environment hash
+  invalidates every body when any signature/type/trait/effect changes);
 - a backend that consumes `CanonicalModule` directly (codegen is IR-keyed, but
   still emits from typed HIR);
 - remote worker execution;

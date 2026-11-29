@@ -334,6 +334,44 @@ frame = { effect_id: i32, context: ptr, vtable: ptr }
 - effect IDs are hashed, not registry-assigned; a stable registry is part of
   the ABI roadmap.
 
+## 4d. Function body cache and environment hashing
+
+The checker can skip a function body when two hashes match:
+
+```text
+body_hash         = BLAKE3(source slice of the FnDef)
+environment_hash  = BLAKE3(canonical JSON of every body-check input)
+```
+
+`environment_hash` is computed after signature/type/trait/effect collection and
+covers:
+
+- module name;
+- structs and enums (fields, generics, bounds);
+- all function signatures, including private ones;
+- method signatures (`impl` receiver and parameters);
+- imported signatures, generic bodies and method tables;
+- trait names, impl keys, method signatures and defining modules;
+- effect names, operation signatures, impl keys and defining modules.
+
+The source slice, not the AST with absolute spans, is hashed. Editing earlier in
+the file therefore does not invalidate later unchanged bodies even when every
+span shifts. A reused `TypedFunction` is validated against the current
+signature, relocated to the new function span, and inserted into the typed
+program. No diagnostics are cached: only bodies that produced no diagnostics
+are stored.
+
+The driver persists `(body_hash, environment_hash)` under
+`kind = "function-body"` in SQLite. `CheckOutput.reused_bodies` and
+`rechecked_bodies` report the split, and `FunctionReuse.bodies_skipped` /
+`bodies_checked` expose it through `saq check --functions` and
+`LanguageServer::diagnostics_incremental`.
+
+This is conservative at the environment boundary: adding or changing any
+signature/type/trait/effect invalidates every body in the module. A body-only
+edit reuses all other bodies. Finer-grained dependency hashing (per function
+environment) is future work.
+
 ## 5. Async checking
 
 - `async fn` is typed with its declared return type; codegen wraps it in a
@@ -351,13 +389,20 @@ frame = { effect_id: i32, context: ptr, vtable: ptr }
 
 ## 6. Incrementality
 
-- Each checker query is keyed by its inputs and memoized.
-- `InterfaceHash` changes invalidate dependent type checks.
-- Private body changes invalidate only the function's type/borrow/codegen
-  queries.
-- The LSP uses the same queries with cancellation and a lower durability.
-- Diagnostics are cached per file and per query; an edit invalidates only the
-  affected ranges where possible.
+- The whole-module `check` query is keyed by source content, compiler
+  fingerprint and schema.
+- Inside a check, each function body is keyed by its body hash plus the module
+  environment hash. Unchanged bodies are loaded instead of checked.
+- A signature/type/trait/effect change invalidates every body; a body-only
+  change reuses the rest.
+- Canonical function values are additionally content-addressed for IR-level
+  reuse and invalidation reports.
+- IR-keyed codegen caching and LRU/byte quotas live in `saqima-query`.
+- The LSP uses the same driver calls and returns `FunctionReuse` from
+  `diagnostics_incremental`.
+- Diagnostics are not cached inside reused bodies; only clean bodies are
+  stored. Ownsership is re-run over the reassembled program with relocated
+  spans.
 
 ## 7. Testing
 
@@ -391,4 +436,4 @@ frame = { effect_id: i32, context: ptr, vtable: ptr }
   runtime `handle` dispatch; multi-shot algebraic effects are pending.
 - Borrow checking: implemented as NLL liveness, move/maybe-moved and
   storage-lifetime analysis; explicit lifetime syntax is pending.
-- Query database: persistent SQLite check memoization, function-granular canonical value reuse, IR-keyed codegen caching and LRU/byte quotas (P3); function-level check skipping pending.
+- Query database: persistent SQLite check memoization, function-environment hashing with skipped body checks, function-granular canonical value reuse, IR-keyed codegen caching and LRU/byte quotas (P3); finer-grained dependency hashing pending.

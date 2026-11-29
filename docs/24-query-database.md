@@ -31,6 +31,7 @@ The two kinds currently populated by the driver use different input identities:
 |---|---|---|
 | `check` | source content | interface, ABI, typed HIR, canonical IR, diagnostics |
 | `codegen` | `BLAKE3(ir_hash, CodegenOptions)` | textual LLVM IR |
+| `function-body` | `BLAKE3(body_hash, environment_hash)` | checked `TypedFunction` body |
 | `function` | `CanonicalFunction` hash | one canonical function body |
 | `function-index` | `ContentHash::ZERO` (pointer row) | last module IR hash + name-to-hash map |
 
@@ -76,6 +77,44 @@ again.
 
 ## Function-granular reuse
 
+There are two layers: typed body checking and canonical IR values.
+
+### Typed body cache
+
+`TypeChecker` computes, after signature/type/trait/effect collection:
+
+```text
+body_hash        = BLAKE3(source slice of the FnDef)
+environment_hash = BLAKE3(module name, structs, enums, all function/method
+                          signatures, externals, traits, impls and effects)
+```
+
+The source slice is used instead of AST spans, so an earlier edit that shifts
+all later offsets does not invalidate unchanged bodies. A body is stored only
+when it produced no diagnostics.
+
+The driver persists each body as:
+
+```text
+key:   kind=function-body, module="demo.reuse#stable"
+       input_hash=BLAKE3(body_hash, environment_hash)
+       compiler="<driver fingerprint>;<saqima-typeck version>"
+value: TypedFunction JSON
+```
+
+On a hit the checker validates the cached signature (name, params, return type,
+generics, async/public flags), relocates every span to the current function
+position, and inserts the body into the typed program. Locals and expressions
+keep their stable local IDs. Ownership checking then runs over the assembled
+program with current spans.
+
+`FunctionReuse.bodies_skipped` and `bodies_checked` report the split.
+`Compiler::body_cache_hits`, `body_cache_misses` and `body_cache_errors` expose
+counters. A hit of the whole-module `check` query short-circuits earlier, so no
+body is loaded and both sets are empty.
+
+### Canonical function values
+
 After a successful check, `Compiler::index_functions` splits the canonical
 module into one row per function:
 
@@ -90,49 +129,66 @@ Function rows are content-addressed and immutable. A module index row
 name-to-hash map. It is used only to report removed functions and to detect an
 unchanged module; it never invalidates function rows.
 
-`FunctionReuse` reports:
+`FunctionReuse` also reports:
 
-- `reused`: the row existed and the decoded function hash matched;
-- `invalidated`: no reusable row existed (new or changed body);
+- `reused`: the canonical row existed and the decoded hash matched;
+- `invalidated`: no reusable canonical row existed;
 - `removed`: present in the previous index, absent now;
 - `module_reused`: the module IR hash equals the previous index;
-- `stored_bytes`: bytes written for invalidated functions.
+- `stored_bytes`: bytes written for invalidated canonical functions.
+
+### Transcript
 
 ```text
 $ saq check /tmp/reuse.sqi --query-db /tmp/fn.db --functions
 function cache: reused=0 invalidated=3 removed=0 bytes=709
+function bodies: skipped=0 checked=3
+  checked typecheck: changing, main, stable
   invalidated changing
   invalidated main
   invalidated stable
 
 $ saq check /tmp/reuse.sqi --query-db /tmp/fn.db --functions
 function cache: reused=3 invalidated=0 removed=0 bytes=0
+function bodies: skipped=0 checked=0
   reused changing
   reused main
   reused stable
 
-# edit only `changing`: 2*a -> 3*a
+# edit only `changing`: a * 2 -> a * 200 (spans after it shift)
 $ saq check /tmp/reuse.sqi --query-db /tmp/fn.db --functions
-function cache: reused=2 invalidated=1 removed=0 bytes=256
+function cache: reused=2 invalidated=1 removed=0 bytes=258
+function bodies: skipped=2 checked=1
+  skipped typecheck: main, stable
+  checked typecheck: changing
   reused main
   reused stable
   invalidated changing
+
+$ saq query stats --db /tmp/fn.db
+queries: entries=11 bytes=10674 hits=10
+  check: entries=2 bytes=7306 hits=1
+  function: entries=4 bytes=967 hits=5
+  function-body: entries=4 bytes=2081 hits=2
+  function-index: entries=1 bytes=320 hits=2
 ```
 
-Reverting `changing` reuses its old row without writing, because the key is the
-old content hash. `Compiler::cached_function(output, name)` fetches and
-hash-verifies one function value, which is the API an IR-native backend or a
-diff/outline view can use.
+The second check is a whole-module check-cache hit, so no body is loaded.
+The third check is a check miss that still skips two of three bodies.
+
+Reverting `changing` reuses both its typed body and canonical value without
+writing, because both keys are content hashes. `Compiler::cached_function`
+fetches and hash-verifies one canonical function for an IR-native backend or a
+diff/outline view.
 
 `Compiler::check_incremental` returns `(CheckOutput, Option<FunctionReuse>)`;
 `LanguageServer::diagnostics_incremental` exposes the same report to editor
 clients.
 
-**Important:** this is value-level reuse and invalidation, not skipped type
-checking. The checker still analyzes the whole module because private inferred
-effects, trait impls and generic instantiations can cross function boundaries.
-Skipping unchanged bodies safely needs a function environment/dependency hash;
-that is a separate milestone.
+**Limitation:** the environment hash is module-wide. Adding or changing any
+signature, struct/enum layout, trait impl or effect invalidates every body in
+the module. A body-only edit reuses the rest. Per-function dependency hashing
+would allow narrower invalidation and is future work.
 
 ## Eviction and quotas
 
@@ -148,13 +204,14 @@ maintenance.
 
 ```text
 $ saq query stats --db /tmp/saqima-query.db
-queries: entries=2 bytes=8676 hits=4
-  check: entries=1 bytes=4172 hits=3
+queries: entries=4 bytes=9977 hits=2
+  check: entries=1 bytes=4172 hits=1
   codegen: entries=1 bytes=4504 hits=1
+  function-body: entries=2 bytes=1301 hits=0
 
-$ saq query evict --db /tmp/saqima-query.db --max-entries 1
-evicted: 1
-remaining: entries=1 bytes=4504
+$ saq query evict --db /tmp/saqima-query.db --max-entries 2
+evicted: 2
+remaining: entries=2 bytes=8676
 ```
 
 ## Driver integration
@@ -237,12 +294,17 @@ main 14fb5bdf0e6b9861a427278e2ab2cf0c16d471420051339d03f97698c225fb9c
 
 ## Cross-process tests
 
-`function_cache_invalidates_only_the_changed_function` in the driver checks
-that editing one body reuses the other functions and that removing a function
-is reported. `function_cache_reuses_everything_for_an_unchanged_module` checks
-`module_reused`, and `function_cache_reuses_a_reverted_body` checks reversion.
-The LSP test `language_server_reports_only_the_changed_function` covers the
-editor path.
+`function_body_cache_skips_unchanged_bodies` checks that a longer edit in one
+body skips the other two and relocates the reused `main` span.
+`function_body_cache_rechecks_when_the_environment_changes` checks the negative
+case: adding a function invalidates every body.
+`function_body_cache_does_not_hide_environment_errors` changes a struct layout
+while keeping the function source identical, proving a stale body cannot hide a
+missing field. `reused_body_relocates_borrow_diagnostics` prepends source text
+and asserts a reused body's `SAQ1020` span moves by the same delta. Canonical-value tests cover
+single-function invalidation, unchanged modules and reverts. The LSP test
+`language_server_reports_only_the_changed_function` covers the editor path and
+asserts both body and canonical reuse.
 
 `codegen_ir_is_memoized_across_compilers` in the driver:
 
@@ -272,15 +334,18 @@ per-kind stats, kind pruning and old-schema cleanup.
 
 ## Current limitations
 
-- Function bodies are reused as canonical IR values, but the checker still
-  checks the whole module. Function-level check skipping needs a dependency
-  analysis and is not implemented.
+- The environment hash is module-wide: any signature/type/trait/effect change
+  re-checks every body. Per-function dependency hashing is not implemented.
+- A body is cached only when it produced no diagnostics. A body with a
+  non-fatal warning is re-checked rather than replaying cached diagnostics.
 - The LLVM backend consumes typed HIR, not `CanonicalModule` directly. The
   cached artifact is the emitted IR, not an IR-native codegen result.
 - The IR is stored inside `CheckOutput`; a separate `ir` kind is reserved for
   MIR/codegen artifacts.
 - Function rows are keyed by module plus name, so moving a function between
   modules does not reuse its row even if the body is identical.
+- The whole-module `check` cache remains: a same-source check returns before
+  loading any body.
 - Eviction is synchronous and caller-driven; there is no background compactor.
 - No cross-process locking beyond SQLite WAL; concurrent writers serialize.
 
@@ -296,8 +361,10 @@ per-kind stats, kind pruning and old-schema cleanup.
 - LRU eviction, byte budgets, per-kind stats, kind pruning, schema cleanup.
 
 Driver and LSP tests cover:
-- only the changed function being invalidated;
+- only the changed body being re-checked;
 - unchanged and reverted bodies being reused;
+- environment changes re-checking every body;
+- span relocation after a length-changing edit;
 - removed-function reporting;
 - function value retrieval and hash verification.
 

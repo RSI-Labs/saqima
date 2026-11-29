@@ -437,6 +437,33 @@ fn run_check(
                         report.removed.len(),
                         report.stored_bytes
                     );
+                    println!(
+                        "function bodies: skipped={} checked={}",
+                        report.bodies_skipped.len(),
+                        report.bodies_checked.len()
+                    );
+                    if !report.bodies_skipped.is_empty() {
+                        println!(
+                            "  skipped typecheck: {}",
+                            report
+                                .bodies_skipped
+                                .iter()
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                    }
+                    if !report.bodies_checked.is_empty() {
+                        println!(
+                            "  checked typecheck: {}",
+                            report
+                                .bodies_checked
+                                .iter()
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                    }
                     for name in &report.reused {
                         println!("  reused {name}");
                     }
@@ -446,6 +473,9 @@ fn run_check(
                     for name in &report.removed {
                         println!("  removed {name}");
                     }
+                }
+                None if compiler.has_query_database() => {
+                    println!("function cache: unavailable (no canonical IR)")
                 }
                 None => println!("function cache: disabled (no query database)"),
             }

@@ -34,7 +34,9 @@ use saqima_interface::{InterfaceItem, ModuleInterface};
 use saqima_ir::{CanonicalFunction, CanonicalModule};
 use saqima_parser::parse_module;
 use saqima_query::{QueryDatabase, QueryError, QueryKey};
-use saqima_typeck::TypedProgram;
+use saqima_typeck::{
+    Externals, FunctionBodyCache, FunctionBodyKey, TypeChecker, TypedFunction, TypedProgram,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -67,6 +69,13 @@ pub struct CheckOutput {
     /// Versioned canonical IR; only present when checking succeeded.
     pub ir: Option<CanonicalModule>,
     pub diagnostics: Vec<Diagnostic>,
+    /// Bodies loaded from the persistent body cache during this check. Not
+    /// serialized: a cached `CheckOutput` did not perform any body checking.
+    #[serde(skip)]
+    pub reused_bodies: BTreeSet<String>,
+    /// Bodies checked during this run.
+    #[serde(skip)]
+    pub rechecked_bodies: BTreeSet<String>,
 }
 
 impl CheckOutput {
@@ -101,6 +110,10 @@ pub struct FunctionReuse {
     pub invalidated: BTreeSet<String>,
     pub removed: BTreeSet<String>,
     pub stored_bytes: u64,
+    /// Unchanged bodies whose type check was skipped.
+    pub bodies_skipped: BTreeSet<String>,
+    /// Bodies type-checked in this run.
+    pub bodies_checked: BTreeSet<String>,
 }
 
 impl FunctionReuse {
@@ -135,6 +148,82 @@ impl CompilerFingerprint {
     }
 }
 
+fn body_query_key(key: &FunctionBodyKey, fingerprint: &str) -> QueryKey {
+    QueryKey::new(
+        "function-body",
+        format!("{}#{}", key.module, key.function),
+        ContentHash::new(
+            hash_canonical_json(&(key.body_hash, key.environment_hash))
+                .expect("function body key must serialize"),
+        ),
+        format!("{fingerprint};{}", key.compiler),
+    )
+}
+
+struct QueryBodyCache {
+    query: Arc<Mutex<QueryDatabase>>,
+    fingerprint: String,
+    hits: Arc<AtomicU64>,
+    misses: Arc<AtomicU64>,
+    errors: Arc<AtomicU64>,
+}
+
+impl FunctionBodyCache for QueryBodyCache {
+    fn load(&self, key: &FunctionBodyKey) -> Option<TypedFunction> {
+        let query_key = body_query_key(key, &self.fingerprint);
+        let mut database = match self.query.lock() {
+            Ok(database) => database,
+            Err(_) => {
+                self.errors.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+        };
+        match database.get(&query_key) {
+            Ok(Some(bytes)) => match serde_json::from_slice::<TypedFunction>(&bytes) {
+                Ok(function) if function.module == key.module && function.name == key.function => {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    Some(function)
+                }
+                Ok(_) | Err(_) => {
+                    self.errors.fetch_add(1, Ordering::Relaxed);
+                    self.misses.fetch_add(1, Ordering::Relaxed);
+                    None
+                }
+            },
+            Ok(None) => {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+            Err(_) => {
+                self.errors.fetch_add(1, Ordering::Relaxed);
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    fn store(&self, key: &FunctionBodyKey, function: &TypedFunction) {
+        let query_key = body_query_key(key, &self.fingerprint);
+        let bytes = match serde_json::to_vec(function) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                self.errors.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        };
+        let mut database = match self.query.lock() {
+            Ok(database) => database,
+            Err(_) => {
+                self.errors.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        };
+        if database.put(&query_key, &bytes).is_err() {
+            self.errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Compiler {
     pub fingerprint: CompilerFingerprint,
@@ -145,6 +234,9 @@ pub struct Compiler {
     codegen_hits: Arc<AtomicU64>,
     codegen_misses: Arc<AtomicU64>,
     codegen_errors: Arc<AtomicU64>,
+    body_hits: Arc<AtomicU64>,
+    body_misses: Arc<AtomicU64>,
+    body_errors: Arc<AtomicU64>,
 }
 
 impl Default for Compiler {
@@ -164,6 +256,9 @@ impl Compiler {
             codegen_hits: Arc::new(AtomicU64::new(0)),
             codegen_misses: Arc::new(AtomicU64::new(0)),
             codegen_errors: Arc::new(AtomicU64::new(0)),
+            body_hits: Arc::new(AtomicU64::new(0)),
+            body_misses: Arc::new(AtomicU64::new(0)),
+            body_errors: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -215,6 +310,18 @@ impl Compiler {
 
     pub fn codegen_query_errors(&self) -> u64 {
         self.codegen_errors.load(Ordering::Relaxed)
+    }
+
+    pub fn body_cache_hits(&self) -> u64 {
+        self.body_hits.load(Ordering::Relaxed)
+    }
+
+    pub fn body_cache_misses(&self) -> u64 {
+        self.body_misses.load(Ordering::Relaxed)
+    }
+
+    pub fn body_cache_errors(&self) -> u64 {
+        self.body_errors.load(Ordering::Relaxed)
     }
 
     /// Emit LLVM IR through the persistent query cache.
@@ -322,6 +429,8 @@ impl Compiler {
         let mut report = FunctionReuse {
             ir_hash: output.ir_hash(),
             module_reused,
+            bodies_skipped: output.reused_bodies.clone(),
+            bodies_checked: output.rechecked_bodies.clone(),
             ..FunctionReuse::default()
         };
         if let Some(previous) = &previous {
@@ -496,6 +605,8 @@ impl Compiler {
                     .into_iter()
                     .map(|error| Diagnostic::error("SAQ0001", error.message, error.span))
                     .collect(),
+                reused_bodies: BTreeSet::new(),
+                rechecked_bodies: BTreeSet::new(),
             };
         }
 
@@ -503,7 +614,21 @@ impl Compiler {
         let interface = ModuleInterface::from_ast(&module);
         let interface_hash = interface.interface_content_hash();
         let abi = build_abi_descriptor(&interface, &self.fingerprint);
-        let checked = saqima_typeck::check_module(&module);
+        let body_cache = self.query.as_ref().map(|query| {
+            Box::new(QueryBodyCache {
+                query: Arc::clone(query),
+                fingerprint: self.fingerprint.as_string(),
+                hits: Arc::clone(&self.body_hits),
+                misses: Arc::clone(&self.body_misses),
+                errors: Arc::clone(&self.body_errors),
+            }) as Box<dyn FunctionBodyCache>
+        });
+        let mut checker =
+            TypeChecker::with_externals(module, Externals::default()).with_source(source);
+        if let Some(cache) = body_cache {
+            checker = checker.with_body_cache(cache);
+        }
+        let checked = checker.run();
         let ir = checked.program.as_ref().map(CanonicalModule::from_typed);
         CheckOutput {
             module: interface.module.clone(),
@@ -514,6 +639,8 @@ impl Compiler {
             typed: checked.program,
             ir,
             diagnostics: checked.diagnostics,
+            reused_bodies: checked.reused_bodies,
+            rechecked_bodies: checked.rechecked_bodies,
         }
     }
 
@@ -760,7 +887,8 @@ mod tests {
         let third = reopened.check_source(SOURCE, "fallback");
         assert_eq!(reopened.query_hits(), 1);
         assert_eq!(third.ir_hash(), first.ir_hash());
-        assert_eq!(reopened.query_stats().unwrap().entries, 1);
+        // One check row plus two function-body rows.
+        assert_eq!(reopened.query_stats().unwrap().entries, 3);
 
         let changed = reopened.check_source(
             "module demo.math; pub fn add(a: i32, b: i32) -> i32 { a * b }",
@@ -768,7 +896,8 @@ mod tests {
         );
         assert_eq!(reopened.query_misses(), 1);
         assert_ne!(first.ir_hash(), changed.ir_hash());
-        assert_eq!(reopened.query_stats().unwrap().entries, 2);
+        // New check row plus the changed function-body row.
+        assert_eq!(reopened.query_stats().unwrap().entries, 5);
     }
 
     #[test]
@@ -837,6 +966,117 @@ mod tests {
             ])
         );
         assert!(report.invalidated.is_empty());
+    }
+
+    #[test]
+    fn function_body_cache_skips_unchanged_bodies() {
+        let compiler = Compiler::open_query_database_in_memory().unwrap();
+        let source = r#"
+            module demo.reuse;
+            fn stable(a: i32) -> i32 { a + 1 }
+            fn changing(a: i32) -> i32 { a * 2 }
+            fn main() -> i32 { stable(1) }
+        "#;
+        let (first, report) = compiler.check_incremental(source, "fallback");
+        assert!(first.diagnostics.is_empty());
+        let report = report.expect("function report");
+        assert_eq!(report.bodies_checked.len(), 3);
+        assert!(report.bodies_skipped.is_empty());
+        assert_eq!(compiler.body_cache_hits(), 0);
+        assert_eq!(compiler.body_cache_misses(), 3);
+
+        // A longer replacement shifts every span after `changing`.
+        let edited_source = source.replace("a * 2", "a * 200");
+        let (edited, report) = compiler.check_incremental(&edited_source, "fallback");
+        assert!(edited.diagnostics.is_empty());
+        let report = report.expect("function report");
+        assert_eq!(
+            report.bodies_skipped,
+            BTreeSet::from(["stable".to_string(), "main".to_string()])
+        );
+        assert_eq!(
+            report.bodies_checked,
+            BTreeSet::from(["changing".to_string()])
+        );
+        assert_eq!(compiler.body_cache_hits(), 2);
+        assert_eq!(compiler.body_cache_misses(), 4);
+        assert_eq!(compiler.body_cache_errors(), 0);
+
+        let main = &edited.typed.as_ref().unwrap().functions["main"];
+        assert_eq!(main.span.start, edited_source.find("fn main").unwrap());
+        assert_eq!(
+            main.span.end - main.span.start,
+            "fn main() -> i32 { stable(1) }".len()
+        );
+    }
+
+    #[test]
+    fn function_body_cache_rechecks_when_the_environment_changes() {
+        let compiler = Compiler::open_query_database_in_memory().unwrap();
+        let first = "module demo.reuse; fn a() -> i32 { 1 } fn b() -> i32 { 2 }";
+        compiler.check_incremental(first, "fallback");
+        assert_eq!(compiler.body_cache_misses(), 2);
+
+        let added =
+            "module demo.reuse; fn a() -> i32 { 1 } fn b() -> i32 { 2 } fn c() -> i32 { 3 }";
+        let (output, report) = compiler.check_incremental(added, "fallback");
+        assert!(output.diagnostics.is_empty());
+        let report = report.expect("function report");
+        assert!(report.bodies_skipped.is_empty());
+        assert_eq!(
+            report.bodies_checked,
+            BTreeSet::from(["a".to_string(), "b".to_string(), "c".to_string()])
+        );
+        assert_eq!(compiler.body_cache_hits(), 0);
+        assert_eq!(compiler.body_cache_misses(), 5);
+    }
+
+    #[test]
+    fn function_body_cache_does_not_hide_environment_errors() {
+        let compiler = Compiler::open_query_database_in_memory().unwrap();
+        let good = "module demo.reuse; struct P { x: i32 } fn f(p: P) -> i32 { p.x }";
+        let (output, _) = compiler.check_incremental(good, "fallback");
+        assert!(output.is_ok(), "{:?}", output.diagnostics);
+
+        // The body text is unchanged, but the struct layout changed. A stale
+        // cached body would hide the missing field.
+        let bad = "module demo.reuse; struct P { y: i32 } fn f(p: P) -> i32 { p.x }";
+        let (output, report) = compiler.check_incremental(bad, "fallback");
+        assert!(!output.is_ok());
+        assert!(output
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.is_error()));
+        assert!(report.is_none());
+        assert_eq!(compiler.body_cache_hits(), 0);
+    }
+
+    #[test]
+    fn reused_body_relocates_borrow_diagnostics() {
+        let compiler = Compiler::open_query_database_in_memory().unwrap();
+        let source =
+            "module demo.reuse;\nfn bad() -> &i32 { let x = 1; &x }\nfn main() -> i32 { 0 }";
+        let (first, _) = compiler.check_incremental(source, "fallback");
+        let first_span = first
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "SAQ1020")
+            .and_then(|diagnostic| diagnostic.span)
+            .expect("lifetime diagnostic")
+            .start;
+
+        let shifted = format!("// leading comment shifts every span\n{source}");
+        let delta = shifted.len() - source.len();
+        let (second, _) = compiler.check_incremental(&shifted, "fallback");
+        let second_span = second
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "SAQ1020")
+            .and_then(|diagnostic| diagnostic.span)
+            .expect("lifetime diagnostic")
+            .start;
+        assert_eq!(second_span, first_span + delta);
+        assert!(compiler.body_cache_hits() >= 1);
     }
 
     #[test]

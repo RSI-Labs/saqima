@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use saqima_ast::{BinOp, UnOp};
-use saqima_common::Span;
+use saqima_common::{ContentHash, Span};
 use serde::{Deserialize, Serialize};
 
 use crate::Ty;
@@ -86,6 +86,30 @@ pub struct TypedFunction {
     pub locals: Vec<LocalInfo>,
     pub body: TypedBlock,
     pub span: Span,
+}
+
+/// Identity of one function body check.
+///
+/// `body_hash` is a hash of the function source (or AST when no source is
+/// available). `environment_hash` covers every signature, type declaration,
+/// trait/effect table and imported symbol that body checking can observe.
+/// `FunctionReuse` is only possible when both match.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct FunctionBodyKey {
+    pub module: String,
+    pub function: String,
+    pub body_hash: ContentHash,
+    pub environment_hash: ContentHash,
+    pub compiler: String,
+}
+
+/// Cache hook used by the driver's persistent query database.
+///
+/// Implementations must be cheap on a miss and must not panic. A returned
+/// function is validated again by the checker, so a stale entry is harmless.
+pub trait FunctionBodyCache {
+    fn load(&self, key: &FunctionBodyKey) -> Option<TypedFunction>;
+    fn store(&self, key: &FunctionBodyKey, function: &TypedFunction);
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -474,4 +498,167 @@ pub struct FnSig {
     pub generic_bounds: BTreeMap<String, Vec<String>>,
     pub is_async: bool,
     pub is_public: bool,
+}
+
+/// Relocate every span in a reused body to the function's new source position.
+///
+/// Function source text is identical when the body cache hits, but an edit
+/// earlier in the file can move the whole function. Diagnostics and the
+/// ownership checker must still point at the current file.
+pub fn shift_function_spans(function: &mut TypedFunction, new_span: Span) {
+    let delta = new_span.start as isize - function.span.start as isize;
+    function.span = new_span;
+    shift_block(&mut function.body, delta);
+}
+
+fn shift_offset(value: usize, delta: isize) -> usize {
+    if delta >= 0 {
+        value.saturating_add(delta as usize)
+    } else {
+        value.saturating_sub(delta.unsigned_abs())
+    }
+}
+
+fn shift_span(span: &mut Span, delta: isize) {
+    span.start = shift_offset(span.start, delta);
+    span.end = shift_offset(span.end, delta);
+}
+
+fn shift_block(block: &mut TypedBlock, delta: isize) {
+    shift_span(&mut block.span, delta);
+    for stmt in &mut block.stmts {
+        shift_stmt(stmt, delta);
+    }
+    if let Some(tail) = &mut block.tail {
+        shift_expr(tail, delta);
+    }
+}
+
+fn shift_stmt(stmt: &mut TypedStmt, delta: isize) {
+    match stmt {
+        TypedStmt::Let { init, span, .. } => {
+            shift_span(span, delta);
+            if let Some(init) = init {
+                shift_expr(init, delta);
+            }
+        }
+        TypedStmt::Expr(expr) => shift_expr(expr, delta),
+        TypedStmt::While { cond, body, span } => {
+            shift_span(span, delta);
+            shift_expr(cond, delta);
+            shift_block(body, delta);
+        }
+        TypedStmt::Loop { body, span } => {
+            shift_span(span, delta);
+            shift_block(body, delta);
+        }
+        TypedStmt::For {
+            iter, body, span, ..
+        } => {
+            shift_span(span, delta);
+            shift_expr(iter, delta);
+            shift_block(body, delta);
+        }
+        TypedStmt::Return(value, span) => {
+            shift_span(span, delta);
+            if let Some(value) = value {
+                shift_expr(value, delta);
+            }
+        }
+        TypedStmt::Break(span) | TypedStmt::Continue(span) => shift_span(span, delta),
+    }
+}
+
+fn shift_expr(expr: &mut TypedExpr, delta: isize) {
+    shift_span(&mut expr.span, delta);
+    match &mut expr.kind {
+        TypedExprKind::Call { args, .. }
+        | TypedExprKind::Builtin { args, .. }
+        | TypedExprKind::EffectCall { args, .. } => {
+            for arg in args {
+                shift_expr(arg, delta);
+            }
+        }
+        TypedExprKind::DynamicCall { receiver, args, .. } => {
+            shift_expr(receiver, delta);
+            for arg in args {
+                shift_expr(arg, delta);
+            }
+        }
+        TypedExprKind::DynCoerce { expr, .. }
+        | TypedExprKind::Cast { expr }
+        | TypedExprKind::Await { expr }
+        | TypedExprKind::Try { expr }
+        | TypedExprKind::Unary { expr, .. }
+        | TypedExprKind::Field { base: expr, .. } => shift_expr(expr, delta),
+        TypedExprKind::HandleEffect { handler, body, .. } => {
+            shift_expr(handler, delta);
+            shift_block(body, delta);
+        }
+        TypedExprKind::Binary { lhs, rhs, .. } => {
+            shift_expr(lhs, delta);
+            shift_expr(rhs, delta);
+        }
+        TypedExprKind::Assign { target, value } => {
+            shift_expr(target, delta);
+            shift_expr(value, delta);
+        }
+        TypedExprKind::Index { base, index } => {
+            shift_expr(base, delta);
+            shift_expr(index, delta);
+        }
+        TypedExprKind::Array(items) => {
+            for item in items {
+                shift_expr(item, delta);
+            }
+        }
+        TypedExprKind::StructInit { fields, .. } => {
+            for (_, value) in fields {
+                shift_expr(value, delta);
+            }
+        }
+        TypedExprKind::EnumInit { fields, .. } => {
+            for value in fields {
+                shift_expr(value, delta);
+            }
+        }
+        TypedExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            shift_expr(cond, delta);
+            shift_block(then_block, delta);
+            if let Some(else_branch) = else_branch {
+                shift_expr(else_branch, delta);
+            }
+        }
+        TypedExprKind::Match { scrutinee, arms } => {
+            shift_expr(scrutinee, delta);
+            for arm in arms {
+                shift_span(&mut arm.span, delta);
+                if let Some(guard) = &mut arm.guard {
+                    shift_expr(guard, delta);
+                }
+                shift_expr(&mut arm.body, delta);
+            }
+        }
+        TypedExprKind::Block(block) => shift_block(block, delta),
+        TypedExprKind::Return(value) => {
+            if let Some(value) = value {
+                shift_expr(value, delta);
+            }
+        }
+        TypedExprKind::Unit
+        | TypedExprKind::Int(_)
+        | TypedExprKind::Float(_)
+        | TypedExprKind::Bool(_)
+        | TypedExprKind::Char(_)
+        | TypedExprKind::Str(_)
+        | TypedExprKind::Local(_)
+        | TypedExprKind::Function(_)
+        | TypedExprKind::Break
+        | TypedExprKind::Continue
+        | TypedExprKind::Error => {}
+    }
 }

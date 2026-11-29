@@ -369,12 +369,14 @@ mod query_tests {
         let second = server.diagnostics("file:///demo.sqi", source);
         assert!(second.is_empty());
         assert_eq!(server.query_hits(), 1);
-        assert_eq!(server.query_stats().unwrap().entries, 1);
+        // One check row plus one function-body row.
+        assert_eq!(server.query_stats().unwrap().entries, 2);
 
         let changed = server.diagnostics("file:///demo.sqi", "module demo; fn f() -> i32 { 43 }");
         assert!(changed.is_empty());
         assert_eq!(server.query_misses(), 2);
-        assert_eq!(server.query_stats().unwrap().entries, 2);
+        // New check row and a new function-body row.
+        assert_eq!(server.query_stats().unwrap().entries, 4);
     }
 }
 
@@ -399,6 +401,8 @@ mod function_reuse_tests {
         let report = report.expect("function report");
         assert_eq!(report.invalidated.len(), 3);
         assert!(report.reused.is_empty());
+        assert_eq!(report.bodies_checked.len(), 3);
+        assert!(report.bodies_skipped.is_empty());
 
         let edited = first.replace("a * 2", "a * 3");
         let (diagnostics, report) = server.diagnostics_incremental(uri, &edited);
