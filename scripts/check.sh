@@ -355,6 +355,95 @@ wait "$SERVER_PID" 2>/dev/null || true
 SERVER_PID=""
 trap - EXIT
 
+echo "==> package signing, vendoring and persistent cache smoke test"
+rm -rf /tmp/saqima-check-package
+mkdir -p /tmp/saqima-check-package
+mkdir -p /tmp/saqima-check-package/math/src
+cat > /tmp/saqima-check-package/math/saqima.toml <<'EOF'
+[package]
+name = "math"
+version = "1.2.0"
+
+[dependencies]
+core = "^1.0"
+EOF
+cat > /tmp/saqima-check-package/math/src/lib.sqi <<'EOF'
+module math;
+pub fn add(a: i32, b: i32) -> i32 { a + b }
+EOF
+cargo run --quiet -p saqima-cli -- package bundle \
+  --manifest /tmp/saqima-check-package/math/saqima.toml \
+  --registry examples/registry.toml \
+  --output /tmp/saqima-check-package/bundled.toml
+cargo run --quiet -p saqima-cli -- package keygen \
+  --output /tmp/saqima-check-package/publisher.key \
+  --public-output /tmp/saqima-check-package/publisher.pub
+cargo run --quiet -p saqima-cli -- package sign \
+  --registry /tmp/saqima-check-package/bundled.toml \
+  --key /tmp/saqima-check-package/publisher.key \
+  --publisher alice \
+  --output /tmp/saqima-check-package/registry.signed.toml
+cargo run --quiet -p saqima-cli -- package verify \
+  --registry /tmp/saqima-check-package/registry.signed.toml
+if cargo run --quiet -p saqima-cli -- package verify \
+  --registry examples/registry.toml \
+  > /tmp/saqima-check-package/unsigned-verify.log 2>&1; then
+  echo "unsigned registry unexpectedly passed verification"
+  exit 1
+fi
+sed 's/publisher = "alice"/publisher = "mallory"/' \
+  /tmp/saqima-check-package/registry.signed.toml \
+  > /tmp/saqima-check-package/registry.tampered.toml
+if cargo run --quiet -p saqima-cli -- package verify \
+  --registry /tmp/saqima-check-package/registry.tampered.toml \
+  > /tmp/saqima-check-package/tampered-verify.log 2>&1; then
+  echo "tampered registry unexpectedly passed verification"
+  exit 1
+fi
+grep -q "signature verification failed" /tmp/saqima-check-package/tampered-verify.log
+
+cargo run --quiet -p saqima-cli -- package resolve examples/saqima.toml \
+  --registry /tmp/saqima-check-package/registry.signed.toml \
+  --cache-dir /tmp/saqima-check-package/cache \
+  --output /tmp/saqima-check-package/saqima.lock --require-signature \
+  > /tmp/saqima-check-package/resolve-first.log 2>&1
+grep -q "package cache: miss" /tmp/saqima-check-package/resolve-first.log
+cargo run --quiet -p saqima-cli -- package resolve examples/saqima.toml \
+  --registry /tmp/saqima-check-package/registry.signed.toml \
+  --cache-dir /tmp/saqima-check-package/cache \
+  --output /tmp/saqima-check-package/saqima.lock --require-signature \
+  > /tmp/saqima-check-package/resolve-second.log 2>&1
+grep -q "package cache: hit" /tmp/saqima-check-package/resolve-second.log
+
+cargo run --quiet -p saqima-cli -- package graph examples/saqima.toml \
+  --lockfile /tmp/saqima-check-package/saqima.lock \
+  --cache-dir /tmp/saqima-check-package/cache \
+  > /tmp/saqima-check-package/graph-first.log 2>&1
+cargo run --quiet -p saqima-cli -- package graph examples/saqima.toml \
+  --lockfile /tmp/saqima-check-package/saqima.lock \
+  --cache-dir /tmp/saqima-check-package/cache \
+  > /tmp/saqima-check-package/graph-second.log 2>&1
+grep -q "package graph cache: hit" /tmp/saqima-check-package/graph-second.log
+
+cargo run --quiet -p saqima-cli -- package vendor \
+  --manifest examples/saqima.toml \
+  --lockfile /tmp/saqima-check-package/saqima.lock \
+  --registry /tmp/saqima-check-package/registry.signed.toml \
+  --cache-dir /tmp/saqima-check-package/cache \
+  --output /tmp/saqima-check-package/vendor
+test -f /tmp/saqima-check-package/vendor/index.toml
+test -f /tmp/saqima-check-package/vendor/saqima.lock
+test -f /tmp/saqima-check-package/vendor/vendor.json
+test -f /tmp/saqima-check-package/vendor/packages/math-1.2.0/files/src/lib.sqi
+grep -q "pub fn add" \
+  /tmp/saqima-check-package/vendor/packages/math-1.2.0/files/src/lib.sqi
+cargo run --quiet -p saqima-cli -- package resolve examples/saqima.toml \
+  --offline --vendor /tmp/saqima-check-package/vendor \
+  --cache-dir /tmp/saqima-check-package/cache \
+  --output /tmp/saqima-check-package/offline.lock --require-signature
+cargo run --quiet -p saqima-cli -- package cache-stats \
+  --cache-dir /tmp/saqima-check-package/cache
+
 echo "==> action key smoke test"
 cargo run -p saqima-cli -- action-key examples/hello.sqi --optimization release
 

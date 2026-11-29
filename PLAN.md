@@ -150,7 +150,7 @@ flowchart LR
 | P0 | walking skeleton | done |
 | P1 | language core | partial: name/type/effect checking, NLL lifetimes, static/dynamic traits (`dyn A + B`, upcasting), coherence/orphan rules, associated types, thread-local runtime effects, generics, async state machines, work-stealing tasks and async destructors for task parameters/locals/results; explicit lifetimes, aggregate continuation values and answer-type polymorphism pending |
 | P2 | native codegen | partial: canonical IR v9 → IR-native LLVM → clang executable, work-stealing async runtime, DWARF/dSYM debug info, `saqdbg` and optional ThinLTO; formal ABI lowering pending |
-| P3 | incremental compiler | partial: ActionKey, interface split, canonical IR, persistent check queries, function-granular value/body reuse, project-wide module/function dependency cache, cross-package graph invalidation, IR-keyed codegen cache, incremental project linking and LRU/byte quotas; persistent package cache pending |
+| P3 | incremental compiler | partial: ActionKey, interface split, canonical IR, persistent check queries, function-granular value/body reuse, project-wide module/function dependency cache, cross-package graph invalidation, IR-keyed codegen cache, incremental project linking, LRU/byte quotas and a persistent package metadata cache with signing/vendoring |
 | P4 | multi-agent cache | partial: server/client, leases, roots, GC, actions, worker claim/lease/heartbeat/complete, resource-aware admission (capabilities/CPU/memory/sandbox), sandboxed worker execution with logs, remote source build and dashboard; live pressure scheduling and quota enforcement pending |
 | P5 | packages and tools | partial: manifest/lockfile/resolver, registry, LSP diagnostics + formatting/code actions + definition/completion/rename/hover/signature help/semantic tokens + workspace index/references/cancellation, canonical formatter, AST linter, test runner, docs generator and `saqdbg`; completion resolve and mid-request cancellation pending |
 | P6 | stable ABI | design + compatibility checker; conformance matrix and cross-version artifacts pending |
@@ -177,5 +177,6 @@ The script runs formatting, clippy with `-D warnings`, the full workspace test
 suite, and the compiler/package/action-key smoke tests. The expected tail is
 `OK`.
 
-The next engineering step is a persistent package cache plus package
-signing/vendoring, which extend the artifact cache to the package layer.
+Package metadata now has Ed25519 signing/verification, a persistent metadata
+cache and verified offline vendor bundles. The remaining package-layer work is
+source/binary blob transport and registry account key pinning.

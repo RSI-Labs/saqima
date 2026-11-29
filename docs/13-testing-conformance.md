@@ -186,13 +186,13 @@ Release gates:
 cargo test --workspace
 ```
 
-The workspace includes 493 tests across 28 crates, covering lexer, parser,
+The workspace includes 511 tests across 28 crates, covering lexer, parser,
 type/effect/ownership checking, generic structs/enums/methods and generic
 receivers, trait-bound solving, multi-trait `&dyn A + B` dispatch/upcasting and header vtables,
 associated-type projections, runtime effect
  handlers and vtable dispatch, thread-local handler isolation, stackful multi-shot effects with cross-function/module continuations, async state machines/poll/suspension,
 async task spawn/join/cancel and threaded dispatch,
-canonical IR hashing, per-function IR identities, persistent check/codegen memoization, project-wide module/function incremental caches, per-module project IR/object caching, remote worker claims/leases/remote builds, work-stealing executor/shutdown/async drop, C FFI declarations/calls, supertrait upcasting/expanded vtables, dyn associated bindings/GAT projections, canonical formatting/comment preservation, AST lint rules, LSP formatting/lint actions, definition/completion/rename/hover/signature help/semantic tokens, bounded GAT trait objects, incremental project linking, DWARF/dSYM/LLDB debug info, ThinLTO objects/linking, trait coherence/orphan checks, LSP workspace index/references/cancellation, user-defined async destructors, resource-aware worker admission/sandboxing, parallel `#[test]` discovery/run/caching, documentation extraction/JSON/HTML, package graph invalidation, generic-impl dynamic dispatch, per-function dependency hashing/skipped body checks, IR-native LLVM codegen/linking,
+canonical IR hashing, per-function IR identities, persistent check/codegen memoization, project-wide module/function incremental caches, per-module project IR/object caching, remote worker claims/leases/remote builds, work-stealing executor/shutdown/async drop, C FFI declarations/calls, supertrait upcasting/expanded vtables, dyn associated bindings/GAT projections, canonical formatting/comment preservation, AST lint rules, LSP formatting/lint actions, definition/completion/rename/hover/signature help/semantic tokens, bounded GAT trait objects, incremental project linking, DWARF/dSYM/LLDB debug info, ThinLTO objects/linking, trait coherence/orphan checks, LSP workspace index/references/cancellation, user-defined async destructors, resource-aware worker admission/sandboxing, Ed25519 package signing, vendoring and persistent package cache, parallel `#[test]` discovery/run/caching, documentation extraction/JSON/HTML, package graph invalidation, generic-impl dynamic dispatch, per-function dependency hashing/skipped body checks, IR-native LLVM codegen/linking,
 function-granular reuse, LRU/byte-budget eviction,
  enum struct/nested payload layouts, LLVM compilation and execution, project ordering/interface hashes/
 cross-module imported methods, generics, generic layouts and private-helper

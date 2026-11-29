@@ -71,9 +71,30 @@ control, not a substitute for OS isolation.
 - Every artifact is content-addressed with BLAKE3.
 - Every upload is verified against its key.
 - Every download is verified before use.
-- The registry signs published artifacts; the client verifies signatures.
 - A hash collision is not the threat; a missing key input is. Sandboxing and key
   audits address that.
+
+## Package signatures and vendoring
+
+- Package metadata is signed with Ed25519 over canonical JSON including name,
+  version, source, checksum, source/interface hashes, dependencies, publisher
+  and public key.
+- Private keys are PKCS#8 Ed25519 in a `0600` hex file.
+- `saq registry` rejects unsigned or tampered publishes by default; the
+  `--allow-unsigned-packages` flag is a development escape hatch.
+- `saq package verify` rejects unsigned packages unless `--allow-unsigned` is
+  explicit, and always rejects invalid signatures.
+- Vendored indexes are verified against the lockfile: exact package set,
+  checksums, source hashes, signed metadata and a canonical lockfile hash.
+- The persistent package cache embeds schema/key metadata and fails closed on
+  corrupt or mismatched records.
+- Current limitation: publisher keys are embedded in the signature
+  (trust-on-first-use), not pinned to a registry account. Provenance
+  (compiler fingerprint/target) and key revocation are not implemented.
+- Vendor v0 carries signed metadata, optional embedded source snapshots and the
+  lockfile; binary blob transport from the package registry is future work.
+- Vendored source paths are validated as relative paths; `..`, absolute paths
+  and backslashes are rejected before any file is written.
 
 ## Cache poisoning
 

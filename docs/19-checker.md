@@ -968,5 +968,5 @@ executor_shutdown()  explicit shutdown, returns dropped states
   answers, escaping continuations and a stable cross-version protocol are pending.
 - Borrow checking: implemented as NLL liveness, move/maybe-moved and
   storage-lifetime analysis; explicit lifetime syntax is pending.
-- Query database: persistent SQLite check memoization, per-function dependency hashing with skipped body checks, function-granular canonical value reuse, IR-keyed codegen caching and LRU/byte quotas; project-wide module/function dependency cache (P3); cross-package graph invalidation implemented; persistent package cache pending.
+- Query database: persistent SQLite check memoization, per-function dependency hashing with skipped body checks, function-granular canonical value reuse, IR-keyed codegen caching and LRU/byte quotas; project-wide module/function dependency cache (P3); cross-package graph invalidation implemented; persistent package metadata cache, signing and vendoring implemented in `saqima-package`.
 - Type system: static/dynamic traits, supertrait upcasting, associated types, GAT projection, `dyn Trait<Item = ...>` bindings, bounded GAT trait objects, generic impl dynamic-dispatch targets, and trait/effect coherence plus the orphan rule are implemented.

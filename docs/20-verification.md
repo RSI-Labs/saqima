@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 493
+total tests: 511
 ```
 
 Coverage includes:
@@ -97,6 +97,8 @@ Coverage includes:
   blocked-action diagnostics;
 - process-level worker sandboxing with isolated directories, environment
   allowlists, OS limits and retained failure logs;
+- Ed25519 package signing, registry publish verification, a persistent package
+  metadata cache and verified offline vendor bundles;
 - async task spawn on a work-stealing pool, join/result propagation,
   cooperative cancellation, global shutdown, task async drop and thread-local
   effect handler isolation;
@@ -1777,6 +1779,7 @@ Clean graph:
 $ saq package resolve examples/saqima.toml \
       --registry examples/registry.toml --output /tmp/saqima-pkg.lock
 $ saq package graph examples/saqima.toml --lockfile /tmp/saqima-pkg.lock
+package graph cache: miss (...)
 package graph: example 0.1.0
 nodes: 4 edges: 4 hash: e21e4280...
   core 1.0.0 source=registry+... check=4359... build=ecea...
@@ -1795,6 +1798,7 @@ Baseline comparison:
 ```text
 $ saq package graph examples/saqima.toml --lockfile /tmp/saqima-pkg.lock \
       --baseline /tmp/saqima-pkg.lock
+package graph cache: hit (...)
 invalidation: 0 invalidated, 4 reused, 0 rechecked, ...
 exit=0
 ```
@@ -1843,7 +1847,8 @@ New graph tests:
 
 Limitations: registry packages are identities from the lockfile, not fetched
 source trees; path/git dependency source hashing and workspace aggregation are
-not implemented; the graph is not persisted as a package query cache; package
+not implemented; the graph is persisted in the separate
+`saqima-package::PackageCache` (not the compiler query database); package
 builds/linking are not yet driven by the graph.
 
 ## 4y. Generic impls as dynamic-dispatch targets
@@ -2876,6 +2881,191 @@ does not create a network or filesystem namespace. `RLIMIT_AS` is applied on
 Linux only because macOS ignores it for most processes. Hard multi-tenant
 isolation still belongs in a container/VM or `sandbox-exec` profile.
 
+## 4ai. Package signatures, persistent cache and vendoring
+
+Package metadata now carries an Ed25519 publisher signature. The signed payload
+is canonical JSON of name, version, source, checksum, source/interface hashes,
+dependencies, publisher and public key. Tampering with any field invalidates the
+signature.
+
+### Key generation and signing
+
+```text
+$ saq package keygen --output /tmp/pkg-cli-key \
+    --public-output /tmp/pkg-cli-key.pub
+public key: /tmp/pkg-cli-key.pub
+private key: /tmp/pkg-cli-key
+publisher public key: 503a9c8bd793f37aa5c300763fb29f3ad04c1b3168f95e13391df7927641b2d9
+
+$ saq package sign --registry examples/registry.toml \
+    --key /tmp/pkg-cli-key --publisher alice \
+    --output /tmp/pkg-cli-signed.toml
+signed 3 package(s) as alice (public key 503a9c8b...b2d9)
+signed index: /tmp/pkg-cli-signed.toml
+
+$ saq package verify --registry /tmp/pkg-cli-signed.toml
+verified 3 package(s): 3 signed, 0 unsigned (require signatures: true)
+```
+
+Negative cases:
+
+```text
+$ saq package verify --registry examples/registry.toml
+Error: signature error: package `core 1.0.0` is unsigned
+
+$ sed 's/math-1.2.0/math-evil/' /tmp/pkg-cli-signed.toml \
+    > /tmp/pkg-cli-tampered.toml
+$ saq package verify --registry /tmp/pkg-cli-tampered.toml
+Error: signature error: signature verification failed for `math 1.2.0`
+       (publisher `alice`)
+```
+
+Private key files are written with mode `0600`. The registry server enforces a
+valid signature on publish by default; `--allow-unsigned-packages` is an
+explicit development bypass. Router tests cover unsigned, tampered and duplicate
+publishes.
+
+### Persistent cache
+
+```text
+$ saq package resolve examples/saqima.toml \
+    --registry /tmp/pkg-cli-signed.toml \
+    --cache-dir /tmp/pkg-cli-cache --output /tmp/pkg-cli.lock \
+    --require-signature
+package cache: miss (56aefe53...e6f0)
+resolved 3 package(s)
+...
+$ saq package resolve examples/saqima.toml \
+    --registry /tmp/pkg-cli-signed.toml \
+    --cache-dir /tmp/pkg-cli-cache --output /tmp/pkg-cli.lock \
+    --require-signature
+package cache: hit (56aefe53...e6f0)
+```
+
+Graph results use a separate key over manifest + lockfile:
+
+```text
+$ saq package graph examples/saqima.toml --lockfile /tmp/pkg-cli.lock \
+    --cache-dir /tmp/pkg-cli-cache | head -1
+package graph cache: miss (48bc0e35...09c4b)
+$ saq package graph examples/saqima.toml --lockfile /tmp/pkg-cli.lock \
+    --cache-dir /tmp/pkg-cli-cache | head -1
+package graph cache: hit (48bc0e35...09c4b)
+```
+
+Cache layout:
+
+```text
+.saqima/package-cache/
+  locks/<resolve-key>.json
+  graphs/<graph-key>.json
+  packages/<name>-<version>.json
+  indexes/<index-hash>.json
+```
+
+Writes are atomic. Every record embeds its schema and key; corrupt or mismatched
+records fail instead of being used. `saq package cache-stats` reports entry
+counts.
+
+### Vendoring and offline resolution
+
+```text
+$ saq package vendor --manifest examples/saqima.toml \
+    --lockfile /tmp/pkg-cli.lock \
+    --registry /tmp/pkg-cli-signed.toml \
+    --cache-dir /tmp/pkg-cli-cache --output /tmp/pkg-cli-vendor
+vendored 3 package(s): 3 signed, 0 unsigned
+vendor root: /tmp/pkg-cli-vendor
+
+$ find /tmp/pkg-cli-vendor -maxdepth 1 -type f
+/tmp/pkg-cli-vendor/index.toml
+/tmp/pkg-cli-vendor/saqima.lock
+/tmp/pkg-cli-vendor/vendor.json
+
+$ saq package bundle --manifest math/saqima.toml \
+    --registry registry.toml --output bundled.toml
+$ saq package sign --registry bundled.toml --key publisher.key \
+    --publisher alice --output registry.signed.toml
+# vendor then writes:
+# vendor/packages/math-1.2.0/files/src/lib.sqi
+
+$ saq package resolve examples/saqima.toml --offline \
+    --vendor /tmp/pkg-cli-vendor --cache-dir /tmp/pkg-cli-cache \
+    --output /tmp/pkg-cli-offline.lock --require-signature
+package cache: offline vendor=/tmp/pkg-cli-vendor packages=3 signed=3
+resolved 3 package(s)
+...
+```
+
+`VendorBundle::load` verifies:
+
+- every locked package exists in the vendor index;
+- vendor index and lockfile contain exactly the same package set;
+- checksums and source hashes agree where both are present;
+- every publisher signature is valid when required;
+- `vendor.json` records the canonical lockfile hash and package counts.
+
+A missing, unsigned, tampered or mismatched vendor package is rejected.
+
+### Evidence
+
+```text
+$ cargo test -p saqima-package --quiet
+running 31 tests
+...............................
+test result: ok. 31 passed
+
+$ cargo test -p saqima-registry --quiet
+running 5 tests
+.....
+test result: ok. 5 passed
+
+$ cargo test -p saqima-cli --quiet package_
+running 3 tests
+...
+test result: ok. 3 passed
+```
+
+Coverage:
+
+- `signs_and_verifies_a_package`
+- `rejects_tampered_metadata_and_signatures`
+- `unsigned_is_only_allowed_when_not_required`
+- `rejects_bad_algorithms_and_encodings`
+- `private_key_roundtrip_preserves_public_identity`
+- `deterministic_key_is_stable`
+- `lockfiles_and_graphs_persist_across_reopen`
+- `cache_keys_change_with_inputs_and_records_reject_corruption`
+- `stores_and_loads_package_metadata`
+- `vendor_bundle_supports_offline_verified_resolution`
+- `vendor_rejects_unsigned_missing_or_tampered_packages`
+- `vendor_bundle_detects_tampered_files`
+- `vendor_detects_tampered_source_files_and_rejects_path_traversal`
+- `publishes_signed_packages_and_rejects_duplicates`
+- `rejects_unsigned_and_tampered_publishes`
+- `dev_policy_can_allow_unsigned_publishes`
+- `client_publishes_signed_package_and_fetches_verified_index`
+- `package_signing_vendoring_and_cache_cli_roundtrip`
+- `package_bundle_vendors_source_files`
+
+`scripts/check.sh` adds a signing/vendor/cache smoke test: it generates a key,
+signs the example registry, verifies it, rejects unsigned and tampered indexes,
+checks resolve/graph cache miss→hit, vendors, resolves offline and prints cache
+stats.
+
+The vendor smoke also covers embedded source snapshots: `package bundle`
+collects `saqima.toml` and `.sqi` files into signed metadata, and `package
+vendor` writes them under `packages/<name>-<version>/files/`. The bundle test
+asserts the deposited source, and the cache tests reject a tampered source file
+and a `../escape.sqi` path.
+
+Limitations: vendor v0 carries package metadata, optional embedded source
+snapshots and the lockfile, not binary artifacts; registry blob transport is
+future work. Publisher
+keys are embedded in the signature (trust-on-first-use) rather than pinned to a
+registry account, and provenance/key revocation are not implemented. The package
+cache is metadata-only; compiled artifacts remain in the Global Manager CAS.
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -2979,7 +3169,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 27 workspace crates
-~49,200 lines of Rust
+~51,200 lines of Rust
 ```
 
 ## 7. What this does not prove

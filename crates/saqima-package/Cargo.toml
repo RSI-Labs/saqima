@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ring.workspace = true
 saqima-common = { path = "../saqima-common" }
 semver.workspace = true
 serde.workspace = true

@@ -3,17 +3,21 @@
 //! Resolution is intentionally not implemented in the first slice. The data
 //! model is stable enough for the CLI and for the package registry protocol.
 
+mod cache;
 mod graph;
 mod resolver;
+mod signing;
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
+pub use cache::{vendor_packages, PackageCache, VendorBundle, VendorReport};
 pub use graph::{PackageGraph, PackageInvalidation, PackageNode};
-pub use resolver::{resolve_manifest, RegistryIndex, RegistryPackage};
+pub use resolver::{resolve_manifest, PackageSignature, RegistryIndex, RegistryPackage};
 use saqima_common::ContentHash;
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
+pub use signing::PackageSigner;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -36,6 +40,10 @@ pub enum PackageError {
     InvalidRequirement(String),
     #[error("unsatisfiable dependency constraints: {0}")]
     Unsatisfiable(String),
+    #[error("signature error: {0}")]
+    Signature(String),
+    #[error("package cache error: {0}")]
+    Cache(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -129,7 +129,7 @@ saq run examples/features.sqi
 3. Nested enum payloads in codegen.
 4. Structured-concurrency scopes, `Send` checking, path-sensitive async drop move analysis, and answer-type polymorphism; escaping continuations and aggregate continuation values.
 5. A fully independent canonical IR type system.
-7. Debugger, workspace index and cancellation in the LSP.
-8. Package signing, vendoring and a persistent package cache.
+6. Debugger, workspace index and cancellation in the LSP.
+7. Source/binary package blob vendoring and registry account key pinning.
 
 The roadmap in [`14-roadmap.md`](14-roadmap.md) tracks these.

@@ -18,7 +18,7 @@ Status values:
 |---|---|---|---|
 | goal.md L1 | design all compilers, checker, global cache DB, package manager | docs/03, 05, 07, 09, 19, 22 | working subset + full infrastructure |
 | goal.md L9–11 | stable module ABI across modules/repos/compatible compilers | docs/05, ADR-0003, ADR-0008 | changed: stable boundary subset; cross-version is P6 |
-| goal.md L14–16 | fine-grained incremental cache at file/function/interface/generic/action | docs/03, 06, 23, 24 | interface hash, ActionKey, canonical IR, persistent check cache, function-granular canonical value reuse, per-function dependency body-check skipping, project-wide module/function dependency cache, cross-package graph invalidation, IR-keyed codegen cache and eviction done; persistent package cache pending |
+| goal.md L14–16 | fine-grained incremental cache at file/function/interface/generic/action | docs/03, 06, 23, 24 | interface hash, ActionKey, canonical IR, persistent check cache, function-granular canonical value reuse, per-function dependency body-check skipping, project-wide module/function dependency cache, cross-package graph invalidation, IR-keyed codegen cache and eviction done; persistent package metadata cache/signing/vendoring done |
 | goal.md L19–21 | global build coordinator deduplicates agents | docs/07, crates/saqima-build, saqima-db | done (queue/dedup) |
 | goal.md L24–26 | reference-aware artifact storage | docs/07, crates/saqima-db | done (roots/reachability) |
 | goal.md L29–31 | cost-aware GC | docs/07, ADR-0007 | partial (cost ordering) |
@@ -31,7 +31,7 @@ Status values:
 | L38 | strong static typing, no classes, structs + methods | docs/04, crates/saqima-ast/typeck | parser/typeck/methods done for subset |
 | L40 | minimal syntax for tokenizer/parser performance | docs/04, crates/saqima-lexer/parser | done for 0.1 subset |
 | L42 | lambda, effects, ownership, IO, async, threads, processes, coroutines | docs/04, 05, 10, 19 | effects and async state machines implemented; threads/processes and closures pending |
-| L44 | static compilation, per-file incremental, global cache | docs/03, 06, 24 | static build, action cache, persistent check/codegen query DB, function-granular canonical value reuse, per-function dependency body-check skipping, project-wide module/function dependency cache, cross-package graph and quotas done; persistent package cache pending |
+| L44 | static compilation, per-file incremental, global cache | docs/03, 06, 24 | static build, action cache, persistent check/codegen query DB, function-granular canonical value reuse, per-function dependency body-check skipping, project-wide module/function dependency cache, cross-package graph and quotas done; persistent package metadata cache/signing/vendoring done |
 | L46 | LLVM optimization per file | docs/03, crates/saqima-codegen-llvm | LLVM IR + clang done for executable subset |
 | L48 | global manager, checksum-indexed cache | docs/06, 07 | ActionKey + CAS done |
 | L50 | fetch binary on hit, compile on miss | docs/02, 06, 08 | client/local-first done |
@@ -52,7 +52,7 @@ Status values:
 | L91 | module checksum = source files + filenames | docs/05, 06, ADR-0005 | changed: InterfaceHash + ImplHash + ActionKey |
 | L93 | transitive deps cached, reference graph, GC | docs/06, 07, crates/saqima-db | done (artifact_deps + reachability) |
 | L95–97 | per-client optimization level | docs/06, 16 | changed: small profile set; bitcode cache later |
-| L99–101 | source/binary packages with target metadata | docs/05, 09, crates/saqima-abi | model done; registry planned |
+| L99–101 | source/binary packages with target metadata | docs/05, 09, crates/saqima-abi | package metadata/signing/vendoring and registry HTTP done; source/binary blob transport and target artifact selection pending |
 | L103–105 | OS/arch/compiler defaults | docs/05, 09 | target model done; "latest" default rejected |
 | L107 | server download strategy | docs/07, 09 | planned |
 | L109–111 | client delete reports | docs/07, 08 | done (DELETE client/roots); reconcile planned |
@@ -103,7 +103,7 @@ Status values:
 | Part XVII | diagnostics/LSP/agent interface | docs/03, 11, crates/saqima-lsp | diagnostics, JSON-RPC, formatting, lint quick fixes, definition/completion/rename, hover/signature help, semantic tokens, workspace index/references and pre-dispatch cancellation done; mid-request cancellation pending |
 | Part XVIII | runtime/platform | docs/10, crates/saqima-runtime | block_on done |
 | Part XIX | versioning | docs/05, crates/saqima-common | constants done |
-| Part XX | testing/conformance | docs/13 | 493 tests; full conformance suites planned |
+| Part XX | testing/conformance | docs/13 | 511 tests; full conformance suites planned |
 | Part XXI | example program | examples/hello.sqi | subset done |
 | Part XXII | roadmap | docs/14 | done |
 | Part XXIII | decisions/deferred | docs/16 | done |

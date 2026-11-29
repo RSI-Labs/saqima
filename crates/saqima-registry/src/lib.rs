@@ -15,14 +15,34 @@ use saqima_package::{RegistryIndex, RegistryPackage};
 use serde_json::json;
 use tracing::info;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryPolicy {
+    /// Reject publishes without a valid Ed25519 publisher signature.
+    pub require_signatures: bool,
+}
+
+impl Default for RegistryPolicy {
+    fn default() -> Self {
+        Self {
+            require_signatures: true,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct RegistryState {
     index: Arc<RwLock<RegistryIndex>>,
+    policy: RegistryPolicy,
 }
 
 pub fn router(index: RegistryIndex) -> Router {
+    router_with_policy(index, RegistryPolicy::default())
+}
+
+pub fn router_with_policy(index: RegistryIndex, policy: RegistryPolicy) -> Router {
     let state = RegistryState {
         index: Arc::new(RwLock::new(index)),
+        policy,
     };
     Router::new()
         .route("/health", get(health))
@@ -33,9 +53,21 @@ pub fn router(index: RegistryIndex) -> Router {
 }
 
 pub async fn run(bind: &str, index: RegistryIndex) -> anyhow::Result<()> {
+    run_with_policy(bind, index, RegistryPolicy::default()).await
+}
+
+pub async fn run_with_policy(
+    bind: &str,
+    index: RegistryIndex,
+    policy: RegistryPolicy,
+) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(bind).await?;
-    info!(bind, "saqima registry listening");
-    axum::serve(listener, router(index)).await?;
+    info!(
+        bind,
+        require_signatures = policy.require_signatures,
+        "saqima registry listening"
+    );
+    axum::serve(listener, router_with_policy(index, policy)).await?;
     Ok(())
 }
 
@@ -94,6 +126,12 @@ async fn publish(
         status: StatusCode::BAD_REQUEST,
         message: error.to_string(),
     })?;
+    package
+        .verify_signature(state.policy.require_signatures)
+        .map_err(|error| RegistryError {
+            status: StatusCode::BAD_REQUEST,
+            message: error.to_string(),
+        })?;
 
     let mut index = state.index.write().map_err(|_| RegistryError {
         status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -132,9 +170,31 @@ impl RegistryClient {
         response.into_json().map_err(|error| error.to_string())
     }
 
+    pub fn fetch_verified_index(&self, require_signatures: bool) -> Result<RegistryIndex, String> {
+        let index = self.fetch_index()?;
+        index
+            .verify_signatures(require_signatures)
+            .map_err(|error| error.to_string())?;
+        Ok(index)
+    }
+
     pub fn package(&self, name: &str, version: &str) -> Result<RegistryPackage, String> {
         let response = ureq::get(&format!("{}/v1/packages/{name}/{version}", self.base_url))
             .call()
+            .map_err(|error| error.to_string())?;
+        let package: RegistryPackage = response.into_json().map_err(|error| error.to_string())?;
+        package
+            .verify_signature(false)
+            .map_err(|error| error.to_string())?;
+        Ok(package)
+    }
+
+    pub fn publish(&self, package: &RegistryPackage) -> Result<RegistryPackage, String> {
+        package
+            .verify_signature(true)
+            .map_err(|error| error.to_string())?;
+        let response = ureq::post(&format!("{}/v1/packages", self.base_url))
+            .send_json(package)
             .map_err(|error| error.to_string())?;
         response.into_json().map_err(|error| error.to_string())
     }
@@ -147,18 +207,46 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
+    use saqima_package::PackageSigner;
+
     use super::*;
+
+    fn package(name: &str, version: &str, checksum: &str) -> RegistryPackage {
+        RegistryPackage {
+            name: name.to_string(),
+            version: version.to_string(),
+            source: "registry+https://packages.saqima.dev".to_string(),
+            checksum: Some(checksum.to_string()),
+            source_hash: None,
+            interface_hash: None,
+            dependencies: Default::default(),
+            source_files: Default::default(),
+            signature: None,
+        }
+    }
+
+    fn signer() -> PackageSigner {
+        PackageSigner::from_seed("alice", [3u8; 32]).unwrap()
+    }
+
+    fn signed_package(name: &str, version: &str, checksum: &str) -> RegistryPackage {
+        let mut package = package(name, version, checksum);
+        signer().sign_package(&mut package).unwrap();
+        package
+    }
 
     fn index() -> RegistryIndex {
         RegistryIndex {
-            packages: vec![RegistryPackage {
-                name: "math".to_string(),
-                version: "1.2.0".to_string(),
-                source: "registry+https://packages.saqima.dev".to_string(),
-                checksum: Some("math-1.2.0".to_string()),
-                dependencies: Default::default(),
-            }],
+            packages: vec![package("math", "1.2.0", "math-1.2.0")],
         }
+    }
+
+    fn signed_index() -> RegistryIndex {
+        let mut index = index();
+        for package in &mut index.packages {
+            signer().sign_package(package).unwrap();
+        }
+        index
     }
 
     #[tokio::test]
@@ -193,15 +281,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn publishes_new_packages_and_rejects_duplicates() {
+    async fn publishes_signed_packages_and_rejects_duplicates() {
         let app = router(index());
-        let package = serde_json::json!({
-            "name": "network",
-            "version": "2.0.0",
-            "source": "registry+https://packages.saqima.dev",
-            "checksum": "network-2.0.0",
-            "dependencies": { "core": "^1.0" }
-        });
+        let package = signed_package("network", "2.0.0", "network-2.0.0");
         let body = serde_json::to_vec(&package).unwrap();
         let response = app
             .clone()
@@ -229,5 +311,89 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn rejects_unsigned_and_tampered_publishes() {
+        let app = router(index());
+        let unsigned = package("unsigned", "1.0.0", "unsigned-1");
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/packages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&unsigned).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let mut tampered = signed_package("tampered", "1.0.0", "tampered-1");
+        tampered.checksum = Some("tampered-evil".to_string());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/packages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&tampered).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn dev_policy_can_allow_unsigned_publishes() {
+        let app = router_with_policy(
+            index(),
+            RegistryPolicy {
+                require_signatures: false,
+            },
+        );
+        let unsigned = package("unsigned", "1.0.0", "unsigned-1");
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/packages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&unsigned).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn client_publishes_signed_package_and_fetches_verified_index() {
+        let app = router(signed_index());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = tokio::spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            axum::serve(listener, app).await.unwrap();
+        });
+        let result = tokio::task::spawn_blocking(move || {
+            let client = RegistryClient::new(format!("http://{address}"));
+            let package = signed_package("network", "2.0.0", "network-2.0.0");
+            let published = client.publish(&package).expect("publish signed package");
+            assert_eq!(published.name, "network");
+            let index = client.fetch_verified_index(true).expect("verified index");
+            assert!(index.package("network", "2.0.0").is_some());
+            assert_eq!(index.signed_count(), 2);
+
+            let mut unsigned = package;
+            unsigned.signature = None;
+            assert!(client.publish(&unsigned).is_err());
+        })
+        .await;
+        server.abort();
+        result.unwrap();
     }
 }

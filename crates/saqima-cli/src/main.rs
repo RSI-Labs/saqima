@@ -27,7 +27,10 @@ use saqima_doc::generate as generate_docs;
 use saqima_driver::{debug_map_from_program, Compiler, CompilerFingerprint, Project};
 use saqima_format::format_source;
 use saqima_lint::{line_column, lint_source_with, LintOptions};
-use saqima_package::{resolve_manifest, Lockfile, Manifest, PackageGraph, RegistryIndex};
+use saqima_package::{
+    resolve_manifest, vendor_packages, Lockfile, Manifest, PackageCache, PackageGraph,
+    PackageSigner, RegistryIndex, VendorBundle,
+};
 use saqima_query::QueryDatabase;
 use saqima_server::ServerConfig;
 use saqima_test::{discover_tests, run_path, TestOptions};
@@ -318,6 +321,9 @@ enum Command {
         index: PathBuf,
         #[arg(long, default_value = "127.0.0.1:7879")]
         bind: String,
+        /// Development escape hatch: accept publishes without signatures.
+        #[arg(long)]
+        allow_unsigned_packages: bool,
     },
     /// Run the language server over stdin/stdout.
     Lsp,
@@ -378,13 +384,25 @@ enum ClientCommand {
 enum PackageCommand {
     /// Parse and validate a `saqima.toml` manifest.
     Check { manifest: PathBuf },
-    /// Resolve dependencies against a local registry index and write a lockfile.
+    /// Resolve dependencies against a registry index or a vendor directory.
     Resolve {
         manifest: PathBuf,
         #[arg(long)]
-        registry: PathBuf,
+        registry: Option<PathBuf>,
         #[arg(long)]
         output: Option<PathBuf>,
+        /// Persistent package metadata cache.
+        #[arg(long, default_value = ".saqima/package-cache")]
+        cache_dir: PathBuf,
+        /// Resolve from a vendor directory without reading the registry.
+        #[arg(long)]
+        offline: bool,
+        /// Directory produced by `saq package vendor`.
+        #[arg(long)]
+        vendor: Option<PathBuf>,
+        /// Reject unsigned registry packages.
+        #[arg(long)]
+        require_signature: bool,
     },
     /// Print the package dependency graph and optional incremental invalidation.
     Graph {
@@ -396,6 +414,66 @@ enum PackageCommand {
         baseline: Option<PathBuf>,
         #[arg(long)]
         json: bool,
+        /// Persistent package metadata cache.
+        #[arg(long, default_value = ".saqima/package-cache")]
+        cache_dir: PathBuf,
+    },
+    /// Generate an Ed25519 package signing key pair.
+    Keygen {
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        public_output: Option<PathBuf>,
+    },
+    /// Bundle a local package directory into signed-ready metadata.
+    Bundle {
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Replace/add the package entry in an existing registry index.
+        #[arg(long)]
+        registry: Option<PathBuf>,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Sign every package in a registry index with a private key.
+    Sign {
+        #[arg(long)]
+        registry: PathBuf,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        publisher: String,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Verify publisher signatures in a registry index.
+    Verify {
+        #[arg(long)]
+        registry: PathBuf,
+        /// Allow unsigned packages.
+        #[arg(long)]
+        allow_unsigned: bool,
+    },
+    /// Copy signed package metadata and a lockfile into a vendor directory.
+    Vendor {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        lockfile: PathBuf,
+        #[arg(long)]
+        registry: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, default_value = ".saqima/package-cache")]
+        cache_dir: PathBuf,
+        /// Allow unsigned packages during vendoring.
+        #[arg(long)]
+        allow_unsigned: bool,
+    },
+    /// Print persistent package cache statistics.
+    CacheStats {
+        #[arg(long, default_value = ".saqima/package-cache")]
+        cache_dir: PathBuf,
     },
 }
 
@@ -609,11 +687,18 @@ async fn main() -> Result<()> {
             action,
             optimization,
         } => run_action_key(&path, action, &optimization),
-        Command::Registry { index, bind } => {
+        Command::Registry {
+            index,
+            bind,
+            allow_unsigned_packages,
+        } => {
             let text = std::fs::read_to_string(&index)
                 .with_context(|| format!("reading {}", index.display()))?;
             let registry = RegistryIndex::parse(&text)?;
-            saqima_registry::run(&bind, registry).await
+            let policy = saqima_registry::RegistryPolicy {
+                require_signatures: !allow_unsigned_packages,
+            };
+            saqima_registry::run_with_policy(&bind, registry, policy).await
         }
         Command::Lsp => {
             saqima_lsp::run_stdio()?;
@@ -1839,37 +1924,90 @@ fn run_package(command: PackageCommand) -> Result<()> {
             manifest,
             registry,
             output,
+            cache_dir,
+            offline,
+            vendor,
+            require_signature,
         } => {
             let manifest_value = Manifest::load(&manifest)?;
-            let registry_text = std::fs::read_to_string(&registry)
-                .with_context(|| format!("reading {}", registry.display()))?;
-            let registry_value = RegistryIndex::parse(&registry_text)?;
-            let lockfile = resolve_manifest(&manifest_value, &registry_value)?;
-            let output = output.unwrap_or_else(|| {
-                manifest
-                    .parent()
-                    .unwrap_or_else(|| std::path::Path::new("."))
-                    .join("saqima.lock")
-            });
+            let cache = PackageCache::open(&cache_dir)?;
+            let lockfile = if offline {
+                let vendor = vendor.ok_or_else(|| {
+                    anyhow::anyhow!("--offline requires --vendor <vendor-directory>")
+                })?;
+                let bundle = VendorBundle::load(&vendor, require_signature)?;
+                PackageGraph::from_lockfile(&manifest_value, &bundle.lockfile)?;
+                println!(
+                    "package cache: offline vendor={} packages={} signed={}",
+                    bundle.directory.display(),
+                    bundle.lockfile.packages.len(),
+                    bundle.report.signed_packages
+                );
+                bundle.lockfile
+            } else {
+                let registry_path = registry.ok_or_else(|| {
+                    anyhow::anyhow!("resolve requires --registry unless --offline is set")
+                })?;
+                let registry_text = std::fs::read_to_string(&registry_path)
+                    .with_context(|| format!("reading {}", registry_path.display()))?;
+                let registry_value = RegistryIndex::parse(&registry_text)?;
+                if require_signature {
+                    registry_value.verify_signatures(true)?;
+                }
+                let key = cache.resolve_key(&manifest_value, &registry_value)?;
+                match cache.load_lockfile(key)? {
+                    Some(lockfile) => {
+                        println!("package cache: hit ({key})");
+                        lockfile
+                    }
+                    None => {
+                        let lockfile = resolve_manifest(&manifest_value, &registry_value)?;
+                        cache.store_lockfile(key, &lockfile)?;
+                        println!("package cache: miss ({key})");
+                        lockfile
+                    }
+                }
+            };
+            let output = output.unwrap_or_else(|| default_lockfile_path(&manifest));
             std::fs::write(&output, lockfile.to_toml()?)
                 .with_context(|| format!("writing {}", output.display()))?;
             println!("resolved {} package(s)", lockfile.packages.len());
             for package in &lockfile.packages {
-                println!("  {} {}", package.name, package.version);
+                match &package.checksum {
+                    Some(checksum) => {
+                        println!("  {} {} ({checksum})", package.name, package.version)
+                    }
+                    None => println!("  {} {}", package.name, package.version),
+                }
             }
             println!("lockfile: {}", output.display());
+            println!("cache root: {}", cache.root().display());
         }
         PackageCommand::Graph {
             manifest,
             lockfile,
             baseline,
             json,
+            cache_dir,
         } => {
             let manifest_value = Manifest::load(&manifest)?;
             let lockfile_text = std::fs::read_to_string(&lockfile)
                 .with_context(|| format!("reading {}", lockfile.display()))?;
             let lock_value = Lockfile::parse(&lockfile_text)?;
-            let graph = PackageGraph::from_lockfile(&manifest_value, &lock_value)?;
+            let cache = PackageCache::open(&cache_dir)?;
+            let graph_key = cache.graph_key(&manifest_value, &lock_value)?;
+            let graph = match cache.load_graph(graph_key)? {
+                Some(graph) => {
+                    println!("package graph cache: hit ({graph_key})");
+                    graph
+                }
+                None => {
+                    let graph = PackageGraph::from_lockfile(&manifest_value, &lock_value)?;
+                    cache.store_graph(graph_key, &graph)?;
+                    println!("package graph cache: miss ({graph_key})");
+                    graph
+                }
+            };
             let invalidation = if let Some(baseline) = baseline {
                 let baseline_text = std::fs::read_to_string(&baseline)
                     .with_context(|| format!("reading {}", baseline.display()))?;
@@ -1931,7 +2069,255 @@ fn run_package(command: PackageCommand) -> Result<()> {
             {
                 anyhow::bail!("package graph invalidation detected");
             }
+            if !json {
+                println!("cache root: {}", cache.root().display());
+            }
         }
+        PackageCommand::Keygen {
+            output,
+            public_output,
+        } => {
+            let signer = PackageSigner::generate("keygen")?;
+            let private = signer.private_key_hex()?;
+            write_private_file(&output, private.as_bytes())?;
+            let public = signer.public_key_hex();
+            if let Some(path) = public_output {
+                std::fs::write(&path, format!("{public}\n"))
+                    .with_context(|| format!("writing {}", path.display()))?;
+                println!("public key: {}", path.display());
+            }
+            println!("private key: {}", output.display());
+            println!("publisher public key: {public}");
+        }
+        PackageCommand::Bundle {
+            manifest,
+            registry,
+            output,
+        } => {
+            let manifest_value = Manifest::load(&manifest)?;
+            let root = manifest
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let source_files = collect_package_sources(root)?;
+            let source_hash = ContentHash::new(
+                hash_canonical_json(&source_files)
+                    .map_err(|error| anyhow::anyhow!("hashing package sources: {error}"))?,
+            );
+            let package = saqima_package::RegistryPackage {
+                name: manifest_value.package.name.clone(),
+                version: manifest_value.package.version.clone(),
+                source: "workspace+local".to_string(),
+                checksum: Some(format!("blake3:{source_hash}")),
+                source_hash: Some(source_hash),
+                interface_hash: None,
+                dependencies: manifest_value
+                    .dependencies
+                    .iter()
+                    .filter_map(|(name, dependency)| {
+                        dependency
+                            .requirement()
+                            .map(|requirement| (name.clone(), requirement.to_string()))
+                    })
+                    .collect(),
+                source_files: source_files.clone(),
+                signature: None,
+            };
+            if let Some(registry) = registry {
+                let text = std::fs::read_to_string(&registry)
+                    .with_context(|| format!("reading {}", registry.display()))?;
+                let mut index = RegistryIndex::parse(&text)?;
+                index.packages.retain(|existing| {
+                    !(existing.name == package.name && existing.version == package.version)
+                });
+                index.packages.push(package);
+                index
+                    .packages
+                    .sort_by(|a, b| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
+                std::fs::write(&output, index.to_toml()?)
+                    .with_context(|| format!("writing {}", output.display()))?;
+                println!(
+                    "bundled {} {} with {} source file(s) into {}",
+                    manifest_value.package.name,
+                    manifest_value.package.version,
+                    source_files.len(),
+                    output.display()
+                );
+            } else {
+                let bytes = serde_json::to_vec_pretty(&package)?;
+                std::fs::write(&output, bytes)
+                    .with_context(|| format!("writing {}", output.display()))?;
+                println!(
+                    "bundled {} {} with {} source file(s): {}",
+                    package.name,
+                    package.version,
+                    source_files.len(),
+                    output.display()
+                );
+            }
+        }
+        PackageCommand::Sign {
+            registry,
+            key,
+            publisher,
+            output,
+        } => {
+            let registry_text = std::fs::read_to_string(&registry)
+                .with_context(|| format!("reading {}", registry.display()))?;
+            let mut index = RegistryIndex::parse(&registry_text)?;
+            let key_text = std::fs::read_to_string(&key)
+                .with_context(|| format!("reading {}", key.display()))?;
+            let signer = PackageSigner::from_private_key_hex(&publisher, &key_text)?;
+            let count = signer.sign_index(&mut index)?;
+            std::fs::write(&output, index.to_toml()?)
+                .with_context(|| format!("writing {}", output.display()))?;
+            println!(
+                "signed {count} package(s) as {} (public key {})",
+                signer.publisher(),
+                signer.public_key_hex()
+            );
+            println!("signed index: {}", output.display());
+        }
+        PackageCommand::Verify {
+            registry,
+            allow_unsigned,
+        } => {
+            let registry_text = std::fs::read_to_string(&registry)
+                .with_context(|| format!("reading {}", registry.display()))?;
+            let index = RegistryIndex::parse(&registry_text)?;
+            let require = !allow_unsigned;
+            let signed = index.verify_signatures(require)?;
+            println!(
+                "verified {} package(s): {} signed, {} unsigned (require signatures: {require})",
+                index.packages.len(),
+                signed,
+                index.packages.len() - signed
+            );
+        }
+        PackageCommand::Vendor {
+            manifest,
+            lockfile,
+            registry,
+            output,
+            cache_dir,
+            allow_unsigned,
+        } => {
+            let manifest_value = Manifest::load(&manifest)?;
+            let lockfile_text = std::fs::read_to_string(&lockfile)
+                .with_context(|| format!("reading {}", lockfile.display()))?;
+            let lockfile_value = Lockfile::parse(&lockfile_text)?;
+            PackageGraph::from_lockfile(&manifest_value, &lockfile_value)?;
+            let registry_text = std::fs::read_to_string(&registry)
+                .with_context(|| format!("reading {}", registry.display()))?;
+            let registry_value = RegistryIndex::parse(&registry_text)?;
+            let cache = PackageCache::open(&cache_dir)?;
+            let report = vendor_packages(
+                &cache,
+                &lockfile_value,
+                &registry_value,
+                &output,
+                !allow_unsigned,
+            )?;
+            println!(
+                "vendored {} package(s): {} signed, {} unsigned",
+                report.packages,
+                report.signed_packages,
+                report.packages - report.signed_packages
+            );
+            println!("vendor root: {}", output.display());
+            println!("vendor lockfile: {}", output.join("saqima.lock").display());
+            println!("cache root: {}", cache.root().display());
+        }
+        PackageCommand::CacheStats { cache_dir } => {
+            let cache = PackageCache::open(&cache_dir)?;
+            let stats = cache.stats()?;
+            println!("package cache: {}", cache.root().display());
+            println!(
+                "entries: locks={} graphs={} packages={} indexes={}",
+                stats.lockfiles, stats.graphs, stats.packages, stats.indexes
+            );
+        }
+    }
+    Ok(())
+}
+
+fn collect_package_sources(
+    root: &std::path::Path,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    fn walk(
+        root: &std::path::Path,
+        directory: &std::path::Path,
+        files: &mut std::collections::BTreeMap<String, String>,
+    ) -> Result<()> {
+        let mut entries = std::fs::read_dir(directory)
+            .with_context(|| format!("reading {}", directory.display()))?
+            .collect::<std::io::Result<Vec<_>>>()
+            .with_context(|| format!("reading {}", directory.display()))?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if path.is_dir() {
+                if matches!(
+                    name.as_str(),
+                    ".git" | "target" | ".saqima" | "vendor" | "node_modules"
+                ) {
+                    continue;
+                }
+                walk(root, &path, files)?;
+                continue;
+            }
+            let is_source = path.extension().and_then(|extension| extension.to_str())
+                == Some("sqi")
+                || name == "saqima.toml";
+            if !is_source {
+                continue;
+            }
+            let relative = path
+                .strip_prefix(root)
+                .with_context(|| format!("{} is outside {}", path.display(), root.display()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let contents = std::fs::read_to_string(&path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            files.insert(relative, contents);
+        }
+        Ok(())
+    }
+    let mut files = std::collections::BTreeMap::new();
+    walk(root, root, &mut files)?;
+    if files.is_empty() {
+        anyhow::bail!(
+            "package source directory {} contains no .sqi or saqima.toml files",
+            root.display()
+        );
+    }
+    Ok(files)
+}
+
+fn default_lockfile_path(manifest: &std::path::Path) -> PathBuf {
+    manifest
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("saqima.lock")
+}
+
+fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+    }
+    std::fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(path)
+            .with_context(|| format!("reading metadata for {}", path.display()))?
+            .permissions();
+        permissions.set_mode(0o600);
+        std::fs::set_permissions(path, permissions)
+            .with_context(|| format!("setting permissions on {}", path.display()))?;
     }
     Ok(())
 }
@@ -2310,6 +2696,7 @@ mod tests {
             lockfile: lock.clone(),
             baseline: Some(lock.clone()),
             json: false,
+            cache_dir: directory.path().join("package-cache"),
         })
         .is_ok());
 
@@ -2324,6 +2711,7 @@ mod tests {
             lockfile: changed,
             baseline: Some(lock.clone()),
             json: false,
+            cache_dir: directory.path().join("package-cache"),
         })
         .is_err());
 
@@ -2334,8 +2722,234 @@ mod tests {
             lockfile: missing,
             baseline: None,
             json: false,
+            cache_dir: directory.path().join("package-cache"),
         })
         .is_err());
+    }
+
+    #[test]
+    fn package_signing_vendoring_and_cache_cli_roundtrip() {
+        let directory = tempfile::tempdir().unwrap();
+        let manifest = directory.path().join("saqima.toml");
+        std::fs::write(
+            &manifest,
+            "[package]\nname = \"root\"\nversion = \"0.1.0\"\n[dependencies]\nmath = \"^1.0\"\n",
+        )
+        .unwrap();
+        let registry = directory.path().join("registry.toml");
+        std::fs::write(
+            &registry,
+            r#"
+            [[package]]
+            name = "core"
+            version = "1.0.0"
+            source = "registry+test"
+            checksum = "core-1"
+
+            [[package]]
+            name = "math"
+            version = "1.2.0"
+            source = "registry+test"
+            checksum = "math-1"
+            dependencies = { core = "^1.0" }
+            "#,
+        )
+        .unwrap();
+        let key = directory.path().join("publisher.key");
+        let public = directory.path().join("publisher.pub");
+        run_package(PackageCommand::Keygen {
+            output: key.clone(),
+            public_output: Some(public.clone()),
+        })
+        .unwrap();
+        assert!(key.is_file());
+        assert!(std::fs::read_to_string(&public)
+            .unwrap()
+            .trim()
+            .chars()
+            .all(|ch| ch.is_ascii_hexdigit()));
+
+        let signed = directory.path().join("registry.signed.toml");
+        run_package(PackageCommand::Sign {
+            registry: registry.clone(),
+            key: key.clone(),
+            publisher: "alice".to_string(),
+            output: signed.clone(),
+        })
+        .unwrap();
+        run_package(PackageCommand::Verify {
+            registry: signed.clone(),
+            allow_unsigned: false,
+        })
+        .unwrap();
+        assert!(run_package(PackageCommand::Verify {
+            registry: registry.clone(),
+            allow_unsigned: false,
+        })
+        .is_err());
+
+        let tampered = directory.path().join("registry.tampered.toml");
+        let text = std::fs::read_to_string(&signed).unwrap();
+        std::fs::write(&tampered, text.replace("math-1", "math-evil")).unwrap();
+        assert!(run_package(PackageCommand::Verify {
+            registry: tampered,
+            allow_unsigned: false,
+        })
+        .is_err());
+
+        let cache_dir = directory.path().join("package-cache");
+        let lockfile = directory.path().join("saqima.lock");
+        for _ in 0..2 {
+            run_package(PackageCommand::Resolve {
+                manifest: manifest.clone(),
+                registry: Some(signed.clone()),
+                output: Some(lockfile.clone()),
+                cache_dir: cache_dir.clone(),
+                offline: false,
+                vendor: None,
+                require_signature: true,
+            })
+            .unwrap();
+        }
+        assert!(lockfile.is_file());
+        run_package(PackageCommand::CacheStats {
+            cache_dir: cache_dir.clone(),
+        })
+        .unwrap();
+
+        let vendor = directory.path().join("vendor");
+        run_package(PackageCommand::Vendor {
+            manifest: manifest.clone(),
+            lockfile: lockfile.clone(),
+            registry: signed.clone(),
+            output: vendor.clone(),
+            cache_dir: cache_dir.clone(),
+            allow_unsigned: false,
+        })
+        .unwrap();
+        assert!(vendor.join("index.toml").is_file());
+        assert!(vendor.join("saqima.lock").is_file());
+        assert!(vendor.join("vendor.json").is_file());
+
+        let offline_lock = directory.path().join("offline.lock");
+        run_package(PackageCommand::Resolve {
+            manifest: manifest.clone(),
+            registry: None,
+            output: Some(offline_lock.clone()),
+            cache_dir: cache_dir.clone(),
+            offline: true,
+            vendor: Some(vendor.clone()),
+            require_signature: true,
+        })
+        .unwrap();
+        let offline = Lockfile::parse(&std::fs::read_to_string(&offline_lock).unwrap()).unwrap();
+        assert_eq!(offline.packages.len(), 2);
+        assert_eq!(offline.checksum_for("math", "1.2.0"), Some("math-1"));
+
+        assert!(run_package(PackageCommand::Vendor {
+            manifest: manifest.clone(),
+            lockfile,
+            registry,
+            output: directory.path().join("unsigned-vendor"),
+            cache_dir,
+            allow_unsigned: false,
+        })
+        .is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&key).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = manifest;
+    }
+
+    #[test]
+    fn package_bundle_vendors_source_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let math = directory.path().join("math");
+        std::fs::create_dir_all(math.join("src")).unwrap();
+        std::fs::write(
+            math.join("saqima.toml"),
+            "[package]\nname = \"math\"\nversion = \"1.2.0\"\n[dependencies]\ncore = \"^1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            math.join("src/lib.sqi"),
+            "module math;\npub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+        )
+        .unwrap();
+
+        let base_registry = directory.path().join("base.toml");
+        std::fs::write(
+            &base_registry,
+            r#"
+            [[package]]
+            name = "core"
+            version = "1.0.0"
+            source = "registry+test"
+            checksum = "core-1"
+            "#,
+        )
+        .unwrap();
+        let bundled = directory.path().join("bundled.toml");
+        run_package(PackageCommand::Bundle {
+            manifest: math.join("saqima.toml"),
+            registry: Some(base_registry),
+            output: bundled.clone(),
+        })
+        .unwrap();
+        let index = RegistryIndex::parse(&std::fs::read_to_string(&bundled).unwrap()).unwrap();
+        let math_package = index.package("math", "1.2.0").unwrap();
+        assert_eq!(math_package.source_files.len(), 2);
+        assert!(math_package.source_files.contains_key("src/lib.sqi"));
+
+        let key = directory.path().join("key");
+        run_package(PackageCommand::Keygen {
+            output: key.clone(),
+            public_output: None,
+        })
+        .unwrap();
+        let signed = directory.path().join("signed.toml");
+        run_package(PackageCommand::Sign {
+            registry: bundled,
+            key,
+            publisher: "alice".to_string(),
+            output: signed.clone(),
+        })
+        .unwrap();
+        let root = directory.path().join("root.toml");
+        std::fs::write(
+            &root,
+            "[package]\nname = \"root\"\nversion = \"0.1.0\"\n[dependencies]\nmath = \"^1.0\"\n",
+        )
+        .unwrap();
+        let cache = directory.path().join("cache");
+        let lock = directory.path().join("saqima.lock");
+        run_package(PackageCommand::Resolve {
+            manifest: root.clone(),
+            registry: Some(signed.clone()),
+            output: Some(lock.clone()),
+            cache_dir: cache.clone(),
+            offline: false,
+            vendor: None,
+            require_signature: true,
+        })
+        .unwrap();
+        let vendor = directory.path().join("vendor");
+        run_package(PackageCommand::Vendor {
+            manifest: root.clone(),
+            lockfile: lock,
+            registry: signed,
+            output: vendor.clone(),
+            cache_dir: cache,
+            allow_unsigned: false,
+        })
+        .unwrap();
+        let source =
+            std::fs::read_to_string(vendor.join("packages/math-1.2.0/files/src/lib.sqi")).unwrap();
+        assert!(source.contains("pub fn add"), "{source}");
     }
 
     #[cfg(target_os = "macos")]

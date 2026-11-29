@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 
+use saqima_common::ContentHash;
+
 use crate::{DependencySpec, LockedPackage, Lockfile, Manifest, PackageError};
 
 /// A minimal, deterministic registry index used by `saq package resolve`.
@@ -15,6 +17,23 @@ pub struct RegistryIndex {
     pub packages: Vec<RegistryPackage>,
 }
 
+/// Publisher signature over canonical package metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageSignature {
+    /// Signature algorithm; v0 only accepts `ed25519`.
+    #[serde(default = "default_signature_algorithm")]
+    pub algorithm: String,
+    pub publisher: String,
+    /// Lowercase hex Ed25519 public key (32 bytes).
+    pub public_key: String,
+    /// Lowercase hex Ed25519 signature (64 bytes).
+    pub signature: String,
+}
+
+fn default_signature_algorithm() -> String {
+    "ed25519".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegistryPackage {
     pub name: String,
@@ -22,8 +41,37 @@ pub struct RegistryPackage {
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checksum: Option<String>,
+    /// Package source identity, when the registry knows the real source digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_hash: Option<ContentHash>,
+    /// Public-interface identity, when the registry knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_hash: Option<ContentHash>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub dependencies: BTreeMap<String, String>,
+    /// Optional source snapshot carried by the signed package metadata.
+    /// Relative paths only; vendors materialize these files.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub source_files: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<PackageSignature>,
+}
+
+pub(crate) fn validate_source_path(path: &str) -> Result<(), PackageError> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.contains(':')
+        || path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+        || path.chars().any(|ch| ch.is_control())
+    {
+        return Err(PackageError::Invalid(format!(
+            "source file path `{path}` must be a safe relative path"
+        )));
+    }
+    Ok(())
 }
 
 impl RegistryIndex {
@@ -41,8 +89,15 @@ impl RegistryIndex {
                 VersionReq::parse(requirement)
                     .map_err(|_| PackageError::InvalidRequirement(requirement.clone()))?;
             }
+            for path in package.source_files.keys() {
+                validate_source_path(path)?;
+            }
         }
         Ok(())
+    }
+
+    pub fn to_toml(&self) -> Result<String, PackageError> {
+        Ok(toml::to_string_pretty(self)?)
     }
 
     pub fn candidates(&self, name: &str, requirement: &VersionReq) -> Vec<&RegistryPackage> {
@@ -113,8 +168,8 @@ pub fn resolve_manifest(
             version: version.clone(),
             source: package.source.clone(),
             checksum: package.checksum.clone(),
-            source_hash: None,
-            interface_hash: None,
+            source_hash: package.source_hash,
+            interface_hash: package.interface_hash,
             dependencies,
         });
     }

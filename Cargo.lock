@@ -1145,6 +1145,7 @@ dependencies = [
 name = "saqima-package"
 version = "0.1.0"
 dependencies = [
+ "ring",
  "saqima-common",
  "semver",
  "serde",

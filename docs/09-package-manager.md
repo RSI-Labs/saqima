@@ -170,41 +170,138 @@ The registry is an HTTP service with:
 ### Publish protocol
 
 ```text
-POST /v1/packages/{name}/{version}
-  manifest
-  source_hash
-  interface_hash
-  artifacts[] (kind, target, abi, content_hash, signature)
-```
+POST /v1/packages
+  RegistryPackage {
+    name, version, source, checksum,
+    source_hash?, interface_hash?,
+    dependencies,
+    signature?  // ed25519 record
+  }
 
-The registry verifies hashes and signatures, stores blobs in its CAS, and makes
-the version immutable. A yank hides a version from new resolution but does not
-delete it.
-
-### Download protocol
-
-```text
+GET /v1/index
 GET /v1/packages/{name}/{version}
-GET /v1/artifacts/{content_hash}
 ```
 
-The client verifies every blob against its digest before use.
+The implemented v0 server verifies the published metadata and signature,
+rejects unsigned packages by default, and makes the version immutable. A
+development server can opt out with `saq registry --allow-unsigned-packages`;
+that flag is not a production mode. Metadata blobs are not yet stored in a
+registry CAS; `source_hash`/`interface_hash` are content identities carried by
+the metadata, and the Global Manager CAS remains the artifact store.
 
 ## Supply chain
 
-- Every published artifact is signed by the publisher.
-- The registry records provenance: who built it, with which compiler
-  fingerprint, on which target.
-- The lockfile pins digests, not just versions.
-- `saq audit` (planned) verifies signatures, yanked versions and ABI
-  compatibility.
-- SBOM export is a later feature.
+### Signing
+
+Package metadata is signed with Ed25519. The signed payload is the canonical
+JSON of:
+
+```text
+name, version, source, checksum, source_hash, interface_hash,
+dependencies, source_files (when present), publisher, public_key
+```
+
+The signature record embeds the publisher and public key:
+
+```toml
+[package.signature]
+algorithm = "ed25519"
+publisher = "alice"
+public_key = "503a9c8b...b2d9"
+signature = "e1f0..."
+```
+
+Commands:
+
+```text
+saq package bundle --manifest path/to/saqima.toml \
+  [--registry registry.toml] --output package-entry.{json,toml}
+saq package keygen --output publisher.key [--public-output publisher.pub]
+saq package sign --registry registry.toml --key publisher.key \
+  --publisher alice --output registry.signed.toml
+saq package verify --registry registry.signed.toml [--allow-unsigned]
+```
+
+- `package bundle` walks a package directory, collects `saqima.toml` and
+  `.sqi` files into signed-ready metadata, and can replace the entry in an
+  existing registry index. The files are covered by the signature.
+- Private keys are PKCS#8 Ed25519 in a hex text file written with mode `0600`.
+- `verify` rejects a missing signature unless `--allow-unsigned` is explicit.
+- A present but invalid signature always fails: tampering with a checksum,
+  version, dependency, publisher or public key invalidates the payload.
+- `saq registry` requires valid signatures on publish by default.
+- The registry verifies signatures; clients can call
+  `RegistryIndex::verify_signatures(require)` or
+  `RegistryClient::fetch_verified_index(true)`.
+
+Provenance (compiler fingerprint/target/account) and key pinning are not yet
+stored in an account record; the embedded public key is trust-on-first-use. This
+is the next security step, not a claimed complete PKI.
+
+### Persistent package cache
+
+`saqima-package::PackageCache` is a filesystem cache independent of the
+compiler query database:
+
+```text
+.saqima/package-cache/
+  locks/<resolve-key>.json
+  graphs/<graph-key>.json
+  packages/<name>-<version>.json
+  indexes/<index-hash>.json
+```
+
+- resolve key = schema + manifest + registry index;
+- graph key = schema + manifest + lockfile;
+- records embed schema and key; corrupt or mismatched records fail instead of
+  being used;
+- writes are atomic (`temp` + `rename`);
+- package metadata includes signatures, so cached packages can still be
+  verified.
+
+`saq package resolve --cache-dir DIR` reports `package cache: hit|miss`.
+`saq package graph --cache-dir DIR` reports `package graph cache: hit|miss`.
+`saq package cache-stats --cache-dir DIR` prints entry counts.
 
 ## Offline and vendoring
 
-- `saq vendor` copies source/interface/binary blobs into a vendor directory.
-- `saq build --offline` resolves only from the lockfile and local CAS/vendor.
-- Vendored builds use the same content hashes as online builds.
+```text
+saq package vendor --manifest saqima.toml --lockfile saqima.lock \
+  --registry registry.signed.toml --cache-dir .saqima/package-cache \
+  --output vendor
+
+saq package resolve --offline --vendor vendor \
+  --manifest saqima.toml --output saqima.lock --require-signature
+```
+
+Vendor layout:
+
+```text
+vendor/
+  index.toml           signed package metadata for exactly the locked set
+  saqima.lock          exact versions/checksums/source identities
+  vendor.json          schema, package/source counts, canonical lockfile hash
+  packages/*.json      per-package signed metadata
+  packages/<name>-<version>/files/...
+                       optional source snapshot carried by signed metadata
+```
+
+Offline resolution:
+
+- reads only the vendor directory;
+- verifies every publisher signature when `--require-signature` is set;
+- checks that vendor index and lockfile contain exactly the same package set;
+- checks checksums and source hashes where both sides declare them;
+- checks the canonical lockfile hash recorded in `vendor.json`;
+- validates the root manifest dependencies through `PackageGraph`;
+- when a package carries `source_files`, materializes them under
+  `packages/<name>-<version>/files/` and verifies their contents on load.
+
+The v0 vendor payload is package **metadata**, optional source snapshots
+embedded in that signed metadata, and the lockfile. Binary artifacts still come
+from the Global Manager CAS; package-registry blob transport and target binary
+selection are future extensions. The verifier and cache are content-addressed,
+so those extensions do not change the existing keys.
 
 ## Workspaces and monorepos
 
@@ -235,6 +332,9 @@ The client verifies every blob against its digest before use.
 | `saq package resolve` | implemented |
 | package dependency graph + invalidation | implemented (`saq package graph`) |
 | HTTP registry client/server | implemented prototype (`saq registry`) |
-| signatures/provenance | planned |
-| vendor/offline build | planned |
+| Ed25519 package signing/verification | implemented (`keygen`/`sign`/`verify`) |
+| registry publish signature enforcement | implemented (dev bypass flag) |
+| persistent package cache (locks/graphs/packages/indexes) | implemented |
+| vendoring + offline resolution | implemented (signed metadata + lockfile + embedded source snapshots) |
+| binary artifact vendoring | planned (registry blob transport) |
 | workspace resolution | planned |

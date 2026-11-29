@@ -153,7 +153,7 @@ the changed interface; even then, B's own `InterfaceHash` may remain unchanged.
 | `saqima-test` | `#[test]` discovery, parallel build/run, hermetic cache, `saqtest` | done |
 | `saqima-doc` | public-interface docs, JSON/HTML, `saqdoc` | done |
 | `saqima-dbg` | debug builds, dSYM + LLDB, `saqdbg` | done |
-| `saqima-package` | manifest/lockfile resolver + cross-package dependency graph | done |
+| `saqima-package` | manifest/lockfile resolver, cross-package graph, Ed25519 signing, persistent cache, vendoring | done |
 | `saqima-worker` | worker sandbox: isolated dirs/env, CPU/memory limits, log retention | done |
 | `saqima-abi` | ABI descriptors + compatibility | done |
 | `saqima-driver` | check/interface/ABI/action-key driver, project module/function incremental cache | done |

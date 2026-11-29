@@ -446,8 +446,9 @@ saq package graph examples/saqima.toml --lockfile saqima.lock \
   --baseline old.lock
 ```
 
-A future persistent package cache can store graph identities in this database,
-but the v0 graph is intentionally transient.
+The persistent package cache (`saqima-package::PackageCache`) stores graph
+identities in its own filesystem cache, independent of this compiler query
+database. The v0 compiler query DB does not store package graph rows.
 
 ## Security and correctness
 

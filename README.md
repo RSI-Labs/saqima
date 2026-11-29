@@ -37,7 +37,7 @@ Rust workspace that proves the architecture end to end:
   (capabilities/CPU/memory/sandbox) and a process-level worker sandbox
   (`saqima-worker`) with isolated directories, environment allowlists, OS
   limits and retained failure logs;
-- package manifest, lockfile, deterministic semver resolver and cross-package dependency graph with interface/source invalidation;
+- package manifest, lockfile, deterministic semver resolver, cross-package dependency graph with interface/source invalidation, Ed25519 package signing/verification, a persistent package metadata cache and verified offline vendor bundles;
 - `saq` CLI, including `build`, `run`, `check`, `fmt`, `lint`, `lsp`, `abi` and `package resolve`;
 - NLL borrow checking with liveness, alias classes and storage lifetimes;
 - static trait bounds, multi-trait `&dyn A + B` dispatch, supertrait upcasting, associated-type/GAT projections, `dyn Trait<Item = ...>` bindings, generic impl dynamic-dispatch targets, trait coherence/overlap checks and the orphan rule;
