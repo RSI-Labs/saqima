@@ -5,18 +5,22 @@
 //! future IDE.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use saqima_build::{ActionCache, ActionKind};
-use saqima_client::{ClientConfig, GlobalManager, HttpGlobalManager, LocalCache};
+use saqima_build::{ActionCache, ActionKind, ActionSpec};
+use saqima_client::{
+    wait_for_action_artifact, ClientConfig, GlobalManager, HttpGlobalManager, LocalCache,
+};
 use saqima_codegen_llvm::{
     compile_ir_text_to_executable, CodegenBackend, CodegenOptions, OptLevel, StubBackend,
 };
 use saqima_common::{hash_bytes, ContentHash};
 use saqima_db::ClientKind;
-use saqima_driver::{Compiler, Project};
+use saqima_driver::{Compiler, CompilerFingerprint, Project};
 use saqima_package::{resolve_manifest, Manifest, RegistryIndex};
 use saqima_query::QueryDatabase;
 use saqima_server::ServerConfig;
@@ -69,6 +73,9 @@ enum Command {
         run: bool,
         #[arg(long)]
         server: Option<String>,
+        /// Queue a remote worker action and fetch its artifact.
+        #[arg(long)]
+        remote: bool,
         #[arg(long, default_value = ".saqima/cache")]
         root: PathBuf,
         #[arg(long)]
@@ -120,6 +127,23 @@ enum Command {
         lease_ttl: i64,
         #[arg(long, default_value_t = 86400)]
         gc_grace: i64,
+    },
+    /// Register as a remote compiling worker and execute claimed actions.
+    Worker {
+        #[arg(long, default_value = "http://127.0.0.1:7878")]
+        server: String,
+        #[arg(long, default_value = "remote")]
+        kind: String,
+        #[arg(long, default_value = "http://127.0.0.1:0")]
+        endpoint: String,
+        /// Repeatable capability tag, for example `--capability arm64`.
+        #[arg(long = "capability")]
+        capabilities: Vec<String>,
+        /// Claim and execute at most one action, then exit.
+        #[arg(long)]
+        once: bool,
+        #[arg(long, default_value_t = 200)]
+        poll_ms: u64,
     },
     /// Client operations.
     Client {
@@ -284,6 +308,7 @@ async fn main() -> Result<()> {
             emit_ir,
             run,
             server,
+            remote,
             root,
             query_db,
         } => run_build(
@@ -294,6 +319,7 @@ async fn main() -> Result<()> {
             emit_ir,
             run,
             server.as_deref(),
+            remote,
             &root,
             query_db.as_deref(),
             &[],
@@ -311,6 +337,7 @@ async fn main() -> Result<()> {
             false,
             true,
             None,
+            false,
             &PathBuf::from(".saqima/cache"),
             query_db.as_deref(),
             &args,
@@ -338,6 +365,14 @@ async fn main() -> Result<()> {
             };
             saqima_server::run(config).await
         }
+        Command::Worker {
+            server,
+            kind,
+            endpoint,
+            capabilities,
+            once,
+            poll_ms,
+        } => run_worker(&server, &kind, &endpoint, &capabilities, once, poll_ms),
         Command::Client { command } => run_client(command),
         Command::Package { command } => run_package(command),
         Command::ActionKey {
@@ -732,13 +767,20 @@ fn run_build(
     emit_ir: bool,
     run: bool,
     server: Option<&str>,
+    remote: bool,
     root: &PathBuf,
     query_db: Option<&std::path::Path>,
     program_args: &[String],
 ) -> Result<()> {
+    if remote && server.is_none() {
+        anyhow::bail!("--remote requires --server");
+    }
     if path.is_dir() {
         if matches!(backend, BackendArg::Stub) {
             anyhow::bail!("project builds require the LLVM backend");
+        }
+        if remote {
+            anyhow::bail!("--remote is currently supported for single-file builds");
         }
         return run_project_build(
             path,
@@ -849,6 +891,44 @@ fn run_build(
                         }
                     }
                     None => println!("server cache: miss"),
+                }
+                if remote {
+                    let source_text = String::from_utf8(source.clone())
+                        .context("remote actions require UTF-8 source")?;
+                    let source_name = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("source.sqi")
+                        .to_string();
+                    let spec = ActionSpec::binary(
+                        output.module.clone(),
+                        source_name,
+                        source_text,
+                        optimization,
+                        compiler.fingerprint.target.triple.clone(),
+                        compiler.fingerprint.as_string(),
+                    );
+                    manager.queue_action(&action_key_hex, Some(&spec.encode()))?;
+                    println!("remote action: queued ({action_key_hex})");
+                    let metadata = wait_for_action_artifact(
+                        &manager,
+                        &action_key_hex,
+                        "binary",
+                        Duration::from_secs(60),
+                    )?;
+                    let content = ContentHash::from_hex(&metadata.content_hash)
+                        .map_err(|error| anyhow::anyhow!("invalid artifact hash: {error}"))?;
+                    let bytes = manager.get_artifact(&content)?;
+                    std::fs::write(&executable, &bytes)?;
+                    make_executable(&executable)?;
+                    println!("remote action: completed ({})", metadata.content_hash);
+                    println!("backend: llvm (clang, remote worker)");
+                    println!("output: {}", executable.display());
+                    if run {
+                        run_program(&executable, program_args)?;
+                    }
+                    println!("cache root: {}", cache.store().root().display());
+                    return Ok(());
                 }
                 server_client = Some((manager, registration.client_id));
             }
@@ -1076,6 +1156,165 @@ fn run_query(command: QueryCommand, db_path: &PathBuf) -> Result<()> {
     Ok(())
 }
 
+fn run_worker(
+    server: &str,
+    kind: &str,
+    endpoint: &str,
+    capabilities: &[String],
+    once: bool,
+    poll_ms: u64,
+) -> Result<()> {
+    let manager = HttpGlobalManager::new(server);
+    let worker = manager.register_worker(kind, endpoint, capabilities)?;
+    println!(
+        "worker: {} (state={}, lease={:?})",
+        worker.worker_id, worker.state, worker.lease_expires_at
+    );
+    loop {
+        match manager.claim_action(&worker.worker_id)? {
+            Some(action) => {
+                println!(
+                    "worker claim: {} (attempt {})",
+                    action.action_key, action.attempts
+                );
+                let stop = Arc::new(AtomicBool::new(false));
+                let heartbeat = {
+                    let manager = manager.clone();
+                    let action_key = action.action_key.clone();
+                    let worker_id = worker.worker_id.clone();
+                    let stop = Arc::clone(&stop);
+                    std::thread::spawn(move || {
+                        while !stop.load(Ordering::Relaxed) {
+                            std::thread::sleep(Duration::from_secs(1));
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let _ = manager.heartbeat_action(&action_key, &worker_id);
+                        }
+                    })
+                };
+                let outcome = (|| -> Result<ContentHash> {
+                    let payload = action
+                        .payload
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("action has no remote execution payload"))?;
+                    let spec = ActionSpec::decode(payload)?;
+                    let bytes = execute_remote_spec(&spec)?;
+                    let hash = ContentHash::new(hash_bytes(&bytes));
+                    manager.put_artifact_with_key(
+                        &hash,
+                        &bytes,
+                        "binary",
+                        0,
+                        Some(&action.action_key),
+                    )?;
+                    Ok(hash)
+                })();
+                stop.store(true, Ordering::Relaxed);
+                let _ = heartbeat.join();
+                match outcome {
+                    Ok(hash) => {
+                        let done = manager.complete_action(
+                            &action.action_key,
+                            &worker.worker_id,
+                            true,
+                            Some(&hash.to_hex()),
+                            Some("binary"),
+                            None,
+                        )?;
+                        println!(
+                            "worker complete: {} ({}) state={}",
+                            action.action_key, hash, done.state
+                        );
+                    }
+                    Err(error) => {
+                        let _ = manager.complete_action(
+                            &action.action_key,
+                            &worker.worker_id,
+                            false,
+                            None,
+                            None,
+                            Some(&error.to_string()),
+                        );
+                        eprintln!("worker failed: {}: {error}", action.action_key);
+                    }
+                }
+                if once {
+                    break;
+                }
+            }
+            None => {
+                println!("worker idle");
+                if once {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(poll_ms));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn execute_remote_spec(spec: &ActionSpec) -> Result<Vec<u8>> {
+    if spec.schema_version != 1 {
+        anyhow::bail!("unsupported remote action schema {}", spec.schema_version);
+    }
+    if spec.output_kind != "binary" {
+        anyhow::bail!("unsupported remote output kind `{}`", spec.output_kind);
+    }
+    let fingerprint = CompilerFingerprint::current();
+    if spec.compiler_fingerprint != fingerprint.as_string() {
+        anyhow::bail!(
+            "action requires compiler `{}`, worker has `{}`",
+            spec.compiler_fingerprint,
+            fingerprint.as_string()
+        );
+    }
+    if spec.target != fingerprint.target.triple {
+        anyhow::bail!(
+            "action requires target `{}`, worker has `{}`",
+            spec.target,
+            fingerprint.target.triple
+        );
+    }
+    let compiler = Compiler::new();
+    let output = compiler.check_source(&spec.source, &spec.module);
+    if !output.is_ok() {
+        let diagnostics = output
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.is_error())
+            .map(|diagnostic| format!("{}[{}]: {}", "error", diagnostic.code, diagnostic.message))
+            .collect::<Vec<_>>()
+            .join("\n");
+        anyhow::bail!("remote type check failed:\n{diagnostics}");
+    }
+    let optimization = parse_opt_level(&spec.optimization)?;
+    let options = CodegenOptions {
+        opt_level: optimization,
+        debug_info: matches!(optimization, OptLevel::O0),
+        target: fingerprint.target.triple.clone(),
+        ..CodegenOptions::default()
+    };
+    let ir = compiler.emit_llvm_ir(&output, &options)?;
+    let directory = std::env::temp_dir().join(format!(
+        "saq-remote-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&directory)?;
+    let executable = directory.join("remote.bin");
+    let result = (|| -> Result<Vec<u8>> {
+        compile_ir_text_to_executable(&ir, &options, &executable)?;
+        Ok(std::fs::read(&executable)?)
+    })();
+    let _ = std::fs::remove_dir_all(&directory);
+    result
+}
+
 fn run_client(command: ClientCommand) -> Result<()> {
     match command {
         ClientCommand::Register {
@@ -1192,6 +1431,127 @@ mod tests {
     fn action_mapping() {
         assert_eq!(ActionArg::Codegen.into_build(), ActionKind::Codegen);
         assert_eq!(ActionArg::Check.into_build(), ActionKind::Check);
+    }
+
+    #[test]
+    fn remote_worker_builds_a_source_end_to_end() {
+        use saqima_server::{router, AppState, ServerConfig};
+        use tokio::sync::oneshot;
+
+        let directory = tempfile::tempdir().unwrap();
+        let source_path = directory.path().join("remote.sqi");
+        std::fs::write(&source_path, "module demo.remote; fn main() -> i32 { 42 }").unwrap();
+        let output = directory.path().join("remote-bin");
+        let root = directory.path().join("cache");
+
+        let config = ServerConfig {
+            db_path: directory.path().join("manager.db"),
+            cas_root: directory.path().join("cas"),
+            ..ServerConfig::default()
+        };
+        let app = router(AppState::new(config).unwrap());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await
+                    .unwrap();
+            });
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let url = format!("http://{address}");
+
+        let compiler = Compiler::new();
+        let checked = compiler.check_path(&source_path).unwrap();
+        let action_key = compiler
+            .action_key(ActionKind::Codegen, &checked, "release", &[], &[])
+            .unwrap()
+            .content_hash()
+            .to_hex();
+
+        let client_url = url.clone();
+        let client_source = source_path.clone();
+        let client_output = output.clone();
+        let client_root = root.clone();
+        let client = std::thread::spawn(move || {
+            run_build(
+                &client_source,
+                "release",
+                BackendArg::Llvm,
+                Some(&client_output),
+                false,
+                false,
+                Some(&client_url),
+                true,
+                &client_root,
+                None,
+                &[],
+            )
+        });
+
+        let manager = HttpGlobalManager::new(&url);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if manager
+                .get_action(&action_key)
+                .ok()
+                .flatten()
+                .is_some_and(|action| action.state == "queued")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "action was not queued"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+
+        run_worker(&url, "remote", "http://worker", &[], true, 25).unwrap();
+        client.join().unwrap().unwrap();
+
+        let status = std::process::Command::new(&output).status().unwrap();
+        assert_eq!(status.code(), Some(42));
+        let _ = shutdown_tx.send(());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn remote_spec_rejects_a_different_compiler_fingerprint() {
+        let fingerprint = CompilerFingerprint::current();
+        let spec = ActionSpec::binary(
+            "demo",
+            "demo.sqi",
+            "module demo; fn main() -> i32 { 42 }",
+            "debug",
+            fingerprint.target.triple.clone(),
+            "saqc other",
+        );
+        let error = execute_remote_spec(&spec).unwrap_err().to_string();
+        assert!(error.contains("requires compiler"), "{error}");
+    }
+
+    #[test]
+    fn remote_spec_rejects_invalid_source() {
+        let fingerprint = CompilerFingerprint::current();
+        let spec = ActionSpec::binary(
+            "demo",
+            "demo.sqi",
+            "module demo; fn main() -> i32 { missing }",
+            "debug",
+            fingerprint.target.triple.clone(),
+            fingerprint.as_string(),
+        );
+        let error = execute_remote_spec(&spec).unwrap_err().to_string();
+        assert!(error.contains("remote type check failed"), "{error}");
     }
 
     #[test]

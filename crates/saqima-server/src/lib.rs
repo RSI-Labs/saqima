@@ -31,6 +31,8 @@ pub struct ServerConfig {
     pub lease_ttl_secs: i64,
     pub gc_grace_secs: i64,
     pub default_root_ttl_secs: i64,
+    pub worker_lease_ttl_secs: i64,
+    pub action_lease_ttl_secs: i64,
 }
 
 impl Default for ServerConfig {
@@ -42,6 +44,8 @@ impl Default for ServerConfig {
             lease_ttl_secs: 3_600,
             gc_grace_secs: 86_400,
             default_root_ttl_secs: 3_600,
+            worker_lease_ttl_secs: 60,
+            action_lease_ttl_secs: 60,
         }
     }
 }
@@ -91,9 +95,11 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/actions", get(list_actions).post(queue_action))
         .route("/v1/actions/{key}", get(get_action))
         .route("/v1/actions/{key}/start", post(start_action))
+        .route("/v1/actions/{key}/heartbeat", post(heartbeat_action))
         .route("/v1/actions/{key}/complete", post(complete_action))
         .route("/v1/workers", get(list_workers).post(register_worker))
         .route("/v1/workers/{id}/heartbeat", post(heartbeat_worker))
+        .route("/v1/workers/{id}/claim", post(claim_action))
         .route("/v1/reconcile", post(reconcile))
         .route("/v1/gc", post(run_gc))
         .with_state(state)
@@ -136,6 +142,14 @@ impl ApiError {
         }
     }
 
+    fn conflict(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code,
+            message: message.into(),
+        }
+    }
+
     fn internal(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -165,6 +179,9 @@ impl From<saqima_db::DbError> for ApiError {
         match error {
             saqima_db::DbError::ClientNotFound(id) => {
                 ApiError::not_found("client_not_found", format!("client `{id}` not found"))
+            }
+            saqima_db::DbError::Invalid(message) => {
+                ApiError::conflict("invalid_action_state", message)
             }
             other => ApiError::internal(other.to_string()),
         }
@@ -270,6 +287,8 @@ pub struct ListQuery {
 #[derive(Debug, Deserialize)]
 pub struct QueueActionRequest {
     pub action_key: String,
+    #[serde(default)]
+    pub payload: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -295,12 +314,43 @@ pub struct RegisterWorkerRequest {
 pub struct RegisterWorkerResponse {
     pub worker_id: String,
     pub state: String,
+    pub lease_expires_at: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WorkerHeartbeatResponse {
+    pub lease_expires_at: Option<i64>,
+    pub state: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ActionHeartbeatRequest {
+    pub worker_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CompleteActionRequest {
+    #[serde(default)]
+    pub worker_id: Option<String>,
+    #[serde(default = "default_success")]
+    pub success: bool,
+    #[serde(default)]
+    pub content_hash: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+fn default_success() -> bool {
+    true
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ReconcileResponse {
     pub suspect_clients: usize,
     pub expired_leases: usize,
+    pub requeued_actions: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -671,7 +721,7 @@ async fn queue_action(
 ) -> Result<(StatusCode, Json<QueueActionResponse>), ApiError> {
     let outcome = {
         let mut db = lock_db(&state)?;
-        db.queue_action(&request.action_key, now_unix())?
+        db.queue_action_with_payload(&request.action_key, now_unix(), request.payload.as_deref())?
     };
     let outcome = match outcome {
         QueueOutcome::New => "new",
@@ -719,16 +769,75 @@ async fn start_action(
     Ok(Json(action))
 }
 
+async fn heartbeat_action(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    Json(request): Json<ActionHeartbeatRequest>,
+) -> Result<Json<ActionRecord>, ApiError> {
+    let mut db = lock_db(&state)?;
+    let action = db.heartbeat_action(
+        &key,
+        &request.worker_id,
+        now_unix(),
+        state.config.action_lease_ttl_secs,
+    )?;
+    Ok(Json(action))
+}
+
 async fn complete_action(
     State(state): State<AppState>,
     Path(key): Path<String>,
+    request: Option<Json<CompleteActionRequest>>,
 ) -> Result<Json<ActionRecord>, ApiError> {
     let now = now_unix();
     let mut db = lock_db(&state)?;
-    db.complete_action(&key, now)?;
-    let action = db
-        .action(&key)?
-        .ok_or_else(|| ApiError::not_found("action_not_found", format!("action `{key}`")))?;
+    let Some(Json(request)) = request else {
+        // Legacy completion path without a worker lease or artifact proof.
+        db.complete_action(&key, now)?;
+        let action = db
+            .action(&key)?
+            .ok_or_else(|| ApiError::not_found("action_not_found", format!("action `{key}`")))?;
+        return Ok(Json(action));
+    };
+    let Some(worker_id) = request.worker_id else {
+        return Err(ApiError::bad_request(
+            "missing_worker_id",
+            "worker_id is required for leased completion",
+        ));
+    };
+    if request.success {
+        let content_hash = request.content_hash.as_deref().ok_or_else(|| {
+            ApiError::bad_request(
+                "missing_artifact",
+                "successful completion requires content_hash",
+            )
+        })?;
+        let kind = request.kind.as_deref().unwrap_or("binary");
+        let artifact = db
+            .find_artifact_by_action_key(&key, Some(kind))?
+            .ok_or_else(|| {
+                ApiError::conflict(
+                    "artifact_missing",
+                    format!("action `{key}` has no published `{kind}` artifact"),
+                )
+            })?;
+        if artifact.content_hash != content_hash {
+            return Err(ApiError::conflict(
+                "artifact_mismatch",
+                format!(
+                    "action `{key}` published {}, not {content_hash}",
+                    artifact.content_hash
+                ),
+            ));
+        }
+    }
+    let action = db.complete_action_by(
+        &key,
+        &worker_id,
+        now,
+        request.success,
+        request.error.as_deref(),
+    )?;
     Ok(Json(action))
 }
 
@@ -743,17 +852,19 @@ async fn register_worker(
         ));
     }
     let mut db = lock_db(&state)?;
-    let worker = db.register_worker(
+    let worker = db.register_worker_with_lease(
         &request.kind,
         &request.endpoint,
         &request.capabilities,
         now_unix(),
+        state.config.worker_lease_ttl_secs,
     )?;
     Ok((
         StatusCode::CREATED,
         Json(RegisterWorkerResponse {
             worker_id: worker.id,
             state: worker.state,
+            lease_expires_at: worker.lease_expires_at,
         }),
     ))
 }
@@ -761,10 +872,25 @@ async fn register_worker(
 async fn heartbeat_worker(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<WorkerHeartbeatResponse>, ApiError> {
     let mut db = lock_db(&state)?;
-    db.heartbeat_worker(&id, now_unix())?;
-    Ok(Json(json!({ "ok": true })))
+    db.heartbeat_worker_with_lease(&id, now_unix(), state.config.worker_lease_ttl_secs)?;
+    let worker = db
+        .worker(&id)?
+        .ok_or_else(|| ApiError::not_found("worker_not_found", format!("worker `{id}`")))?;
+    Ok(Json(WorkerHeartbeatResponse {
+        lease_expires_at: worker.lease_expires_at,
+        state: worker.state,
+    }))
+}
+
+async fn claim_action(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Option<ActionRecord>>, ApiError> {
+    let mut db = lock_db(&state)?;
+    let action = db.claim_action(&id, now_unix(), state.config.action_lease_ttl_secs)?;
+    Ok(Json(action))
 }
 
 async fn list_workers(State(state): State<AppState>) -> Result<Json<Vec<WorkerRecord>>, ApiError> {
@@ -777,9 +903,11 @@ async fn reconcile(State(state): State<AppState>) -> Result<Json<ReconcileRespon
     let mut db = lock_db(&state)?;
     let suspect_clients = db.mark_suspect_clients(now, state.config.lease_ttl_secs)?;
     let expired_leases = db.expire_leases(now)?;
+    let requeued_actions = db.requeue_expired_actions(now)?;
     Ok(Json(ReconcileResponse {
         suspect_clients,
         expired_leases,
+        requeued_actions,
     }))
 }
 
@@ -843,6 +971,8 @@ mod tests {
             lease_ttl_secs: 60,
             gc_grace_secs: 0,
             default_root_ttl_secs: 60,
+            worker_lease_ttl_secs: 60,
+            action_lease_ttl_secs: 60,
         };
         let state = AppState::new(config).unwrap();
         (dir, state)
@@ -1116,6 +1246,286 @@ mod tests {
             .unwrap();
         let action: ActionRecord = body_json(response).await;
         assert_eq!(action.state, "done");
+    }
+
+    #[tokio::test]
+    async fn workers_claim_lease_and_complete_actions_end_to_end() {
+        let (_dir, state) = test_state();
+        let app = router(state);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/workers")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"kind":"remote","endpoint":"http://worker","capabilities":["arm64"]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let worker: RegisterWorkerResponse = body_json(response).await;
+        assert!(worker.lease_expires_at.is_some());
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/actions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"action_key":"remote-1","payload":"{\"module\":\"demo\"}"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/workers/{}/claim", worker.worker_id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let claimed: Option<ActionRecord> = body_json(response).await;
+        let claimed = claimed.expect("claim");
+        assert_eq!(claimed.state, "running");
+        assert_eq!(claimed.attempts, 1);
+        assert_eq!(claimed.payload.as_deref(), Some("{\"module\":\"demo\"}"));
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/actions/remote-1/heartbeat")
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"worker_id":"{}"}}"#,
+                        worker.worker_id
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let renewed: ActionRecord = body_json(response).await;
+        assert_eq!(renewed.state, "running");
+
+        let bytes = b"remote-binary";
+        let hash = ContentHash::new(hash_bytes(bytes));
+        let hex = hash.to_hex();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!(
+                        "/v1/artifacts/{hex}?kind=binary&action_key=remote-1"
+                    ))
+                    .body(Body::from(bytes.as_slice()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/actions/remote-1/complete")
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"worker_id":"{}","success":true,"content_hash":"{hex}","kind":"binary"}}"#,
+                        worker.worker_id
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let completed: ActionRecord = body_json(response).await;
+        assert_eq!(completed.state, "done");
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/artifacts/by-action/remote-1?kind=binary")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let artifact: ArtifactRecord = body_json(response).await;
+        assert_eq!(artifact.content_hash, hex);
+    }
+
+    #[tokio::test]
+    async fn completing_without_a_published_artifact_is_rejected() {
+        let (_dir, state) = test_state();
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/workers")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"kind":"remote","endpoint":"http://worker","capabilities":[]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let worker: RegisterWorkerResponse = body_json(response).await;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/actions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"action_key":"remote-2"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/workers/{}/claim", worker.worker_id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let claimed: Option<ActionRecord> = body_json(response).await;
+        assert!(claimed.is_some());
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/actions/remote-2/complete")
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"worker_id":"{}","success":true,"content_hash":"{}","kind":"binary"}}"#,
+                        worker.worker_id,
+                        "00".repeat(32)
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/actions/remote-2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let action: ActionRecord = body_json(response).await;
+        assert_eq!(action.state, "running");
+    }
+
+    #[tokio::test]
+    async fn reconcile_requeues_expired_action_leases() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = ServerConfig {
+            db_path: dir.path().join("manager.db"),
+            cas_root: dir.path().join("cas"),
+            action_lease_ttl_secs: 0,
+            ..ServerConfig::default()
+        };
+        let app = router(AppState::new(config).unwrap());
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/workers")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"kind":"remote","endpoint":"http://worker","capabilities":[]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let worker: RegisterWorkerResponse = body_json(response).await;
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/actions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"action_key":"expiring"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/workers/{}/claim", worker.worker_id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let claimed: Option<ActionRecord> = body_json(response).await;
+        assert_eq!(claimed.unwrap().state, "running");
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/reconcile")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let report: ReconcileResponse = body_json(response).await;
+        assert_eq!(report.requeued_actions, 1);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/actions/expiring")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let action: ActionRecord = body_json(response).await;
+        assert_eq!(action.state, "queued");
+        assert_eq!(action.worker_id, None);
     }
 
     #[tokio::test]

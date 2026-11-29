@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (22 crates)
-total tests: 303
+total tests: 311
 ```
 
 Coverage includes:
@@ -57,6 +57,8 @@ Coverage includes:
 - project-wide module/function caches, export-surface hashing, cross-module
   invalidation and a function call graph used by the project action key;
 - per-module project IR/object caches and cached-object linking;
+- remote worker registration/lease, action claim/heartbeat/complete, source
+  action execution and remote artifact fetch;
 - async task spawn on a pthread executor, task handles, join/result propagation,
   cooperative cancellation and thread-local effect handler isolation;
 - stackful multi-shot continuations with immutable fiber snapshots, `resume`,
@@ -741,6 +743,88 @@ module codegen: ir reused=2 emitted=0 objects reused=2 compiled=0
 OK
 ```
 
+## 4n. Remote worker execution
+
+The global manager now has a leased remote execution loop:
+
+```text
+POST /v1/workers                  register worker, receive worker lease
+POST /v1/actions                  queue action + opaque ActionSpec payload
+POST /v1/workers/{id}/claim       atomically claim oldest queued action
+POST /v1/actions/{key}/heartbeat  extend action + worker leases
+PUT  /v1/artifacts/{hash}?...     worker publishes the result
+POST /v1/actions/{key}/complete   worker id + artifact proof; marks done/failed
+POST /v1/reconcile                requeue expired running actions
+```
+
+`ActionSpec` carries module, source text, optimization, target and compiler
+fingerprint. A worker validates the fingerprint/target, compiles the source,
+publishes the binary under the action key, and only then completes. Completion
+without a published artifact, from the wrong worker, or after lease expiry is
+rejected.
+
+End-to-end CLI run:
+
+```text
+$ saq server --bind 127.0.0.1:17993 --db /tmp/remote2-srv/manager.db \
+      --cas /tmp/remote2-srv/cas &
+$ saq worker --server http://127.0.0.1:17993 --kind remote \
+      --endpoint http://127.0.0.1:17994 --capability arm64 &
+$ saq build examples/hello.sqi --optimization release \
+      --server http://127.0.0.1:17993 --remote \
+      --root /tmp/remote2-root --output /tmp/remote2-hello
+server: http://127.0.0.1:17993
+server cache: miss
+remote action: queued (49b637a4...)
+remote action: completed (be3dd91d...)
+backend: llvm (clang, remote worker)
+output: /tmp/remote2-hello
+$ /tmp/remote2-hello; echo $?
+42
+```
+
+Worker log:
+
+```text
+worker: adecc1d2-...
+worker claim: 49b637a4... (attempt 1)
+worker complete: 49b637a4... (be3dd91d...) state=done
+```
+
+Action record after completion:
+
+```json
+{"action_key":"49b637a4...","state":"done","worker_id":"adecc1d2-...","attempts":1,"error":null}
+```
+
+A worker that dies mid-action leaves a lease. `reconcile` (and the next claim)
+returns expired rows to `queued`, so another worker can claim them. Tests also
+cover the negative path where completion is attempted before the artifact is
+published:
+
+```text
+POST /v1/actions/{key}/complete -> 409 artifact_missing
+action state remains "running"
+```
+
+Tests:
+
+- DB: `actions_are_claimed_leased_and_completed`,
+  `expired_action_lease_is_requeued`, `claim_requires_a_live_worker_lease`,
+  `wrong_worker_cannot_heartbeat_or_complete_an_action`
+- server: `workers_claim_lease_and_complete_actions_end_to_end`,
+  `completing_without_a_published_artifact_is_rejected`,
+  `reconcile_requeues_expired_action_leases`
+- server/client HTTP integration: `client_and_worker_complete_an_action_over_http`,
+  `completion_without_an_artifact_is_rejected_over_http`
+- CLI end-to-end: `remote_worker_builds_a_source_end_to_end`,
+  `remote_spec_rejects_a_different_compiler_fingerprint`,
+  `remote_spec_rejects_invalid_source`
+
+Not implemented yet: resource-aware placement/priorities, worker sandboxing,
+inbound callbacks/push notifications, worker authentication, and multi-worker
+per-host quotas.
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -844,7 +928,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 22 workspace crates
-~32,100 lines of Rust
+~33,500 lines of Rust
 ```
 
 ## 7. What this does not prove
@@ -863,7 +947,8 @@ all relative links resolve
   is a full relink);
 - a fully independent canonical IR type system (`IrProgram` shares `Ty`,
   layout and signature types with `saqima-typeck`);
-- remote worker execution;
+- resource-aware remote scheduling, worker sandboxing, worker authentication and
+  push/callback notifications;
 - cross-compiler-version ABI conformance.
 
 Those are tracked in [`14-roadmap.md`](14-roadmap.md) and

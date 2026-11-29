@@ -6,10 +6,11 @@
 
 use std::io::Read;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use saqima_cas::{CasError, ContentAddressedStore};
 use saqima_common::ContentHash;
-use saqima_db::ClientKind;
+use saqima_db::{ActionRecord, ClientKind};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -25,6 +26,12 @@ pub enum ClientError {
     Io(#[from] std::io::Error),
     #[error("cache error: {0}")]
     Cache(#[from] CasError),
+    #[error("remote action failed: {0}")]
+    RemoteFailed(String),
+    #[error("timed out waiting for remote action `{0}`")]
+    Timeout(String),
+    #[error("remote action `{0}` finished without an artifact")]
+    RemoteArtifactMissing(String),
 }
 
 impl From<ureq::Error> for ClientError {
@@ -93,6 +100,20 @@ pub struct ArtifactMetadata {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerRegistration {
+    pub worker_id: String,
+    pub state: String,
+    #[serde(default)]
+    pub lease_expires_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerHeartbeat {
+    pub lease_expires_at: Option<i64>,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootResponse {
     pub root_id: String,
     pub expires_at: i64,
@@ -144,6 +165,65 @@ pub trait GlobalManager {
     ) -> Result<RootResponse, ClientError> {
         Err(ClientError::Transport(
             "lease roots are not supported by this manager".to_string(),
+        ))
+    }
+
+    /// Register a remote compiling worker.
+    fn register_worker(
+        &self,
+        _kind: &str,
+        _endpoint: &str,
+        _capabilities: &[String],
+    ) -> Result<WorkerRegistration, ClientError> {
+        Err(ClientError::Transport(
+            "worker registration is not supported by this manager".to_string(),
+        ))
+    }
+
+    fn heartbeat_worker(&self, _worker_id: &str) -> Result<WorkerHeartbeat, ClientError> {
+        Err(ClientError::Transport(
+            "worker heartbeat is not supported by this manager".to_string(),
+        ))
+    }
+
+    /// Queue an action, optionally with an opaque execution payload.
+    fn queue_action(&self, _action_key: &str, _payload: Option<&str>) -> Result<(), ClientError> {
+        Err(ClientError::Transport(
+            "remote action queueing is not supported by this manager".to_string(),
+        ))
+    }
+
+    fn get_action(&self, _action_key: &str) -> Result<Option<ActionRecord>, ClientError> {
+        Ok(None)
+    }
+
+    fn claim_action(&self, _worker_id: &str) -> Result<Option<ActionRecord>, ClientError> {
+        Err(ClientError::Transport(
+            "action claiming is not supported by this manager".to_string(),
+        ))
+    }
+
+    fn heartbeat_action(
+        &self,
+        _action_key: &str,
+        _worker_id: &str,
+    ) -> Result<ActionRecord, ClientError> {
+        Err(ClientError::Transport(
+            "action heartbeat is not supported by this manager".to_string(),
+        ))
+    }
+
+    fn complete_action(
+        &self,
+        _action_key: &str,
+        _worker_id: &str,
+        _success: bool,
+        _content_hash: Option<&str>,
+        _kind: Option<&str>,
+        _error: Option<&str>,
+    ) -> Result<ActionRecord, ClientError> {
+        Err(ClientError::Transport(
+            "action completion is not supported by this manager".to_string(),
         ))
     }
 }
@@ -272,6 +352,123 @@ impl GlobalManager for HttpGlobalManager {
         });
         let response = ureq::post(&self.url("/v1/roots")).send_json(payload)?;
         Ok(response.into_json()?)
+    }
+
+    fn register_worker(
+        &self,
+        kind: &str,
+        endpoint: &str,
+        capabilities: &[String],
+    ) -> Result<WorkerRegistration, ClientError> {
+        let payload = serde_json::json!({
+            "kind": kind,
+            "endpoint": endpoint,
+            "capabilities": capabilities,
+        });
+        let response = ureq::post(&self.url("/v1/workers")).send_json(payload)?;
+        Ok(response.into_json()?)
+    }
+
+    fn heartbeat_worker(&self, worker_id: &str) -> Result<WorkerHeartbeat, ClientError> {
+        let response =
+            ureq::post(&self.url(&format!("/v1/workers/{worker_id}/heartbeat"))).send_string("")?;
+        Ok(response.into_json()?)
+    }
+
+    fn queue_action(&self, action_key: &str, payload: Option<&str>) -> Result<(), ClientError> {
+        let payload = serde_json::json!({
+            "action_key": action_key,
+            "payload": payload,
+        });
+        ureq::post(&self.url("/v1/actions")).send_json(payload)?;
+        Ok(())
+    }
+
+    fn get_action(&self, action_key: &str) -> Result<Option<ActionRecord>, ClientError> {
+        match ureq::get(&self.url(&format!("/v1/actions/{action_key}"))).call() {
+            Ok(response) => Ok(Some(response.into_json()?)),
+            Err(ureq::Error::Status(404, _)) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn claim_action(&self, worker_id: &str) -> Result<Option<ActionRecord>, ClientError> {
+        let response =
+            ureq::post(&self.url(&format!("/v1/workers/{worker_id}/claim"))).send_string("")?;
+        Ok(response.into_json()?)
+    }
+
+    fn heartbeat_action(
+        &self,
+        action_key: &str,
+        worker_id: &str,
+    ) -> Result<ActionRecord, ClientError> {
+        let payload = serde_json::json!({ "worker_id": worker_id });
+        let response = ureq::post(&self.url(&format!("/v1/actions/{action_key}/heartbeat")))
+            .send_json(payload)?;
+        Ok(response.into_json()?)
+    }
+
+    fn complete_action(
+        &self,
+        action_key: &str,
+        worker_id: &str,
+        success: bool,
+        content_hash: Option<&str>,
+        kind: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<ActionRecord, ClientError> {
+        let payload = serde_json::json!({
+            "worker_id": worker_id,
+            "success": success,
+            "content_hash": content_hash,
+            "kind": kind,
+            "error": error,
+        });
+        let response = ureq::post(&self.url(&format!("/v1/actions/{action_key}/complete")))
+            .send_json(payload)?;
+        Ok(response.into_json()?)
+    }
+}
+
+/// Poll until the action's artifact is published or the action fails.
+pub fn wait_for_action_artifact<M: GlobalManager + ?Sized>(
+    manager: &M,
+    action_key: &str,
+    kind: &str,
+    timeout: Duration,
+) -> Result<ArtifactMetadata, ClientError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let metadata = manager.find_artifact_by_action_key(action_key, kind)?;
+        if let Some(metadata) = metadata {
+            match manager.get_action(action_key)? {
+                Some(action) if action.state == "done" => return Ok(metadata),
+                Some(action) if action.state == "failed" => {
+                    return Err(ClientError::RemoteFailed(
+                        action
+                            .error
+                            .unwrap_or_else(|| "action failed without a message".to_string()),
+                    ));
+                }
+                // The artifact is published but completion has not been
+                // recorded yet; keep polling.
+                Some(_) => {}
+                None => return Ok(metadata),
+            }
+        } else if let Some(action) = manager.get_action(action_key)? {
+            if action.state == "failed" {
+                return Err(ClientError::RemoteFailed(
+                    action
+                        .error
+                        .unwrap_or_else(|| "action failed without a message".to_string()),
+                ));
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(ClientError::Timeout(action_key.to_string()));
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 

@@ -32,7 +32,7 @@ Rust workspace that proves the architecture end to end:
   deduplication;
 - local content-addressed store (CAS);
 - SQLite reference graph with leases, pins, reachability and cost-aware GC;
-- Global Manager HTTP server with dashboard, Prometheus metrics, action/worker
+- Global Manager HTTP server with dashboard, Prometheus metrics, remote action/worker
   endpoints and client;
 - package manifest, lockfile and a deterministic semver resolver;
 - `saq` CLI, including `build`, `run`, `lsp`, `abi` and `package resolve`;

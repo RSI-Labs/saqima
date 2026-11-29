@@ -210,7 +210,7 @@ P1–P4.
 ## What to cut if time is short
 
 1. Web UI (use the JSON API).
-2. Remote workers (local-first is enough for v1).
+2. Resource-aware remote scheduling (remote execution already works).
 3. Cross-version ABI (same-toolchain sharing captures most value).
 4. LTO (correctness first).
 5. Windows.
@@ -238,6 +238,6 @@ P1–P4.
 | P1 | partial: name/type/effect checking, NLL lifetimes, traits (`dyn A + B`, upcasting), associated types, thread-local runtime effects, generics, async state machines and pthread task spawn/join/cancel; explicit lifetimes, dyn associated-type bindings, GATs, work-stealing pools, async drop, aggregate continuation values and answer-type polymorphism pending |
 | P2 | partial: canonical IR v5 → IR-native LLVM → clang executable, async state machines and pthread task runtime; debug info, ThinLTO and formal ABI lowering pending |
 | P3 | partial: ActionKey, interface hash, local action cache, canonical IR, persistent check queries, function-granular value/body reuse, project-wide module/function dependency cache, IR-keyed codegen cache and LRU/byte-budget eviction; cross-package graph and incremental linking pending |
-| P4 | partial: leases, roots, GC, actions, workers, dashboard; remote execution pending |
+| P4 | partial: leases, roots, GC, actions, worker claim/lease/heartbeat/complete, remote source build, dashboard; resource-aware scheduling and sandboxing pending |
 | P5 | partial: manifest/lockfile/resolver and LSP diagnostics; registry, formatter, linter pending |
 | P6 | design + compatibility checker; conformance matrix and cross-version artifacts pending |

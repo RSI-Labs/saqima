@@ -114,6 +114,7 @@ pub struct WorkerRecord {
     pub state: String,
     pub created_at: Timestamp,
     pub last_seen: Timestamp,
+    pub lease_expires_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +126,10 @@ pub struct ActionRecord {
     pub started_at: Option<Timestamp>,
     pub finished_at: Option<Timestamp>,
     pub waiters: u32,
+    pub payload: Option<String>,
+    pub lease_expires_at: Option<Timestamp>,
+    pub attempts: u32,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,11 +232,30 @@ impl Database {
 
     pub fn migrate(&self) -> Result<()> {
         self.conn.execute_batch(SCHEMA)?;
+        self.ensure_column("build_actions", "payload", "TEXT")?;
+        self.ensure_column("build_actions", "lease_expires_at", "INTEGER")?;
+        self.ensure_column("build_actions", "attempts", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("build_actions", "error", "TEXT")?;
+        self.ensure_column("workers", "lease_expires_at", "INTEGER")?;
         self.conn.execute(
-            "INSERT INTO schema_meta(key, value) VALUES('schema_version', '1')
-             ON CONFLICT(key) DO NOTHING",
+            "INSERT INTO schema_meta(key, value) VALUES('schema_version', '2')
+             ON CONFLICT(key) DO UPDATE SET value = '2'",
             [],
         )?;
+        Ok(())
+    }
+
+    fn ensure_column(&self, table: &str, column: &str, definition: &str) -> Result<()> {
+        let mut statement = self.conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let names = statement
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !names.iter().any(|name| name == column) {
+            self.conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -579,7 +603,7 @@ impl Database {
         let trash_artifacts = self.count("SELECT COUNT(*) FROM artifacts WHERE state = 'trash'")?;
         let roots = self.count("SELECT COUNT(*) FROM roots")?;
         let pending_actions =
-            self.count("SELECT COUNT(*) FROM build_actions WHERE state != 'done'")?;
+            self.count("SELECT COUNT(*) FROM build_actions WHERE state IN ('queued', 'running')")?;
         let total_bytes = self.count("SELECT COALESCE(SUM(size), 0) FROM artifacts")?;
         Ok(Stats {
             clients,
@@ -604,6 +628,15 @@ impl Database {
     // -----------------------------------------------------------------
 
     pub fn queue_action(&mut self, action_key: &str, now: Timestamp) -> Result<QueueOutcome> {
+        self.queue_action_with_payload(action_key, now, None)
+    }
+
+    pub fn queue_action_with_payload(
+        &mut self,
+        action_key: &str,
+        now: Timestamp,
+        payload: Option<&str>,
+    ) -> Result<QueueOutcome> {
         let existing: Option<String> = self
             .conn
             .query_row(
@@ -613,16 +646,27 @@ impl Database {
             )
             .optional()?;
         if existing.is_some() {
+            // A failed action can be retried by queueing it again; a running or
+            // completed action is only deduplicated.
             self.conn.execute(
-                "UPDATE build_actions SET waiters = waiters + 1 WHERE action_key = ?1",
-                params![action_key],
+                "UPDATE build_actions
+                 SET waiters = waiters + 1,
+                     payload = COALESCE(?2, payload),
+                     state = CASE WHEN state = 'failed' THEN 'queued' ELSE state END,
+                     error = CASE WHEN state = 'failed' THEN NULL ELSE error END,
+                     worker_id = CASE WHEN state = 'failed' THEN NULL ELSE worker_id END,
+                     started_at = CASE WHEN state = 'failed' THEN NULL ELSE started_at END,
+                     finished_at = CASE WHEN state = 'failed' THEN NULL ELSE finished_at END,
+                     lease_expires_at = CASE WHEN state = 'failed' THEN NULL ELSE lease_expires_at END
+                 WHERE action_key = ?1",
+                params![action_key, payload],
             )?;
             Ok(QueueOutcome::Deduplicated)
         } else {
             self.conn.execute(
-                "INSERT INTO build_actions(action_key, state, created_at, waiters)
-                 VALUES(?1, 'queued', ?2, 1)",
-                params![action_key, now],
+                "INSERT INTO build_actions(action_key, state, created_at, waiters, payload)
+                 VALUES(?1, 'queued', ?2, 1, ?3)",
+                params![action_key, now, payload],
             )?;
             Ok(QueueOutcome::New)
         }
@@ -644,18 +688,152 @@ impl Database {
 
     pub fn complete_action(&mut self, action_key: &str, now: Timestamp) -> Result<()> {
         self.conn.execute(
-            "UPDATE build_actions SET state = 'done', finished_at = ?1
+            "UPDATE build_actions SET state = 'done', finished_at = ?1,
+                    lease_expires_at = NULL, error = NULL
              WHERE action_key = ?2",
             params![now, action_key],
         )?;
         Ok(())
     }
 
+    /// Atomically claim the oldest queued action for a live worker.
+    pub fn claim_action(
+        &mut self,
+        worker_id: &str,
+        now: Timestamp,
+        lease_ttl_secs: i64,
+    ) -> Result<Option<ActionRecord>> {
+        let worker = self
+            .worker(worker_id)?
+            .ok_or_else(|| DbError::ClientNotFound(worker_id.to_string()))?;
+        if worker
+            .lease_expires_at
+            .is_some_and(|expires_at| expires_at <= now)
+        {
+            return Err(DbError::Invalid(format!(
+                "worker `{worker_id}` lease expired"
+            )));
+        }
+        self.requeue_expired_actions(now)?;
+        let action_key: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT action_key FROM build_actions
+                 WHERE state = 'queued'
+                 ORDER BY created_at ASC, rowid ASC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(action_key) = action_key else {
+            self.conn.execute(
+                "UPDATE workers SET state = 'idle', last_seen = ?1,
+                        lease_expires_at = ?2 WHERE id = ?3",
+                params![now, now + lease_ttl_secs, worker_id],
+            )?;
+            return Ok(None);
+        };
+        let lease_expires_at = now + lease_ttl_secs;
+        let claimed = self.conn.execute(
+            "UPDATE build_actions
+             SET state = 'running', worker_id = ?1, started_at = ?2,
+                 lease_expires_at = ?3, attempts = attempts + 1, error = NULL
+             WHERE action_key = ?4 AND state = 'queued'",
+            params![worker_id, now, lease_expires_at, action_key],
+        )?;
+        if claimed == 0 {
+            return Ok(None);
+        }
+        self.conn.execute(
+            "UPDATE workers SET state = 'busy', last_seen = ?1,
+                    lease_expires_at = ?2 WHERE id = ?3",
+            params![now, lease_expires_at, worker_id],
+        )?;
+        self.action(&action_key)
+    }
+
+    pub fn heartbeat_action(
+        &mut self,
+        action_key: &str,
+        worker_id: &str,
+        now: Timestamp,
+        lease_ttl_secs: i64,
+    ) -> Result<ActionRecord> {
+        let lease_expires_at = now + lease_ttl_secs;
+        let updated = self.conn.execute(
+            "UPDATE build_actions SET lease_expires_at = ?1
+             WHERE action_key = ?2 AND worker_id = ?3 AND state = 'running'",
+            params![lease_expires_at, action_key, worker_id],
+        )?;
+        if updated == 0 {
+            return Err(DbError::Invalid(format!(
+                "action `{action_key}` is not running for worker `{worker_id}`"
+            )));
+        }
+        self.conn.execute(
+            "UPDATE workers SET last_seen = ?1, lease_expires_at = ?2 WHERE id = ?3",
+            params![now, lease_expires_at, worker_id],
+        )?;
+        self.action(action_key)?
+            .ok_or_else(|| DbError::Invalid(format!("action `{action_key}` vanished")))
+    }
+
+    pub fn complete_action_by(
+        &mut self,
+        action_key: &str,
+        worker_id: &str,
+        now: Timestamp,
+        success: bool,
+        error: Option<&str>,
+    ) -> Result<ActionRecord> {
+        let state = if success { "done" } else { "failed" };
+        let updated = self.conn.execute(
+            "UPDATE build_actions
+             SET state = ?1, finished_at = ?2, lease_expires_at = NULL, error = ?3
+             WHERE action_key = ?4 AND worker_id = ?5 AND state = 'running'",
+            params![state, now, error, action_key, worker_id],
+        )?;
+        if updated == 0 {
+            return Err(DbError::Invalid(format!(
+                "action `{action_key}` is not running for worker `{worker_id}`"
+            )));
+        }
+        self.conn.execute(
+            "UPDATE workers SET state = 'idle' WHERE id = ?1",
+            params![worker_id],
+        )?;
+        self.action(action_key)?
+            .ok_or_else(|| DbError::Invalid(format!("action `{action_key}` vanished")))
+    }
+
+    /// Return running actions whose lease expired to the queue and mark their
+    /// workers idle. Called by claim and reconcile.
+    pub fn requeue_expired_actions(&mut self, now: Timestamp) -> Result<usize> {
+        let requeued = self.conn.execute(
+            "UPDATE build_actions
+             SET state = 'queued', worker_id = NULL, started_at = NULL,
+                 lease_expires_at = NULL
+             WHERE state = 'running' AND lease_expires_at IS NOT NULL
+               AND lease_expires_at <= ?1",
+            params![now],
+        )?;
+        self.conn.execute(
+            "UPDATE workers SET state = 'idle'
+             WHERE state = 'busy' AND id NOT IN (
+                 SELECT worker_id FROM build_actions
+                 WHERE state = 'running' AND worker_id IS NOT NULL
+             )",
+            [],
+        )?;
+        Ok(requeued)
+    }
+
     pub fn action(&self, action_key: &str) -> Result<Option<ActionRecord>> {
         self.conn
             .query_row(
                 "SELECT action_key, state, worker_id, created_at,
-                        started_at, finished_at, waiters
+                        started_at, finished_at, waiters, payload,
+                        lease_expires_at, attempts, error
                  FROM build_actions WHERE action_key = ?1",
                 params![action_key],
                 action_from_row,
@@ -667,7 +845,8 @@ impl Database {
     pub fn list_actions(&self, limit: u32) -> Result<Vec<ActionRecord>> {
         let mut stmt = self.conn.prepare(
             "SELECT action_key, state, worker_id, created_at,
-                    started_at, finished_at, waiters
+                    started_at, finished_at, waiters, payload,
+                    lease_expires_at, attempts, error
              FROM build_actions ORDER BY created_at DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], action_from_row)?;
@@ -686,20 +865,40 @@ impl Database {
         capabilities: &[String],
         now: Timestamp,
     ) -> Result<WorkerRecord> {
+        self.register_worker_with_lease(kind, endpoint, capabilities, now, 60)
+    }
+
+    pub fn register_worker_with_lease(
+        &mut self,
+        kind: &str,
+        endpoint: &str,
+        capabilities: &[String],
+        now: Timestamp,
+        lease_ttl_secs: i64,
+    ) -> Result<WorkerRecord> {
         let id = Uuid::new_v4().to_string();
         let capabilities = capabilities.join(",");
         self.conn.execute(
-            "INSERT INTO workers(id, kind, endpoint, capabilities, state, created_at, last_seen)
-             VALUES(?1, ?2, ?3, ?4, 'idle', ?5, ?5)",
-            params![id, kind, endpoint, capabilities, now],
+            "INSERT INTO workers(id, kind, endpoint, capabilities, state, created_at, last_seen, lease_expires_at)
+             VALUES(?1, ?2, ?3, ?4, 'idle', ?5, ?5, ?6)",
+            params![id, kind, endpoint, capabilities, now, now + lease_ttl_secs],
         )?;
         self.worker(&id)?.ok_or_else(|| DbError::ClientNotFound(id))
     }
 
     pub fn heartbeat_worker(&mut self, worker_id: &str, now: Timestamp) -> Result<()> {
+        self.heartbeat_worker_with_lease(worker_id, now, 60)
+    }
+
+    pub fn heartbeat_worker_with_lease(
+        &mut self,
+        worker_id: &str,
+        now: Timestamp,
+        lease_ttl_secs: i64,
+    ) -> Result<()> {
         let updated = self.conn.execute(
-            "UPDATE workers SET last_seen = ?1 WHERE id = ?2",
-            params![now, worker_id],
+            "UPDATE workers SET last_seen = ?1, lease_expires_at = ?2 WHERE id = ?3",
+            params![now, now + lease_ttl_secs, worker_id],
         )?;
         if updated == 0 {
             return Err(DbError::ClientNotFound(worker_id.to_string()));
@@ -710,7 +909,8 @@ impl Database {
     pub fn worker(&self, worker_id: &str) -> Result<Option<WorkerRecord>> {
         self.conn
             .query_row(
-                "SELECT id, kind, endpoint, capabilities, state, created_at, last_seen
+                "SELECT id, kind, endpoint, capabilities, state, created_at,
+                        last_seen, lease_expires_at
                  FROM workers WHERE id = ?1",
                 params![worker_id],
                 worker_from_row,
@@ -721,7 +921,8 @@ impl Database {
 
     pub fn list_workers(&self) -> Result<Vec<WorkerRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, kind, endpoint, capabilities, state, created_at, last_seen
+            "SELECT id, kind, endpoint, capabilities, state, created_at,
+                    last_seen, lease_expires_at
              FROM workers ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], worker_from_row)?;
@@ -739,6 +940,10 @@ fn action_from_row(row: &Row<'_>) -> rusqlite::Result<ActionRecord> {
         started_at: row.get(4)?,
         finished_at: row.get(5)?,
         waiters: row.get::<_, i64>(6)? as u32,
+        payload: row.get(7)?,
+        lease_expires_at: row.get(8)?,
+        attempts: row.get::<_, i64>(9)? as u32,
+        error: row.get(10)?,
     })
 }
 
@@ -756,6 +961,7 @@ fn worker_from_row(row: &Row<'_>) -> rusqlite::Result<WorkerRecord> {
         state: row.get(4)?,
         created_at: row.get(5)?,
         last_seen: row.get(6)?,
+        lease_expires_at: row.get(7)?,
     })
 }
 
@@ -858,7 +1064,11 @@ CREATE TABLE IF NOT EXISTS build_actions (
     created_at INTEGER NOT NULL,
     started_at INTEGER,
     finished_at INTEGER,
-    waiters INTEGER NOT NULL DEFAULT 1
+    waiters INTEGER NOT NULL DEFAULT 1,
+    payload TEXT,
+    lease_expires_at INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    error TEXT
 );
 
 CREATE TABLE IF NOT EXISTS workers (
@@ -868,7 +1078,8 @@ CREATE TABLE IF NOT EXISTS workers (
     capabilities TEXT NOT NULL DEFAULT '',
     state TEXT NOT NULL DEFAULT 'idle',
     created_at INTEGER NOT NULL,
-    last_seen INTEGER NOT NULL
+    last_seen INTEGER NOT NULL,
+    lease_expires_at INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_artifacts_content ON artifacts(content_hash);

@@ -90,8 +90,10 @@ The v0 CLI is `saq`.
 saq check <path> [--json] [--query-db <db>] [--functions]
 saq ir <path> [--json] [--functions]
 saq build <path> [--optimization] [--backend llvm|stub] [--output]
-                 [--emit-ir] [--run] [--server URL] [--root DIR]
+                 [--emit-ir] [--run] [--server URL] [--remote] [--root DIR]
                  [--query-db <db>]
+saq worker --server URL [--kind KIND] [--endpoint URL]
+                       [--capability TAG] [--once] [--poll-ms N]
 saq run <path> [--optimization] [--query-db <db>] [-- program args]
 saq interface <path>
 saq abi <path> [--check]
@@ -121,6 +123,11 @@ the deterministic stub path for cache experiments. Async functions are executed
 as resumable state machines in v0; synchronous callers use an inline poll
 bridge and async callers propagate `Pending`. `--server`
 enables shared action lookup and publication through the Global Manager.
+`--remote` queues an `ActionSpec` on the manager and waits for a worker to
+publish the binary; `saq worker` claims actions, compiles the source locally,
+publishes the result and completes the lease. Without `--remote`, a server miss
+is still built locally and then published to the shared cache.
+
 When `<path>` is a directory, `check`/`build`/`run` use the project compiler:
 modules are loaded, ordered, checked and linked together (see
 [`22-project-compiler.md`](22-project-compiler.md)). Project checks accept
@@ -166,6 +173,10 @@ saq cache put examples/hello.sqi
 saq package check examples/saqima.toml
 saq package resolve examples/saqima.toml --registry examples/registry.toml
 saq build examples/hello.sqi --server http://127.0.0.1:7878 --run
+saq build examples/hello.sqi --server http://127.0.0.1:7878 --remote \
+  --output /tmp/hello-remote
+saq worker --server http://127.0.0.1:7878 --kind remote \
+  --endpoint http://127.0.0.1:7879 --capability arm64
 ```
 
 ## Configuration

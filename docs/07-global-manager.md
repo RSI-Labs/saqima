@@ -210,9 +210,14 @@ Worker
   last_seen
 ```
 
-- Workers pull actions or receive them over a persistent connection.
-- A worker lease has a fencing token; a stale worker cannot publish after its
-  lease expires.
+- Workers poll `/v1/workers/{id}/claim`; the claim atomically moves the oldest
+  queued action to `running` and records worker + action leases.
+- Heartbeats extend both leases. A stale worker cannot complete after its
+  action lease expires; reconcile returns the action to `queued` for another
+  worker. Worker id checks act as the fencing token.
+- Leased completion requires the worker to have published the artifact under
+  the action key; completion without an artifact or from the wrong worker is
+  rejected.
 - Outputs are uploaded to CAS before the action is marked complete.
 - Retries are idempotent because the key is stable.
 
@@ -246,10 +251,12 @@ client.
 | POST | `/v1/roots` | add lease/pin/repo root |
 | DELETE | `/v1/roots/{id}` | remove root |
 | GET/POST | `/v1/actions` | list/queue build actions |
-| POST | `/v1/actions/{key}/start` | claim an action for a worker |
-| POST | `/v1/actions/{key}/complete` | mark an action done |
+| POST | `/v1/actions/{key}/start` | legacy start without a lease |
+| POST | `/v1/actions/{key}/heartbeat` | extend a running action lease |
+| POST | `/v1/actions/{key}/complete` | complete/fail; leased completion requires a published artifact |
 | GET/POST | `/v1/workers` | list/register workers |
-| POST | `/v1/workers/{id}/heartbeat` | renew worker liveness |
+| POST | `/v1/workers/{id}/heartbeat` | renew worker lease |
+| POST | `/v1/workers/{id}/claim` | atomically claim the oldest queued action |
 | POST | `/v1/reconcile` | stale-client and lease reconciliation |
 | POST | `/v1/gc` | run GC / purge |
 | GET | `/` | read-only HTML dashboard |
@@ -315,8 +322,9 @@ Do not pretend SQLite is HA. Document the recovery procedure instead.
 | GC endpoint | implemented |
 | suspect/offline reconciliation endpoint | implemented (periodic scanner planned) |
 | worker registry + heartbeat | implemented |
-| resource-aware worker pool | planned |
-| remote execution | planned |
+| worker claim + action lease/heartbeat/complete | implemented |
+| remote source action execution | implemented (polling worker, compiler fingerprint check) |
+| resource-aware worker pool / sandboxing | planned |
 | read-only web dashboard | implemented |
 | Prometheus metrics | implemented |
 | structured tracing | partial (server startup; request spans planned) |

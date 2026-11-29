@@ -70,7 +70,11 @@ CREATE TABLE build_actions (
     created_at INTEGER NOT NULL,
     started_at INTEGER,
     finished_at INTEGER,
-    waiters INTEGER NOT NULL DEFAULT 1
+    waiters INTEGER NOT NULL DEFAULT 1,
+    payload TEXT,                    -- opaque remote ActionSpec JSON
+    lease_expires_at INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    error TEXT
 );
 
 CREATE TABLE workers (
@@ -80,7 +84,8 @@ CREATE TABLE workers (
     capabilities TEXT NOT NULL DEFAULT '',
     state TEXT NOT NULL DEFAULT 'idle',
     created_at INTEGER NOT NULL,
-    last_seen INTEGER NOT NULL
+    last_seen INTEGER NOT NULL,
+    lease_expires_at INTEGER
 );
 ```
 
@@ -316,7 +321,9 @@ with a different local cache gets a shared build.
 POST /v1/actions          {"action_key":"..."}
 GET  /v1/actions/{key}
 GET  /v1/actions?limit=50
-POST /v1/actions/{key}/start     {"worker_id":"..."}
+POST /v1/actions/{key}/start     {"worker_id":"..."}  (legacy)
+POST /v1/actions/{key}/heartbeat {"worker_id":"..."}
+POST /v1/actions/{key}/complete  {"worker_id":"...","success":true,"content_hash":"...","kind":"binary"}
 POST /v1/actions/{key}/complete
 ```
 
@@ -329,6 +336,7 @@ Queueing the same action key twice returns `"outcome":"deduplicated"`; the
 POST /v1/workers          {"kind":"local","endpoint":"...","capabilities":["arm64"]}
 GET  /v1/workers
 POST /v1/workers/{id}/heartbeat
+POST /v1/workers/{id}/claim
 ```
 
 ### Reconciliation

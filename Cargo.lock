@@ -944,6 +944,7 @@ name = "saqima-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "clap",
  "saqima-abi",
  "saqima-build",
@@ -959,6 +960,7 @@ dependencies = [
  "saqima-registry",
  "saqima-server",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1146,6 +1148,7 @@ dependencies = [
  "axum",
  "http-body-util",
  "saqima-cas",
+ "saqima-client",
  "saqima-common",
  "saqima-db",
  "serde",

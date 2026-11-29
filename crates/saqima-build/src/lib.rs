@@ -50,6 +50,53 @@ pub enum Priority {
 }
 
 /// Complete, canonical build identity.
+/// Serializable payload queued for remote action execution.
+///
+/// The server treats this as an opaque string; a worker validates the compiler
+/// fingerprint and target, then compiles the source and publishes the resulting
+/// artifact under the action key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionSpec {
+    pub schema_version: u16,
+    pub module: String,
+    pub source_name: String,
+    pub source: String,
+    pub optimization: String,
+    pub target: String,
+    pub output_kind: String,
+    pub compiler_fingerprint: String,
+}
+
+impl ActionSpec {
+    pub fn binary(
+        module: impl Into<String>,
+        source_name: impl Into<String>,
+        source: impl Into<String>,
+        optimization: impl Into<String>,
+        target: impl Into<String>,
+        compiler_fingerprint: impl Into<String>,
+    ) -> Self {
+        Self {
+            schema_version: 1,
+            module: module.into(),
+            source_name: source_name.into(),
+            source: source.into(),
+            optimization: optimization.into(),
+            target: target.into(),
+            output_kind: "binary".to_string(),
+            compiler_fingerprint: compiler_fingerprint.into(),
+        }
+    }
+
+    pub fn encode(&self) -> String {
+        serde_json::to_string(self).expect("action spec must serialize")
+    }
+
+    pub fn decode(payload: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(payload)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionKey {
     pub schema_version: u16,
