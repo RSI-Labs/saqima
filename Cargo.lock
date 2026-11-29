@@ -1115,10 +1115,14 @@ dependencies = [
 name = "saqima-lsp"
 version = "0.1.0"
 dependencies = [
+ "saqima-ast",
  "saqima-common",
  "saqima-driver",
  "saqima-format",
+ "saqima-interface",
+ "saqima-lexer",
  "saqima-lint",
+ "saqima-parser",
  "serde",
  "serde_json",
  "tempfile",

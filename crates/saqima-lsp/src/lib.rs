@@ -13,6 +13,8 @@ use std::path::Path;
 use saqima_common::Diagnostic;
 use saqima_driver::{Compiler, DriverError, FunctionReuse};
 use saqima_lint::{lint_source_with, LintOptions, PARSE_ERROR};
+
+mod symbols;
 use serde_json::{json, Value};
 
 #[derive(Debug, Default, Clone)]
@@ -112,6 +114,99 @@ impl LanguageServer {
             .collect()
     }
 
+    /// Completion items for the identifier prefix at `position`.
+    pub fn completions(&self, uri: &str, line: usize, character: usize) -> Vec<Value> {
+        let Some(source) = self.document(uri) else {
+            return Vec::new();
+        };
+        // Keep keyword/builtin completion working while the user is editing an
+        // incomplete document; the AST index is only added when parsing works.
+        let index = symbols::SymbolIndex::build(&source).unwrap_or_default();
+        let offset = symbols::offset_at(&source, line, character);
+        let prefix = symbols::prefix_at(&source, offset);
+        index
+            .completions(offset, &prefix)
+            .into_iter()
+            .map(|item| {
+                json!({
+                    "label": item.label,
+                    "kind": item.kind,
+                    "detail": item.detail,
+                    "sortText": format!("{:02}:{}", item.kind, item.detail),
+                })
+            })
+            .collect()
+    }
+
+    /// Resolve the symbol at `position` to its declaration.
+    pub fn definition(&self, uri: &str, line: usize, character: usize) -> Option<Value> {
+        let source = self.document(uri)?;
+        let index = symbols::SymbolIndex::build(&source)?;
+        let offset = symbols::offset_at(&source, line, character);
+        let (name, _) = symbols::identifier_at(&source, offset)?;
+        let definition = index.resolve(&name, offset)?;
+        Some(json!({
+            "uri": uri,
+            "range": span_to_range(&source, definition.span),
+        }))
+    }
+
+    /// Prepare a rename at `position`.
+    pub fn prepare_rename(&self, uri: &str, line: usize, character: usize) -> Option<Value> {
+        let source = self.document(uri)?;
+        let index = symbols::SymbolIndex::build(&source)?;
+        let offset = symbols::offset_at(&source, line, character);
+        let (name, span) = symbols::identifier_at(&source, offset)?;
+        index.resolve(&name, offset)?;
+        Some(json!({
+            "range": span_to_range(&source, span),
+            "placeholder": name,
+        }))
+    }
+
+    /// Rename the symbol at `position` throughout its lexical scope.
+    ///
+    /// Global declarations are renamed at every matching identifier token; local
+    /// declarations are restricted to their enclosing function. This is a
+    /// name-based v0 implementation, not type-directed rename.
+    pub fn rename(
+        &self,
+        uri: &str,
+        line: usize,
+        character: usize,
+        new_name: &str,
+    ) -> Option<Value> {
+        if !symbols::is_valid_identifier(new_name) {
+            return None;
+        }
+        let source = self.document(uri)?;
+        let index = symbols::SymbolIndex::build(&source)?;
+        let offset = symbols::offset_at(&source, line, character);
+        let (name, _) = symbols::identifier_at(&source, offset)?;
+        let definition = index.resolve(&name, offset)?;
+        let scope = if definition.local {
+            definition.scope
+        } else {
+            None
+        };
+        let occurrences = symbols::occurrences(&source, &name, scope);
+        if occurrences.is_empty() {
+            return None;
+        }
+        let edits: Vec<Value> = occurrences
+            .into_iter()
+            .map(|span| {
+                json!({
+                    "range": span_to_range(&source, span),
+                    "newText": new_name,
+                })
+            })
+            .collect();
+        Some(json!({
+            "changes": { uri: edits }
+        }))
+    }
+
     /// Compiler diagnostics plus linter warnings. Linter parse errors are
     /// omitted because the compiler already reports the syntax error.
     pub fn diagnostics(&self, uri: &str, source: &str) -> Vec<Value> {
@@ -194,6 +289,18 @@ fn lint_to_lsp(diagnostic: &saqima_lint::LintDiagnostic, source: &str) -> Value 
         "source": "saqlint",
         "message": &diagnostic.message,
     })
+}
+
+fn lsp_position(message: &Value, pointer: &str) -> (usize, usize) {
+    let line = message
+        .pointer(&format!("{pointer}/line"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let character = message
+        .pointer(&format!("{pointer}/character"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    (line, character)
 }
 
 fn span_to_range(source: &str, span: saqima_common::Span) -> Value {
@@ -289,6 +396,12 @@ pub fn run_loop<R: BufRead, W: Write>(
                                 "textDocumentSync": 1,
                                 "hoverProvider": true,
                                 "definitionProvider": true,
+                                "completionProvider": {
+                                    "triggerCharacters": [".", ":"]
+                                },
+                                "renameProvider": {
+                                    "prepareProvider": true
+                                },
                                 "documentFormattingProvider": true,
                                 "codeActionProvider": true
                             },
@@ -336,10 +449,72 @@ pub fn run_loop<R: BufRead, W: Write>(
                     publish_diagnostics(server, writer, uri, text)?;
                 }
             }
-            Some("textDocument/hover") | Some("textDocument/definition") => {
+            Some("textDocument/hover") => {
                 send(
                     writer,
                     &json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null }),
+                )?;
+            }
+            Some("textDocument/definition") => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let (line, character) = lsp_position(&message, "/params/position");
+                let result = server
+                    .definition(uri, line, character)
+                    .unwrap_or(Value::Null);
+                send(
+                    writer,
+                    &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                )?;
+            }
+            Some("textDocument/completion") => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let (line, character) = lsp_position(&message, "/params/position");
+                let result: Vec<Value> = server.completions(uri, line, character);
+                send(
+                    writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "isIncomplete": false, "items": result }
+                    }),
+                )?;
+            }
+            Some("textDocument/prepareRename") => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let (line, character) = lsp_position(&message, "/params/position");
+                let result = server
+                    .prepare_rename(uri, line, character)
+                    .unwrap_or(Value::Null);
+                send(
+                    writer,
+                    &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                )?;
+            }
+            Some("textDocument/rename") => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let (line, character) = lsp_position(&message, "/params/position");
+                let new_name = message
+                    .pointer("/params/newName")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let result = server
+                    .rename(uri, line, character, new_name)
+                    .unwrap_or(Value::Null);
+                send(
+                    writer,
+                    &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
                 )?;
             }
             Some("textDocument/formatting") => {
@@ -468,6 +643,192 @@ mod tests {
             .iter()
             .find(|message| message["id"] == id)
             .expect("response")
+    }
+
+    const SYMBOLS_SOURCE: &str = "module demo;\n\nfn add(a: i32, b: i32) -> i32 { a + b }\n\nfn main() -> i32 {\n    let value = 1;\n    add(value, 2)\n}\n";
+
+    fn position_of(source: &str, needle: &str, delta: usize) -> (usize, usize) {
+        let offset = source.find(needle).expect("needle") + delta;
+        let before = &source[..offset];
+        let line = before.bytes().filter(|byte| *byte == b'\n').count();
+        let line_start = before.rfind('\n').map(|index| index + 1).unwrap_or(0);
+        let character = source[line_start..offset].encode_utf16().count();
+        (line, character)
+    }
+
+    #[test]
+    fn completion_lists_symbols_locals_and_keywords() {
+        let server = LanguageServer::new();
+        let uri = "file:///symbols.sqi";
+        server.set_document(uri, SYMBOLS_SOURCE);
+        let (line, character) = position_of(SYMBOLS_SOURCE, "add(value", 0);
+        let items = server.completions(uri, line, character);
+        assert!(items.iter().any(|item| item["label"] == "add"));
+        assert!(items.iter().any(|item| item["label"] == "value"));
+        assert!(items.iter().any(|item| item["label"] == "assert"));
+        assert!(items.iter().any(|item| item["label"] == "fn"));
+
+        let (line, character) = position_of(SYMBOLS_SOURCE, "add(value", 2);
+        let items = server.completions(uri, line, character);
+        assert!(items.iter().any(|item| item["label"] == "add"));
+        assert!(!items.iter().any(|item| item["label"] == "fn"));
+        assert!(server.completions("file:///missing.sqi", 0, 0).is_empty());
+
+        // Incomplete source still gets keyword completion.
+        server.set_document("file:///broken.sqi", "module demo; fn main( {");
+        let items = server.completions("file:///broken.sqi", 0, 0);
+        assert!(items.iter().any(|item| item["label"] == "fn"));
+    }
+
+    #[test]
+    fn definition_resolves_functions_and_locals() {
+        let server = LanguageServer::new();
+        let uri = "file:///symbols.sqi";
+        server.set_document(uri, SYMBOLS_SOURCE);
+
+        let (line, character) = position_of(SYMBOLS_SOURCE, "add(value", 0);
+        let definition = server
+            .definition(uri, line, character)
+            .expect("function definition");
+        assert_eq!(definition["uri"], uri);
+        assert_eq!(definition["range"]["start"]["line"], 2);
+        assert_eq!(definition["range"]["start"]["character"], 3);
+
+        let (line, character) = position_of(SYMBOLS_SOURCE, "value, 2", 0);
+        let definition = server
+            .definition(uri, line, character)
+            .expect("local definition");
+        assert_eq!(definition["range"]["start"]["line"], 5);
+        assert_eq!(definition["range"]["start"]["character"], 8);
+    }
+
+    #[test]
+    fn definition_and_rename_return_null_for_unknown_symbols() {
+        let server = LanguageServer::new();
+        let uri = "file:///symbols.sqi";
+        server.set_document(uri, SYMBOLS_SOURCE);
+        let (line, character) = position_of(SYMBOLS_SOURCE, "module", 1);
+        assert!(server.definition(uri, line, character).is_none());
+        assert!(server.rename(uri, line, character, "other").is_none());
+        assert!(server.definition("file:///missing.sqi", 0, 0).is_none());
+    }
+
+    #[test]
+    fn rename_rewrites_declaration_and_uses() {
+        let server = LanguageServer::new();
+        let uri = "file:///symbols.sqi";
+        server.set_document(uri, SYMBOLS_SOURCE);
+        let (line, character) = position_of(SYMBOLS_SOURCE, "add(value", 0);
+        let edit = server.rename(uri, line, character, "sum").expect("rename");
+        let edits = edit["changes"][uri].as_array().expect("edits");
+        assert_eq!(edits.len(), 2);
+        assert!(edits.iter().all(|edit| edit["newText"] == "sum"));
+
+        let (line, character) = position_of(SYMBOLS_SOURCE, "value, 2", 0);
+        let edit = server
+            .rename(uri, line, character, "amount")
+            .expect("local rename");
+        let edits = edit["changes"][uri].as_array().unwrap();
+        assert_eq!(edits.len(), 2);
+    }
+
+    #[test]
+    fn rename_rejects_invalid_identifiers_and_prepares_ranges() {
+        let server = LanguageServer::new();
+        let uri = "file:///symbols.sqi";
+        server.set_document(uri, SYMBOLS_SOURCE);
+        let (line, character) = position_of(SYMBOLS_SOURCE, "add(value", 0);
+        assert!(server.rename(uri, line, character, "let").is_none());
+        assert!(server.rename(uri, line, character, "1bad").is_none());
+        let prepared = server
+            .prepare_rename(uri, line, character)
+            .expect("prepare rename");
+        assert_eq!(prepared["placeholder"], "add");
+        assert_eq!(prepared["range"]["start"]["line"], 6);
+    }
+
+    #[test]
+    fn json_rpc_completion_definition_rename() {
+        let mut input = Vec::new();
+        write_message(
+            &mut input,
+            br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        )
+        .unwrap();
+        let open = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": "file:///symbols.sqi", "text": SYMBOLS_SOURCE } }
+        });
+        write_message(&mut input, serde_json::to_vec(&open).unwrap().as_slice()).unwrap();
+        let position = position_of(SYMBOLS_SOURCE, "add(value", 0);
+        let position_json = json!({ "line": position.0, "character": position.1 });
+        for (id, method) in [
+            (2, "textDocument/completion"),
+            (3, "textDocument/definition"),
+            (4, "textDocument/prepareRename"),
+        ] {
+            let request = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": {
+                    "textDocument": { "uri": "file:///symbols.sqi" },
+                    "position": position_json,
+                }
+            });
+            write_message(&mut input, serde_json::to_vec(&request).unwrap().as_slice()).unwrap();
+        }
+        let rename = json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "textDocument/rename",
+            "params": {
+                "textDocument": { "uri": "file:///symbols.sqi" },
+                "position": position_json,
+                "newName": "sum",
+            }
+        });
+        write_message(&mut input, serde_json::to_vec(&rename).unwrap().as_slice()).unwrap();
+        write_message(
+            &mut input,
+            br#"{"jsonrpc":"2.0","id":6,"method":"shutdown","params":null}"#,
+        )
+        .unwrap();
+        write_message(
+            &mut input,
+            br#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        )
+        .unwrap();
+
+        let mut reader = std::io::Cursor::new(input);
+        let mut output = Vec::new();
+        run_loop(&LanguageServer::new(), &mut reader, &mut output).unwrap();
+        let messages = decode_messages(output);
+        let init = response(&messages, 1);
+        assert!(init["result"]["capabilities"]["completionProvider"].is_object());
+        assert_eq!(
+            init["result"]["capabilities"]["renameProvider"]["prepareProvider"],
+            true
+        );
+        let completion = response(&messages, 2);
+        assert!(completion["result"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["label"] == "add"));
+        let definition = response(&messages, 3);
+        assert_eq!(definition["result"]["range"]["start"]["line"], 2);
+        let prepared = response(&messages, 4);
+        assert_eq!(prepared["result"]["placeholder"], "add");
+        let rename = response(&messages, 5);
+        assert_eq!(
+            rename["result"]["changes"]["file:///symbols.sqi"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]

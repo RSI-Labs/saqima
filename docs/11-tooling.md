@@ -67,12 +67,24 @@ never block on a full project build.
 - `textDocument/codeAction` recomputes lint fixes from the snapshot and returns
   `quickfix` actions with `WorkspaceEdit`s; `missing-docs` insertions are
   marked preferred.
+- `textDocument/completion` builds an AST symbol index (items, fields,
+  variants, trait/effect members, impl methods, parameters, locals) plus
+  keywords/builtins, filtered by the identifier prefix. Incomplete source still
+  gets keyword/builtin completion.
+- `textDocument/definition` resolves the identifier under the cursor to its
+  declaration in the open document.
+- `textDocument/rename` / `textDocument/prepareRename` validate identifiers and
+  return a `WorkspaceEdit`. Module symbols rename by name across the file;
+  locals are restricted to their enclosing function.
 - `read_message` / `write_message` implement `Content-Length` framing.
-- `initialize` advertises `documentFormattingProvider` and
-  `codeActionProvider`.
+- `initialize` advertises `definitionProvider`, `completionProvider`,
+  `renameProvider` (`prepareProvider`) and the formatting/code-action
+  capabilities.
 
-Completion, navigation, rename, semantic tokens and cancellation are still
-planned.
+The symbol index is document-local and name-based: there is no project-wide
+index, type-directed member completion, cross-file definition, or
+shadowing-sensitive local rename yet. Semantic tokens, hover type information,
+signature help and cancellation are still planned.
 
 ## Formatter (`saqfmt`)
 
@@ -266,10 +278,11 @@ status it can poll.
 |---|---|
 | LSP diagnostics + framing | implemented |
 | JSON-RPC initialize / didOpen / didChange / shutdown | implemented |
-| hover / definition | stubbed (returns null) |
+| hover | stubbed (returns null) |
+| definition / completion / rename | implemented (document-local AST index) |
 | formatting (`textDocument/formatting`) | implemented |
 | lint quick fixes (`textDocument/codeAction`) | implemented |
-| completion / rename / semantic tokens | planned |
+| semantic tokens / signature help / cancellation | planned |
 | formatter (`saq fmt` / `saqfmt`) | implemented |
 | linter (`saq lint` / `saqlint`) | implemented (4 AST rules) |
 | test runner (`saq test` / `saqtest`) | implemented |

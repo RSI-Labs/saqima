@@ -5,10 +5,14 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+saqima-ast = { path = "../saqima-ast" }
 saqima-common = { path = "../saqima-common" }
 saqima-driver = { path = "../saqima-driver" }
 saqima-format = { path = "../saqima-format" }
+saqima-interface = { path = "../saqima-interface" }
+saqima-lexer = { path = "../saqima-lexer" }
 saqima-lint = { path = "../saqima-lint" }
+saqima-parser = { path = "../saqima-parser" }
 serde.workspace = true
 serde_json.workspace = true
 

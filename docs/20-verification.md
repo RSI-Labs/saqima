@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (26 crates)
-total tests: 393
+total tests: 399
 ```
 
 Coverage includes:
@@ -72,6 +72,8 @@ Coverage includes:
   caching through `saq test`/`saqtest`;
 - `saqdoc` public-interface extraction with doc comments, JSON/HTML output and
   content hashes;
+- LSP definition, completion and rename backed by a document-local AST symbol
+  index;
 - async task spawn on a work-stealing pool, join/result propagation,
   cooperative cancellation, global shutdown, task async drop and thread-local
   effect handler isolation;
@@ -1418,8 +1420,9 @@ verifies the changed document is formatted on the next request, observes a
 `didClose` returns `null`.
 
 `scripts/check.sh` adds an LSP capability smoke test: it sends `initialize` and
-`exit` over framed stdio and verifies both `documentFormattingProvider` and
-`codeActionProvider` are advertised.
+`exit` over framed stdio and verifies `documentFormattingProvider`,
+`codeActionProvider`, `completionProvider` and `renameProvider` are
+advertised.
 
 Limitations:
 
@@ -1618,6 +1621,88 @@ Limitations: no Markdown output, cross-item links/name-resolved references, doc
 examples/tests, package aggregation or publishing yet. Documentation format
 version is 1; the hash is BLAKE3 over canonical JSON (public interface + docs).
 
+## 4w. LSP definition, completion and rename
+
+`initialize` advertises:
+
+```json
+"definitionProvider": true,
+"completionProvider": { "triggerCharacters": [".", ":"] },
+"renameProvider": { "prepareProvider": true }
+```
+
+The symbol index is built from the parsed AST and covers top-level items, struct
+fields, enum variants, trait/effect members, impl methods, parameters and
+locals. It is rebuilt from the current document snapshot; no disk read is
+needed.
+
+Completion returns definitions, keywords and builtins filtered by the identifier
+prefix:
+
+```text
+$ # cursor after `ad` in `add(value, 2)`
+completion: add, assert, ...
+```
+
+Incomplete source still returns keyword/builtin completions; the AST items are
+added when parsing succeeds.
+
+Definition returns a `Location` for the declaration under the cursor:
+
+```json
+{ "uri": "file:///symbols.sqi", "range": { "start": { "line": 2, "character": 3 } } }
+```
+
+Rename validates the new identifier (`let`, `1bad`, etc. are rejected) and
+returns a `WorkspaceEdit`:
+
+```json
+{
+  "changes": {
+    "file:///symbols.sqi": [
+      { "range": ..., "newText": "sum" },
+      { "range": ..., "newText": "sum" }
+    ]
+  }
+}
+```
+
+Locals rename only within their enclosing function; module-level declarations
+rename every matching identifier token in the document. `prepareRename` returns
+the identifier range and placeholder.
+
+Tests:
+
+```text
+$ cargo test -p saqima-lsp --quiet
+running 18 tests
+..................
+test result: ok. 18 passed
+```
+
+New coverage:
+
+- `completion_lists_symbols_locals_and_keywords`
+- `definition_resolves_functions_and_locals`
+- `definition_and_rename_return_null_for_unknown_symbols`
+- `rename_rewrites_declaration_and_uses`
+- `rename_rejects_invalid_identifiers_and_prepares_ranges`
+- `json_rpc_completion_definition_rename`
+
+The JSON-RPC test sends real framed `initialize`, `didOpen`, completion,
+definition, prepareRename and rename requests, then checks the returned
+capabilities, completion items, definition range and rename edits.
+
+Limitations:
+
+- document-local only: no cross-file/project definition, imports or workspace
+  index;
+- completion is prefix/name-based, not type-directed member completion;
+- rename is name-based; shadowed locals in nested scopes may be renamed
+  together;
+- no hover types, signature help, semantic tokens, completion resolve or
+  cancellation yet.
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -1721,7 +1806,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 26 workspace crates
-~40,000 lines of Rust
+~41,000 lines of Rust
 ```
 
 ## 7. What this does not prove
