@@ -79,6 +79,7 @@ pub fn collect_exports(module: &Module) -> (Externals, Vec<Diagnostic>) {
             trait_impl_modules: checker.trait_impl_modules.clone(),
             trait_assoc_types: checker.trait_assoc_types.clone(),
             assoc_impls: checker.assoc_impls.clone(),
+            multi_shot_effects: checker.multi_shot_effects.clone(),
             effect_methods: checker.effect_methods.clone(),
             effect_impls: checker.effect_impls.clone(),
             effect_impl_modules: checker.effect_impl_modules.clone(),
@@ -172,6 +173,7 @@ pub fn exports_from_program(program: &TypedProgram) -> Externals {
         trait_impl_modules: program.trait_impl_modules.clone(),
         trait_assoc_types: program.trait_assoc_types.clone(),
         assoc_impls: program.assoc_impls.clone(),
+        multi_shot_effects: program.multi_shot_effects.clone(),
         effect_methods: program.effect_methods.clone(),
         effect_impls: program.effect_impls.clone(),
         effect_impl_modules: program.effect_impl_modules.clone(),
@@ -207,6 +209,7 @@ pub struct TypeChecker {
     trait_impl_modules: BTreeMap<String, String>,
     trait_assoc_types: BTreeMap<String, Vec<String>>,
     assoc_impls: BTreeMap<String, AssocImpl>,
+    multi_shot_effects: BTreeSet<String>,
     current_trait: Option<String>,
     current_bounds: BTreeMap<String, Vec<String>>,
     method_traits: BTreeMap<String, String>,
@@ -276,6 +279,7 @@ impl TypeChecker {
             trait_impl_modules: externals.trait_impl_modules.clone(),
             trait_assoc_types: externals.trait_assoc_types.clone(),
             assoc_impls: externals.assoc_impls.clone(),
+            multi_shot_effects: externals.multi_shot_effects.clone(),
             current_trait: None,
             current_bounds: BTreeMap::new(),
             method_traits: BTreeMap::new(),
@@ -375,6 +379,7 @@ impl TypeChecker {
             trait_impl_modules: self.trait_impl_modules.clone(),
             trait_assoc_types: self.trait_assoc_types.clone(),
             assoc_impls: self.assoc_impls.clone(),
+            multi_shot_effects: self.multi_shot_effects.clone(),
             effect_methods: self.effect_methods.clone(),
             effect_impls: self.effect_impls.clone(),
             effect_impl_modules: self.effect_impl_modules.clone(),
@@ -853,6 +858,9 @@ impl TypeChecker {
                 if let Some(trait_name) = &impl_trait {
                     self.method_traits.insert(key.clone(), trait_name.clone());
                 }
+                if let Some(effect_name) = &impl_effect {
+                    self.method_traits.insert(key.clone(), effect_name.clone());
+                }
                 let mut generics = impl_generics.clone();
                 generics.extend(generic_names(&function.generics));
                 self.current_bounds = generic_bounds(&block.generics);
@@ -913,6 +921,26 @@ impl TypeChecker {
                 }
             }
             if let Some(effect_name) = &impl_effect {
+                let uses_resume = block.items.iter().any(|item| {
+                    matches!(item, Item::Fn(function) if function.body.as_ref().is_some_and(block_uses_resume))
+                });
+                if uses_resume {
+                    if let Some(methods) = self.effect_methods.get(effect_name) {
+                        if methods.values().any(|signature| signature.ret != Ty::I32) {
+                            self.error(
+                                "SAQ1028",
+                                "multi-shot effects currently require i32 operation results",
+                                block.span,
+                            );
+                        }
+                    }
+                    let exact = format!("{effect_name}|{}", self_type.display());
+                    self.multi_shot_effects.insert(exact);
+                    if let Ty::Generic(name, _) = &self_type {
+                        self.multi_shot_effects
+                            .insert(format!("{effect_name}|{name}"));
+                    }
+                }
                 let operations = self
                     .effect_methods
                     .get(effect_name)
@@ -1376,7 +1404,10 @@ impl TypeChecker {
             world.insert(format!("assoc-impl:{key}"), fingerprint(binding));
         }
         for key in &self.effect_impls {
-            world.insert(format!("effect-impl:{key}"), presence_fingerprint(key));
+            world.insert(
+                format!("effect-impl:{key}"),
+                fingerprint(&(key, self.multi_shot_effects.contains(key))),
+            );
         }
         world
     }
@@ -1955,12 +1986,45 @@ impl TypeChecker {
                         handler.span,
                     );
                 }
+                let multi_shot = handler_type.as_ref().is_some_and(|type_name| {
+                    let exact = format!("{effect_name}|{}", handler.ty.display());
+                    let head = format!("{effect_name}|{type_name}");
+                    self.multi_shot_effects.contains(&exact)
+                        || self.multi_shot_effects.contains(&head)
+                });
                 self.handled_effects
                     .push(BTreeSet::from([effect_name.clone()]));
                 self.handle_depth += 1;
                 let body = self.check_block(body);
                 self.handle_depth = self.handle_depth.saturating_sub(1);
                 self.handled_effects.pop();
+                if multi_shot {
+                    if body.ty != Ty::I32 {
+                        self.error(
+                            "SAQ1028",
+                            "multi-shot handle bodies currently require an i32 result",
+                            *span,
+                        );
+                    }
+                    if typed_block_has_return(&body) {
+                        self.error(
+                            "SAQ1028",
+                            "`return` inside a multi-shot handle body is not supported",
+                            *span,
+                        );
+                    }
+                    let mut declared = BTreeSet::new();
+                    typed_declared_locals(&body, &mut declared);
+                    let mut used = BTreeSet::new();
+                    typed_used_locals(&body, &mut used);
+                    if used.iter().any(|local| !declared.contains(local)) {
+                        self.error(
+                            "SAQ1028",
+                            "a multi-shot handle body cannot capture outer locals yet",
+                            *span,
+                        );
+                    }
+                }
                 let ty = body.ty.clone();
                 TypedExpr::new(
                     TypedExprKind::HandleEffect {
@@ -2335,6 +2399,9 @@ impl TypeChecker {
                 }
                 if name == "cancel" {
                     return self.check_cancel(args, span);
+                }
+                if name == "resume" {
+                    return self.check_resume(args, span);
                 }
                 if let Some(signature) = builtin_signature(&name) {
                     return self.check_builtin_call(name, signature, args, span);
@@ -3054,6 +3121,57 @@ impl TypeChecker {
                 args: checked,
             },
             signature.ret,
+            span,
+        )
+    }
+
+    fn check_resume(&mut self, args: &[Expr], span: Span) -> TypedExpr {
+        let Some(trait_name) = self.current_trait.clone() else {
+            self.error(
+                "SAQ1028",
+                "`resume` is only valid inside an effect handler method",
+                span,
+            );
+            return TypedExpr::error(span);
+        };
+        if !self.effects.contains(&trait_name) {
+            self.error(
+                "SAQ1028",
+                "`resume` is only valid inside an effect handler method",
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        let result_ty = self.current_ret();
+        if result_ty != Ty::I32 {
+            self.error(
+                "SAQ1028",
+                "multi-shot `resume` currently requires an i32 effect result",
+                span,
+            );
+        }
+        if args.len() != 1 {
+            self.error(
+                "SAQ1005",
+                format!("`resume` expects 1 argument, found {}", args.len()),
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        let mut value = self.check_expr(&args[0], Some(&Ty::I32));
+        value = self.coerce_to(value, &Ty::I32);
+        if !compatible(&Ty::I32, &value.ty) {
+            self.error(
+                "SAQ1004",
+                format!("`resume` expects `i32`, found `{}`", value.ty.display()),
+                value.span,
+            );
+        }
+        TypedExpr::new(
+            TypedExprKind::Resume {
+                value: Box::new(value),
+            },
+            Ty::I32,
             span,
         )
     }
@@ -4500,6 +4618,7 @@ impl DependencyKeys {
                 self.add_expr(call, checker);
             }
             TypedExprKind::CancelTask { task } => self.add_expr(task, checker),
+            TypedExprKind::Resume { value } => self.add_expr(value, checker),
             TypedExprKind::HandleEffect {
                 effect,
                 handler,
@@ -4638,6 +4757,341 @@ impl DependencyKeys {
             | TypedPattern::Bool(_)
             | TypedPattern::Binding(_) => {}
         }
+    }
+}
+
+fn block_uses_resume(block: &Block) -> bool {
+    block.stmts.iter().any(stmt_uses_resume)
+}
+
+fn stmt_uses_resume(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Let(stmt) => stmt.init.as_ref().is_some_and(expr_uses_resume),
+        Stmt::Expr { expr, .. } => expr_uses_resume(expr),
+        Stmt::Return(value, _) => value.as_ref().is_some_and(expr_uses_resume),
+        Stmt::Break(_) => false,
+        Stmt::Continue(_) => false,
+        Stmt::Item(Item::Fn(function)) => function.body.as_ref().is_some_and(block_uses_resume),
+        Stmt::Item(_) => false,
+    }
+}
+
+fn expr_uses_resume(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) | Expr::Path(_) => false,
+        Expr::Call { callee, args, .. } => {
+            matches!(
+                callee.as_ref(),
+                Expr::Path(path)
+                    if path.segments.len() == 1 && path.segments[0].name == "resume"
+            ) || expr_uses_resume(callee)
+                || args.iter().any(expr_uses_resume)
+        }
+        Expr::Binary { lhs, rhs, .. } => expr_uses_resume(lhs) || expr_uses_resume(rhs),
+        Expr::Unary { expr, .. }
+        | Expr::Await { expr, .. }
+        | Expr::Try { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Paren(expr, _) => expr_uses_resume(expr),
+        Expr::Assign { target, value, .. } => expr_uses_resume(target) || expr_uses_resume(value),
+        Expr::Field { base, .. } => expr_uses_resume(base),
+        Expr::Index { base, index, .. } => expr_uses_resume(base) || expr_uses_resume(index),
+        Expr::StructInit { fields, .. } => {
+            fields.iter().any(|field| expr_uses_resume(&field.value))
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            expr_uses_resume(cond)
+                || block_uses_resume(then_branch)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|branch| expr_uses_resume(branch))
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_uses_resume(scrutinee)
+                || arms.iter().any(|arm| {
+                    arm.guard.as_ref().is_some_and(expr_uses_resume) || expr_uses_resume(&arm.body)
+                })
+        }
+        Expr::While { cond, body, .. } => expr_uses_resume(cond) || block_uses_resume(body),
+        Expr::Loop { body, .. } => block_uses_resume(body),
+        Expr::For { iter, body, .. } => expr_uses_resume(iter) || block_uses_resume(body),
+        Expr::Handle { body, handler, .. } => block_uses_resume(body) || expr_uses_resume(handler),
+        Expr::Block(block) | Expr::AsyncBlock { block, .. } => block_uses_resume(block),
+        Expr::Return(value, _) => value.as_ref().is_some_and(|value| expr_uses_resume(value)),
+        Expr::Break(value, _) => value.as_ref().is_some_and(|value| expr_uses_resume(value)),
+        Expr::Tuple(items, _) | Expr::Array { items, .. } => items.iter().any(expr_uses_resume),
+        Expr::Range { start, end, .. } => {
+            start.as_ref().is_some_and(|value| expr_uses_resume(value))
+                || end.as_ref().is_some_and(|value| expr_uses_resume(value))
+        }
+        Expr::Continue(_) => false,
+    }
+}
+
+fn typed_block_has_return(block: &TypedBlock) -> bool {
+    block.stmts.iter().any(typed_stmt_has_return)
+        || block
+            .tail
+            .as_ref()
+            .is_some_and(|expr| typed_expr_has_return(expr))
+}
+
+fn typed_stmt_has_return(stmt: &TypedStmt) -> bool {
+    match stmt {
+        TypedStmt::Let { init, .. } => init.as_ref().is_some_and(typed_expr_has_return),
+        TypedStmt::Expr(expr) => typed_expr_has_return(expr),
+        TypedStmt::While { cond, body, .. } => {
+            typed_expr_has_return(cond) || typed_block_has_return(body)
+        }
+        TypedStmt::Loop { body, .. } => typed_block_has_return(body),
+        TypedStmt::For { iter, body, .. } => {
+            typed_expr_has_return(iter) || typed_block_has_return(body)
+        }
+        TypedStmt::Return(_, _) => true,
+        TypedStmt::Break(_) | TypedStmt::Continue(_) => false,
+    }
+}
+
+fn typed_expr_has_return(expr: &TypedExpr) -> bool {
+    match &expr.kind {
+        TypedExprKind::Return(_) => true,
+        TypedExprKind::Call { args, .. }
+        | TypedExprKind::Builtin { args, .. }
+        | TypedExprKind::EffectCall { args, .. } => args.iter().any(typed_expr_has_return),
+        TypedExprKind::DynamicCall { receiver, args, .. } => {
+            typed_expr_has_return(receiver) || args.iter().any(typed_expr_has_return)
+        }
+        TypedExprKind::Binary { lhs, rhs, .. } => {
+            typed_expr_has_return(lhs) || typed_expr_has_return(rhs)
+        }
+        TypedExprKind::Unary { expr, .. }
+        | TypedExprKind::Cast { expr }
+        | TypedExprKind::Await { expr }
+        | TypedExprKind::Try { expr }
+        | TypedExprKind::DynCoerce { expr, .. }
+        | TypedExprKind::SpawnTask { call: expr, .. }
+        | TypedExprKind::CancelTask { task: expr }
+        | TypedExprKind::Resume { value: expr } => typed_expr_has_return(expr),
+        TypedExprKind::Assign { target, value } => {
+            typed_expr_has_return(target) || typed_expr_has_return(value)
+        }
+        TypedExprKind::Field { base, .. } => typed_expr_has_return(base),
+        TypedExprKind::Index { base, index } => {
+            typed_expr_has_return(base) || typed_expr_has_return(index)
+        }
+        TypedExprKind::Array(items) => items.iter().any(typed_expr_has_return),
+        TypedExprKind::StructInit { fields, .. } => {
+            fields.iter().any(|(_, value)| typed_expr_has_return(value))
+        }
+        TypedExprKind::EnumInit { fields, .. } => fields.iter().any(typed_expr_has_return),
+        TypedExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            typed_expr_has_return(cond)
+                || typed_block_has_return(then_block)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|expr| typed_expr_has_return(expr))
+        }
+        TypedExprKind::Match { scrutinee, arms } => {
+            typed_expr_has_return(scrutinee)
+                || arms.iter().any(|arm| {
+                    arm.guard.as_ref().is_some_and(typed_expr_has_return)
+                        || typed_expr_has_return(&arm.body)
+                })
+        }
+        TypedExprKind::Block(block) | TypedExprKind::HandleEffect { body: block, .. } => {
+            typed_block_has_return(block)
+        }
+        TypedExprKind::Unit
+        | TypedExprKind::Int(_)
+        | TypedExprKind::Float(_)
+        | TypedExprKind::Bool(_)
+        | TypedExprKind::Char(_)
+        | TypedExprKind::Str(_)
+        | TypedExprKind::Local(_)
+        | TypedExprKind::Function(_)
+        | TypedExprKind::Break
+        | TypedExprKind::Continue
+        | TypedExprKind::Error => false,
+    }
+}
+
+fn typed_declared_locals(block: &TypedBlock, out: &mut BTreeSet<LocalId>) {
+    for stmt in &block.stmts {
+        match stmt {
+            TypedStmt::Let { local, .. } => {
+                out.insert(*local);
+            }
+            TypedStmt::While { body, .. } | TypedStmt::Loop { body, .. } => {
+                typed_declared_locals(body, out);
+            }
+            TypedStmt::For { local, body, .. } => {
+                out.insert(*local);
+                typed_declared_locals(body, out);
+            }
+            _ => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        typed_pattern_locals_expr(tail, out);
+    }
+}
+
+fn typed_pattern_locals_expr(expr: &TypedExpr, out: &mut BTreeSet<LocalId>) {
+    match &expr.kind {
+        TypedExprKind::Match { arms, .. } => {
+            for arm in arms {
+                typed_pattern_locals(&arm.pattern, out);
+            }
+        }
+        TypedExprKind::If {
+            then_block,
+            else_branch,
+            ..
+        } => {
+            typed_declared_locals(then_block, out);
+            if let Some(else_branch) = else_branch {
+                typed_pattern_locals_expr(else_branch, out);
+            }
+        }
+        TypedExprKind::Block(block) => typed_declared_locals(block, out),
+        _ => {}
+    }
+}
+
+fn typed_pattern_locals(pattern: &TypedPattern, out: &mut BTreeSet<LocalId>) {
+    match pattern {
+        TypedPattern::Binding(id) => {
+            out.insert(*id);
+        }
+        TypedPattern::EnumVariant { fields, .. } => {
+            for field in fields {
+                typed_pattern_locals(field, out);
+            }
+        }
+        TypedPattern::Struct { fields, .. } => {
+            for (_, field) in fields {
+                typed_pattern_locals(field, out);
+            }
+        }
+        TypedPattern::Wildcard | TypedPattern::Int(_) | TypedPattern::Bool(_) => {}
+    }
+}
+
+fn typed_used_locals(block: &TypedBlock, out: &mut BTreeSet<LocalId>) {
+    for stmt in &block.stmts {
+        match stmt {
+            TypedStmt::Let {
+                init: Some(init), ..
+            } => typed_used_locals_expr(init, out),
+            TypedStmt::Expr(expr) => typed_used_locals_expr(expr, out),
+            TypedStmt::While { cond, body, .. } => {
+                typed_used_locals_expr(cond, out);
+                typed_used_locals(body, out);
+            }
+            TypedStmt::Loop { body, .. } => typed_used_locals(body, out),
+            TypedStmt::For { iter, body, .. } => {
+                typed_used_locals_expr(iter, out);
+                typed_used_locals(body, out);
+            }
+            TypedStmt::Return(Some(value), _) => typed_used_locals_expr(value, out),
+            _ => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        typed_used_locals_expr(tail, out);
+    }
+}
+
+fn typed_used_locals_expr(expr: &TypedExpr, out: &mut BTreeSet<LocalId>) {
+    match &expr.kind {
+        TypedExprKind::Local(id) => {
+            out.insert(*id);
+        }
+        TypedExprKind::Call { args, .. }
+        | TypedExprKind::Builtin { args, .. }
+        | TypedExprKind::EffectCall { args, .. } => {
+            for arg in args {
+                typed_used_locals_expr(arg, out);
+            }
+        }
+        TypedExprKind::DynamicCall { receiver, args, .. } => {
+            typed_used_locals_expr(receiver, out);
+            for arg in args {
+                typed_used_locals_expr(arg, out);
+            }
+        }
+        TypedExprKind::Binary { lhs, rhs, .. } => {
+            typed_used_locals_expr(lhs, out);
+            typed_used_locals_expr(rhs, out);
+        }
+        TypedExprKind::Unary { expr, .. }
+        | TypedExprKind::Cast { expr }
+        | TypedExprKind::Await { expr }
+        | TypedExprKind::Try { expr }
+        | TypedExprKind::DynCoerce { expr, .. }
+        | TypedExprKind::SpawnTask { call: expr, .. }
+        | TypedExprKind::CancelTask { task: expr }
+        | TypedExprKind::Resume { value: expr } => typed_used_locals_expr(expr, out),
+        TypedExprKind::Assign { target, value } => {
+            typed_used_locals_expr(target, out);
+            typed_used_locals_expr(value, out);
+        }
+        TypedExprKind::Field { base, .. } => typed_used_locals_expr(base, out),
+        TypedExprKind::Index { base, index } => {
+            typed_used_locals_expr(base, out);
+            typed_used_locals_expr(index, out);
+        }
+        TypedExprKind::Array(items) => {
+            for item in items {
+                typed_used_locals_expr(item, out);
+            }
+        }
+        TypedExprKind::StructInit { fields, .. } => {
+            for (_, value) in fields {
+                typed_used_locals_expr(value, out);
+            }
+        }
+        TypedExprKind::EnumInit { fields, .. } => {
+            for value in fields {
+                typed_used_locals_expr(value, out);
+            }
+        }
+        TypedExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            typed_used_locals_expr(cond, out);
+            typed_used_locals(then_block, out);
+            if let Some(else_branch) = else_branch {
+                typed_used_locals_expr(else_branch, out);
+            }
+        }
+        TypedExprKind::Match { scrutinee, arms } => {
+            typed_used_locals_expr(scrutinee, out);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    typed_used_locals_expr(guard, out);
+                }
+                typed_used_locals_expr(&arm.body, out);
+            }
+        }
+        TypedExprKind::Block(block) | TypedExprKind::HandleEffect { body: block, .. } => {
+            typed_used_locals(block, out);
+        }
+        TypedExprKind::Return(Some(value)) => typed_used_locals_expr(value, out),
+        _ => {}
     }
 }
 

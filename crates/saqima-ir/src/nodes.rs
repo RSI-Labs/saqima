@@ -39,6 +39,7 @@ pub struct IrProgram {
     pub trait_impl_modules: BTreeMap<String, String>,
     pub trait_assoc_types: BTreeMap<String, Vec<String>>,
     pub assoc_impls: BTreeMap<String, AssocImpl>,
+    pub multi_shot_effects: BTreeSet<String>,
     pub effect_methods: BTreeMap<String, BTreeMap<String, FnSig>>,
     pub effect_impls: BTreeSet<String>,
     pub effect_impl_modules: BTreeMap<String, String>,
@@ -200,6 +201,9 @@ pub enum IrExprKind {
     CancelTask {
         task: Box<IrExpr>,
     },
+    Resume {
+        value: Box<IrExpr>,
+    },
     Try {
         expr: Box<IrExpr>,
     },
@@ -279,6 +283,7 @@ impl From<&TypedProgram> for IrProgram {
             trait_impl_modules: program.trait_impl_modules.clone(),
             trait_assoc_types: program.trait_assoc_types.clone(),
             assoc_impls: program.assoc_impls.clone(),
+            multi_shot_effects: program.multi_shot_effects.clone(),
             effect_methods: program.effect_methods.clone(),
             effect_impls: program.effect_impls.clone(),
             effect_impl_modules: program.effect_impl_modules.clone(),
@@ -499,6 +504,9 @@ impl From<&TypedExprKind> for IrExprKind {
             },
             TypedExprKind::CancelTask { task } => IrExprKind::CancelTask {
                 task: Box::new(IrExpr::from(task.as_ref())),
+            },
+            TypedExprKind::Resume { value } => IrExprKind::Resume {
+                value: Box::new(IrExpr::from(value.as_ref())),
             },
             TypedExprKind::Try { expr } => IrExprKind::Try {
                 expr: Box::new(IrExpr::from(expr.as_ref())),

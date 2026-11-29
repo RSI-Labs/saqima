@@ -17,7 +17,7 @@ and compile to a native executable. It is the contract behind
 | `impl Trait for Type` | yes | static dispatch | yes | methods are statically dispatched by receiver type |
 | `trait` declarations | yes | collected, not checked for coherence | n/a | dynamic dispatch pending |
 | generics | yes | inference + monomorphization + trait bounds | yes | generic structs/enums/functions/methods; imported bodies; bounds checked and propagated |
-| `effect` + `!{...}` | yes | declared/inferred, public enforcement, handler masking | yes | thread-local handler stack, `handle Effect with Handler { ... }`, vtable dispatch |
+| `effect` + `!{...}` | yes | declared/inferred, public enforcement, handler masking | yes | thread-local stack, one-shot + restricted replay multi-shot (`resume`) |
 | `let` / `var` | yes | yes | yes | local inference |
 | `if` / `else` | yes | yes | yes | |
 | `while` / `loop` | yes | yes | yes | `break` / `continue` |
@@ -124,7 +124,7 @@ saq run examples/features.sqi
 3. Trait-object associated-type bindings (`dyn Trait<Item = ...>`), trait
    coherence and generic impls as dynamic-dispatch targets.
 4. Nested enum payloads in codegen.
-5. Work-stealing pools, global executor shutdown, async drop; multi-shot algebraic effects.
+5. Work-stealing pools, global executor shutdown, async drop; general delimited continuations beyond replay multi-shot.
 6. A project-wide function dependency graph and a fully independent canonical IR type system.
 7. Formatter, linter and completion/rename in the LSP.
 8. Remote workers and richer registry operations.

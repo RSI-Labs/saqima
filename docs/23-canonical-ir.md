@@ -32,7 +32,7 @@ debugging.
 `saq ir examples/hello.sqi` prints:
 
 ```text
-saqima-ir v4
+saqima-ir v5
 module example.hello
 
 struct Point {
@@ -49,7 +49,7 @@ fn main() -> i32 {
   example.hello::add(40, 2)
 }
 
-ir hash: 317d3a985db664a3a1ce2d401d58056bf009009942cf3fcb16a24a46dca7603d
+ir hash: 0e98fab288b10db28d10ac01966afb360b86144b00e1e2c2de69da852b2941c9
 ```
 
 The body text uses stable local IDs (`%v0`, `%v1`, ...), canonical type names

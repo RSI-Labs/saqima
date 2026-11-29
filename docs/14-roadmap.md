@@ -235,8 +235,8 @@ P1–P4.
 | Phase | Status |
 |---|---|
 | P0 | done |
-| P1 | partial: name/type/effect checking, NLL lifetimes, traits (`dyn A + B`, upcasting), associated types, thread-local runtime effects, generics, async state machines and pthread task spawn/join/cancel; explicit lifetimes, dyn associated-type bindings, GATs, work-stealing pools, async drop and multi-shot effects pending |
-| P2 | partial: canonical IR v4 → IR-native LLVM → clang executable, async state machines and pthread task runtime; debug info, ThinLTO and formal ABI lowering pending |
+| P1 | partial: name/type/effect checking, NLL lifetimes, traits (`dyn A + B`, upcasting), associated types, thread-local runtime effects, generics, async state machines and pthread task spawn/join/cancel; explicit lifetimes, dyn associated-type bindings, GATs, work-stealing pools, async drop and general delimited continuations pending |
+| P2 | partial: canonical IR v5 → IR-native LLVM → clang executable, async state machines and pthread task runtime; debug info, ThinLTO and formal ABI lowering pending |
 | P3 | partial: ActionKey, interface hash, local action cache, canonical IR, persistent check queries, function-granular value/body reuse, IR-keyed codegen cache and LRU/byte-budget eviction; project-wide dependency graph pending |
 | P4 | partial: leases, roots, GC, actions, workers, dashboard; remote execution pending |
 | P5 | partial: manifest/lockfile/resolver and LSP diagnostics; registry, formatter, linter pending |

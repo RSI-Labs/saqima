@@ -1,6 +1,6 @@
 # 24 — Persistent Query Database
 
-Status: **schema v7 implemented**. Crate: `saqima-query`.
+Status: **schema v8 implemented**. Crate: `saqima-query`.
 
 ## Why a separate database
 
@@ -70,7 +70,7 @@ output.
 
 `last_seq` is a monotonic counter stored in `meta`. SQLite's `now` has
 one-second resolution, which is too coarse to define a deterministic LRU order
-inside one build or test. Opening a database created before schema v7 deletes
+inside one build or test. Opening a database created before schema v8 deletes
 rows whose `schema_version` no longer matches, because their key digests already
 include the old schema version and can never be addressed again.
 
@@ -170,8 +170,8 @@ function bodies: skipped=2 checked=1
   invalidated changing
 
 $ saq query stats --db /tmp/fn.db
-queries: entries=11 bytes=14224 hits=10
-  check: entries=2 bytes=10640 hits=1
+queries: entries=11 bytes=14320 hits=10
+  check: entries=2 bytes=10736 hits=1
   function: entries=4 bytes=967 hits=5
   function-body: entries=4 bytes=2297 hits=2
   function-index: entries=1 bytes=320 hits=2
@@ -192,8 +192,8 @@ function bodies: skipped=1 checked=2
   checked typecheck: base, caller
 
 $ saq query stats --db /tmp/deps.db
-queries: entries=12 bytes=14074 hits=4
-  check: entries=2 bytes=10340 hits=0
+queries: entries=12 bytes=14170 hits=4
+  check: entries=2 bytes=10436 hits=0
   function: entries=5 bytes=1193 hits=1
   function-body: entries=4 bytes=2220 hits=2
   function-index: entries=1 bytes=321 hits=1
@@ -228,14 +228,14 @@ maintenance.
 
 ```text
 $ saq query stats --db /tmp/saqima-query.db
-queries: entries=4 bytes=15222 hits=2
-  check: entries=1 bytes=5782 hits=1
-  codegen: entries=1 bytes=7988 hits=1
+queries: entries=4 bytes=16637 hits=2
+  check: entries=1 bytes=5830 hits=1
+  codegen: entries=1 bytes=9355 hits=1
   function-body: entries=2 bytes=1452 hits=0
 
 $ saq query evict --db /tmp/saqima-query.db --max-entries 2
 evicted: 2
-remaining: entries=2 bytes=13770
+remaining: entries=2 bytes=15185
 ```
 
 ## Driver integration

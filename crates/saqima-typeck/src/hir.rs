@@ -169,6 +169,8 @@ pub struct TypedProgram {
     pub trait_assoc_types: BTreeMap<String, Vec<String>>,
     /// Associated type bindings per trait impl (`Trait|SelfType`).
     pub assoc_impls: BTreeMap<String, AssocImpl>,
+    /// Effect implementations whose methods use `resume` (multi-shot).
+    pub multi_shot_effects: BTreeSet<String>,
     /// Effect operation signatures, keyed by effect then operation.
     pub effect_methods: BTreeMap<String, BTreeMap<String, FnSig>>,
     /// Effect implementation keys (`Effect|HandlerType`).
@@ -193,6 +195,8 @@ pub struct Externals {
     pub trait_assoc_types: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub assoc_impls: BTreeMap<String, AssocImpl>,
+    #[serde(default)]
+    pub multi_shot_effects: BTreeSet<String>,
     pub effect_methods: BTreeMap<String, BTreeMap<String, FnSig>>,
     pub effect_impls: BTreeSet<String>,
     pub effect_impl_modules: BTreeMap<String, String>,
@@ -213,6 +217,7 @@ impl Externals {
             && self.trait_impl_modules.is_empty()
             && self.trait_assoc_types.is_empty()
             && self.assoc_impls.is_empty()
+            && self.multi_shot_effects.is_empty()
             && self.effect_methods.is_empty()
             && self.effect_impls.is_empty()
             && self.effect_impl_modules.is_empty()
@@ -297,6 +302,9 @@ impl Externals {
         }
         for (key, binding) in &other.assoc_impls {
             self.assoc_impls.insert(key.clone(), binding.clone());
+        }
+        for key in &other.multi_shot_effects {
+            self.multi_shot_effects.insert(key.clone());
         }
         for (effect, methods) in &other.effect_methods {
             let entry = self.effect_methods.entry(effect.clone()).or_default();
@@ -504,6 +512,9 @@ pub enum TypedExprKind {
     CancelTask {
         task: Box<TypedExpr>,
     },
+    Resume {
+        value: Box<TypedExpr>,
+    },
     Try {
         expr: Box<TypedExpr>,
     },
@@ -641,6 +652,7 @@ fn shift_expr(expr: &mut TypedExpr, delta: isize) {
         | TypedExprKind::Cast { expr }
         | TypedExprKind::Await { expr }
         | TypedExprKind::CancelTask { task: expr }
+        | TypedExprKind::Resume { value: expr }
         | TypedExprKind::Try { expr }
         | TypedExprKind::Unary { expr, .. }
         | TypedExprKind::Field { base: expr, .. } => shift_expr(expr, delta),

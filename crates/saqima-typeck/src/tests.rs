@@ -1570,3 +1570,100 @@ fn allows_spawning_a_task_that_handles_its_effects() {
     );
     assert_eq!(program.functions["main"].ret, Ty::I32);
 }
+
+#[test]
+fn checks_multishot_effect_resume() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        effect Choose { fn choose() -> i32; }
+        struct Handler {}
+        impl Choose for Handler {
+            fn choose(&self) -> i32 {
+                let a = resume(1);
+                let b = resume(2);
+                a + b
+            }
+        }
+        fn main() -> i32 {
+            handle Choose with Handler {} {
+                let x = Choose.choose();
+                x * 10
+            }
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+    assert!(program.multi_shot_effects.contains("Choose|Handler"));
+}
+
+#[test]
+fn rejects_resume_outside_effect_handler() {
+    assert_error(
+        r#"
+        module demo;
+        fn main() -> i32 { resume(1) }
+        "#,
+        "SAQ1028",
+    );
+}
+
+#[test]
+fn rejects_multishot_body_capturing_outer_locals() {
+    assert_error(
+        r#"
+        module demo;
+        effect Choose { fn choose() -> i32; }
+        struct Handler {}
+        impl Choose for Handler {
+            fn choose(&self) -> i32 {
+                resume(1) + resume(2)
+            }
+        }
+        fn main() -> i32 {
+            let outside = 10;
+            handle Choose with Handler {} {
+                let x = Choose.choose();
+                x * outside
+            }
+        }
+        "#,
+        "SAQ1028",
+    );
+}
+
+#[test]
+fn rejects_non_i32_multishot_result() {
+    assert_error(
+        r#"
+        module demo;
+        effect Choice { fn choose() -> bool; }
+        struct Handler {}
+        impl Choice for Handler {
+            fn choose(&self) -> bool { resume(true) }
+        }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1028",
+    );
+}
+
+#[test]
+fn rejects_return_inside_multishot_body() {
+    assert_error(
+        r#"
+        module demo;
+        effect Choose { fn choose() -> i32; }
+        struct Handler {}
+        impl Choose for Handler {
+            fn choose(&self) -> i32 { resume(1) }
+        }
+        fn main() -> i32 {
+            handle Choose with Handler {} {
+                return 1;
+            }
+        }
+        "#,
+        "SAQ1028",
+    );
+}

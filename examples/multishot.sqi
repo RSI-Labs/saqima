@@ -1,0 +1,22 @@
+module example.multishot;
+
+effect Choose {
+    fn choose() -> i32;
+}
+
+struct Handler {}
+
+impl Choose for Handler {
+    fn choose(&self) -> i32 {
+        let first = resume(1);
+        let second = resume(2);
+        first + second
+    }
+}
+
+fn main() -> i32 {
+    handle Choose with Handler {} {
+        let x = Choose.choose();
+        x * 10
+    }
+}

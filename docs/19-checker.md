@@ -387,10 +387,63 @@ frame = { effect_id: i32, context: ptr, vtable: ptr }
 - Runtime definitions are emitted once per executable (the module containing
   `main` in project builds); other modules emit declarations.
 
+### Multi-shot handlers
+
+A handler method may call `resume(value)`:
+
+```rust
+effect Choose { fn choose() -> i32; }
+struct Handler {}
+
+impl Choose for Handler {
+    fn choose(&self) -> i32 {
+        let first = resume(1);
+        let second = resume(2);
+        first + second
+    }
+}
+
+fn main() -> i32 {
+    handle Choose with Handler {} {
+        let x = Choose.choose();
+        x * 10
+    }
+}
+```
+
+The handler is marked multi-shot when any of its methods contains `resume`.
+The handle body is compiled as an internal function and runs with a replay
+context:
+
+```text
+%saq.mctx = { body_fn, handler_context, vtable, log_len, call_index, [64 x i64] }
+```
+
+- The first direct effect call dispatches to the handler method.
+- `resume(v)` appends `v` to the replay log, resets the call index and re-runs
+  the handle body function from the start.
+- The body consumes logged values at direct effect calls; when it reaches the
+  end, the continuation result is returned to `resume`.
+- A handler may call `resume` multiple times; each call re-runs the continuation
+  and returns its result. The handler return value becomes the handle result.
+- The replay log is thread-local through the handler call context; `resume`
+  outside a handler reports `SAQ1028`.
+
+Restrictions in v0:
+
+- operation results and the handle body must be `i32`;
+- the handle body cannot capture outer locals, contain `return`, or contain
+  `await`;
+- only direct effect calls in the handle body are intercepted; an effect call
+  through a callee still uses the ordinary handler stack;
+- the replay log holds at most 64 resumptions;
+- replay re-executes side effects in the handle body before the effect call;
+  handlers should be written with that in mind.
+
 ### Limitations
 
-- handlers are single-shot capability handlers: no continuation capture,
-  resume or multi-shot algebraic effects;
+- multi-shot is the restricted replay form above; no general delimited
+  continuations or cross-module continuation transfer;
 - the handler stack is thread-local; handlers are not inherited by spawned
   tasks;
 - nested handlers cannot be removed early, and `return` cannot cross a handler;

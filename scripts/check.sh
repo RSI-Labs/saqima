@@ -47,6 +47,10 @@ echo "==> async task spawn smoke test"
 cargo run -p saqima-cli -- build examples/tasks.sqi --optimization release \
   --output /tmp/saqima-check-tasks
 
+echo "==> multi-shot effect smoke test"
+cargo run -p saqima-cli -- build examples/multishot.sqi --optimization release \
+  --output /tmp/saqima-check-multishot
+
 echo "==> effectful task isolation smoke test"
 cargo run -p saqima-cli -- build examples/tasks_effects.sqi --optimization release \
   --output /tmp/saqima-check-tasks-effects
