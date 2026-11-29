@@ -1,6 +1,6 @@
 # 24 — Persistent Query Database
 
-Status: **v1 implemented**. Crate: `saqima-query`.
+Status: **schema v2 implemented**. Crate: `saqima-query`.
 
 ## Why a separate database
 
@@ -14,9 +14,9 @@ deleting a build output and vice versa.
 
 ```text
 QueryKey
-  kind          check | interface | ir | codegen | ...
+  kind          check | codegen | interface | ...
   module        module or fallback name
-  input_hash    source/content identity
+  input_hash    semantic input identity
   compiler      compiler fingerprint (includes target)
   schema        query schema version
 ```
@@ -24,6 +24,18 @@ QueryKey
 The row key is `BLAKE3(canonical_json(QueryKey))`. Every semantic input is in
 the key. A compiler upgrade, target change or schema bump is a miss by
 construction.
+
+The two kinds currently populated by the driver use different input identities:
+
+| kind | input hash | meaning |
+|---|---|---|
+| `check` | source content | interface, ABI, typed HIR, canonical IR, diagnostics |
+| `codegen` | `BLAKE3(ir_hash, CodegenOptions)` | textual LLVM IR |
+
+`codegen` is deliberately keyed by canonical IR rather than source: a
+whitespace-only or comment-only edit misses `check` but hits `codegen`, because
+the IR is unchanged. Including the full option set means an optimization level,
+target or effect-runtime change is a different query.
 
 ## Schema
 
@@ -39,13 +51,49 @@ CREATE TABLE queries (
     value_hash TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     last_used INTEGER NOT NULL,
-    hits INTEGER NOT NULL DEFAULT 0
+    hits INTEGER NOT NULL DEFAULT 0,
+    last_seq INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE meta (
+    key TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
 );
 ```
 
 SQLite runs in WAL mode. The value hash is verified on every read; a corrupted
 row is deleted and reported as a miss instead of returning wrong compiler
 output.
+
+`last_seq` is a monotonic counter stored in `meta`. SQLite's `now` has
+one-second resolution, which is too coarse to define a deterministic LRU order
+inside one build or test. Opening a database created before schema v2 adds the
+column and deletes rows whose `schema_version` no longer matches, because their
+key digests already include the old schema version and can never be addressed
+again.
+
+## Eviction and quotas
+
+```rust
+let evicted = database.enforce_quota(Some(10_000), Some(512 * 1024 * 1024))?;
+```
+
+`enforce_quota(max_entries, max_bytes)` deletes least-recently-used rows until
+both limits hold. `None` disables a limit. `stats_by_kind()` reports entries,
+bytes and hits per kind; `prune_kind(kind)` drops one kind. Eviction is explicit
+(CLI or an embedding server), not a background thread, so a read never blocks on
+maintenance.
+
+```text
+$ saq query stats --db /tmp/saqima-query.db
+queries: entries=2 bytes=8676 hits=4
+  check: entries=1 bytes=4172 hits=3
+  codegen: entries=1 bytes=4504 hits=1
+
+$ saq query evict --db /tmp/saqima-query.db --max-entries 1
+evicted: 1
+remaining: entries=1 bytes=4504
+```
 
 ## Driver integration
 
@@ -59,7 +107,15 @@ output.
 5. on miss, runs the frontend/checker/IR projection, serializes the result and
    upserts it.
 
-`Compiler::query_hits`, `query_misses`, `query_errors` and `query_stats` expose
+`Compiler::emit_llvm_ir` uses the same database for codegen:
+
+1. derives the canonical IR hash from the checked output;
+2. hashes `(ir_hash, CodegenOptions)` into the `codegen` key;
+3. on hit, returns the cached IR text and increments codegen hit counters;
+4. on miss, emits IR, stores it and returns it.
+
+`Compiler::query_hits`, `query_misses`, `query_errors`, `query_stats`,
+`codegen_query_hits`, `codegen_query_misses` and `codegen_query_errors` expose
 observability. Compiler clones share the database and counters.
 
 The language server uses the same compiler:
@@ -75,7 +131,10 @@ buffers.
 
 ```bash
 saq check examples/hello.sqi --query-db /tmp/saqima-query.db
+saq build examples/hello.sqi --query-db /tmp/saqima-query.db
+saq run examples/hello.sqi --query-db /tmp/saqima-query.db
 saq ir examples/hello.sqi
+saq query stats|evict|prune|clear --db /tmp/saqima-query.db
 ```
 
 First check:
@@ -90,25 +149,52 @@ Second check:
 query cache: hits=1 misses=0 entries=1
 ```
 
-A changed source increments misses and entries. The value is stored in the
-same SQLite file and survives process exit.
+A build with a fresh CAS root but the same query database reuses codegen:
 
-## Cross-process test
+```text
+$ saq build examples/hello.sqi --root /tmp/root-a --query-db /tmp/q.db
+codegen cache: miss (hits=0 misses=1)
 
-`query_database_memoizes_checks_across_compilers` in the driver:
+$ saq build examples/hello.sqi --root /tmp/root-b --query-db /tmp/q.db
+codegen cache: hit (hits=1 misses=0)
+```
+
+The cached IR text is passed directly to `clang` through
+`compile_ir_text_to_executable`, so a codegen hit skips emission, not just
+hashing.
+
+`saq ir --functions` prints the per-function canonical hashes that will back
+function-granular queries:
+
+```text
+$ saq ir examples/hello.sqi --functions
+add b2fcc8cf915014aa5ecbbb593c625d126a899b20479045495d19f564e9a20fc9
+main 14fb5bdf0e6b9861a427278e2ab2cf0c16d471420051339d03f97698c225fb9c
+```
+
+## Cross-process tests
+
+`codegen_ir_is_memoized_across_compilers` in the driver:
 
 1. opens a database in a temporary directory;
-2. checks a source twice (miss then hit);
-3. drops the compiler, reopens the database, and checks again (hit);
-4. changes the source and asserts a miss plus a new entry.
+2. checks and emits IR (miss);
+3. emits again (hit);
+4. drops the compiler, reopens the database, checks (hit) and emits (hit).
 
-The LSP test `diagnostics_are_memoized_in_the_persistent_database` covers the
-same behavior through `LanguageServer`.
+`codegen_cache_survives_whitespace_only_edits` proves the IR-keyed identity:
+the check misses, the IR hash is unchanged, and codegen hits.
+`query_database_memoizes_checks_across_compilers` covers check persistence and
+source changes. The LSP test
+`diagnostics_are_memoized_in_the_persistent_database` covers the same behavior
+through `LanguageServer`.
+
+`crates/saqima-query` additionally tests LRU order, byte budgets, no-op quotas,
+per-kind stats, kind pruning and old-schema cleanup.
 
 ## Security and correctness
 
 - A query value is validated against its stored BLAKE3 digest on every read.
-- The key includes the schema version; incompatible rows are ignored.
+- The key includes the schema version; incompatible rows are deleted on open.
 - The compiler fingerprint includes the target triple; cross-target values do
   not collide.
 - The database is local and untrusted values are not loaded across trust
@@ -116,12 +202,13 @@ same behavior through `LanguageServer`.
 
 ## Current limitations
 
-- Only check/IR results are memoized; per-function and codegen query caching is
-  the next granularity step.
-- There is no eviction, size budget or LRU policy yet; `QueryStats` provides the
-  data needed to add one.
-- The IR is stored inside `CheckOutput`; a separate `ir` query kind is reserved
-  for future MIR/codegen artifacts.
+- Function-granular identity is available, but function-level query reuse is
+  not wired yet; a module edit still re-checks the whole module.
+- The LLVM backend consumes typed HIR, not `CanonicalModule` directly. The
+  cached artifact is the emitted IR, not an IR-native codegen result.
+- The IR is stored inside `CheckOutput`; a separate `ir` kind is reserved for
+  MIR/codegen artifacts.
+- Eviction is synchronous and caller-driven; there is no background compactor.
 - No cross-process locking beyond SQLite WAL; concurrent writers serialize.
 
 ## Tests
@@ -132,6 +219,7 @@ same behavior through `LanguageServer`.
 - key sensitivity to kind/module/input/compiler;
 - persistence across reopen;
 - corrupted-value detection and row removal;
-- clear/remove.
+- clear/remove;
+- LRU eviction, byte budgets, per-kind stats, kind pruning, schema cleanup.
 
-Driver and LSP tests cover end-to-end memoization and changes.
+Driver and LSP tests cover end-to-end check and codegen memoization.

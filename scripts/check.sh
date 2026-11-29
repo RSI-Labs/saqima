@@ -51,6 +51,22 @@ rm -f /tmp/saqima-check-query.db /tmp/saqima-check-query.db-shm /tmp/saqima-chec
 cargo run -p saqima-cli -- check examples/hello.sqi --query-db /tmp/saqima-check-query.db
 cargo run -p saqima-cli -- check examples/hello.sqi --query-db /tmp/saqima-check-query.db
 
+echo "==> codegen query cache smoke test"
+rm -rf /tmp/saqima-check-codegen-root-a /tmp/saqima-check-codegen-root-b
+cargo run -p saqima-cli -- build examples/hello.sqi --optimization release \
+  --root /tmp/saqima-check-codegen-root-a \
+  --query-db /tmp/saqima-check-query.db \
+  --output /tmp/saqima-check-codegen-a
+cargo run -p saqima-cli -- build examples/hello.sqi --optimization release \
+  --root /tmp/saqima-check-codegen-root-b \
+  --query-db /tmp/saqima-check-query.db \
+  --output /tmp/saqima-check-codegen-b
+cargo run -p saqima-cli -- query stats --db /tmp/saqima-check-query.db
+
+echo "==> query eviction smoke test"
+cargo run -p saqima-cli -- query evict --db /tmp/saqima-check-query.db --max-entries 1
+cargo run -p saqima-cli -- query stats --db /tmp/saqima-check-query.db
+
 echo "==> multi-module project check"
 cargo run -p saqima-cli -- check examples/project
 

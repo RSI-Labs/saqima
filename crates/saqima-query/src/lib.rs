@@ -14,7 +14,7 @@ use saqima_common::{hash_bytes, hash_canonical_json, to_hex, ContentHash};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub const QUERY_SCHEMA_VERSION: u32 = 1;
+pub const QUERY_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Error)]
 pub enum QueryError {
@@ -74,6 +74,16 @@ pub struct QueryStats {
     pub total_hits: u64,
 }
 
+/// Per-kind accounting used by eviction reports and the `saq query stats`
+/// command.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KindStats {
+    pub kind: String,
+    pub entries: u64,
+    pub bytes: u64,
+    pub total_hits: u64,
+}
+
 /// SQLite-backed memoization store.
 #[derive(Debug)]
 pub struct QueryDatabase {
@@ -125,13 +135,64 @@ impl QueryDatabase {
                 value_hash TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
                 last_used INTEGER NOT NULL,
-                hits INTEGER NOT NULL DEFAULT 0
+                hits INTEGER NOT NULL DEFAULT 0,
+                last_seq INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value INTEGER NOT NULL
+            );
+            INSERT OR IGNORE INTO meta(key, value) VALUES('use_seq', 0);
             CREATE INDEX IF NOT EXISTS idx_queries_kind ON queries(kind);
             CREATE INDEX IF NOT EXISTS idx_queries_module ON queries(module);
             "#,
         )?;
+
+        // Databases created before schema v2 have no `last_seq` column. Add
+        // it, then drop rows from older schemas: their keys are no longer
+        // reachable because the key digest includes the schema version.
+        let mut columns = Vec::new();
+        {
+            let mut statement = self.conn.prepare("PRAGMA table_info(queries)")?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
+            for row in rows {
+                columns.push(row?);
+            }
+        }
+        if !columns.iter().any(|column| column == "last_seq") {
+            self.conn.execute(
+                "ALTER TABLE queries ADD COLUMN last_seq INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        self.conn.execute(
+            "DELETE FROM queries WHERE schema_version != ?1",
+            params![QUERY_SCHEMA_VERSION as i64],
+        )?;
+        self.conn.execute(
+            "UPDATE meta SET value = MAX(value, COALESCE((SELECT MAX(last_seq) FROM queries), 0)) WHERE key = 'use_seq'",
+            [],
+        )?;
+        self.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_queries_last_seq ON queries(last_seq);",
+        )?;
         Ok(())
+    }
+
+    /// Monotonic, process-independent recency counter. SQLite's `now` has
+    /// one-second resolution, which is too coarse to define a deterministic
+    /// LRU order inside a single test or build.
+    fn next_seq(&mut self) -> Result<i64> {
+        self.conn.execute(
+            "UPDATE meta SET value = value + 1 WHERE key = 'use_seq'",
+            [],
+        )?;
+        let seq =
+            self.conn
+                .query_row("SELECT value FROM meta WHERE key = 'use_seq'", [], |row| {
+                    row.get(0)
+                })?;
+        Ok(seq)
     }
 
     /// Fetch a value and validate its stored digest. A corrupted row is removed
@@ -155,9 +216,10 @@ impl QueryDatabase {
                 .execute("DELETE FROM queries WHERE key = ?1", params![digest])?;
             return Ok(None);
         }
+        let seq = self.next_seq()?;
         self.conn.execute(
-            "UPDATE queries SET last_used = strftime('%s','now'), hits = hits + 1 WHERE key = ?1",
-            params![digest],
+            "UPDATE queries SET last_used = strftime('%s','now'), last_seq = ?2, hits = hits + 1 WHERE key = ?1",
+            params![digest, seq],
         )?;
         Ok(Some(value))
     }
@@ -165,16 +227,18 @@ impl QueryDatabase {
     pub fn put(&mut self, key: &QueryKey, value: &[u8]) -> Result<()> {
         let digest = key.digest().to_hex();
         let value_hash = to_hex(&hash_bytes(value));
+        let seq = self.next_seq()?;
         self.conn.execute(
             "INSERT INTO queries(
                 key, kind, module, input_hash, compiler, schema_version,
-                value, value_hash, created_at, last_used, hits
+                value, value_hash, created_at, last_used, hits, last_seq
              ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                      strftime('%s','now'), strftime('%s','now'), 0)
+                      strftime('%s','now'), strftime('%s','now'), 0, ?9)
              ON CONFLICT(key) DO UPDATE SET
                 value = excluded.value,
                 value_hash = excluded.value_hash,
-                last_used = excluded.last_used",
+                last_used = excluded.last_used,
+                last_seq = excluded.last_seq",
             params![
                 digest,
                 key.kind,
@@ -184,6 +248,7 @@ impl QueryDatabase {
                 key.schema as i64,
                 value,
                 value_hash,
+                seq,
             ],
         )?;
         Ok(())
@@ -212,6 +277,81 @@ impl QueryDatabase {
             bytes: bytes as u64,
             total_hits: hits as u64,
         })
+    }
+
+    pub fn stats_by_kind(&self) -> Result<Vec<KindStats>> {
+        let mut statement = self.conn.prepare(
+            "SELECT kind, COUNT(*), COALESCE(SUM(LENGTH(value)), 0), COALESCE(SUM(hits), 0)
+             FROM queries GROUP BY kind ORDER BY kind",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(KindStats {
+                kind: row.get(0)?,
+                entries: row.get::<_, i64>(1)? as u64,
+                bytes: row.get::<_, i64>(2)? as u64,
+                total_hits: row.get::<_, i64>(3)? as u64,
+            })
+        })?;
+        let mut stats = Vec::new();
+        for row in rows {
+            stats.push(row?);
+        }
+        Ok(stats)
+    }
+
+    /// Delete every entry of one query kind. Returns the number of rows.
+    pub fn prune_kind(&mut self, kind: &str) -> Result<u64> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM queries WHERE kind = ?1", params![kind])? as u64)
+    }
+
+    /// Evict least-recently-used entries until both quotas hold. Recency is the
+    /// monotonic `last_seq` value, so the order is deterministic even when
+    /// several writes happen in the same wall-clock second. `None` disables a
+    /// quota. Returns the number of evicted entries.
+    pub fn enforce_quota(
+        &mut self,
+        max_entries: Option<u64>,
+        max_bytes: Option<u64>,
+    ) -> Result<u64> {
+        let stats = self.stats()?;
+        let entries_ok = max_entries.is_none_or(|limit| stats.entries <= limit);
+        let bytes_ok = max_bytes.is_none_or(|limit| stats.bytes <= limit);
+        if entries_ok && bytes_ok {
+            return Ok(0);
+        }
+
+        let rows: Vec<(String, i64)> = {
+            let mut statement = self.conn.prepare(
+                "SELECT key, LENGTH(value) FROM queries ORDER BY last_seq ASC, created_at ASC",
+            )?;
+            let mapped = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let mut rows = Vec::new();
+            for row in mapped {
+                rows.push(row?);
+            }
+            rows
+        };
+
+        let mut entries = stats.entries;
+        let mut bytes = stats.bytes;
+        let mut victims = Vec::new();
+        for (key, size) in rows {
+            let entries_ok = max_entries.is_none_or(|limit| entries <= limit);
+            let bytes_ok = max_bytes.is_none_or(|limit| bytes <= limit);
+            if entries_ok && bytes_ok {
+                break;
+            }
+            entries = entries.saturating_sub(1);
+            bytes = bytes.saturating_sub(size.max(0) as u64);
+            victims.push(key);
+        }
+        for key in &victims {
+            self.conn
+                .execute("DELETE FROM queries WHERE key = ?1", params![key])?;
+        }
+        Ok(victims.len() as u64)
     }
 }
 
@@ -309,6 +449,96 @@ mod tests {
         let mut db = QueryDatabase::open_in_memory().unwrap();
         db.put(&key("check", "demo", "a"), b"a").unwrap();
         db.clear().unwrap();
+        assert_eq!(db.stats().unwrap().entries, 0);
+    }
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use super::*;
+    use saqima_common::hash_str;
+
+    fn key(kind: &str, module: &str, source: &str) -> QueryKey {
+        QueryKey::new(
+            kind,
+            module,
+            ContentHash::new(hash_str(source)),
+            "saqc 0.1.0",
+        )
+    }
+
+    #[test]
+    fn evicts_least_recently_used_first() {
+        let mut db = QueryDatabase::open_in_memory().unwrap();
+        let a = key("check", "a", "a");
+        let b = key("check", "b", "b");
+        let c = key("check", "c", "c");
+        db.put(&a, b"aaaa").unwrap();
+        db.put(&b, b"bbbb").unwrap();
+        db.put(&c, b"cccc").unwrap();
+        // Refresh `a`; `b` becomes the least recently used entry.
+        assert_eq!(db.get(&a).unwrap(), Some(b"aaaa".to_vec()));
+
+        let evicted = db.enforce_quota(Some(2), None).unwrap();
+        assert_eq!(evicted, 1);
+        assert_eq!(db.get(&a).unwrap(), Some(b"aaaa".to_vec()));
+        assert_eq!(db.get(&b).unwrap(), None);
+        assert_eq!(db.get(&c).unwrap(), Some(b"cccc".to_vec()));
+        assert_eq!(db.stats().unwrap().entries, 2);
+    }
+
+    #[test]
+    fn evicts_until_the_byte_budget_holds() {
+        let mut db = QueryDatabase::open_in_memory().unwrap();
+        for index in 0..4 {
+            let key = key("codegen", &format!("m{index}"), &format!("s{index}"));
+            db.put(&key, &[b'x'; 100]).unwrap();
+        }
+        let evicted = db.enforce_quota(None, Some(150)).unwrap();
+        assert_eq!(evicted, 3);
+        let stats = db.stats().unwrap();
+        assert_eq!(stats.entries, 1);
+        assert!(stats.bytes <= 150);
+    }
+
+    #[test]
+    fn quota_is_a_noop_when_within_budget() {
+        let mut db = QueryDatabase::open_in_memory().unwrap();
+        db.put(&key("check", "demo", "source"), b"value").unwrap();
+        assert_eq!(db.enforce_quota(Some(10), Some(1024)).unwrap(), 0);
+        assert_eq!(db.stats().unwrap().entries, 1);
+    }
+
+    #[test]
+    fn reports_per_kind_stats_and_prunes_one_kind() {
+        let mut db = QueryDatabase::open_in_memory().unwrap();
+        db.put(&key("check", "demo", "a"), b"aaaa").unwrap();
+        db.put(&key("codegen", "demo", "a"), b"12345678").unwrap();
+        let stats = db.stats_by_kind().unwrap();
+        assert_eq!(stats.len(), 2);
+        assert_eq!(stats[0].kind, "check");
+        assert_eq!(stats[0].bytes, 4);
+        assert_eq!(stats[1].kind, "codegen");
+        assert_eq!(stats[1].bytes, 8);
+
+        assert_eq!(db.prune_kind("check").unwrap(), 1);
+        let stats = db.stats_by_kind().unwrap();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].kind, "codegen");
+    }
+
+    #[test]
+    fn opening_an_old_schema_drops_unreachable_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("query.db");
+        {
+            let mut db = QueryDatabase::open(&path).unwrap();
+            db.put(&key("check", "demo", "a"), b"value").unwrap();
+            db.conn
+                .execute("UPDATE queries SET schema_version = 1", [])
+                .unwrap();
+        }
+        let db = QueryDatabase::open(&path).unwrap();
         assert_eq!(db.stats().unwrap().entries, 0);
     }
 }

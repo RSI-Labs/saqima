@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (22 crates)
-total tests: 226
+total tests: 236
 ```
 
 Coverage includes:
@@ -46,8 +46,9 @@ Coverage includes:
 - project-level module loading, ordering, interface hashes, external symbols,
   imported methods/generic functions/generic methods, private-helper closure
   and cross-module linking;
-- canonical IR serialization/hashing and a persistent query database shared by
-  the driver and language server;
+- canonical IR serialization/hashing, per-function IR hashes and a persistent
+  query database shared by the driver and language server;
+- IR-keyed codegen memoization and LRU/byte-budget query eviction;
 - typed HIR → LLVM IR → executable compilation and execution;
 - interface extraction and interface hashing;
 - ABI compatibility checks;
@@ -278,9 +279,34 @@ $ saq check /tmp/changed.sqi --query-db /tmp/saq-query.db
 query cache: hits=0 misses=1 entries=2
 ```
 
-The driver and LSP tests additionally drop and reopen the database to prove
-cross-process persistence, and tamper with a row to prove corrupt values are
-rejected and removed.
+Codegen is keyed by canonical IR plus `CodegenOptions`, so a fresh CAS root
+still reuses emitted IR:
+
+```text
+$ saq build examples/hello.sqi --root /tmp/root-a --query-db /tmp/q.db
+codegen cache: miss (hits=0 misses=1)
+
+$ saq build examples/hello.sqi --root /tmp/root-b --query-db /tmp/q.db
+codegen cache: hit (hits=1 misses=0)
+
+$ saq query stats --db /tmp/q.db
+queries: entries=2 bytes=8676 hits=4
+  check: entries=1 bytes=4172 hits=3
+  codegen: entries=1 bytes=4504 hits=1
+
+$ saq query evict --db /tmp/q.db --max-entries 1
+evicted: 1
+remaining: entries=1 bytes=4504
+
+$ saq ir examples/hello.sqi --functions
+add b2fcc8cf915014aa5ecbbb593c625d126a899b20479045495d19f564e9a20fc9
+main 14fb5bdf0e6b9861a427278e2ab2cf0c16d471420051339d03f97698c225fb9c
+```
+
+The driver tests additionally drop and reopen the database to prove
+cross-process persistence, check that a whitespace-only edit still hits
+codegen, verify option changes miss, and tamper with a row to prove corrupt
+values are rejected and removed.
 
 ## 5. Global Manager end-to-end
 
@@ -385,7 +411,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 22 workspace crates
-~25,500 lines of Rust
+~26,000 lines of Rust
 ```
 
 ## 7. What this does not prove
@@ -396,8 +422,8 @@ all relative links resolve
   upcasting;
 - multi-shot algebraic effects/continuations and a thread-safe handler stack;
 - async cancellation, task spawn, async drop and a threaded executor;
-- per-function query granularity, codegen query caching, eviction/quotas and a
-  backend that consumes canonical IR directly;
+- function-granular query reuse and a backend that consumes `CanonicalModule`
+  directly (codegen is IR-keyed, but still emits from typed HIR);
 - remote worker execution;
 - cross-compiler-version ABI conformance.
 

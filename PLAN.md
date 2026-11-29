@@ -99,10 +99,9 @@ Implemented now:
 - `saqima-driver`, `saqima-cli` (build/run/check/lsp/abi/package resolve);
 - `saqima-runtime` (`block_on`, capabilities) and `saqima-lsp` JSON-RPC loop.
 
-Not implemented yet: canonical IR serialization, a persistent query database,
-real async state-machine suspension, dynamic `dyn Trait` dispatch, explicit lifetimes
-region inference, HTTP registry service, remote worker execution, formatter and
-linter.
+Not implemented yet: function-granular query reuse, an LLVM backend that consumes
+canonical IR directly, explicit lifetime syntax, multi-shot effects, remote
+worker execution, formatter, linter and cross-compiler-version ABI conformance.
 
 ## 3. The architecture in one diagram
 
@@ -147,11 +146,11 @@ flowchart LR
 | Phase | Deliverable | Status |
 |---|---|---|
 | P0 | walking skeleton | done |
-| P1 | language core | partial: name/type/effect checking, NLL borrow/storage lifetimes, static traits, generics, methods; explicit lifetimes pending |
-| P2 | native codegen | partial: typed HIR → LLVM IR → clang executable; canonical IR, debug info, formal ABI lowering pending |
-| P3 | incremental compiler | partial: ActionKey, local action cache, interface split, canonical IR, persistent check/IR queries; per-function/codegen queries pending |
+| P1 | language core | partial: name/type/effect checking, NLL borrow/storage lifetimes, static and dynamic traits, runtime effect handlers, generics, async state machines; explicit lifetimes and multi-shot effects pending |
+| P2 | native codegen | partial: typed HIR → LLVM IR → clang executable, canonical IR; IR-native backend, debug info and formal ABI lowering pending |
+| P3 | incremental compiler | partial: ActionKey, interface split, canonical IR, persistent check queries, IR-keyed codegen cache and LRU/byte quotas; function-granular reuse pending |
 | P4 | multi-agent cache | partial: server/client, leases, roots, GC, actions, workers, dashboard; remote execution pending |
-| P5 | packages and tools | partial: manifest/lockfile/resolver, LSP diagnostics; registry, formatter, linter pending |
+| P5 | packages and tools | partial: manifest/lockfile/resolver, registry, LSP diagnostics; formatter, linter and completion/rename pending |
 | P6 | stable ABI | design + compatibility checker; conformance matrix and cross-version artifacts pending |
 
 Detailed exit criteria are in [`docs/14-roadmap.md`](docs/14-roadmap.md).
@@ -176,6 +175,6 @@ The script runs formatting, clippy with `-D warnings`, the full workspace test
 suite, and the compiler/package/action-key smoke tests. The expected tail is
 `OK`.
 
-The next engineering step is the persistent query database and canonical IR,
-which turn the current whole-module checker into a fine-grained incremental
-compiler and make the LSP and the build driver share one cache.
+The next engineering step is function-granular query reuse and an IR-native
+backend, which turn the current whole-module checker and IR-keyed codegen cache
+into a fine-grained incremental compiler.

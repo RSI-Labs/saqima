@@ -63,7 +63,6 @@ The documents are not a promise that everything exists. The current code is:
 ```text
 crates/saqima-lexer          tokenizer                        tested
 crates/saqima-parser         recursive-descent parser         tested
-crates/saqima-typeck         name/type/effect/ownership       tested
 crates/saqima-typeck         NLL checker + typed HIR         tested
 crates/saqima-ir             versioned canonical IR          tested
 crates/saqima-query          persistent SQLite query DB      tested
@@ -83,5 +82,5 @@ crates/saqima-runtime        block_on + capabilities          tested
 crates/saqima-lsp            diagnostics + JSON-RPC           tested
 ```
 
-Run `cargo test --workspace` for the evidence. The current suite has 226 tests
+Run `cargo test --workspace` for the evidence. The current suite has 236 tests
 across 22 crates, including compilation and execution of native binaries.

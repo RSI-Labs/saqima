@@ -121,9 +121,10 @@ ActionKey
 The L2/L4 split is the early-cutoff mechanism: a private body change stops at
 L4.
 
-Query results (check/IR) are stored in a separate persistent SQLite query
-database; see [`24-query-database.md`](24-query-database.md). Query values are
-memoized computations, not CAS artifacts.
+Query results (check and IR-keyed codegen) are stored in a separate persistent
+SQLite query database with LRU/byte-budget eviction; see
+[`24-query-database.md`](24-query-database.md). Query values are memoized
+computations, not CAS artifacts.
 
 ## CAS layout
 

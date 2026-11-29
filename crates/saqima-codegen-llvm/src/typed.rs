@@ -33,6 +33,16 @@ pub fn compile_to_executable(
     output: &Path,
 ) -> Result<(), CodegenError> {
     let ir = emit_llvm_ir(program, options)?;
+    compile_ir_text_to_executable(&ir, options, output)
+}
+
+/// Compile already-emitted LLVM IR text to an executable. This is the path
+/// used when the codegen query cache serves IR from a previous process.
+pub fn compile_ir_text_to_executable(
+    ir: &str,
+    options: &CodegenOptions,
+    output: &Path,
+) -> Result<(), CodegenError> {
     let ir_path = output.with_extension("ll");
     std::fs::write(&ir_path, ir).map_err(|error| CodegenError::Io(error.to_string()))?;
     let status = Command::new(clang_binary())
@@ -90,6 +100,15 @@ pub fn compile_ir_to_object(
     output: &Path,
 ) -> Result<(), CodegenError> {
     let ir = emit_llvm_ir(program, options)?;
+    compile_ir_text_to_object(&ir, options, output)
+}
+
+/// Compile already-emitted LLVM IR text to a relocatable object.
+pub fn compile_ir_text_to_object(
+    ir: &str,
+    options: &CodegenOptions,
+    output: &Path,
+) -> Result<(), CodegenError> {
     let ir_path = output.with_extension("ll");
     std::fs::write(&ir_path, ir).map_err(|error| CodegenError::Io(error.to_string()))?;
     let status = Command::new(clang_binary())

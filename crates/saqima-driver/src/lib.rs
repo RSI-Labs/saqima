@@ -24,9 +24,10 @@ use saqima_abi::{
     OwnershipContract, StableType, TargetInfo,
 };
 use saqima_build::{ActionKey, ActionKeyBuilder, ActionKind};
-use saqima_codegen_llvm::{CodegenUnit, FunctionDef};
+use saqima_codegen_llvm::{emit_llvm_ir, CodegenOptions, CodegenUnit, FunctionDef};
 use saqima_common::{
-    ContentHash, Diagnostic, INTERFACE_FORMAT_VERSION, MODULE_ABI_VERSION, RUNTIME_ABI_VERSION,
+    hash_canonical_json, ContentHash, Diagnostic, INTERFACE_FORMAT_VERSION, MODULE_ABI_VERSION,
+    RUNTIME_ABI_VERSION,
 };
 use saqima_interface::{InterfaceItem, ModuleInterface};
 use saqima_ir::CanonicalModule;
@@ -46,6 +47,12 @@ pub enum DriverError {
     },
     #[error("query database error: {0}")]
     Query(#[from] QueryError),
+    #[error("codegen error: {0}")]
+    Codegen(#[from] saqima_codegen_llvm::CodegenError),
+    #[error("source did not produce typed HIR for module `{0}`")]
+    MissingTyped(String),
+    #[error("query value encoding error: {0}")]
+    Encoding(#[from] serde_json::Error),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,6 +114,9 @@ pub struct Compiler {
     query_hits: Arc<AtomicU64>,
     query_misses: Arc<AtomicU64>,
     query_errors: Arc<AtomicU64>,
+    codegen_hits: Arc<AtomicU64>,
+    codegen_misses: Arc<AtomicU64>,
+    codegen_errors: Arc<AtomicU64>,
 }
 
 impl Default for Compiler {
@@ -123,6 +133,9 @@ impl Compiler {
             query_hits: Arc::new(AtomicU64::new(0)),
             query_misses: Arc::new(AtomicU64::new(0)),
             query_errors: Arc::new(AtomicU64::new(0)),
+            codegen_hits: Arc::new(AtomicU64::new(0)),
+            codegen_misses: Arc::new(AtomicU64::new(0)),
+            codegen_errors: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -133,6 +146,11 @@ impl Compiler {
 
     pub fn open_query_database(path: impl AsRef<Path>) -> Result<Self, DriverError> {
         let database = QueryDatabase::open(path)?;
+        Ok(Self::new().with_query_database(database))
+    }
+
+    pub fn open_query_database_in_memory() -> Result<Self, DriverError> {
+        let database = QueryDatabase::open_in_memory()?;
         Ok(Self::new().with_query_database(database))
     }
 
@@ -153,6 +171,89 @@ impl Compiler {
 
     pub fn query_errors(&self) -> u64 {
         self.query_errors.load(Ordering::Relaxed)
+    }
+
+    pub fn has_query_database(&self) -> bool {
+        self.query.is_some()
+    }
+
+    pub fn codegen_query_hits(&self) -> u64 {
+        self.codegen_hits.load(Ordering::Relaxed)
+    }
+
+    pub fn codegen_query_misses(&self) -> u64 {
+        self.codegen_misses.load(Ordering::Relaxed)
+    }
+
+    pub fn codegen_query_errors(&self) -> u64 {
+        self.codegen_errors.load(Ordering::Relaxed)
+    }
+
+    /// Emit LLVM IR through the persistent query cache.
+    ///
+    /// The key is the canonical IR identity plus the complete codegen option
+    /// set, not the source hash. A whitespace-only or comment-only edit still
+    /// misses the check query but hits codegen because the IR is unchanged.
+    pub fn emit_llvm_ir(
+        &self,
+        output: &CheckOutput,
+        options: &CodegenOptions,
+    ) -> Result<String, DriverError> {
+        let typed = output
+            .typed
+            .as_ref()
+            .ok_or_else(|| DriverError::MissingTyped(output.module.clone()))?;
+        let input_hash = ContentHash::new(hash_canonical_json(&(output.ir_hash(), options))?);
+        let key = QueryKey::new(
+            "codegen",
+            output.module.clone(),
+            input_hash,
+            self.fingerprint.as_string(),
+        );
+
+        if let Some(query) = &self.query {
+            let cached = query
+                .lock()
+                .ok()
+                .and_then(|mut database| database.get(&key).ok().flatten());
+            match cached {
+                Some(bytes) => match String::from_utf8(bytes) {
+                    Ok(ir) if !ir.is_empty() => {
+                        self.codegen_hits.fetch_add(1, Ordering::Relaxed);
+                        return Ok(ir);
+                    }
+                    Ok(_) | Err(_) => {
+                        self.codegen_errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                },
+                None => {
+                    if query.lock().is_err() {
+                        self.codegen_errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            self.codegen_misses.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let ir = emit_llvm_ir(typed, options)?;
+        if let Some(query) = &self.query {
+            if let Ok(mut database) = query.lock() {
+                if database.put(&key, ir.as_bytes()).is_err() {
+                    self.codegen_errors.fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                self.codegen_errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Ok(ir)
+    }
+
+    /// Per-function identities from the canonical IR.
+    pub fn function_hashes(
+        &self,
+        output: &CheckOutput,
+    ) -> Option<std::collections::BTreeMap<String, ContentHash>> {
+        output.ir.as_ref().map(|ir| ir.function_hashes())
     }
 
     pub fn check_path(&self, path: impl AsRef<Path>) -> Result<CheckOutput, DriverError> {
@@ -506,6 +607,68 @@ mod tests {
         assert_eq!(reopened.query_misses(), 1);
         assert_ne!(first.ir_hash(), changed.ir_hash());
         assert_eq!(reopened.query_stats().unwrap().entries, 2);
+    }
+
+    #[test]
+    fn codegen_ir_is_memoized_across_compilers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("codegen.db");
+        let options = CodegenOptions::default();
+
+        let compiler = Compiler::open_query_database(&db_path).unwrap();
+        let output = compiler.check_source(SOURCE, "fallback");
+        let first = compiler.emit_llvm_ir(&output, &options).unwrap();
+        assert!(first.contains("define i32 @saq_demo_math_add"));
+        assert_eq!(compiler.codegen_query_hits(), 0);
+        assert_eq!(compiler.codegen_query_misses(), 1);
+
+        let second = compiler.emit_llvm_ir(&output, &options).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(compiler.codegen_query_hits(), 1);
+        assert_eq!(compiler.codegen_query_errors(), 0);
+        drop(compiler);
+
+        let reopened = Compiler::open_query_database(&db_path).unwrap();
+        let output = reopened.check_source(SOURCE, "fallback");
+        assert_eq!(reopened.query_hits(), 1);
+        let third = reopened.emit_llvm_ir(&output, &options).unwrap();
+        assert_eq!(first, third);
+        assert_eq!(reopened.codegen_query_hits(), 1);
+    }
+
+    #[test]
+    fn codegen_cache_is_keyed_by_options() {
+        let compiler = Compiler::open_query_database_in_memory().unwrap();
+        let output = compiler.check_source(SOURCE, "fallback");
+        compiler
+            .emit_llvm_ir(&output, &CodegenOptions::default())
+            .unwrap();
+        compiler
+            .emit_llvm_ir(
+                &output,
+                &CodegenOptions {
+                    debug_info: false,
+                    ..CodegenOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(compiler.codegen_query_misses(), 2);
+        assert_eq!(compiler.codegen_query_hits(), 0);
+    }
+
+    #[test]
+    fn codegen_cache_survives_whitespace_only_edits() {
+        let compiler = Compiler::open_query_database_in_memory().unwrap();
+        let options = CodegenOptions::default();
+        let first = compiler.check_source(SOURCE, "fallback");
+        let first_ir = compiler.emit_llvm_ir(&first, &options).unwrap();
+        let edited_source = format!("{SOURCE}\n// trailing comment\n");
+        let edited = compiler.check_source(&edited_source, "fallback");
+        assert_eq!(compiler.query_misses(), 2);
+        assert_eq!(first.ir_hash(), edited.ir_hash());
+        let second_ir = compiler.emit_llvm_ir(&edited, &options).unwrap();
+        assert_eq!(first_ir, second_ir);
+        assert_eq!(compiler.codegen_query_hits(), 1);
     }
 
     #[test]

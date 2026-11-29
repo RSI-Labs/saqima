@@ -80,6 +80,16 @@ pub struct CanonicalFunction {
     pub body: String,
 }
 
+impl CanonicalFunction {
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("canonical function must serialize")
+    }
+
+    pub fn hash(&self) -> ContentHash {
+        ContentHash::new(hash_bytes(&self.canonical_bytes()))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CanonicalSignature {
     pub module: String,
@@ -173,6 +183,16 @@ impl CanonicalModule {
 
     pub fn content_hash(&self) -> ContentHash {
         ContentHash::new(self.hash())
+    }
+
+    /// Per-function identity. Unchanged functions keep the same hash when
+    /// other functions or non-body metadata change, which is the basis for
+    /// function-granular incremental reuse.
+    pub fn function_hashes(&self) -> BTreeMap<String, ContentHash> {
+        self.functions
+            .iter()
+            .map(|(name, function)| (name.clone(), function.hash()))
+            .collect()
     }
 
     /// Deterministic textual IR used by `saq ir`, golden tests and debugging.
@@ -708,5 +728,44 @@ mod tests {
         assert!(module.effects.contains("Net"));
         assert_eq!(module.functions["id"].generic_params, vec!["T"]);
         assert!(module.to_text().contains("effect"));
+    }
+}
+
+#[cfg(test)]
+mod function_hash_tests {
+    use super::*;
+    use saqima_parser::parse_module;
+    use saqima_typeck::check_module;
+
+    fn ir(source: &str) -> CanonicalModule {
+        let parsed = parse_module(source);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        let checked = check_module(&parsed.module.expect("module"));
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        CanonicalModule::from_typed(&checked.program.expect("program"))
+    }
+
+    #[test]
+    fn unchanged_functions_keep_their_hash() {
+        let first = ir("module demo; fn stable(a: i32) -> i32 { a + 1 } fn changed() -> i32 { 1 }");
+        let second =
+            ir("module demo; fn stable(a: i32) -> i32 { a + 1 } fn changed() -> i32 { 2 }");
+        let first_hashes = first.function_hashes();
+        let second_hashes = second.function_hashes();
+        assert_eq!(first_hashes["stable"], second_hashes["stable"]);
+        assert_ne!(first_hashes["changed"], second_hashes["changed"]);
+        assert_ne!(first.hash(), second.hash());
+    }
+
+    #[test]
+    fn function_hash_is_stable_and_content_addressed() {
+        let module = ir("module demo; fn add(a: i32, b: i32) -> i32 { a + b }");
+        let function = &module.functions["add"];
+        let copy = function.clone();
+        assert_eq!(function.hash(), copy.hash());
+        assert_eq!(
+            module.function_hashes()["add"].to_hex(),
+            function.hash().to_hex()
+        );
     }
 }

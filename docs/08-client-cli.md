@@ -88,16 +88,21 @@ The v0 CLI is `saq`.
 
 ```text
 saq check <path> [--json] [--query-db <db>]
-saq ir <path> [--json]
+saq ir <path> [--json] [--functions]
 saq build <path> [--optimization] [--backend llvm|stub] [--output]
                  [--emit-ir] [--run] [--server URL] [--root DIR]
-saq run <path> [--optimization] [-- program args]
+                 [--query-db <db>]
+saq run <path> [--optimization] [--query-db <db>] [-- program args]
 saq interface <path>
 saq abi <path> [--check]
 saq hash <path>
 saq cache put <file>
 saq cache get <hash> <output>
 saq cache path <hash>
+saq query stats [--db <db>]
+saq query evict [--db <db>] [--max-entries N] [--max-bytes N]
+saq query prune <kind> [--db <db>]
+saq query clear [--db <db>]
 saq server [--bind] [--db] [--cas] [--lease-ttl] [--gc-grace]
 saq client register [--server] [--path] [--kind] [--endpoint]
 saq client heartbeat [--server] [--client-id]
@@ -141,6 +146,9 @@ saq abi examples/hello.sqi --check
 saq check examples/hello.sqi --json
 saq check examples/hello.sqi --query-db /tmp/saqima-query.db
 saq ir examples/hello.sqi
+saq ir examples/hello.sqi --functions
+saq build examples/hello.sqi --query-db /tmp/saqima-query.db
+saq query stats --db /tmp/saqima-query.db
 saq action-key examples/hello.sqi --optimization release
 saq cache put examples/hello.sqi
 saq package check examples/saqima.toml

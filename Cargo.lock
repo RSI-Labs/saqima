@@ -955,6 +955,7 @@ dependencies = [
  "saqima-driver",
  "saqima-lsp",
  "saqima-package",
+ "saqima-query",
  "saqima-registry",
  "saqima-server",
  "serde_json",

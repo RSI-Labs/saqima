@@ -11,12 +11,13 @@ use clap::{Parser, Subcommand, ValueEnum};
 use saqima_build::{ActionCache, ActionKind};
 use saqima_client::{ClientConfig, GlobalManager, HttpGlobalManager, LocalCache};
 use saqima_codegen_llvm::{
-    compile_to_executable, emit_llvm_ir, CodegenBackend, CodegenOptions, OptLevel, StubBackend,
+    compile_ir_text_to_executable, CodegenBackend, CodegenOptions, OptLevel, StubBackend,
 };
 use saqima_common::{hash_bytes, ContentHash};
 use saqima_db::ClientKind;
 use saqima_driver::{Compiler, Project};
 use saqima_package::{resolve_manifest, Manifest, RegistryIndex};
+use saqima_query::QueryDatabase;
 use saqima_server::ServerConfig;
 
 #[derive(Debug, Parser)]
@@ -45,6 +46,9 @@ enum Command {
         path: PathBuf,
         #[arg(long)]
         json: bool,
+        /// Print the per-function canonical hashes instead of the module text.
+        #[arg(long)]
+        functions: bool,
     },
     /// Type-check, lower to LLVM IR and produce a native executable.
     Build {
@@ -63,12 +67,16 @@ enum Command {
         server: Option<String>,
         #[arg(long, default_value = ".saqima/cache")]
         root: PathBuf,
+        #[arg(long)]
+        query_db: Option<PathBuf>,
     },
     /// Build and run a source file.
     Run {
         path: PathBuf,
         #[arg(long, default_value = "debug")]
         optimization: String,
+        #[arg(long)]
+        query_db: Option<PathBuf>,
         #[arg(last = true)]
         args: Vec<String>,
     },
@@ -88,6 +96,13 @@ enum Command {
         command: CacheCommand,
         #[arg(long, default_value = ".saqima/cache")]
         root: PathBuf,
+    },
+    /// Inspect or maintain the persistent compiler query database.
+    Query {
+        #[command(subcommand)]
+        command: QueryCommand,
+        #[arg(long, global = true, default_value = ".saqima/query.db")]
+        db: PathBuf,
     },
     /// Run the Global Manager server.
     Server {
@@ -141,6 +156,23 @@ enum CacheCommand {
     Get { hash: String, output: PathBuf },
     /// Print the CAS path for a hash.
     Path { hash: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum QueryCommand {
+    /// Print entry/byte/hit totals, overall and per kind.
+    Stats,
+    /// Evict least-recently-used entries until the quotas hold.
+    Evict {
+        #[arg(long)]
+        max_entries: Option<u64>,
+        #[arg(long)]
+        max_bytes: Option<u64>,
+    },
+    /// Remove every entry of one query kind.
+    Prune { kind: String },
+    /// Remove every query entry.
+    Clear,
 }
 
 #[derive(Debug, Subcommand)]
@@ -234,7 +266,11 @@ async fn main() -> Result<()> {
             json,
             query_db,
         } => run_check(&path, json, query_db.as_deref()),
-        Command::Ir { path, json } => run_ir(&path, json),
+        Command::Ir {
+            path,
+            json,
+            functions,
+        } => run_ir(&path, json, functions),
         Command::Build {
             path,
             optimization,
@@ -244,6 +280,7 @@ async fn main() -> Result<()> {
             run,
             server,
             root,
+            query_db,
         } => run_build(
             &path,
             &optimization,
@@ -253,11 +290,13 @@ async fn main() -> Result<()> {
             run,
             server.as_deref(),
             &root,
+            query_db.as_deref(),
             &[],
         ),
         Command::Run {
             path,
             optimization,
+            query_db,
             args,
         } => run_build(
             &path,
@@ -268,12 +307,14 @@ async fn main() -> Result<()> {
             true,
             None,
             &PathBuf::from(".saqima/cache"),
+            query_db.as_deref(),
             &args,
         ),
         Command::Interface { path } => run_interface(&path),
         Command::Abi { path, check } => run_abi(&path, check),
         Command::Hash { path } => run_hash(&path),
         Command::Cache { command, root } => run_cache(command, &root),
+        Command::Query { command, db } => run_query(command, &db),
         Command::Server {
             bind,
             db,
@@ -386,14 +427,23 @@ fn run_check(path: &PathBuf, json: bool, query_db: Option<&std::path::Path>) -> 
     Ok(())
 }
 
-fn run_ir(path: &PathBuf, json: bool) -> Result<()> {
+fn run_ir(path: &PathBuf, json: bool, functions: bool) -> Result<()> {
     let compiler = Compiler::new();
     let output = compiler.check_path(path)?;
     let ir = output
         .ir
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("source did not produce canonical IR"))?;
-    if json {
+    if functions {
+        let hashes = ir.function_hashes();
+        if json {
+            println!("{}", serde_json::to_string_pretty(&hashes)?);
+        } else {
+            for (name, hash) in hashes {
+                println!("{name} {hash}");
+            }
+        }
+    } else if json {
         println!("{}", ir.to_json_pretty()?);
     } else {
         print!("{}", ir.to_text());
@@ -537,15 +587,22 @@ fn run_build(
     run: bool,
     server: Option<&str>,
     root: &PathBuf,
+    query_db: Option<&std::path::Path>,
     program_args: &[String],
 ) -> Result<()> {
     if path.is_dir() {
+        if query_db.is_some() {
+            anyhow::bail!("--query-db is currently supported for single-file builds");
+        }
         if matches!(backend, BackendArg::Stub) {
             anyhow::bail!("project builds require the LLVM backend");
         }
         return run_project_build(path, optimization, output_path, run, root, program_args);
     }
-    let compiler = Compiler::new();
+    let compiler = match query_db {
+        Some(path) => Compiler::open_query_database(path)?,
+        None => Compiler::new(),
+    };
     let output = compiler.check_path(path)?;
     if !output.is_ok() {
         for diagnostic in &output.diagnostics {
@@ -600,10 +657,6 @@ fn run_build(
             println!("object bytes: {}", object.object.len());
         }
         BackendArg::Llvm => {
-            let typed = output
-                .typed
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("source did not produce typed HIR"))?;
             let executable = output_path
                 .map(PathBuf::from)
                 .unwrap_or_else(|| default_output_path(path));
@@ -663,12 +716,22 @@ fn run_build(
                 println!("cache: hit ({})", cached.display());
                 println!("output: {}", executable.display());
             } else {
-                let ir = emit_llvm_ir(typed, &options)?;
+                let hits_before = compiler.codegen_query_hits();
+                let ir = compiler.emit_llvm_ir(&output, &options)?;
+                let codegen_hit = compiler.codegen_query_hits() > hits_before;
                 let ir_hash = cache.put(ir.as_bytes())?;
-                compile_to_executable(typed, &options, &executable)?;
+                compile_ir_text_to_executable(&ir, &options, &executable)?;
                 action_cache.put_file(&action_key, &executable)?;
                 println!("backend: llvm (clang)");
                 println!("cache: miss");
+                if compiler.has_query_database() {
+                    println!(
+                        "codegen cache: {} (hits={} misses={})",
+                        if codegen_hit { "hit" } else { "miss" },
+                        compiler.codegen_query_hits(),
+                        compiler.codegen_query_misses()
+                    );
+                }
                 println!("ir hash: {ir_hash}");
                 println!("output: {}", executable.display());
                 if emit_ir {
@@ -815,6 +878,48 @@ fn run_cache(command: CacheCommand, root: &PathBuf) -> Result<()> {
             let hash = ContentHash::from_hex(&hash)
                 .map_err(|error| anyhow::anyhow!("invalid hash: {error}"))?;
             println!("{}", cache.store().path_for(&hash).display());
+        }
+    }
+    Ok(())
+}
+
+fn run_query(command: QueryCommand, db_path: &PathBuf) -> Result<()> {
+    let mut database = QueryDatabase::open(db_path)?;
+    match command {
+        QueryCommand::Stats => {
+            let stats = database.stats()?;
+            println!(
+                "queries: entries={} bytes={} hits={}",
+                stats.entries, stats.bytes, stats.total_hits
+            );
+            for kind in database.stats_by_kind()? {
+                println!(
+                    "  {}: entries={} bytes={} hits={}",
+                    kind.kind, kind.entries, kind.bytes, kind.total_hits
+                );
+            }
+        }
+        QueryCommand::Evict {
+            max_entries,
+            max_bytes,
+        } => {
+            if max_entries.is_none() && max_bytes.is_none() {
+                anyhow::bail!("provide --max-entries and/or --max-bytes");
+            }
+            let evicted = database.enforce_quota(max_entries, max_bytes)?;
+            let stats = database.stats()?;
+            println!(
+                "evicted: {evicted}\nremaining: entries={} bytes={}",
+                stats.entries, stats.bytes
+            );
+        }
+        QueryCommand::Prune { kind } => {
+            let removed = database.prune_kind(&kind)?;
+            println!("pruned: {removed} ({kind})");
+        }
+        QueryCommand::Clear => {
+            database.clear()?;
+            println!("cleared: {}", db_path.display());
         }
     }
     Ok(())

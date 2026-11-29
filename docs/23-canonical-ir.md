@@ -70,14 +70,33 @@ non-semantic whitespace do not affect IR. A body change does.
 `CanonicalModule::from_typed` is deterministic; `to_json` / `from_json` and
 `to_bytes` / `from_bytes` roundtrip the identity.
 
+## Function identity
+
+Each `CanonicalFunction` also has a content hash over its own canonical JSON.
+`CanonicalModule::function_hashes()` returns `name -> hash`, and the CLI prints
+them:
+
+```text
+$ saq ir examples/hello.sqi --functions
+add b2fcc8cf915014aa5ecbbb593c625d126a899b20479045495d19f564e9a20fc9
+main 14fb5bdf0e6b9861a427278e2ab2cf0c16d471420051339d03f97698c225fb9c
+```
+
+Unchanged functions keep the same hash when another function changes, which is
+the identity needed for function-granular cache reuse. The query database does
+not yet reuse function bodies; see [`24-query-database.md`](24-query-database.md).
+
 ## Integration
 
 - `CheckOutput.ir` carries the IR; `CheckOutput::ir_hash()` exposes its hash.
 - `saq check` prints the canonical IR hash.
 - `saq build` prints it next to the action key.
-- `saq ir <path> [--json]` prints the textual or JSON IR.
+- `saq ir <path> [--json] [--functions]` prints the textual/JSON IR or the
+  per-function hash table.
 - The persisted query database stores `CheckOutput`, including the IR, keyed by
   source/compiler identity.
+- The LLVM IR query is keyed by `(ir_hash, CodegenOptions)`, so a codegen cache
+  hit survives a fresh CAS root and a whitespace-only source edit.
 
 ## What changes the hash
 
@@ -93,6 +112,8 @@ non-semantic whitespace do not affect IR. A body change does.
 - The LLVM backend still consumes typed HIR directly. Migrating the backend to
   consume `CanonicalModule` is the next step; the artifact and hash are stable
   in the meantime.
+- Function hashes support diffing and future function-level caching, but no
+  function body is reused across a module edit yet.
 - The IR is not yet an SSA/low-level IR: it is a canonical typed tree with
   textual bodies. MIR lowering and dataflow artifacts are future work.
 - JSON is the current encoding. A compact binary encoding can replace it
@@ -108,4 +129,6 @@ non-semantic whitespace do not affect IR. A body change does.
 - JSON roundtrip identity;
 - body changes changing the hash;
 - stable text and canonical bodies;
-- generic/effect metadata in the IR.
+- generic/effect metadata in the IR;
+- per-function hashes stable across unrelated edits;
+- function hash content-addressing.

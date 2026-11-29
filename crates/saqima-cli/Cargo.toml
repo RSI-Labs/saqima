@@ -21,6 +21,7 @@ saqima-db = { path = "../saqima-db" }
 saqima-driver = { path = "../saqima-driver" }
 saqima-lsp = { path = "../saqima-lsp" }
 saqima-package = { path = "../saqima-package" }
+saqima-query = { path = "../saqima-query" }
 saqima-registry = { path = "../saqima-registry" }
 saqima-server = { path = "../saqima-server" }
 serde_json.workspace = true
