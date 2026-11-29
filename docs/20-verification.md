@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (26 crates)
-total tests: 432
+total tests: 433
 ```
 
 Coverage includes:
@@ -82,6 +82,8 @@ Coverage includes:
 - stable LSP semantic tokens for the full document;
 - bounded GAT trait objects with `Output<i32> = i32` bindings and supertrait
   upcasting;
+- incremental project linking with executable reuse and cached unchanged-module
+  relocatable bundles;
 - async task spawn on a work-stealing pool, join/result propagation,
   cooperative cancellation, global shutdown, task async drop and thread-local
   effect handler isolation;
@@ -701,6 +703,7 @@ $ saq build /tmp/pobj --optimization release --query-db /tmp/pobj.db \
       --root /tmp/pobj-root --output /tmp/pobj-bin
 project cache: miss
 module codegen: ir reused=0 emitted=3 objects reused=0 compiled=3
+project link: mode=full reused=false changed=3 bundled=0 bundle_reused=false key=...
 project reuse: modules reused=0 checked=3 functions reused=0 checked=4
 output: /tmp/pobj-bin
 $ /tmp/pobj-bin; echo $?
@@ -711,6 +714,7 @@ $ rm -rf /tmp/pobj-root/project-build
 $ saq build /tmp/pobj ...
 project cache: miss
 module codegen: ir reused=3 emitted=0 objects reused=3 compiled=0
+project link: mode=reused reused=true changed=0 bundled=0 bundle_reused=false key=...
 project reuse: modules reused=3 checked=0 functions reused=4 checked=0
 ```
 
@@ -722,11 +726,22 @@ is identical, so their object keys hit:
 # lib.helper body 1 -> 2
 project cache: miss
 module codegen: ir reused=0 emitted=3 objects reused=2 compiled=1
+project link: mode=incremental reused=false changed=1 bundled=2 bundle_reused=false
 project reuse: modules reused=2 checked=1 functions reused=3 checked=1
 output: /tmp/pobj-bin
 $ /tmp/pobj-bin; echo $?
 2
+
+# edit lib.helper again: 2 -> 3
+project link: mode=incremental reused=false changed=1 bundled=2 bundle_reused=true
+$ /tmp/pobj-bin; echo $?
+3
 ```
+
+The first build links all objects. An unchanged project copies the cached
+executable without invoking clang. A changed private module relinks only the
+changed object plus a cached bundle of `app`/`other`; the next edit reuses that
+bundle.
 
 The cache directories contain the old and new artifacts:
 
@@ -754,13 +769,24 @@ Tests cover:
 - `private_body_change_reuses_importer_object`
 - `exported_layout_change_compiles_importer_object`
 - `missing_cached_objects_are_recompiled`
+- `missing_cached_link_artifact_rebuilds_the_link`
+
+A missing executable/link manifest rebuilds the link while objects stay reused:
+
+```text
+assert!(reuse.objects_compiled.is_empty());
+assert!(!reuse.link_reused);
+assert_eq!(reuse.link_mode, "full");
+```
 
 `scripts/check.sh` adds:
 
 ```text
 ==> project module object cache smoke test
 module codegen: ir reused=0 emitted=2 objects reused=0 compiled=2
+project link: mode=full reused=false changed=2 bundled=0 ...
 module codegen: ir reused=2 emitted=0 objects reused=2 compiled=0
+project link: mode=reused reused=true changed=0 bundled=0 ...
 OK
 ```
 
@@ -2167,23 +2193,22 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 26 workspace crates
-~43,500 lines of Rust
+~43,900 lines of Rust
 ```
 
 ## 7. What this does not prove
 
 - explicit lifetime parameters/labels, higher-ranked lifetimes and two-phase
   borrows;
-- generic associated types in trait objects and supertrait upcasting beyond the
-declared closure;
+- supertrait upcasting beyond the declared closure;
 - answer-type polymorphism, continuations that escape their handle, nested
   multi-shot fibers for different effects, and a stable cross-version
   continuation protocol;
 - structured-concurrency scopes, `Send` checking, user-defined async
   destructors, panic propagation and resuming a fiber on another thread/task;
-- a cross-package/registry-level dependency graph and incremental linking (the
-  project check and per-module codegen caches are incremental; the final link
-  is a full relink);
+- linker-version-sensitive link caching (the link key covers object identities,
+  codegen options and compiler version, but not the external linker version),
+  and GC for relocatable bundles;
 - a fully independent canonical IR type system (`IrProgram` shares `Ty`,
   layout and signature types with `saqima-typeck`);
 - resource-aware remote scheduling, worker sandboxing, worker authentication and

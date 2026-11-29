@@ -807,6 +807,18 @@ fn run_project_build(
             codegen.objects_reused.len(),
             codegen.objects_compiled.len()
         );
+        println!(
+            "project link: mode={} reused={} changed={} bundled={} bundle_reused={} key={}",
+            codegen.link_mode,
+            codegen.link_reused,
+            codegen.changed_modules.len(),
+            codegen.bundled_modules.len(),
+            codegen.bundle_reused,
+            codegen
+                .link_key
+                .map(|key| key.to_hex())
+                .unwrap_or_else(|| "<none>".to_string())
+        );
     }
 
     println!("project: {}", path.display());

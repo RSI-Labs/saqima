@@ -205,9 +205,11 @@ All errors carry the module/path context; the CLI exits non-zero.
    externals would need the same closure provided explicitly.
 6. There is no separate package/interface artifact on disk yet; project
    interfaces are persisted in the query database and feed the build cache key.
-   Project codegen caches per-module IR and objects, but the final link is
-   still a full relink (no incremental linking), and the module cache has no
-   GC yet (delete `<root>/project-modules` to reclaim it).
+   Project codegen caches per-module IR, objects, unchanged-module relocatable
+   bundles and the final executable. An unchanged project reuses the executable;
+   a changed subset relinks the changed objects plus a cached unchanged bundle.
+   The module cache has no GC yet (delete `<root>/project-modules` to reclaim
+   it), and the final static link still reads the bundle.
 7. Project builds are local; the Global Manager shared-cache path is currently
    used by single-file builds.
 

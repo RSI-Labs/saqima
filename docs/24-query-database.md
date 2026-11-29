@@ -464,7 +464,7 @@ but the v0 graph is intentionally transient.
   re-enters its checker even when its bodies are reused.
 - The project graph is per project; the package graph is separate (docs/09)
   and is not persisted in the query database.
-- Project codegen caches per-module IR/objects but still performs a full relink.
+- Project codegen caches per-module IR/objects, unchanged-module relocatable bundles and the final executable; the final static link still reads the bundle.
 - A body is cached only when it produced no diagnostics. A body with a
   non-fatal warning is re-checked rather than replaying cached diagnostics.
 - The backend consumes `CanonicalModule.program`; the cached artifact is still

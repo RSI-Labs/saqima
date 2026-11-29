@@ -290,10 +290,18 @@ target machine is a different action.
   dependency edit has the same object key, so clang links the cached object
   without recompiling it.
 - `link_object_files` links cached objects plus the multi-shot runtime C file.
-  Unchanged modules reuse both IR and objects; a missing cache object is
-  recompiled.
-- Incremental linking (partial relinks) is still future work; the link step is
-  re-run. Correctness first.
+- The project linker caches the final executable by a link key over all module
+  object hashes, `CodegenOptions` and compiler version. If nothing changed, the
+  executable is copied from cache without invoking clang.
+- If only some modules changed, unchanged objects are merged once into a
+  cached relocatable bundle with `clang -r` (under
+  `<root>/project-modules/bundles/<key>.o`). The final link receives that
+  bundle plus only the changed module objects; repeated edits reuse the same
+  bundle. The final static link still reads the bundle (native linkers cannot
+  patch a static executable incrementally), but codegen and object compilation
+  are limited to changed modules.
+- Linker version/flags are not yet part of a separate key beyond
+  `CodegenOptions` and the compiler version; bundles have no GC yet.
 
 ## Determinism checklist
 

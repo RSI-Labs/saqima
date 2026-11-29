@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use saqima_ast::Module;
 use saqima_codegen_llvm::{
     compile_ir_text_to_object, emit_llvm_ir_from_canonical, link_llvm_ir, link_object_files,
-    CodegenError, CodegenOptions,
+    link_relocatable_objects, CodegenError, CodegenOptions,
 };
 use saqima_common::{hash_canonical_json, hash_str, ContentHash, Diagnostic, Span};
 use saqima_interface::ModuleInterface;
@@ -133,6 +133,23 @@ pub struct ProjectCodegenReuse {
     pub ir_emitted: BTreeSet<String>,
     pub objects_reused: BTreeSet<String>,
     pub objects_compiled: BTreeSet<String>,
+    /// The final executable was restored without rerunning the linker.
+    pub link_reused: bool,
+    /// `full`, `incremental` or `reused`.
+    pub link_mode: String,
+    pub link_key: Option<ContentHash>,
+    /// Modules whose object identity changed since the previous link.
+    pub changed_modules: BTreeSet<String>,
+    /// Unchanged modules merged into a cached relocatable bundle.
+    pub bundled_modules: BTreeSet<String>,
+    /// A cached relocatable bundle was reused.
+    pub bundle_reused: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProjectLinkManifest {
+    schema: u32,
+    objects: BTreeMap<String, ContentHash>,
 }
 
 #[derive(Debug, Clone)]
@@ -150,6 +167,12 @@ impl ProjectObjectCache {
             path: root.join("obj"),
             source,
         })?;
+        for directory in ["links", "bundles"] {
+            std::fs::create_dir_all(root.join(directory)).map_err(|source| ProjectError::Io {
+                path: root.join(directory),
+                source,
+            })?;
+        }
         Ok(Self {
             root: root.to_path_buf(),
         })
@@ -187,6 +210,98 @@ impl ProjectObjectCache {
 
     fn put_object(&self, key: &ContentHash, source: &Path) -> Result<PathBuf, ProjectError> {
         let path = self.object_path(key);
+        let temp = path.with_extension(format!("tmp-{}", next_temp_id()));
+        std::fs::copy(source, &temp).map_err(|source| ProjectError::Io {
+            path: temp.clone(),
+            source,
+        })?;
+        std::fs::rename(&temp, &path).map_err(|source| ProjectError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        Ok(path)
+    }
+
+    fn link_output_id(&self, output: &Path) -> ContentHash {
+        ContentHash::new(hash_str(&format!("link-output:{}", output.display())))
+    }
+
+    fn link_manifest_path(&self, output_id: &ContentHash) -> PathBuf {
+        self.root
+            .join("links")
+            .join(format!("{}.json", output_id.to_hex()))
+    }
+
+    fn executable_path(&self, link_key: &ContentHash) -> PathBuf {
+        self.root
+            .join("links")
+            .join(format!("exe-{}.bin", link_key.to_hex()))
+    }
+
+    fn bundle_path(&self, bundle_key: &ContentHash) -> PathBuf {
+        self.root
+            .join("bundles")
+            .join(format!("{}.o", bundle_key.to_hex()))
+    }
+
+    fn read_link_manifest(&self, output_id: &ContentHash) -> Option<ProjectLinkManifest> {
+        let text = std::fs::read_to_string(self.link_manifest_path(output_id)).ok()?;
+        let manifest: ProjectLinkManifest = serde_json::from_str(&text).ok()?;
+        (manifest.schema == 1).then_some(manifest)
+    }
+
+    fn write_link_manifest(
+        &self,
+        output_id: &ContentHash,
+        objects: &BTreeMap<String, ContentHash>,
+    ) -> Result<(), ProjectError> {
+        let path = self.link_manifest_path(output_id);
+        let temp = path.with_extension(format!("tmp-{}", next_temp_id()));
+        let manifest = ProjectLinkManifest {
+            schema: 1,
+            objects: objects.clone(),
+        };
+        let bytes = serde_json::to_vec(&manifest)?;
+        std::fs::write(&temp, bytes).map_err(|source| ProjectError::Io {
+            path: temp.clone(),
+            source,
+        })?;
+        std::fs::rename(&temp, &path).map_err(|source| ProjectError::Io { path, source })?;
+        Ok(())
+    }
+
+    fn get_executable(&self, link_key: &ContentHash) -> Option<PathBuf> {
+        let path = self.executable_path(link_key);
+        let metadata = std::fs::metadata(&path).ok()?;
+        (metadata.len() > 0).then_some(path)
+    }
+
+    fn put_executable(
+        &self,
+        link_key: &ContentHash,
+        output: &Path,
+    ) -> Result<PathBuf, ProjectError> {
+        let path = self.executable_path(link_key);
+        let temp = path.with_extension(format!("tmp-{}", next_temp_id()));
+        std::fs::copy(output, &temp).map_err(|source| ProjectError::Io {
+            path: temp.clone(),
+            source,
+        })?;
+        std::fs::rename(&temp, &path).map_err(|source| ProjectError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        Ok(path)
+    }
+
+    fn get_bundle(&self, bundle_key: &ContentHash) -> Option<PathBuf> {
+        let path = self.bundle_path(bundle_key);
+        let metadata = std::fs::metadata(&path).ok()?;
+        (metadata.len() > 0).then_some(path)
+    }
+
+    fn put_bundle(&self, bundle_key: &ContentHash, source: &Path) -> Result<PathBuf, ProjectError> {
+        let path = self.bundle_path(bundle_key);
         let temp = path.with_extension(format!("tmp-{}", next_temp_id()));
         std::fs::copy(source, &temp).map_err(|source| ProjectError::Io {
             path: temp.clone(),
@@ -727,6 +842,8 @@ impl Project {
         }
 
         let cache = ProjectObjectCache::new(cache_root)?;
+        let output_id = cache.link_output_id(output);
+        let previous_manifest = cache.read_link_manifest(&output_id);
         let mut reuse = ProjectCodegenReuse::default();
         let mut objects = Vec::new();
         for module in &check.modules {
@@ -777,10 +894,94 @@ impl Project {
                     cached
                 }
             };
-            objects.push(object);
+            objects.push((module.name.clone(), object, object_key));
         }
 
-        link_object_files(&objects, output, options).map_err(codegen_error)?;
+        let object_keys: BTreeMap<String, ContentHash> = objects
+            .iter()
+            .map(|(name, _, key)| (name.clone(), *key))
+            .collect();
+        let link_key = ContentHash::new(hash_canonical_json(&(
+            &object_keys,
+            options,
+            env!("CARGO_PKG_VERSION"),
+        ))?);
+        reuse.link_key = Some(link_key);
+        let changed_modules: BTreeSet<String> = object_keys
+            .iter()
+            .filter(|(name, key)| {
+                previous_manifest
+                    .as_ref()
+                    .and_then(|manifest| manifest.objects.get(*name))
+                    != Some(*key)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        reuse.changed_modules = changed_modules.clone();
+
+        if let Some(cached) = cache.get_executable(&link_key) {
+            std::fs::copy(&cached, output).map_err(|source| ProjectError::Io {
+                path: output.to_path_buf(),
+                source,
+            })?;
+            reuse.link_reused = true;
+            reuse.link_mode = "reused".to_string();
+            reuse.changed_modules.clear();
+            cache.write_link_manifest(&output_id, &object_keys)?;
+            return Ok(reuse);
+        }
+
+        let unchanged: Vec<&(String, PathBuf, ContentHash)> = objects
+            .iter()
+            .filter(|(name, _, _)| !changed_modules.contains(name))
+            .collect();
+        let mut link_inputs = Vec::new();
+        let mut link_mode = "full";
+        if previous_manifest.is_some()
+            && !changed_modules.is_empty()
+            && !unchanged.is_empty()
+            && unchanged.len() >= 2
+        {
+            let bundle_items: Vec<(String, ContentHash)> = unchanged
+                .iter()
+                .map(|(name, _, key)| (name.clone(), *key))
+                .collect();
+            let bundle_key = ContentHash::new(hash_canonical_json(&(
+                &bundle_items,
+                options,
+                env!("CARGO_PKG_VERSION"),
+            ))?);
+            if let Some(bundle) = cache.get_bundle(&bundle_key) {
+                reuse.bundle_reused = true;
+                link_inputs.push(bundle);
+            } else {
+                let temp = module_temp_object();
+                let bundle_objects: Vec<PathBuf> = unchanged
+                    .iter()
+                    .map(|(_, object, _)| object.clone())
+                    .collect();
+                link_relocatable_objects(&bundle_objects, &temp, options).map_err(codegen_error)?;
+                let bundle = cache.put_bundle(&bundle_key, &temp)?;
+                let _ = std::fs::remove_file(&temp);
+                link_inputs.push(bundle);
+            }
+            reuse.bundled_modules = unchanged.iter().map(|(name, _, _)| name.clone()).collect();
+            for (name, object, _) in &objects {
+                if changed_modules.contains(name) {
+                    link_inputs.push(object.clone());
+                }
+            }
+            link_mode = "incremental";
+        } else {
+            link_inputs = objects
+                .iter()
+                .map(|(_, object, _)| object.clone())
+                .collect();
+        }
+        reuse.link_mode = link_mode.to_string();
+        link_object_files(&link_inputs, output, options).map_err(codegen_error)?;
+        cache.put_executable(&link_key, output)?;
+        cache.write_link_manifest(&output_id, &object_keys)?;
         Ok(reuse)
     }
 }
@@ -1462,6 +1663,9 @@ mod tests {
             BTreeSet::from(["app".to_string(), "lib".to_string(), "other".to_string()])
         );
         assert!(first.objects_reused.is_empty());
+        assert!(!first.link_reused);
+        assert_eq!(first.link_mode, "full");
+        assert_eq!(first.changed_modules.len(), 3);
         assert_eq!(
             Command::new(&first_output).status().unwrap().code(),
             Some(1)
@@ -1480,6 +1684,9 @@ mod tests {
             second.ir_reused,
             BTreeSet::from(["app".to_string(), "lib".to_string(), "other".to_string()])
         );
+        assert!(second.link_reused);
+        assert_eq!(second.link_mode, "reused");
+        assert!(second.changed_modules.is_empty());
         assert_eq!(
             Command::new(&second_output).status().unwrap().code(),
             Some(1)
@@ -1510,7 +1717,7 @@ mod tests {
         let project = Project::load(dir.path()).unwrap();
         let check = project.check();
         assert!(check.is_ok(), "{:?}", check.diagnostics);
-        let output = dir.path().join("app-second");
+        let output = first_output.clone();
         let reuse = project
             .build_checked_cached(&check, &output, &options(), &cache)
             .unwrap();
@@ -1518,7 +1725,31 @@ mod tests {
         assert!(reuse.objects_reused.contains("app"));
         assert!(reuse.objects_reused.contains("other"));
         assert!(!reuse.objects_reused.contains("lib"));
+        assert_eq!(reuse.changed_modules, BTreeSet::from(["lib".to_string()]));
+        assert_eq!(reuse.link_mode, "incremental");
+        assert!(!reuse.link_reused);
+        assert!(reuse.bundled_modules.contains("app"));
+        assert!(reuse.bundled_modules.contains("other"));
         assert_eq!(Command::new(&output).status().unwrap().code(), Some(2));
+
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            r#"
+            module lib;
+            fn helper() -> i32 { 3 }
+            pub fn base() -> i32 { helper() }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let check = project.check();
+        assert!(check.is_ok(), "{:?}", check.diagnostics);
+        let reuse = project
+            .build_checked_cached(&check, &output, &options(), &cache)
+            .unwrap();
+        assert_eq!(reuse.link_mode, "incremental");
+        assert!(reuse.bundle_reused);
+        assert_eq!(Command::new(&output).status().unwrap().code(), Some(3));
     }
 
     #[test]
@@ -1588,10 +1819,36 @@ mod tests {
             reuse.ir_reused,
             BTreeSet::from(["app".to_string(), "lib".to_string(), "other".to_string()])
         );
+        assert!(
+            reuse.link_reused,
+            "unchanged object identities can reuse the cached executable"
+        );
         assert_eq!(
             Command::new(&second_output).status().unwrap().code(),
             Some(1)
         );
+    }
+
+    #[test]
+    fn missing_cached_link_artifact_rebuilds_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        write_three_module_project(dir.path());
+        let project = Project::load(dir.path()).unwrap();
+        let check = project.check();
+        let cache = dir.path().join("module-cache");
+        let output = dir.path().join("app");
+        project
+            .build_checked_cached(&check, &output, &options(), &cache)
+            .unwrap();
+        std::fs::remove_dir_all(cache.join("links")).unwrap();
+
+        let reuse = project
+            .build_checked_cached(&check, &output, &options(), &cache)
+            .unwrap();
+        assert!(reuse.objects_compiled.is_empty());
+        assert!(!reuse.link_reused);
+        assert_eq!(reuse.link_mode, "full");
+        assert_eq!(Command::new(&output).status().unwrap().code(), Some(1));
     }
 
     #[test]

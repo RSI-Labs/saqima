@@ -152,6 +152,43 @@ pub fn link_llvm_ir(
     Ok(())
 }
 
+/// Merge object files into a single relocatable object.
+///
+/// This is used by the project incremental linker to cache a prelinked bundle
+/// of modules that did not change. The final executable link then receives the
+/// bundle plus only the changed module objects.
+pub fn link_relocatable_objects(
+    object_files: &[std::path::PathBuf],
+    output: &Path,
+    options: &CodegenOptions,
+) -> Result<(), CodegenError> {
+    if object_files.is_empty() {
+        return Err(CodegenError::Unsupported("no object inputs".into()));
+    }
+    let mut command = Command::new(clang_binary());
+    for object in object_files {
+        command.arg(object);
+    }
+    command
+        .arg("-r")
+        .arg("-o")
+        .arg(output)
+        .arg(opt_flag(options.opt_level))
+        .arg("-Wno-override-module")
+        .arg("-Wno-unused-command-line-argument");
+    let result = command
+        .output()
+        .map_err(|error| CodegenError::Io(error.to_string()))?;
+    if !result.status.success() {
+        return Err(CodegenError::ClangFailed(format!(
+            "clang -r exited with {}: {}",
+            result.status,
+            String::from_utf8_lossy(&result.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
 /// Link relocatable objects and the multi-shot runtime into an executable.
 ///
 /// This is the project incremental path: unchanged modules reuse cached object
