@@ -1609,8 +1609,8 @@ fn rejects_resume_outside_effect_handler() {
 }
 
 #[test]
-fn rejects_multishot_body_capturing_outer_locals() {
-    assert_error(
+fn allows_multishot_body_to_capture_outer_locals() {
+    let program = assert_ok(
         r#"
         module demo;
         effect Choose { fn choose() -> i32; }
@@ -1621,26 +1621,26 @@ fn rejects_multishot_body_capturing_outer_locals() {
             }
         }
         fn main() -> i32 {
-            let outside = 10;
+            let outside = 100;
             handle Choose with Handler {} {
                 let x = Choose.choose();
                 x * outside
             }
         }
         "#,
-        "SAQ1028",
     );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
 }
 
 #[test]
-fn rejects_non_i32_multishot_result() {
+fn rejects_unsupported_multishot_result_type() {
     assert_error(
         r#"
         module demo;
-        effect Choice { fn choose() -> bool; }
+        effect Choice { fn choose() -> i128; }
         struct Handler {}
         impl Choice for Handler {
-            fn choose(&self) -> bool { resume(true) }
+            fn choose(&self) -> i128 { resume(1) }
         }
         fn main() -> i32 { 0 }
         "#,

@@ -431,9 +431,12 @@ context:
 
 Restrictions in v0:
 
-- operation results and the handle body must be `i32`;
-- the handle body cannot capture outer locals, contain `return`, or contain
-  `await`;
+- operation results and the handle body must be a scalar value type (unit,
+  bool, integers up to 64 bits, floats, char, string/reference/pointer,
+  function pointer); aggregates and 128-bit integers are rejected;
+- the handle body may capture outer locals by reference; captured writes are
+  visible across resumptions;
+- the handle body cannot contain `return` or `await`;
 - only direct effect calls in the handle body are intercepted; an effect call
   through a callee still uses the ordinary handler stack;
 - the replay log holds at most 64 resumptions;

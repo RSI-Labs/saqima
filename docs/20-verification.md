@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (22 crates)
-total tests: 284
+total tests: 286
 ```
 
 Coverage includes:
@@ -301,14 +301,14 @@ $ saq build examples/hello.sqi --root /tmp/root-b --query-db /tmp/q.db
 codegen cache: hit (hits=1 misses=0)
 
 $ saq query stats --db /tmp/q.db
-queries: entries=4 bytes=16637 hits=2
+queries: entries=4 bytes=16749 hits=2
   check: entries=1 bytes=5830 hits=1
-  codegen: entries=1 bytes=9355 hits=1
+  codegen: entries=1 bytes=9467 hits=1
   function-body: entries=2 bytes=1452 hits=0
 
 $ saq query evict --db /tmp/q.db --max-entries 2
 evicted: 2
-remaining: entries=2 bytes=15185
+remaining: entries=2 bytes=15297
 
 $ saq ir examples/hello.sqi --functions
 add b2fcc8cf915014aa5ecbbb593c625d126a899b20479045495d19f564e9a20fc9
@@ -534,13 +534,18 @@ Tests cover:
 - `checks_multishot_effect_resume`
 - `compiles_multishot_effect_continuation`
 - `rejects_resume_outside_effect_handler` (`SAQ1028`)
-- `rejects_multishot_body_capturing_outer_locals`
-- `rejects_non_i32_multishot_result`
+- `allows_multishot_body_to_capture_outer_locals`
+- `compiles_multishot_with_captured_locals`
+- `compiles_multishot_with_scalar_result_types`
+- `rejects_unsupported_multishot_result_type`
 - `rejects_return_inside_multishot_body`
 
-Restrictions: i32 operation results, no outer captures/`return`/`await` in the
-handle body, direct body effect calls only, and a 64-entry replay log. Replay
-re-executes body side effects before the operation.
+Operation results and handle bodies use scalar value types (unit, bool,
+integers up to 64 bits, floats, char, string/reference/pointer/function
+pointers); aggregates and 128-bit integers are rejected. Handle bodies may
+capture outer locals by reference. Direct body effect calls only, no
+`return`/`await`, and a 64-entry replay log. Replay re-executes body side effects
+before the operation.
 
 ## 5. Global Manager end-to-end
 
@@ -645,7 +650,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 22 workspace crates
-~30,700 lines of Rust
+~30,800 lines of Rust
 ```
 
 ## 7. What this does not prove

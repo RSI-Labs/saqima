@@ -926,10 +926,13 @@ impl TypeChecker {
                 });
                 if uses_resume {
                     if let Some(methods) = self.effect_methods.get(effect_name) {
-                        if methods.values().any(|signature| signature.ret != Ty::I32) {
+                        if methods
+                            .values()
+                            .any(|signature| !multi_shot_value_ty(&signature.ret))
+                        {
                             self.error(
                                 "SAQ1028",
-                                "multi-shot effects currently require i32 operation results",
+                                "multi-shot effects do not support this operation result type yet",
                                 block.span,
                             );
                         }
@@ -1999,10 +2002,10 @@ impl TypeChecker {
                 self.handle_depth = self.handle_depth.saturating_sub(1);
                 self.handled_effects.pop();
                 if multi_shot {
-                    if body.ty != Ty::I32 {
+                    if !multi_shot_value_ty(&body.ty) {
                         self.error(
                             "SAQ1028",
-                            "multi-shot handle bodies currently require an i32 result",
+                            "multi-shot handle bodies do not support this result type yet",
                             *span,
                         );
                     }
@@ -2010,17 +2013,6 @@ impl TypeChecker {
                         self.error(
                             "SAQ1028",
                             "`return` inside a multi-shot handle body is not supported",
-                            *span,
-                        );
-                    }
-                    let mut declared = BTreeSet::new();
-                    typed_declared_locals(&body, &mut declared);
-                    let mut used = BTreeSet::new();
-                    typed_used_locals(&body, &mut used);
-                    if used.iter().any(|local| !declared.contains(local)) {
-                        self.error(
-                            "SAQ1028",
-                            "a multi-shot handle body cannot capture outer locals yet",
                             *span,
                         );
                     }
@@ -3143,10 +3135,13 @@ impl TypeChecker {
             return TypedExpr::error(span);
         }
         let result_ty = self.current_ret();
-        if result_ty != Ty::I32 {
+        if !multi_shot_value_ty(&result_ty) {
             self.error(
                 "SAQ1028",
-                "multi-shot `resume` currently requires an i32 effect result",
+                format!(
+                    "multi-shot `resume` does not support `{}` results yet",
+                    result_ty.display()
+                ),
                 span,
             );
         }
@@ -3158,12 +3153,16 @@ impl TypeChecker {
             );
             return TypedExpr::error(span);
         }
-        let mut value = self.check_expr(&args[0], Some(&Ty::I32));
-        value = self.coerce_to(value, &Ty::I32);
-        if !compatible(&Ty::I32, &value.ty) {
+        let mut value = self.check_expr(&args[0], Some(&result_ty));
+        value = self.coerce_to(value, &result_ty);
+        if !compatible(&result_ty, &value.ty) {
             self.error(
                 "SAQ1004",
-                format!("`resume` expects `i32`, found `{}`", value.ty.display()),
+                format!(
+                    "`resume` expects `{}`, found `{}`",
+                    result_ty.display(),
+                    value.ty.display()
+                ),
                 value.span,
             );
         }
@@ -3171,7 +3170,7 @@ impl TypeChecker {
             TypedExprKind::Resume {
                 value: Box::new(value),
             },
-            Ty::I32,
+            result_ty,
             span,
         )
     }
@@ -4926,173 +4925,30 @@ fn typed_expr_has_return(expr: &TypedExpr) -> bool {
     }
 }
 
-fn typed_declared_locals(block: &TypedBlock, out: &mut BTreeSet<LocalId>) {
-    for stmt in &block.stmts {
-        match stmt {
-            TypedStmt::Let { local, .. } => {
-                out.insert(*local);
-            }
-            TypedStmt::While { body, .. } | TypedStmt::Loop { body, .. } => {
-                typed_declared_locals(body, out);
-            }
-            TypedStmt::For { local, body, .. } => {
-                out.insert(*local);
-                typed_declared_locals(body, out);
-            }
-            _ => {}
-        }
-    }
-    if let Some(tail) = &block.tail {
-        typed_pattern_locals_expr(tail, out);
-    }
-}
-
-fn typed_pattern_locals_expr(expr: &TypedExpr, out: &mut BTreeSet<LocalId>) {
-    match &expr.kind {
-        TypedExprKind::Match { arms, .. } => {
-            for arm in arms {
-                typed_pattern_locals(&arm.pattern, out);
-            }
-        }
-        TypedExprKind::If {
-            then_block,
-            else_branch,
-            ..
-        } => {
-            typed_declared_locals(then_block, out);
-            if let Some(else_branch) = else_branch {
-                typed_pattern_locals_expr(else_branch, out);
-            }
-        }
-        TypedExprKind::Block(block) => typed_declared_locals(block, out),
-        _ => {}
-    }
-}
-
-fn typed_pattern_locals(pattern: &TypedPattern, out: &mut BTreeSet<LocalId>) {
-    match pattern {
-        TypedPattern::Binding(id) => {
-            out.insert(*id);
-        }
-        TypedPattern::EnumVariant { fields, .. } => {
-            for field in fields {
-                typed_pattern_locals(field, out);
-            }
-        }
-        TypedPattern::Struct { fields, .. } => {
-            for (_, field) in fields {
-                typed_pattern_locals(field, out);
-            }
-        }
-        TypedPattern::Wildcard | TypedPattern::Int(_) | TypedPattern::Bool(_) => {}
-    }
-}
-
-fn typed_used_locals(block: &TypedBlock, out: &mut BTreeSet<LocalId>) {
-    for stmt in &block.stmts {
-        match stmt {
-            TypedStmt::Let {
-                init: Some(init), ..
-            } => typed_used_locals_expr(init, out),
-            TypedStmt::Expr(expr) => typed_used_locals_expr(expr, out),
-            TypedStmt::While { cond, body, .. } => {
-                typed_used_locals_expr(cond, out);
-                typed_used_locals(body, out);
-            }
-            TypedStmt::Loop { body, .. } => typed_used_locals(body, out),
-            TypedStmt::For { iter, body, .. } => {
-                typed_used_locals_expr(iter, out);
-                typed_used_locals(body, out);
-            }
-            TypedStmt::Return(Some(value), _) => typed_used_locals_expr(value, out),
-            _ => {}
-        }
-    }
-    if let Some(tail) = &block.tail {
-        typed_used_locals_expr(tail, out);
-    }
-}
-
-fn typed_used_locals_expr(expr: &TypedExpr, out: &mut BTreeSet<LocalId>) {
-    match &expr.kind {
-        TypedExprKind::Local(id) => {
-            out.insert(*id);
-        }
-        TypedExprKind::Call { args, .. }
-        | TypedExprKind::Builtin { args, .. }
-        | TypedExprKind::EffectCall { args, .. } => {
-            for arg in args {
-                typed_used_locals_expr(arg, out);
-            }
-        }
-        TypedExprKind::DynamicCall { receiver, args, .. } => {
-            typed_used_locals_expr(receiver, out);
-            for arg in args {
-                typed_used_locals_expr(arg, out);
-            }
-        }
-        TypedExprKind::Binary { lhs, rhs, .. } => {
-            typed_used_locals_expr(lhs, out);
-            typed_used_locals_expr(rhs, out);
-        }
-        TypedExprKind::Unary { expr, .. }
-        | TypedExprKind::Cast { expr }
-        | TypedExprKind::Await { expr }
-        | TypedExprKind::Try { expr }
-        | TypedExprKind::DynCoerce { expr, .. }
-        | TypedExprKind::SpawnTask { call: expr, .. }
-        | TypedExprKind::CancelTask { task: expr }
-        | TypedExprKind::Resume { value: expr } => typed_used_locals_expr(expr, out),
-        TypedExprKind::Assign { target, value } => {
-            typed_used_locals_expr(target, out);
-            typed_used_locals_expr(value, out);
-        }
-        TypedExprKind::Field { base, .. } => typed_used_locals_expr(base, out),
-        TypedExprKind::Index { base, index } => {
-            typed_used_locals_expr(base, out);
-            typed_used_locals_expr(index, out);
-        }
-        TypedExprKind::Array(items) => {
-            for item in items {
-                typed_used_locals_expr(item, out);
-            }
-        }
-        TypedExprKind::StructInit { fields, .. } => {
-            for (_, value) in fields {
-                typed_used_locals_expr(value, out);
-            }
-        }
-        TypedExprKind::EnumInit { fields, .. } => {
-            for value in fields {
-                typed_used_locals_expr(value, out);
-            }
-        }
-        TypedExprKind::If {
-            cond,
-            then_block,
-            else_branch,
-        } => {
-            typed_used_locals_expr(cond, out);
-            typed_used_locals(then_block, out);
-            if let Some(else_branch) = else_branch {
-                typed_used_locals_expr(else_branch, out);
-            }
-        }
-        TypedExprKind::Match { scrutinee, arms } => {
-            typed_used_locals_expr(scrutinee, out);
-            for arm in arms {
-                if let Some(guard) = &arm.guard {
-                    typed_used_locals_expr(guard, out);
-                }
-                typed_used_locals_expr(&arm.body, out);
-            }
-        }
-        TypedExprKind::Block(block) | TypedExprKind::HandleEffect { body: block, .. } => {
-            typed_used_locals(block, out);
-        }
-        TypedExprKind::Return(Some(value)) => typed_used_locals_expr(value, out),
-        _ => {}
-    }
+fn multi_shot_value_ty(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Unit
+            | Ty::Bool
+            | Ty::I8
+            | Ty::I16
+            | Ty::I32
+            | Ty::I64
+            | Ty::U8
+            | Ty::U16
+            | Ty::U32
+            | Ty::U64
+            | Ty::Usize
+            | Ty::Isize
+            | Ty::F32
+            | Ty::F64
+            | Ty::Char
+            | Ty::String
+            | Ty::Str
+            | Ty::Ref { .. }
+            | Ty::Ptr { .. }
+            | Ty::Fn { .. }
+    )
 }
 
 fn generic_names(params: &[GenericParam]) -> Vec<String> {

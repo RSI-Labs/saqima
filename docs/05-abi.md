@@ -224,8 +224,9 @@ EffectContext
   worker before destroying its state.
 - v0 supports one-shot handlers plus a restricted multi-shot replay protocol:
   `resume(value)` re-runs an internal handle-body function with a thread-local
-  log of operation results. Operation results are currently `i32`; the body
-  cannot capture outer locals or `return`.
+  log of operation results. Operation results use scalar value types; aggregates
+  and 128-bit integers are not yet supported. The body may capture outer
+  locals but cannot `return`.
 - The replay context (`body_fn`, handler context, vtable, log) is compiler
   internal and is not a stable cross-version continuation ABI. Cross-module
   continuation transfer and general delimited continuations remain future

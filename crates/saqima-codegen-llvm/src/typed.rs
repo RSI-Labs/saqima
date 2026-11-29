@@ -454,7 +454,7 @@ entry:
 
 @saq_current_mctx = thread_local global ptr null
 
-%saq.mctx = type { ptr, ptr, ptr, i32, i32, [64 x i64] }
+%saq.mctx = type { ptr, ptr, ptr, i32, i32, [64 x i64], ptr }
 
 define i64 @saq_multishot_resume(ptr %mctx, i64 %value) {
 entry:
@@ -486,7 +486,9 @@ store:
   %hctx = load ptr, ptr %hctxp
   %vtp = getelementptr inbounds %saq.mctx, ptr %mctx, i32 0, i32 2
   %vt = load ptr, ptr %vtp
-  %result = call i64 %fn(ptr %mctx, ptr %hctx, ptr %vt)
+  %envp = getelementptr inbounds %saq.mctx, ptr %mctx, i32 0, i32 6
+  %env = load ptr, ptr %envp
+  %result = call i64 %fn(ptr %mctx, ptr %env, ptr %hctx, ptr %vt)
   %len2 = load i32, ptr %lenp
   %dec = sub i32 %len2, 1
   store i32 %dec, ptr %lenp
@@ -2007,9 +2009,11 @@ cleanup:
             }
             IrExprKind::Resume { value } => {
                 let value = self.gen_expr(value)?;
-                let bits = self.new_temp();
-                self.out
-                    .push_str(&format!("  {bits} = zext i32 {} to i64\n", value.operand));
+                let bits = if value.ty == Ty::Unit {
+                    "0".to_string()
+                } else {
+                    self.encode_i64(&value)?
+                };
                 let mctx = self.new_temp();
                 self.out
                     .push_str(&format!("  {mctx} = load ptr, ptr @saq_current_mctx\n"));
@@ -2017,13 +2021,15 @@ cleanup:
                 self.out.push_str(&format!(
                     "  {result} = call i64 @saq_multishot_resume(ptr {mctx}, i64 {bits})\n"
                 ));
-                let truncated = self.new_temp();
-                self.out
-                    .push_str(&format!("  {truncated} = trunc i64 {result} to i32\n"));
-                Ok(Value {
-                    operand: truncated,
-                    ty: Ty::I32,
-                })
+                if expr.ty == Ty::Unit {
+                    Ok(Value::unit())
+                } else {
+                    let decoded = self.decode_i64(&result, &expr.ty)?;
+                    Ok(Value {
+                        operand: decoded,
+                        ty: expr.ty.clone(),
+                    })
+                }
             }
             IrExprKind::Await { expr: inner } => {
                 if matches!(inner.ty, Ty::Task(_)) {
@@ -2753,6 +2759,56 @@ cleanup:
         })
     }
 
+    fn decode_i64(&mut self, bits: &str, ty: &Ty) -> Result<String, CodegenError> {
+        let temp = self.new_temp();
+        match ty {
+            Ty::Unit => Ok("0".to_string()),
+            Ty::I64 | Ty::U64 | Ty::Usize | Ty::Isize => Ok(bits.to_string()),
+            Ty::I8 | Ty::U8 => {
+                self.out
+                    .push_str(&format!("  {temp} = trunc i64 {bits} to i8\n"));
+                Ok(temp)
+            }
+            Ty::I16 | Ty::U16 => {
+                self.out
+                    .push_str(&format!("  {temp} = trunc i64 {bits} to i16\n"));
+                Ok(temp)
+            }
+            Ty::I32 | Ty::U32 | Ty::Char => {
+                self.out
+                    .push_str(&format!("  {temp} = trunc i64 {bits} to i32\n"));
+                Ok(temp)
+            }
+            Ty::Bool => {
+                self.out
+                    .push_str(&format!("  {temp} = trunc i64 {bits} to i1\n"));
+                Ok(temp)
+            }
+            Ty::F64 => {
+                self.out
+                    .push_str(&format!("  {temp} = bitcast i64 {bits} to double\n"));
+                Ok(temp)
+            }
+            Ty::F32 => {
+                let narrowed = self.new_temp();
+                self.out
+                    .push_str(&format!("  {narrowed} = trunc i64 {bits} to i32\n"));
+                self.out
+                    .push_str(&format!("  {temp} = bitcast i32 {narrowed} to float\n"));
+                Ok(temp)
+            }
+            Ty::String | Ty::Str | Ty::Ref { .. } | Ty::Ptr { .. } | Ty::Fn { .. } => {
+                self.out
+                    .push_str(&format!("  {temp} = inttoptr i64 {bits} to ptr\n"));
+                Ok(temp)
+            }
+            other => Err(CodegenError::Unsupported(format!(
+                "multi-shot value of type `{}`",
+                other.display()
+            ))),
+        }
+    }
+
     fn gen_builtin(&mut self, name: &str, args: &[IrExpr]) -> Result<Value, CodegenError> {
         let values = args
             .iter()
@@ -3136,11 +3192,6 @@ cleanup:
         args: &[IrExpr],
         result_ty: &Ty,
     ) -> Result<Value, CodegenError> {
-        if *result_ty != Ty::I32 {
-            return Err(CodegenError::Unsupported(
-                "multi-shot effects currently require i32 operation results".into(),
-            ));
-        }
         let lenp = self.new_temp();
         self.out.push_str(&format!(
             "  {lenp} = getelementptr inbounds %saq.mctx, ptr {}, i32 0, i32 3\n",
@@ -3181,9 +3232,11 @@ cleanup:
         let bits = self.new_temp();
         self.out
             .push_str(&format!("  {bits} = load i64, ptr {slot}\n"));
-        let value = self.new_temp();
-        self.out
-            .push_str(&format!("  {value} = trunc i64 {bits} to i32\n"));
+        let decoded = if *result_ty == Ty::Unit {
+            "0".to_string()
+        } else {
+            self.decode_i64(&bits, result_ty)?
+        };
         let next_index = self.new_temp();
         self.out.push_str(&format!(
             "  {next_index} = add i32 {index}, 1\n  store i32 {next_index}, ptr {indexp}\n  br label %{done}\n{dispatch}:\n"
@@ -3220,17 +3273,27 @@ cleanup:
         let function = self.new_temp();
         self.out
             .push_str(&format!("  {function} = load ptr, ptr {slot}\n"));
-        let result = self.new_temp();
-        self.out.push_str(&format!(
-            "  {result} = call i32 {function}({operands})\n  store ptr {old_ctx}, ptr @saq_current_mctx\n"
-        ));
-        let result64 = self.new_temp();
-        self.out.push_str(&format!(
-            "  {result64} = zext i32 {result} to i64\n  ret i64 {result64}\n{done}:\n"
-        ));
+        if *result_ty == Ty::Unit {
+            self.out.push_str(&format!(
+                "  call void {function}({operands})\n  store ptr {old_ctx}, ptr @saq_current_mctx\n  ret i64 0\n{done}:\n"
+            ));
+        } else {
+            let result = self.new_temp();
+            let llvm_ty = self.llvm_ty(result_ty)?;
+            self.out.push_str(&format!(
+                "  {result} = call {llvm_ty} {function}({operands})\n  store ptr {old_ctx}, ptr @saq_current_mctx\n"
+            ));
+            let value = Value {
+                operand: result,
+                ty: result_ty.clone(),
+            };
+            let result64 = self.encode_i64(&value)?;
+            self.out
+                .push_str(&format!("  ret i64 {result64}\n{done}:\n"));
+        }
         Ok(Value {
-            operand: value,
-            ty: Ty::I32,
+            operand: decoded,
+            ty: result_ty.clone(),
         })
     }
 
@@ -3418,11 +3481,6 @@ cleanup:
         body: &IrBlock,
         ty: &Ty,
     ) -> Result<Value, CodegenError> {
-        if *ty != Ty::I32 {
-            return Err(CodegenError::Unsupported(
-                "multi-shot effect bodies currently require an i32 result".into(),
-            ));
-        }
         if block_has_return(body) {
             return Err(CodegenError::Unsupported(
                 "`return` inside a multi-shot handle body is not supported".into(),
@@ -3430,6 +3488,25 @@ cleanup:
         }
         let body_symbol = format!("__saq_multibody_{}", self.next_continuation);
         self.next_continuation += 1;
+        let locals: Vec<(LocalId, (String, Ty))> = self
+            .locals
+            .iter()
+            .map(|(id, value)| (*id, value.clone()))
+            .collect();
+        let env = self.new_temp();
+        self.out.push_str(&format!(
+            "  {env} = alloca [{} x ptr]\n",
+            locals.len().max(1)
+        ));
+        for (index, (_, (slot, _))) in locals.iter().enumerate() {
+            let slot_ptr = self.new_temp();
+            self.out.push_str(&format!(
+                "  {slot_ptr} = getelementptr inbounds [{} x ptr], ptr {env}, i64 0, i64 {index}\n",
+                locals.len().max(1)
+            ));
+            self.out
+                .push_str(&format!("  store ptr {slot}, ptr {slot_ptr}\n"));
+        }
         let mctx = self.new_temp();
         self.out.push_str(&format!("  {mctx} = alloca %saq.mctx\n"));
         let bodyp = self.new_temp();
@@ -3460,18 +3537,32 @@ cleanup:
             "  {indexp} = getelementptr inbounds %saq.mctx, ptr {mctx}, i32 0, i32 4\n"
         ));
         self.out.push_str(&format!("  store i32 0, ptr {indexp}\n"));
-        self.emit_multi_body(body_symbol.clone(), body, effect, mctx.clone())?;
+        let envp = self.new_temp();
+        self.out.push_str(&format!(
+            "  {envp} = getelementptr inbounds %saq.mctx, ptr {mctx}, i32 0, i32 6\n"
+        ));
+        self.out
+            .push_str(&format!("  store ptr {env}, ptr {envp}\n"));
+        self.emit_multi_body(
+            body_symbol.clone(),
+            body,
+            effect,
+            mctx.clone(),
+            env.clone(),
+            locals.clone(),
+        )?;
         let result = self.new_temp();
         self.out.push_str(&format!(
-            "  {result} = call i64 @{body_symbol}(ptr {mctx}, ptr {context}, ptr {vtable})\n"
+            "  {result} = call i64 @{body_symbol}(ptr {mctx}, ptr {env}, ptr {context}, ptr {vtable})\n"
         ));
-        let truncated = self.new_temp();
-        self.out
-            .push_str(&format!("  {truncated} = trunc i64 {result} to i32\n"));
         let _ = handler_value;
+        if *ty == Ty::Unit {
+            return Ok(Value::unit());
+        }
+        let value = self.decode_i64(&result, ty)?;
         Ok(Value {
-            operand: truncated,
-            ty: Ty::I32,
+            operand: value,
+            ty: ty.clone(),
         })
     }
 
@@ -3481,6 +3572,8 @@ cleanup:
         body: &IrBlock,
         effect: &str,
         mctx: String,
+        _env: String,
+        _locals: Vec<(LocalId, (String, Ty))>,
     ) -> Result<(), CodegenError> {
         let saved_out = std::mem::take(&mut self.out);
         let saved_locals = std::mem::take(&mut self.locals);
@@ -3489,17 +3582,29 @@ cleanup:
         let saved_terminated = self.terminated;
         let saved_multi = self.multi_handle.take();
         self.terminated = false;
+        let mut declared = BTreeSet::new();
+        ir_declared_locals(body, &mut declared);
         let mut function = String::new();
         function.push_str(&format!(
-            "define internal i64 @{symbol}(ptr %mctx, ptr %hctx, ptr %vtable) {{\nentry:\n"
+            "define internal i64 @{symbol}(ptr %mctx, ptr %env, ptr %hctx, ptr %vtable) {{\nentry:\n"
         ));
-        // Build a fresh local map in the same iteration order as `saved_locals`.
         let mut new_locals = BTreeMap::new();
-        for (id, (_, ty)) in &saved_locals {
+        for (index, (id, (_, ty))) in saved_locals.iter().enumerate() {
             let llvm_ty = self.llvm_ty(ty)?;
-            let slot = self.new_temp();
-            function.push_str(&format!("  {slot} = alloca {llvm_ty}\n"));
-            new_locals.insert(*id, (slot, ty.clone()));
+            if declared.contains(id) {
+                let slot = self.new_temp();
+                function.push_str(&format!("  {slot} = alloca {llvm_ty}\n"));
+                new_locals.insert(*id, (slot, ty.clone()));
+            } else {
+                let slot_ptr = self.new_temp();
+                function.push_str(&format!(
+                    "  {slot_ptr} = getelementptr inbounds [{} x ptr], ptr %env, i64 0, i64 {index}\n",
+                    saved_locals.len().max(1)
+                ));
+                let slot = self.new_temp();
+                function.push_str(&format!("  {slot} = load ptr, ptr {slot_ptr}\n"));
+                new_locals.insert(*id, (slot, ty.clone()));
+            }
         }
         self.locals = new_locals;
         self.out = function;
@@ -3513,17 +3618,12 @@ cleanup:
         let value = self.emit_block_value(body)?;
         if !self.terminated {
             if let Some(value) = value {
-                let bits = if value.ty == Ty::I32 {
-                    let bits = self.new_temp();
-                    self.out
-                        .push_str(&format!("  {bits} = zext i32 {} to i64\n", value.operand));
-                    bits
+                if value.ty == Ty::Unit {
+                    self.out.push_str("  ret i64 0\n");
                 } else {
-                    return Err(CodegenError::Unsupported(
-                        "multi-shot handle body must produce i32".into(),
-                    ));
-                };
-                self.out.push_str(&format!("  ret i64 {bits}\n"));
+                    let bits = self.encode_i64(&value)?;
+                    self.out.push_str(&format!("  ret i64 {bits}\n"));
+                }
             } else {
                 self.out.push_str("  ret i64 0\n");
             }
@@ -4822,6 +4922,72 @@ fn async_has_nested_return(block: &IrBlock, top: bool) -> bool {
         .is_some_and(|tail| expr_has_return(tail))
 }
 
+fn ir_declared_locals(block: &IrBlock, out: &mut BTreeSet<LocalId>) {
+    for stmt in &block.stmts {
+        match stmt {
+            IrStmt::Let { local, .. } => {
+                out.insert(*local);
+            }
+            IrStmt::While { body, .. } | IrStmt::Loop { body, .. } => {
+                ir_declared_locals(body, out);
+            }
+            IrStmt::For { local, body, .. } => {
+                out.insert(*local);
+                ir_declared_locals(body, out);
+            }
+            IrStmt::Expr(expr) => ir_declared_expr(expr, out),
+            _ => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        ir_declared_expr(tail, out);
+    }
+}
+
+fn ir_declared_expr(expr: &IrExpr, out: &mut BTreeSet<LocalId>) {
+    match &expr.kind {
+        IrExprKind::If {
+            then_block,
+            else_branch,
+            ..
+        } => {
+            ir_declared_locals(then_block, out);
+            if let Some(else_branch) = else_branch {
+                ir_declared_expr(else_branch, out);
+            }
+        }
+        IrExprKind::Match { arms, .. } => {
+            for arm in arms {
+                ir_declared_pattern(&arm.pattern, out);
+                ir_declared_expr(&arm.body, out);
+            }
+        }
+        IrExprKind::Block(block) | IrExprKind::HandleEffect { body: block, .. } => {
+            ir_declared_locals(block, out);
+        }
+        _ => {}
+    }
+}
+
+fn ir_declared_pattern(pattern: &IrPattern, out: &mut BTreeSet<LocalId>) {
+    match pattern {
+        IrPattern::Binding(id) => {
+            out.insert(*id);
+        }
+        IrPattern::EnumVariant { fields, .. } => {
+            for field in fields {
+                ir_declared_pattern(field, out);
+            }
+        }
+        IrPattern::Struct { fields, .. } => {
+            for (_, field) in fields {
+                ir_declared_pattern(field, out);
+            }
+        }
+        IrPattern::Wildcard | IrPattern::Int(_) | IrPattern::Bool(_) => {}
+    }
+}
+
 fn block_has_return(block: &IrBlock) -> bool {
     block.stmts.iter().any(|stmt| match stmt {
         IrStmt::Return(_) => true,
@@ -5778,6 +5944,49 @@ mod tests {
             }
             "#);
         assert_eq!(code, 30);
+    }
+
+    #[test]
+    fn compiles_multishot_with_captured_locals() {
+        let (code, _) = run(r#"
+            module demo;
+            effect Choose { fn choose() -> i32; }
+            struct Handler {}
+            impl Choose for Handler {
+                fn choose(&self) -> i32 {
+                    resume(1) + resume(2)
+                }
+            }
+            fn main() -> i32 {
+                let outside = 5;
+                handle Choose with Handler {} {
+                    let x = Choose.choose();
+                    x * outside
+                }
+            }
+            "#);
+        assert_eq!(code, 15);
+    }
+
+    #[test]
+    fn compiles_multishot_with_scalar_result_types() {
+        let (code, _) = run(r#"
+            module demo;
+            effect Ask { fn ask() -> bool; }
+            struct Handler {}
+            impl Ask for Handler {
+                fn ask(&self) -> bool {
+                    resume(true) && !resume(false)
+                }
+            }
+            fn main() -> i32 {
+                let answer = handle Ask with Handler {} {
+                    Ask.ask()
+                };
+                if answer { 42 } else { 0 }
+            }
+            "#);
+        assert_eq!(code, 42);
     }
 
     #[test]
