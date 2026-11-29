@@ -180,12 +180,41 @@ resolved as a project yet), there is no test harness process isolation beyond
 one child process per test, no `#[should_panic]`, no `#[ignore]`, and no
 per-test timeout.
 
-## Documentation
+## Documentation (`saqdoc`)
 
-- `saqdoc` extracts doc comments from the AST/interface without codegen.
-- Output: HTML and JSON.
-- Docs are content-addressed and can be published with a package.
-- Cross-references resolve through the same name resolver as the compiler.
+`saqima-doc` reads the same lexer/AST/interface model as the compiler and emits
+a public-interface documentation model. It never runs codegen.
+
+```text
+saq doc <file-or-directory> [--html] [--output PATH] [--hash]
+saqdoc [--json|--html] [--output PATH] <file.sqi>
+```
+
+What is included:
+
+- module name, module docs (`//!`) and imports;
+- public structs/enums/functions/traits/effects/impls/consts/type aliases;
+- public struct fields and tuple fields, enum variants, trait associated types
+  and methods, effect operations, and public impl methods;
+- `///` documentation comments attached to items and members;
+- the compiler interface hash, so docs can be tied to the exact public
+  interface.
+
+Outputs:
+
+- canonical JSON (`DocModule`) with `format_version: 1`;
+- a self-contained HTML page with escaped docs and stable per-item anchors;
+- `--hash` prints the documentation content hash (BLAKE3 over canonical JSON),
+  which changes when docs or the public interface change.
+
+Doc comments are lexer tokens; the parser treats them as trivia. The generator
+attaches a `///` comment by scanning the immediately preceding contiguous lines
+(skipping blank lines and `#[...]` attributes). Private items are omitted.
+
+Limitations: HTML/JSON only (no Markdown output), no cross-item hyperlinks or
+name-resolved references yet, no doc examples/tests, no package aggregation, and
+no publish step. The JSON model is stable enough to be consumed by an external
+site generator.
 
 ## Debugger
 
@@ -244,6 +273,6 @@ status it can poll.
 | formatter (`saq fmt` / `saqfmt`) | implemented |
 | linter (`saq lint` / `saqlint`) | implemented (4 AST rules) |
 | test runner (`saq test` / `saqtest`) | implemented |
-| docs | planned |
+| docs (`saq doc` / `saqdoc`) | implemented |
 | debugger | planned |
 | agent HTTP API | partial (build/artifacts via Global Manager) |

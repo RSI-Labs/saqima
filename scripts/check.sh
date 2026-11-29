@@ -88,6 +88,16 @@ echo "==> async state machine smoke test"
 cargo run -p saqima-cli -- build examples/async_state.sqi --optimization release \
   --output /tmp/saqima-check-async
 
+echo "==> documentation generator smoke test"
+rm -f /tmp/saqima-check-docs.json /tmp/saqima-check-docs.html /tmp/saqima-check-saqdoc.json
+cargo run --quiet -p saqima-cli -- doc examples/doc.sqi \
+  --output /tmp/saqima-check-docs.json
+cargo run --quiet -p saqima-cli -- doc examples/doc.sqi --html \
+  --output /tmp/saqima-check-docs.html
+cargo run --quiet -p saqima-cli -- doc examples/doc.sqi --hash
+cargo run --quiet -p saqima-doc --bin saqdoc -- examples/doc.sqi \
+  --output /tmp/saqima-check-saqdoc.json
+
 echo "==> test runner smoke test"
 rm -rf /tmp/saqima-check-test-cache
 cargo run --quiet -p saqima-cli -- test examples/tests.sqi \

@@ -20,6 +20,7 @@ use saqima_codegen_llvm::{
 };
 use saqima_common::{hash_bytes, hash_canonical_json, ContentHash};
 use saqima_db::ClientKind;
+use saqima_doc::generate as generate_docs;
 use saqima_driver::{Compiler, CompilerFingerprint, Project};
 use saqima_format::format_source;
 use saqima_lint::{line_column, lint_source_with, LintOptions};
@@ -132,6 +133,17 @@ enum Command {
         list: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// Generate public-interface documentation as JSON or HTML.
+    Doc {
+        path: PathBuf,
+        #[arg(long)]
+        html: bool,
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Print only the content hash.
+        #[arg(long)]
+        hash: bool,
     },
     /// Run the rule-based linter.
     Lint {
@@ -390,6 +402,12 @@ async fn main() -> Result<()> {
         Command::Abi { path, check } => run_abi(&path, check),
         Command::Hash { path } => run_hash(&path),
         Command::Fmt { path, check, write } => run_fmt(&path, check, write),
+        Command::Doc {
+            path,
+            html,
+            output,
+            hash,
+        } => run_doc(&path, html, output.as_deref(), hash),
         Command::Lint {
             path,
             json,
@@ -1590,6 +1608,71 @@ fn run_lint(path: &std::path::Path, json: bool, deny: bool, allow: &[String]) ->
     Ok(())
 }
 
+fn run_doc(
+    path: &std::path::Path,
+    html: bool,
+    output: Option<&std::path::Path>,
+    hash_only: bool,
+) -> Result<()> {
+    let files = source_files(path)?;
+    if files.len() > 1 && output.is_none() && !hash_only {
+        anyhow::bail!("documenting a directory requires --output");
+    }
+    let output_is_dir = output.is_some_and(|output| output.is_dir()) || path.is_dir();
+    if files.len() > 1 && output.is_some() && !output_is_dir {
+        anyhow::bail!("multiple documentation files require an output directory");
+    }
+    if let Some(output) = output {
+        if output_is_dir || files.len() > 1 {
+            std::fs::create_dir_all(output)
+                .with_context(|| format!("creating {}", output.display()))?;
+        }
+    }
+    for file in &files {
+        let source =
+            std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+        let docs = generate_docs(&source)
+            .map_err(|error| anyhow::anyhow!("{}: {error}", file.display()))?;
+        let hash = docs.content_hash();
+        if hash_only {
+            println!("{} {}", docs.module, hash);
+            continue;
+        }
+        let rendered = if html {
+            docs.to_html()
+        } else {
+            format!(
+                "{}
+",
+                docs.to_json_pretty()?
+            )
+        };
+        match output {
+            Some(output) if output_is_dir || files.len() > 1 => {
+                let name = docs
+                    .module
+                    .chars()
+                    .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+                    .collect::<String>();
+                let extension = if html { "html" } else { "json" };
+                let target = output.join(format!("{name}.{extension}"));
+                std::fs::write(&target, rendered)
+                    .with_context(|| format!("writing {}", target.display()))?;
+                println!("docs: {}", target.display());
+                println!("docs hash: {hash}");
+            }
+            Some(output) => {
+                std::fs::write(output, rendered)
+                    .with_context(|| format!("writing {}", output.display()))?;
+                println!("docs: {}", output.display());
+                println!("docs hash: {hash}");
+            }
+            None => print!("{rendered}"),
+        }
+    }
+    Ok(())
+}
+
 fn test_options(
     filter: Option<&str>,
     jobs: usize,
@@ -1715,6 +1798,36 @@ fn init_tracing() {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn doc_cli_writes_json_and_html() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("docs.sqi");
+        std::fs::write(
+            &source,
+            "module demo.docs;\n/// Point.\npub struct Point { /// X.\n pub x: i32 }\n",
+        )
+        .unwrap();
+        let json = directory.path().join("docs.json");
+        assert!(run_doc(&source, false, Some(&json), false).is_ok());
+        let value = std::fs::read_to_string(&json).unwrap();
+        assert!(value.contains("\"module\": \"demo.docs\""));
+        assert!(value.contains("Point."));
+
+        let html = directory.path().join("docs.html");
+        assert!(run_doc(&source, true, Some(&html), false).is_ok());
+        let value = std::fs::read_to_string(&html).unwrap();
+        assert!(value.contains("<html"));
+        assert!(value.contains("Point."));
+    }
+
+    #[test]
+    fn doc_cli_rejects_invalid_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("bad.sqi");
+        std::fs::write(&source, "module demo; pub fn f( {").unwrap();
+        assert!(run_doc(&source, false, None, false).is_err());
+    }
 
     #[test]
     fn test_cli_runs_caches_and_reports_failures() {

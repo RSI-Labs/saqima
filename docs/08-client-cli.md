@@ -84,8 +84,8 @@ without querying mutable registry metadata.
 
 ## CLI
 
-The v0 CLI is `saq`. Formatter, linter and test-runner libraries also ship as
-the standalone `saqfmt`, `saqlint` and `saqtest` binaries.
+The v0 CLI is `saq`. Formatter, linter, test-runner and docs libraries also
+ship as the standalone `saqfmt`, `saqlint`, `saqtest` and `saqdoc` binaries.
 
 ```text
 saq check <path> [--json] [--query-db <db>] [--functions]
@@ -103,6 +103,7 @@ saq fmt <path> [--check|--write]
 saq lint <path> [--json] [--deny] [--allow RULE]
 saq test <path> [--filter TEXT] [--jobs N] [--cache-root DIR] [--no-cache]
                 [--optimization debug|release] [--list] [--json]
+saq doc <path> [--html] [--output PATH] [--hash]
 saq cache put <file>
 saq cache get <hash> <output>
 saq cache path <hash>
@@ -165,6 +166,9 @@ saq lint examples/features.sqi
 saq lint --json --deny examples/features.sqi
 saq test examples/tests.sqi --cache-root /tmp/saqima-test-cache
 saq test examples/tests.sqi --filter arithmetic --list
+saq doc examples/doc.sqi --output /tmp/saqima-doc.json
+saq doc examples/doc.sqi --html --output /tmp/saqima-doc.html
+saq doc examples/doc.sqi --hash
 saq build examples/hello.sqi --optimization release --run
 saq build examples/project --optimization release --run
 saq check examples/project

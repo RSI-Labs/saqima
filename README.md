@@ -40,7 +40,7 @@ Rust workspace that proves the architecture end to end:
 - static trait bounds, multi-trait `&dyn A + B` dispatch, supertrait upcasting, associated-type/GAT projections and `dyn Trait<Item = ...>` bindings;
 - thread-local runtime effect handlers, one-shot and stackful cross-function/module multi-shot (`resume`);
 - async functions as resumable state machines with `spawn`/`await`/`cancel`, a work-stealing executor, global shutdown, task async drop, join/result propagation and cooperative cancellation;
-- canonical `saqfmt` formatting with comment/doc-comment preservation, a stable-rule-ID `saqlint` linter and a parallel `saq test` runner with hermetic result caching;
+- canonical `saqfmt` formatting with comment/doc-comment preservation, a stable-rule-ID `saqlint` linter, a parallel `saq test` runner with hermetic result caching and `saqdoc` public-interface docs (JSON/HTML);
 - versioned canonical IR, per-function hashes and a persistent SQLite query database with per-function dependency body-check skipping, function-granular reuse, project-wide module/function dependency caches, IR-keyed codegen caching and LRU quotas;
 - project-level multi-module loading, ordering, interface hashes and linking;
 - runtime `block_on` and capability vocabulary;
@@ -115,6 +115,7 @@ crates/
   saqima-format/        canonical formatter and `saqfmt`
   saqima-lint/          AST linter and `saqlint`
   saqima-test/          `#[test]` discovery, parallel runner and caching
+  saqima-doc/           public-interface documentation (`saqdoc`, JSON/HTML)
   saqima-lsp/           language-server foundation
   saqima-runtime/       executor bridge and effect capabilities
   saqima-std/           standard library facade

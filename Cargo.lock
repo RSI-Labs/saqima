@@ -953,6 +953,7 @@ dependencies = [
  "saqima-codegen-llvm",
  "saqima-common",
  "saqima-db",
+ "saqima-doc",
  "saqima-driver",
  "saqima-format",
  "saqima-lint",
@@ -1018,6 +1019,20 @@ dependencies = [
  "tempfile",
  "thiserror",
  "uuid",
+]
+
+[[package]]
+name = "saqima-doc"
+version = "0.1.0"
+dependencies = [
+ "saqima-ast",
+ "saqima-common",
+ "saqima-interface",
+ "saqima-lexer",
+ "saqima-parser",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

@@ -28,8 +28,8 @@ The script runs:
 ## 2. Test totals
 
 ```text
-test result: ok ... (25 crates)
-total tests: 384
+test result: ok ... (26 crates)
+total tests: 393
 ```
 
 Coverage includes:
@@ -70,6 +70,8 @@ Coverage includes:
   and linter libraries;
 - `#[test]` discovery, parallel build/run, filtering and hermetic result
   caching through `saq test`/`saqtest`;
+- `saqdoc` public-interface extraction with doc comments, JSON/HTML output and
+  content hashes;
 - async task spawn on a work-stealing pool, join/result propagation,
   cooperative cancellation, global shutdown, task async drop and thread-local
   effect handler isolation;
@@ -1528,6 +1530,94 @@ test result: ok. 2 passed; 0 failed; 0 cached
 test result: ok. 2 passed; 0 failed; 2 cached
 ```
 
+## 4v. Documentation generator
+
+`saq doc` extracts module/item/member docs and the public interface without
+codegen:
+
+```text
+$ saq doc examples/doc.sqi --hash
+example.doc 5b77a4813af3d2e7f35b00c112522824ab0af5dde1194a08c73a32cb24e859f3
+```
+
+The JSON model contains module docs, imports, interface hash, public items and
+their members:
+
+```json
+{
+  "format_version": 1,
+  "module": "example.doc",
+  "module_docs": "Example module used by the `saqdoc` smoke test.",
+  "interface_hash": "742d80f4...",
+  "items": [
+    {
+      "kind": "struct",
+      "name": "Point",
+      "signature": "struct Point",
+      "docs": "A point in two dimensions.",
+      "members": [
+        { "kind": "field", "name": "x", "signature": "pub x: i32", "public": true,
+          "docs": "Horizontal coordinate." }
+      ]
+    }
+  ]
+}
+```
+
+HTML output is self-contained and escapes docs:
+
+```text
+$ saq doc examples/doc.sqi --html --output /tmp/saqima-doc.html
+docs: /tmp/saqima-doc.html
+docs hash: 5b77a481...
+
+$ saqdoc examples/doc.sqi --output /tmp/saqima-doc.json
+docs: /tmp/saqima-doc.json
+docs hash: 5b77a481...
+```
+
+Private items are excluded; public fields, enum variants, trait associated
+types/methods, effect operations, public impl methods and `///` docs are
+included. Doc comments are extracted from the lexer; the parser treats them as
+trivia, so codegen/interface hashes are unaffected.
+
+Evidence:
+
+```text
+$ cargo test -p saqima-doc --quiet
+running 7 tests
+.......
+test result: ok. 7 passed
+```
+
+Tests:
+
+- `extracts_module_and_item_docs`
+- `excludes_private_items`
+- `emits_json_and_html`
+- `escapes_html_in_docs`
+- `parses_public_members_and_signatures`
+- `content_hash_changes_when_docs_change`
+- `rejects_invalid_source`
+- `doc_cli_writes_json_and_html`
+- `doc_cli_rejects_invalid_source`
+
+`scripts/check.sh` adds:
+
+```text
+==> documentation generator smoke test
+docs: /tmp/saqima-check-docs.json
+docs hash: 5b77a481...
+docs: /tmp/saqima-check-docs.html
+docs hash: 5b77a481...
+docs: /tmp/saqima-check-saqdoc.json
+docs hash: 5b77a481...
+```
+
+Limitations: no Markdown output, cross-item links/name-resolved references, doc
+examples/tests, package aggregation or publishing yet. Documentation format
+version is 1; the hash is BLAKE3 over canonical JSON (public interface + docs).
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -1630,8 +1720,8 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 ```text
 37 markdown files checked
 all relative links resolve
-25 workspace crates
-~39,100 lines of Rust
+26 workspace crates
+~40,000 lines of Rust
 ```
 
 ## 7. What this does not prove

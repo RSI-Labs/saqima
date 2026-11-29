@@ -1,0 +1,28 @@
+//! Example module used by the `saqdoc` smoke test.
+
+module example.doc;
+
+/// A point in two dimensions.
+pub struct Point {
+    /// Horizontal coordinate.
+    pub x: i32,
+    /// Vertical coordinate.
+    pub y: i32,
+}
+
+/// A shape that can report its area.
+pub trait Shape {
+    /// Area in square units.
+    fn area(&self) -> i32;
+}
+
+impl Shape for Point {
+    fn area(&self) -> i32 {
+        self.x * self.y
+    }
+}
+
+/// Add two values.
+pub fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
