@@ -7,8 +7,12 @@
 //! 3. a stable ABI descriptor,
 //! 4. a complete action key for the build coordinator.
 //!
-//! It does not yet emit machine code. The LLVM backend is a separate crate and
-//! consumes canonical IR once that exists.
+//! Machine code is emitted by `saqima-codegen-llvm`; this crate also provides
+//! project-level loading, module ordering and cross-module checking.
+
+pub mod project;
+
+pub use project::{Project, ProjectCheck, ProjectError, ProjectModule, ProjectModuleCheck};
 
 use std::path::{Path, PathBuf};
 

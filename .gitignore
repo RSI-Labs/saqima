@@ -8,5 +8,6 @@
 *.smap
 .DS_Store
 /examples/*.ll
+/examples/*.out
 /examples/features
 /examples/hello

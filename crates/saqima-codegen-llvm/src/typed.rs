@@ -53,6 +53,36 @@ pub fn compile_to_executable(
     Ok(())
 }
 
+/// Link one or more textual LLVM IR files into an executable with `clang`.
+pub fn link_llvm_ir(
+    ir_files: &[std::path::PathBuf],
+    output: &Path,
+    options: &CodegenOptions,
+) -> Result<(), CodegenError> {
+    if ir_files.is_empty() {
+        return Err(CodegenError::Unsupported("no LLVM IR inputs".into()));
+    }
+    let mut command = Command::new(clang_binary());
+    command.arg("-x").arg("ir");
+    for file in ir_files {
+        command.arg(file);
+    }
+    command
+        .arg("-o")
+        .arg(output)
+        .arg(opt_flag(options.opt_level))
+        .arg("-Wno-override-module");
+    let status = command
+        .status()
+        .map_err(|error| CodegenError::Io(error.to_string()))?;
+    if !status.success() {
+        return Err(CodegenError::ClangFailed(format!(
+            "clang exited with {status}"
+        )));
+    }
+    Ok(())
+}
+
 /// Compile a typed program to a relocatable object using the system `clang`.
 pub fn compile_ir_to_object(
     program: &TypedProgram,
@@ -151,6 +181,23 @@ impl<'a> Emitter<'a> {
         self.emit_struct_types()?;
         self.out
             .push_str("declare i32 @printf(ptr, ...)\ndeclare void @exit(i32)\n\n");
+
+        for signature in self.program.externals.values() {
+            if !signature.generic_params.is_empty() {
+                continue;
+            }
+            let ret = self.llvm_ret_ty(&signature.ret)?;
+            let params = signature
+                .params
+                .iter()
+                .map(|ty| self.llvm_ty(ty))
+                .collect::<Result<Vec<_>, _>>()?
+                .join(", ");
+            let symbol = symbol(&signature.module, &signature.name);
+            self.out
+                .push_str(&format!("declare {ret} @{symbol}({params})\n"));
+        }
+        self.out.push('\n');
 
         self.resolved = resolve_program(self.program)?;
         let functions: Vec<TypedFunction> = self.resolved.values().cloned().collect();
@@ -553,6 +600,7 @@ impl<'a> Emitter<'a> {
                 "first-class function values".into(),
             )),
             TypedExprKind::Call {
+                module,
                 function,
                 args,
                 type_args,
@@ -572,7 +620,7 @@ impl<'a> Emitter<'a> {
                     .collect::<Result<Vec<_>, _>>()?
                     .join(", ");
                 let ret = self.llvm_ret_ty(&expr.ty)?;
-                let symbol = symbol(&self.program.module, function);
+                let symbol = symbol(module, function);
                 if expr.ty == Ty::Unit {
                     self.out
                         .push_str(&format!("  call void @{symbol}({operands})\n"));
@@ -1888,6 +1936,7 @@ fn rewrite_expr(expr: &mut TypedExpr, resolver: &mut FunctionResolver) -> Result
             function,
             args,
             type_args,
+            ..
         } => {
             for arg in args {
                 rewrite_expr(arg, resolver)?;

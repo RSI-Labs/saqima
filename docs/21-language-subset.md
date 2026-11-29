@@ -8,7 +8,7 @@ and compile to a native executable. It is the contract behind
 
 | Feature | Parse | Type/effect/ownership | LLVM codegen | Notes |
 |---|---|---|---|---|
-| `module`, `import` | yes | module-local | n/a | cross-module resolution pending |
+| `module`, `import` | yes | project mode cross-module | n/a | multi-module builds supported; std imports pending |
 | `struct` + fields | yes | yes | yes | named fields; tuple structs parse |
 | `enum` + unit variants | yes | yes | yes | |
 | `enum` + scalar payloads | yes | yes | yes | one or more scalar/pointer fields; `{i32, [N x i64]}` layout |
@@ -94,7 +94,7 @@ saq run examples/features.sqi
 
 ## Known gaps
 
-1. Cross-module name resolution and multi-file builds.
+1. Imported methods/generic functions, and `std.*` type checking.
 2. Full NLL borrow checking and lifetime elision.
 3. Dynamic trait objects and trait coherence.
 4. Struct/nested enum payloads in codegen.

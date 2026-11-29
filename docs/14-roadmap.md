@@ -22,6 +22,7 @@ Delivered:
 - Rust workspace with 20 crates;
 - lexer, parser, AST for the 0.1 subset;
 - name/type/effect/ownership checking, methods, static traits and generics;
+- project-level multi-module loading, ordering, interfaces and linking;
 - `.smi` model and interface hash;
 - ABI descriptor and compatibility checks;
 - complete `ActionKey`, local action cache and single-flight queue;
@@ -234,7 +235,7 @@ P1–P4.
 | Phase | Status |
 |---|---|
 | P0 | done |
-| P1 | partial: name/type/effect/ownership checking, static traits, generics, methods; full NLL pending |
+| P1 | partial: name/type/effect/ownership checking, static traits, generics, methods, project-level modules; full NLL and imported methods pending |
 | P2 | partial: typed HIR → LLVM IR → clang executable; canonical IR, debug info, formal ABI lowering pending |
 | P3 | partial: ActionKey, interface hash, local action cache; persistent query DB pending |
 | P4 | partial: leases, roots, GC, actions, workers, dashboard; remote execution pending |

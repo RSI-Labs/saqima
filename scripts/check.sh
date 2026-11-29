@@ -27,6 +27,13 @@ echo "==> feature build smoke test"
 cargo run -p saqima-cli -- build examples/features.sqi --optimization release \
   --output /tmp/saqima-check-features
 
+echo "==> multi-module project check"
+cargo run -p saqima-cli -- check examples/project
+
+echo "==> multi-module project build"
+cargo run -p saqima-cli -- build examples/project --optimization release \
+  --output /tmp/saqima-check-project
+
 echo "==> ABI smoke test"
 cargo run -p saqima-cli -- abi examples/hello.sqi --check
 

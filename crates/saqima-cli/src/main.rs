@@ -15,7 +15,7 @@ use saqima_codegen_llvm::{
 };
 use saqima_common::{hash_bytes, ContentHash};
 use saqima_db::ClientKind;
-use saqima_driver::Compiler;
+use saqima_driver::{Compiler, Project};
 use saqima_package::{resolve_manifest, Manifest, RegistryIndex};
 use saqima_server::ServerConfig;
 
@@ -312,6 +312,9 @@ async fn main() -> Result<()> {
 }
 
 fn run_check(path: &PathBuf, json: bool) -> Result<()> {
+    if path.is_dir() {
+        return run_project_check(path, json);
+    }
     let compiler = Compiler::new();
     let output = compiler.check_path(path)?;
 
@@ -351,6 +354,131 @@ fn run_check(path: &PathBuf, json: bool) -> Result<()> {
     Ok(())
 }
 
+fn run_project_check(path: &PathBuf, json: bool) -> Result<()> {
+    let project = Project::load(path)?;
+    let check = project.check();
+    if json {
+        let modules = check
+            .modules
+            .iter()
+            .map(|module| {
+                serde_json::json!({
+                    "module": &module.name,
+                    "path": module.path.display().to_string(),
+                    "interface_hash": module.interface_hash,
+                    "ok": module.diagnostics.iter().all(|diagnostic| !diagnostic.is_error()),
+                    "diagnostics": &module.diagnostics,
+                })
+            })
+            .collect::<Vec<_>>();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "modules": modules,
+                "diagnostics": &check.diagnostics,
+            }))?
+        );
+    } else {
+        println!("project: {}", path.display());
+        println!("modules: {}", check.modules.len());
+        for module in &check.modules {
+            println!(
+                "  {}  {}  {} diagnostic(s)",
+                module.name,
+                module.interface_hash,
+                module.diagnostics.len()
+            );
+            for diagnostic in &module.diagnostics {
+                println!(
+                    "    {:?}[{}]: {}",
+                    diagnostic.severity, diagnostic.code, diagnostic.message
+                );
+            }
+        }
+        if check.diagnostics.is_empty() {
+            println!("diagnostics: none");
+        }
+    }
+    if !check.is_ok() {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn run_project_build(
+    path: &PathBuf,
+    optimization: &str,
+    output_path: Option<&std::path::Path>,
+    run: bool,
+    root: &std::path::Path,
+    program_args: &[String],
+) -> Result<()> {
+    let project = Project::load(path)?;
+    let check = project.check();
+    if !check.is_ok() {
+        for diagnostic in &check.diagnostics {
+            eprintln!(
+                "{:?}[{}]: {}",
+                diagnostic.severity, diagnostic.code, diagnostic.message
+            );
+        }
+        anyhow::bail!("project build failed: source has errors");
+    }
+
+    let opt_level = parse_opt_level(optimization)?;
+    let options = CodegenOptions {
+        opt_level,
+        debug_info: matches!(opt_level, OptLevel::O0),
+        target: "host".to_string(),
+        ..CodegenOptions::default()
+    };
+    let executable = output_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_output_path(path));
+    let project_key = project_action_key(&check, optimization);
+    let action_cache = ActionCache::new(root.join("project-build"))?;
+    if let Some(cached) = action_cache.get(&project_key) {
+        std::fs::copy(&cached, &executable).with_context(|| {
+            format!(
+                "restoring cached project {} -> {}",
+                cached.display(),
+                executable.display()
+            )
+        })?;
+        make_executable(&executable)?;
+        println!("project cache: hit ({})", cached.display());
+    } else {
+        project.build(&executable, &options)?;
+        action_cache.put_file(&project_key, &executable)?;
+        println!("project cache: miss");
+    }
+
+    println!("project: {}", path.display());
+    println!("modules: {}", check.modules.len());
+    for module in &check.modules {
+        println!("  {}  {}", module.name, module.interface_hash);
+    }
+    println!("project key: {project_key}");
+    println!("output: {}", executable.display());
+    if run {
+        run_program(&executable, program_args)?;
+    }
+    Ok(())
+}
+
+fn project_action_key(check: &saqima_driver::ProjectCheck, optimization: &str) -> ContentHash {
+    let mut bytes = Vec::new();
+    for module in &check.modules {
+        bytes.extend_from_slice(module.name.as_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(module.interface_hash.as_bytes());
+        bytes.push(0);
+    }
+    bytes.extend_from_slice(optimization.as_bytes());
+    bytes.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
+    ContentHash::new(hash_bytes(&bytes))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_build(
     path: &PathBuf,
@@ -363,6 +491,12 @@ fn run_build(
     root: &PathBuf,
     program_args: &[String],
 ) -> Result<()> {
+    if path.is_dir() {
+        if matches!(backend, BackendArg::Stub) {
+            anyhow::bail!("project builds require the LLVM backend");
+        }
+        return run_project_build(path, optimization, output_path, run, root, program_args);
+    }
     let compiler = Compiler::new();
     let output = compiler.check_path(path)?;
     if !output.is_ok() {

@@ -1,0 +1,14 @@
+module lib.math;
+
+pub struct Pair {
+    pub x: i32,
+    pub y: i32,
+}
+
+pub fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+pub fn sum(pair: Pair) -> i32 {
+    pair.x + pair.y
+}

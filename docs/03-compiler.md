@@ -42,6 +42,15 @@ object files
 linker
 ```
 
+## Project mode
+
+`saqima_driver::Project` scans a directory for `.sqi` files, parses each module,
+resolves imports by module path, topologically sorts the graph, computes
+interface hashes bottom-up and checks each module with the public exports of its
+direct dependencies. Each module is lowered to its own LLVM IR file and the IR
+files are linked into one executable. See
+[`22-project-compiler.md`](22-project-compiler.md).
+
 ## The compiler is a query database
 
 The compiler is not a function `compile(source) -> binary`. It is a set of

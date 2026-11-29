@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (20 crates)
-total tests: 140
+total tests: 145
 ```
 
 Coverage includes:
@@ -39,6 +39,8 @@ Coverage includes:
 - name resolution, type checking, effects, moves and block-scoped borrows;
 - structs, payload enums, arrays, `for`, inherent methods, static trait
   dispatch, generic inference and the `?` operator;
+- project-level module loading, ordering, interface hashes, external symbols
+  and cross-module linking;
 - typed HIR → LLVM IR → executable compilation and execution;
 - interface extraction and interface hashing;
 - ABI compatibility checks;
@@ -84,6 +86,31 @@ exit code: 42
 A second invocation with the same action key prints `cache: hit` and restores
 the executable without invoking clang. The full identity chain is wired:
 source hash → interface hash → action key → LLVM IR → executable → action cache.
+
+## 4b. Multi-module project
+
+```text
+$ saq check examples/project
+project: examples/project
+modules: 2
+  lib.math  b8e9aadc0cfd5f0f5d399f89437868cd00e8396eeaf07e7a5672d32a9ec29ec2  0 diagnostic(s)
+  app.main  56edd9b1b06eae069bf15785f7ddf212e0337d37bfa2ee2d7088154fb3668b13  0 diagnostic(s)
+
+$ saq build examples/project --optimization release --run
+project cache: miss
+project: examples/project
+modules: 2
+  lib.math  b8e9aadc...
+  app.main  56edd9b1...
+project key: 1f50f7a7...
+output: examples/project.out
+exit code: 42
+```
+
+The dependency module exports a struct and free functions; the main module
+imports it, uses the struct layout, calls the functions across the LLVM
+declaration boundary, and links to one executable. See
+[`22-project-compiler.md`](22-project-compiler.md).
 
 ## 5. Global Manager end-to-end
 
@@ -185,19 +212,20 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 ## 6. Link and documentation checks
 
 ```text
-34 markdown files checked
+35 markdown files checked
 all relative links resolve
 20 workspace crates
-~18,000 lines of Rust
+~19,000 lines of Rust
 ```
 
 ## 7. What this does not prove
 
 - full NLL region inference and lifetime elision;
-- payload-enum code generation and dynamic `dyn Trait` dispatch;
+- struct/nested enum payloads and dynamic `dyn Trait` dispatch;
+- imported methods and generic imported functions;
 - real async suspension (v0 executes async functions eagerly);
 - persistent query-database reuse across processes;
-- remote worker execution and an HTTP registry service;
+- remote worker execution;
 - cross-compiler-version ABI conformance.
 
 Those are tracked in [`14-roadmap.md`](14-roadmap.md) and

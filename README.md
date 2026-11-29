@@ -36,6 +36,7 @@ Rust workspace that proves the architecture end to end:
   endpoints and client;
 - package manifest, lockfile and a deterministic semver resolver;
 - `saq` CLI, including `build`, `run`, `lsp`, `abi` and `package resolve`;
+- project-level multi-module loading, ordering, interface hashes and linking;
 - runtime `block_on` and capability vocabulary;
 - LSP diagnostics and JSON-RPC framing.
 
@@ -54,6 +55,8 @@ Or run the pieces individually:
 cargo test --workspace
 cargo run -p saqima-cli -- check examples/hello.sqi
 cargo run -p saqima-cli -- build examples/hello.sqi --run
+cargo run -p saqima-cli -- build examples/project --run
+cargo run -p saqima-cli -- check examples/project
 cargo run -p saqima-cli -- abi examples/hello.sqi --check
 cargo run -p saqima-cli -- action-key examples/hello.sqi --optimization release
 cargo run -p saqima-cli -- package check examples/saqima.toml
@@ -142,6 +145,7 @@ reports are hints, not truth.
 - [`docs/18-llvm-backend.md`](docs/18-llvm-backend.md) — LLVM backend plan
 - [`docs/19-checker.md`](docs/19-checker.md) — checker design
 - [`docs/21-language-subset.md`](docs/21-language-subset.md) — exact executable subset
+- [`docs/22-project-compiler.md`](docs/22-project-compiler.md) — multi-module project builds
 
 ## License
 

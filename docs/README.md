@@ -41,6 +41,7 @@ If you read only four documents, read these:
 | [`19-checker.md`](19-checker.md) | name/type/effect/borrow checking and incrementality |
 | [`20-verification.md`](20-verification.md) | recorded v0 test and end-to-end evidence |
 | [`21-language-subset.md`](21-language-subset.md) | exactly what parses/checks/compiles today |
+| [`22-project-compiler.md`](22-project-compiler.md) | multi-module loading, ordering, linking and interfaces |
 | [`adr/`](adr/) | architecture decision records |
 
 ## Conventions
@@ -77,5 +78,5 @@ crates/saqima-runtime        block_on + capabilities          tested
 crates/saqima-lsp            diagnostics + JSON-RPC           tested
 ```
 
-Run `cargo test --workspace` for the evidence. The current suite has 140 tests
+Run `cargo test --workspace` for the evidence. The current suite has 145 tests
 across 20 crates, including compilation and execution of native binaries.

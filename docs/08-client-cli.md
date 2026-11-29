@@ -114,6 +114,9 @@ the conservative move/borrow pass (see [`19-checker.md`](19-checker.md)).
 the deterministic stub path for cache experiments. Async functions are executed
 eagerly in v0; `await` is the identity at the codegen boundary. `--server`
 enables shared action lookup and publication through the Global Manager.
+When `<path>` is a directory, `check`/`build`/`run` use the project compiler:
+modules are loaded, ordered, checked and linked together (see
+[`22-project-compiler.md`](22-project-compiler.md)).
 
 ### Output conventions
 
@@ -130,6 +133,8 @@ enables shared action lookup and publication through the Global Manager.
 ```bash
 saq check examples/hello.sqi
 saq build examples/hello.sqi --optimization release --run
+saq build examples/project --optimization release --run
+saq check examples/project
 saq abi examples/hello.sqi --check
 saq check examples/hello.sqi --json
 saq action-key examples/hello.sqi --optimization release

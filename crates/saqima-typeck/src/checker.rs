@@ -26,6 +26,44 @@ pub fn check_module(module: &Module) -> CheckOutput {
     TypeChecker::new(module.clone()).run()
 }
 
+/// Collect the public symbols of a module for importers.
+///
+/// This deliberately does not check function bodies: a dependent module only
+/// needs signatures and layouts. Methods are not exported yet; cross-module
+/// calls are limited to free functions.
+pub fn collect_exports(module: &Module) -> (Externals, Vec<Diagnostic>) {
+    let mut checker = TypeChecker::new(module.clone());
+    checker.collect_definitions();
+    checker.collect_functions();
+    let structs = checker
+        .structs
+        .iter()
+        .filter(|(_, info)| info.is_public)
+        .map(|(name, info)| (name.clone(), info.clone()))
+        .collect();
+    let enums = checker
+        .enums
+        .iter()
+        .filter(|(_, info)| info.is_public)
+        .map(|(name, info)| (name.clone(), info.clone()))
+        .collect();
+    let functions = checker
+        .functions
+        .iter()
+        .filter(|(_, signature)| signature.is_public)
+        .map(|(name, signature)| (name.clone(), signature.clone()))
+        .collect();
+    (
+        Externals {
+            structs,
+            enums,
+            functions,
+            effects: checker.effects.clone(),
+        },
+        checker.diagnostics,
+    )
+}
+
 #[derive(Debug, Clone)]
 struct CurrentFn {
     ret: Ty,
@@ -52,26 +90,32 @@ pub struct TypeChecker {
     scopes: Vec<BTreeMap<String, LocalId>>,
     locals: Vec<LocalInfo>,
     loop_depth: usize,
+    externals: Externals,
 }
 
 impl TypeChecker {
     pub fn new(module: Module) -> Self {
+        Self::with_externals(module, Externals::default())
+    }
+
+    pub fn with_externals(module: Module, externals: Externals) -> Self {
         let module_name = module.name.as_dotted_string();
         Self {
             module,
             module_name,
-            structs: BTreeMap::new(),
-            enums: BTreeMap::new(),
-            functions: BTreeMap::new(),
+            structs: externals.structs.clone(),
+            enums: externals.enums.clone(),
+            functions: externals.functions.clone(),
             fn_defs: BTreeMap::new(),
             method_defs: BTreeMap::new(),
             impl_type: None,
-            effects: BTreeSet::new(),
+            effects: externals.effects.clone(),
             diagnostics: Vec::new(),
             current: None,
             scopes: Vec::new(),
             locals: Vec::new(),
             loop_depth: 0,
+            externals,
         }
     }
 
@@ -124,6 +168,7 @@ impl TypeChecker {
             methods: typed_methods,
             function_order,
             effects: self.effects,
+            externals: self.externals.functions.clone(),
         });
 
         if let Some(program) = &program {
@@ -308,6 +353,7 @@ impl TypeChecker {
             }
 
             let signature = FnSig {
+                module: self.module_name.clone(),
                 name: function.name.name.clone(),
                 params: param_tys,
                 ret,
@@ -398,6 +444,7 @@ impl TypeChecker {
                     effects.insert(name);
                 }
                 let signature = FnSig {
+                    module: self.module_name.clone(),
                     name: key.clone(),
                     params,
                     ret,
@@ -1392,6 +1439,7 @@ impl TypeChecker {
             self.record_effects(&signature.effects, span);
             return TypedExpr::new(
                 TypedExprKind::Call {
+                    module: self.module_name.clone(),
                     function: key,
                     args: final_args,
                     type_args: Vec::new(),
@@ -1424,6 +1472,7 @@ impl TypeChecker {
                 .collect();
             return TypedExpr::new(
                 TypedExprKind::Call {
+                    module: self.module_name.clone(),
                     function: "<indirect>".to_string(),
                     args,
                     type_args: Vec::new(),
@@ -1451,6 +1500,16 @@ impl TypeChecker {
                     "function `{name}` expects {} argument(s), found {}",
                     signature.params.len(),
                     args.len()
+                ),
+                span,
+            );
+        }
+        if signature.module != self.module_name && !signature.generic_params.is_empty() {
+            self.error(
+                "SAQ1014",
+                format!(
+                    "generic function `{name}` from module `{}` cannot be called across modules yet",
+                    signature.module
                 ),
                 span,
             );
@@ -1535,6 +1594,7 @@ impl TypeChecker {
         let ret = substitute(&signature.ret, &substitution);
         TypedExpr::new(
             TypedExprKind::Call {
+                module: signature.module.clone(),
                 function: name.to_string(),
                 args: final_args,
                 type_args,
@@ -2360,6 +2420,7 @@ fn builtin_signature(name: &str) -> Option<FnSig> {
         _ => return None,
     };
     Some(FnSig {
+        module: String::new(),
         name: name.to_string(),
         params,
         ret,

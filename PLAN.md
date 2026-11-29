@@ -47,6 +47,7 @@ many agents; remote workers follow once the local loop is correct.
 | [`docs/19-checker.md`](docs/19-checker.md) | name/type/effect/borrow checker design |
 | [`docs/20-verification.md`](docs/20-verification.md) | recorded v0 test and end-to-end evidence |
 | [`docs/21-language-subset.md`](docs/21-language-subset.md) | exact executable language subset |
+| [`docs/22-project-compiler.md`](docs/22-project-compiler.md) | project-level cross-module compilation |
 | [`docs/adr/`](docs/adr/) | architecture decision records |
 
 ### Rust workspace

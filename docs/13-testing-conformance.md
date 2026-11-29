@@ -186,9 +186,10 @@ Release gates:
 cargo test --workspace
 ```
 
-The workspace includes 140 tests across 20 crates, covering lexer, parser,
-type/effect/ownership checking, LLVM compilation and execution, interface
-hashing, ABI compatibility, ActionKey sensitivity, action-cache hits,
+The workspace includes 145 tests across 20 crates, covering lexer, parser,
+type/effect/ownership checking, LLVM compilation and execution, project
+ordering/interface hashes/cross-module linking, interface hashing, ABI
+compatibility, ActionKey sensitivity, action-cache hits,
 CAS, SQLite reachability/GC, server endpoints and dashboard/metrics, client
 cache, package resolution, LSP JSON-RPC and the runtime bridge.
 

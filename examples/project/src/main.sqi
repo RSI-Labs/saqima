@@ -1,0 +1,8 @@
+module app.main;
+
+import lib.math;
+
+fn main() -> i32 {
+    let pair = Pair { x: 40, y: 2 };
+    sum(pair) + add(0, 0)
+}

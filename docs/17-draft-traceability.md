@@ -16,7 +16,7 @@ Status values:
 
 | Draft | Requirement | Where | Status |
 |---|---|---|---|
-| goal.md L1 | design all compilers, checker, global cache DB, package manager | docs/03, 05, 07, 09, 19 | working subset + full infrastructure |
+| goal.md L1 | design all compilers, checker, global cache DB, package manager | docs/03, 05, 07, 09, 19, 22 | working subset + full infrastructure |
 | goal.md L9–11 | stable module ABI across modules/repos/compatible compilers | docs/05, ADR-0003, ADR-0008 | changed: stable boundary subset; cross-version is P6 |
 | goal.md L14–16 | fine-grained incremental cache at file/function/interface/generic/action | docs/03, 06 | partial: interface hash, ActionKey, action cache; query DB planned |
 | goal.md L19–21 | global build coordinator deduplicates agents | docs/07, crates/saqima-build, saqima-db | done (queue/dedup) |
@@ -92,7 +92,7 @@ Status values:
 | Part VI | effects/handlers | docs/04, 05 | syntax; checker/handlers planned |
 | Part VII | async/threads/tasks/processes | docs/04, 05, 10 | syntax + handle ABI; runtime planned |
 | Part VIII | control flow/patterns/defer | docs/04, crates/saqima-parser | parser done; typeck planned |
-| Part IX | modules/packages | docs/04, 09 | parser + manifest done |
+| Part IX | modules/packages | docs/04, 09, 22 | project multi-module builds, manifest, resolver and registry done; imported methods pending |
 | Part X | stable ABI | docs/05 | model + compatibility checker; conformance P6 |
 | Part XI | compiler pipeline/LLVM | docs/03, crates/saqima-codegen-llvm | frontend/typeck/LLVM subset done; canonical IR/query DB planned |
 | Part XII | global artifact system | docs/06, 07 | done (v0) |
@@ -103,7 +103,7 @@ Status values:
 | Part XVII | diagnostics/LSP/agent interface | docs/03, 11, crates/saqima-lsp | diagnostics + JSON-RPC done; navigation stubs |
 | Part XVIII | runtime/platform | docs/10, crates/saqima-runtime | block_on done |
 | Part XIX | versioning | docs/05, crates/saqima-common | constants done |
-| Part XX | testing/conformance | docs/13 | 140 tests; full conformance suites planned |
+| Part XX | testing/conformance | docs/13 | 145 tests; full conformance suites planned |
 | Part XXI | example program | examples/hello.sqi | subset done |
 | Part XXII | roadmap | docs/14 | done |
 | Part XXIII | decisions/deferred | docs/16 | done |

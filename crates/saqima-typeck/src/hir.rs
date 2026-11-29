@@ -93,6 +93,52 @@ pub struct TypedProgram {
     pub methods: BTreeMap<String, TypedFunction>,
     pub function_order: Vec<String>,
     pub effects: BTreeSet<String>,
+    /// Public functions from imported modules, used by codegen to emit
+    /// declarations and by diagnostics.
+    pub externals: BTreeMap<String, FnSig>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Externals {
+    pub structs: BTreeMap<String, StructInfo>,
+    pub enums: BTreeMap<String, EnumInfo>,
+    pub functions: BTreeMap<String, FnSig>,
+    pub effects: BTreeSet<String>,
+}
+
+impl Externals {
+    pub fn is_empty(&self) -> bool {
+        self.structs.is_empty()
+            && self.enums.is_empty()
+            && self.functions.is_empty()
+            && self.effects.is_empty()
+    }
+
+    pub fn merge(&mut self, other: &Externals) -> Result<(), String> {
+        for (name, info) in &other.structs {
+            if self.structs.insert(name.clone(), info.clone()).is_some() {
+                return Err(format!("duplicate imported type `{name}`"));
+            }
+        }
+        for (name, info) in &other.enums {
+            if self.enums.insert(name.clone(), info.clone()).is_some() {
+                return Err(format!("duplicate imported type `{name}`"));
+            }
+        }
+        for (name, signature) in &other.functions {
+            if self
+                .functions
+                .insert(name.clone(), signature.clone())
+                .is_some()
+            {
+                return Err(format!("duplicate imported function `{name}`"));
+            }
+        }
+        for effect in &other.effects {
+            self.effects.insert(effect.clone());
+        }
+        Ok(())
+    }
 }
 
 impl TypedProgram {
@@ -183,6 +229,7 @@ pub enum TypedExprKind {
     Local(LocalId),
     Function(String),
     Call {
+        module: String,
         function: String,
         args: Vec<TypedExpr>,
         type_args: Vec<Ty>,
@@ -276,6 +323,7 @@ pub enum TypedPattern {
 /// A function signature as seen by callers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FnSig {
+    pub module: String,
     pub name: String,
     pub params: Vec<Ty>,
     pub ret: Ty,

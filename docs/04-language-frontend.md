@@ -5,7 +5,8 @@
 The current frontend is a real lexer, parser and interface extractor for the
 core of the 0.1 syntax:
 
-- `module a.b.c;` and `import a.b;` / `import a.b::{X, y};`
+- `module a.b.c;` and `import a.b;` / `import a.b::{X, y};`; project mode resolves
+  local imports and checks modules in dependency order
 - `pub` visibility
 - `struct` with named or tuple fields
 - `enum` with unit, tuple and struct variants
@@ -274,6 +275,7 @@ and FFI trade-offs; this is an open decision.
 
 ## Not implemented yet
 
+- imported methods and generic imported functions;
 - full NLL region inference and lifetime elision;
 - trait coherence, specialization and dynamic `dyn Trait` dispatch;
 - effect handlers at runtime;
