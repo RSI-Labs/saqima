@@ -8,12 +8,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use saqima_ast::Module;
 use saqima_codegen_llvm::{
-    emit_llvm_ir_from_canonical, link_llvm_ir, CodegenError, CodegenOptions,
+    compile_ir_text_to_object, emit_llvm_ir_from_canonical, link_llvm_ir, link_object_files,
+    CodegenError, CodegenOptions,
 };
 use saqima_common::{hash_canonical_json, hash_str, ContentHash, Diagnostic, Span};
 use saqima_interface::ModuleInterface;
@@ -123,6 +124,93 @@ impl ProjectReuse {
         self.functions_reused
             .contains(&format!("{module}::{function}"))
     }
+}
+
+/// Per-module codegen/object reuse observed by an incremental project build.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectCodegenReuse {
+    pub ir_reused: BTreeSet<String>,
+    pub ir_emitted: BTreeSet<String>,
+    pub objects_reused: BTreeSet<String>,
+    pub objects_compiled: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ProjectObjectCache {
+    root: PathBuf,
+}
+
+impl ProjectObjectCache {
+    fn new(root: &Path) -> Result<Self, ProjectError> {
+        std::fs::create_dir_all(root.join("ir")).map_err(|source| ProjectError::Io {
+            path: root.join("ir"),
+            source,
+        })?;
+        std::fs::create_dir_all(root.join("obj")).map_err(|source| ProjectError::Io {
+            path: root.join("obj"),
+            source,
+        })?;
+        Ok(Self {
+            root: root.to_path_buf(),
+        })
+    }
+
+    fn ir_path(&self, key: &ContentHash) -> PathBuf {
+        self.root.join("ir").join(format!("{}.ll", key.to_hex()))
+    }
+
+    fn object_path(&self, key: &ContentHash) -> PathBuf {
+        self.root.join("obj").join(format!("{}.o", key.to_hex()))
+    }
+
+    fn get_ir(&self, key: &ContentHash) -> Option<String> {
+        let text = std::fs::read_to_string(self.ir_path(key)).ok()?;
+        (!text.is_empty()).then_some(text)
+    }
+
+    fn put_ir(&self, key: &ContentHash, text: &str) -> Result<(), ProjectError> {
+        let path = self.ir_path(key);
+        let temp = path.with_extension(format!("tmp-{}", next_temp_id()));
+        std::fs::write(&temp, text).map_err(|source| ProjectError::Io {
+            path: temp.clone(),
+            source,
+        })?;
+        std::fs::rename(&temp, &path).map_err(|source| ProjectError::Io { path, source })?;
+        Ok(())
+    }
+
+    fn get_object(&self, key: &ContentHash) -> Option<PathBuf> {
+        let path = self.object_path(key);
+        let metadata = std::fs::metadata(&path).ok()?;
+        (metadata.len() > 0).then_some(path)
+    }
+
+    fn put_object(&self, key: &ContentHash, source: &Path) -> Result<PathBuf, ProjectError> {
+        let path = self.object_path(key);
+        let temp = path.with_extension(format!("tmp-{}", next_temp_id()));
+        std::fs::copy(source, &temp).map_err(|source| ProjectError::Io {
+            path: temp.clone(),
+            source,
+        })?;
+        std::fs::rename(&temp, &path).map_err(|source| ProjectError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        Ok(path)
+    }
+}
+
+fn next_temp_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn module_temp_object() -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "saqima-module-{}-{}.o",
+        std::process::id(),
+        next_temp_id()
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -593,6 +681,107 @@ impl Project {
         }
         result?;
         Ok(())
+    }
+
+    /// Lower and link a checked project with per-module IR and object caches.
+    ///
+    /// The IR cache is keyed by the canonical module (including the project
+    /// body closure) and codegen options. The object cache is keyed by the
+    /// emitted IR text plus codegen options, so an importer whose IR is
+    /// unchanged after a private dependency edit reuses its object even when
+    /// the IR had to be re-emitted.
+    pub fn build_checked_cached(
+        &self,
+        check: &ProjectCheck,
+        output: &Path,
+        options: &CodegenOptions,
+        cache_root: &Path,
+    ) -> Result<ProjectCodegenReuse, ProjectError> {
+        if !check.is_ok() {
+            let messages = check
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.is_error())
+                .map(|diagnostic| {
+                    format!(
+                        "{}: {} at {}",
+                        diagnostic.code,
+                        diagnostic.message,
+                        diagnostic
+                            .span
+                            .map(|span| span.to_string())
+                            .unwrap_or_else(|| "<no span>".to_string())
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Err(ProjectError::TypeCheck(messages));
+        }
+        if let Some(parent) = output.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|source| ProjectError::Io {
+                    path: parent.to_path_buf(),
+                    source,
+                })?;
+            }
+        }
+
+        let cache = ProjectObjectCache::new(cache_root)?;
+        let mut reuse = ProjectCodegenReuse::default();
+        let mut objects = Vec::new();
+        for module in &check.modules {
+            let Some(program) = &module.program else {
+                continue;
+            };
+            let mut module_options = options.clone();
+            module_options.effect_runtime = program.functions.contains_key("main");
+            module_options.task_runtime = program.functions.contains_key("main");
+            let canonical = CanonicalModule::from_typed(program);
+            let ir_key = ContentHash::new(hash_canonical_json(&(
+                canonical.content_hash(),
+                &module_options,
+                env!("CARGO_PKG_VERSION"),
+            ))?);
+            let ir = match cache.get_ir(&ir_key) {
+                Some(ir) => {
+                    reuse.ir_reused.insert(module.name.clone());
+                    ir
+                }
+                None => {
+                    let ir = emit_llvm_ir_from_canonical(&canonical, &module_options)
+                        .map_err(codegen_error)?;
+                    cache.put_ir(&ir_key, &ir)?;
+                    reuse.ir_emitted.insert(module.name.clone());
+                    ir
+                }
+            };
+
+            let object_key = ContentHash::new(hash_canonical_json(&(
+                ContentHash::new(hash_str(&ir)),
+                &module_options,
+                env!("CARGO_PKG_VERSION"),
+            ))?);
+            let object = match cache.get_object(&object_key) {
+                Some(object) => {
+                    reuse.objects_reused.insert(module.name.clone());
+                    object
+                }
+                None => {
+                    let temp = module_temp_object();
+                    compile_ir_text_to_object(&ir, &module_options, &temp)
+                        .map_err(codegen_error)?;
+                    let cached = cache.put_object(&object_key, &temp)?;
+                    let _ = std::fs::remove_file(&temp);
+                    let _ = std::fs::remove_file(temp.with_extension("ll"));
+                    reuse.objects_compiled.insert(module.name.clone());
+                    cached
+                }
+            };
+            objects.push(object);
+        }
+
+        link_object_files(&objects, output, options).map_err(codegen_error)?;
+        Ok(reuse)
     }
 }
 
@@ -1255,6 +1444,154 @@ mod tests {
         let reuse = check.reuse.as_ref().unwrap();
         assert!(reuse.modules_checked.contains("app"));
         assert!(reuse.function_reused("app", "main"));
+    }
+
+    #[test]
+    fn project_object_cache_reuses_unchanged_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        write_three_module_project(dir.path());
+        let project = Project::load(dir.path()).unwrap();
+        let check = project.check();
+        let cache = dir.path().join("module-cache");
+        let first_output = dir.path().join("app-first");
+        let first = project
+            .build_checked_cached(&check, &first_output, &options(), &cache)
+            .unwrap();
+        assert_eq!(
+            first.objects_compiled,
+            BTreeSet::from(["app".to_string(), "lib".to_string(), "other".to_string()])
+        );
+        assert!(first.objects_reused.is_empty());
+        assert_eq!(
+            Command::new(&first_output).status().unwrap().code(),
+            Some(1)
+        );
+
+        let second_output = dir.path().join("app-second");
+        let second = project
+            .build_checked_cached(&check, &second_output, &options(), &cache)
+            .unwrap();
+        assert!(second.objects_compiled.is_empty());
+        assert_eq!(
+            second.objects_reused,
+            BTreeSet::from(["app".to_string(), "lib".to_string(), "other".to_string()])
+        );
+        assert_eq!(
+            second.ir_reused,
+            BTreeSet::from(["app".to_string(), "lib".to_string(), "other".to_string()])
+        );
+        assert_eq!(
+            Command::new(&second_output).status().unwrap().code(),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn private_body_change_reuses_importer_object() {
+        let dir = tempfile::tempdir().unwrap();
+        write_three_module_project(dir.path());
+        let cache = dir.path().join("module-cache");
+        let first_project = Project::load(dir.path()).unwrap();
+        let first_check = first_project.check();
+        let first_output = dir.path().join("app-first");
+        first_project
+            .build_checked_cached(&first_check, &first_output, &options(), &cache)
+            .unwrap();
+
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            r#"
+            module lib;
+            fn helper() -> i32 { 2 }
+            pub fn base() -> i32 { helper() }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let check = project.check();
+        assert!(check.is_ok(), "{:?}", check.diagnostics);
+        let output = dir.path().join("app-second");
+        let reuse = project
+            .build_checked_cached(&check, &output, &options(), &cache)
+            .unwrap();
+        assert_eq!(reuse.objects_compiled, BTreeSet::from(["lib".to_string()]));
+        assert!(reuse.objects_reused.contains("app"));
+        assert!(reuse.objects_reused.contains("other"));
+        assert!(!reuse.objects_reused.contains("lib"));
+        assert_eq!(Command::new(&output).status().unwrap().code(), Some(2));
+    }
+
+    #[test]
+    fn exported_layout_change_compiles_importer_object() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            "module lib; pub struct P { pub x: i32 } pub fn make() -> P { P { x: 1 } }",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app;
+            import lib;
+            fn main() -> i32 { let p = make(); p.x }
+            "#,
+        )
+        .unwrap();
+        let cache = dir.path().join("module-cache");
+        let project = Project::load(dir.path()).unwrap();
+        let check = project.check();
+        let first = dir.path().join("app-first");
+        project
+            .build_checked_cached(&check, &first, &options(), &cache)
+            .unwrap();
+
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            "module lib; pub struct P { pub x: i32, pub y: i32 } pub fn make() -> P { P { x: 1, y: 2 } }",
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let check = project.check();
+        assert!(check.is_ok(), "{:?}", check.diagnostics);
+        let output = dir.path().join("app-second");
+        let reuse = project
+            .build_checked_cached(&check, &output, &options(), &cache)
+            .unwrap();
+        assert!(reuse.objects_compiled.contains("app"));
+        assert!(reuse.objects_compiled.contains("lib"));
+        assert_eq!(Command::new(&output).status().unwrap().code(), Some(1));
+    }
+
+    #[test]
+    fn missing_cached_objects_are_recompiled() {
+        let dir = tempfile::tempdir().unwrap();
+        write_three_module_project(dir.path());
+        let project = Project::load(dir.path()).unwrap();
+        let check = project.check();
+        let cache = dir.path().join("module-cache");
+        let output = dir.path().join("app-first");
+        project
+            .build_checked_cached(&check, &output, &options(), &cache)
+            .unwrap();
+        std::fs::remove_dir_all(cache.join("obj")).unwrap();
+
+        let second_output = dir.path().join("app-second");
+        let reuse = project
+            .build_checked_cached(&check, &second_output, &options(), &cache)
+            .unwrap();
+        assert_eq!(
+            reuse.objects_compiled,
+            BTreeSet::from(["app".to_string(), "lib".to_string(), "other".to_string()])
+        );
+        assert_eq!(
+            reuse.ir_reused,
+            BTreeSet::from(["app".to_string(), "lib".to_string(), "other".to_string()])
+        );
+        assert_eq!(
+            Command::new(&second_output).status().unwrap().code(),
+            Some(1)
+        );
     }
 
     #[test]

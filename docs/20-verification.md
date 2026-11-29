@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (22 crates)
-total tests: 299
+total tests: 303
 ```
 
 Coverage includes:
@@ -56,6 +56,7 @@ Coverage includes:
   callers on signature changes, and relocates reused spans;
 - project-wide module/function caches, export-surface hashing, cross-module
   invalidation and a function call graph used by the project action key;
+- per-module project IR/object caches and cached-object linking;
 - async task spawn on a pthread executor, task handles, join/result propagation,
   cooperative cancellation and thread-local effect handler isolation;
 - stackful multi-shot continuations with immutable fiber snapshots, `resume`,
@@ -667,6 +668,79 @@ Tests cover:
 - `public_generic_body_change_rechecks_importer_module`
 - `builds_and_runs_cross_module_multishot`
 
+## 4m. Per-module project object cache
+
+Project codegen stores per-module IR and relocatable objects under
+`<root>/project-modules`. On an unchanged project both levels hit:
+
+```text
+$ saq build /tmp/pobj --optimization release --query-db /tmp/pobj.db \
+      --root /tmp/pobj-root --output /tmp/pobj-bin
+project cache: miss
+module codegen: ir reused=0 emitted=3 objects reused=0 compiled=3
+project reuse: modules reused=0 checked=3 functions reused=0 checked=4
+output: /tmp/pobj-bin
+$ /tmp/pobj-bin; echo $?
+1
+
+# clear the final executable action cache, keep project-modules/
+$ rm -rf /tmp/pobj-root/project-build
+$ saq build /tmp/pobj ...
+project cache: miss
+module codegen: ir reused=3 emitted=0 objects reused=3 compiled=0
+project reuse: modules reused=3 checked=0 functions reused=4 checked=0
+```
+
+A private helper body edit changes `lib`'s IR/object key. `app` and `other`
+re-emit IR because the project body closure changed, but their emitted IR text
+is identical, so their object keys hit:
+
+```text
+# lib.helper body 1 -> 2
+project cache: miss
+module codegen: ir reused=0 emitted=3 objects reused=2 compiled=1
+project reuse: modules reused=2 checked=1 functions reused=3 checked=1
+output: /tmp/pobj-bin
+$ /tmp/pobj-bin; echo $?
+2
+```
+
+The cache directories contain the old and new artifacts:
+
+```text
+$ find /tmp/pobj-root/project-modules -type f | sort
+.../ir/2acf2d6a....ll
+.../ir/939aa9af....ll
+.../ir/944135aa....ll
+.../ir/9b806e12....ll
+.../ir/9d7b1052....ll
+.../ir/ee6ddd32....ll
+.../obj/2a32d402....o
+.../obj/45b13f99....o
+.../obj/a374c7db....o
+.../obj/e3dccdcc....o
+```
+
+A public struct layout change emits new IR for the importer and changes its
+object key, so `app` and `lib` compile; a missing `obj/` directory is
+recompiled while the IR cache still hits.
+
+Tests cover:
+
+- `project_object_cache_reuses_unchanged_modules`
+- `private_body_change_reuses_importer_object`
+- `exported_layout_change_compiles_importer_object`
+- `missing_cached_objects_are_recompiled`
+
+`scripts/check.sh` adds:
+
+```text
+==> project module object cache smoke test
+module codegen: ir reused=0 emitted=2 objects reused=0 compiled=2
+module codegen: ir reused=2 emitted=0 objects reused=2 compiled=0
+OK
+```
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -770,7 +844,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 22 workspace crates
-~31,700 lines of Rust
+~32,100 lines of Rust
 ```
 
 ## 7. What this does not prove
@@ -784,9 +858,9 @@ all relative links resolve
   continuation protocol;
 - work-stealing pools, global executor shutdown, async drop, structured
   concurrency scopes and resuming a fiber on another thread/task;
-- a cross-package/registry-level dependency graph, and per-module object
-  caching during project codegen (the check is incremental; codegen still emits
-  every module);
+- a cross-package/registry-level dependency graph and incremental linking (the
+  project check and per-module codegen caches are incremental; the final link
+  is a full relink);
 - a fully independent canonical IR type system (`IrProgram` shares `Ty`,
   layout and signature types with `saqima-typeck`);
 - remote worker execution;

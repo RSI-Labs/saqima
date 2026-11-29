@@ -134,6 +134,44 @@ pub fn link_llvm_ir(
     Ok(())
 }
 
+/// Link relocatable objects and the multi-shot runtime into an executable.
+///
+/// This is the project incremental path: unchanged modules reuse cached object
+/// files, so clang only links them.
+pub fn link_object_files(
+    object_files: &[std::path::PathBuf],
+    output: &Path,
+    options: &CodegenOptions,
+) -> Result<(), CodegenError> {
+    if object_files.is_empty() {
+        return Err(CodegenError::Unsupported("no object inputs".into()));
+    }
+    let runtime_path = write_multishot_runtime(output)?;
+    let mut command = Command::new(clang_binary());
+    for object in object_files {
+        command.arg(object);
+    }
+    command
+        .arg("-x")
+        .arg("c")
+        .arg(&runtime_path)
+        .arg("-o")
+        .arg(output)
+        .arg(opt_flag(options.opt_level))
+        .arg("-Wno-override-module");
+    let result = command
+        .output()
+        .map_err(|error| CodegenError::Io(error.to_string()))?;
+    if !result.status.success() {
+        return Err(CodegenError::ClangFailed(format!(
+            "clang exited with {}: {}",
+            result.status,
+            String::from_utf8_lossy(&result.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
 /// Compile a typed program to a relocatable object using the system `clang`.
 pub fn compile_ir_to_object(
     program: &TypedProgram,
@@ -152,7 +190,7 @@ pub fn compile_ir_text_to_object(
 ) -> Result<(), CodegenError> {
     let ir_path = output.with_extension("ll");
     std::fs::write(&ir_path, ir).map_err(|error| CodegenError::Io(error.to_string()))?;
-    let status = Command::new(clang_binary())
+    let result = Command::new(clang_binary())
         .arg("-x")
         .arg("ir")
         .arg(&ir_path)
@@ -161,11 +199,13 @@ pub fn compile_ir_text_to_object(
         .arg(output)
         .arg(opt_flag(options.opt_level))
         .arg("-Wno-override-module")
-        .status()
+        .output()
         .map_err(|error| CodegenError::Io(error.to_string()))?;
-    if !status.success() {
+    if !result.status.success() {
         return Err(CodegenError::ClangFailed(format!(
-            "clang exited with {status}"
+            "clang exited with {}: {}",
+            result.status,
+            String::from_utf8_lossy(&result.stderr).trim()
         )));
     }
     Ok(())

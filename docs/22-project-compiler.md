@@ -166,7 +166,11 @@ private body change cannot hit a stale executable.
   guarded by the checker's per-function dependency map.
 
 The cached module stores the typed program but not the project-wide codegen
-closure; the closure is rebuilt after each pass. The project graph records
+closure; the closure is rebuilt after each pass. Project codegen adds a
+per-module IR/object cache under `<root>/project-modules`; unchanged modules
+skip both LLVM emission and object compilation, and an importer whose IR is
+unchanged after a private dependency edit reuses its cached object. The project
+graph records
 `module::function` nodes, source-span fingerprints and call edges, and drives
 `ProjectReuse` (`modules_reused`, `modules_checked`, `functions_reused`,
 `functions_checked`). A private body edit reuses importers and sibling bodies; a
@@ -200,8 +204,9 @@ All errors carry the module/path context; the CLI exits non-zero.
    externals would need the same closure provided explicitly.
 6. There is no separate package/interface artifact on disk yet; project
    interfaces are persisted in the query database and feed the build cache key.
-   Project codegen still emits every module; there is no per-module object
-   cache.
+   Project codegen caches per-module IR and objects, but the final link is
+   still a full relink (no incremental linking), and the module cache has no
+   GC yet (delete `<root>/project-modules` to reclaim it).
 7. Project builds are local; the Global Manager shared-cache path is currently
    used by single-file builds.
 

@@ -662,9 +662,17 @@ fn run_project_build(
         make_executable(&executable)?;
         println!("project cache: hit ({})", cached.display());
     } else {
-        project.build_checked(&check, &executable, &options)?;
+        let module_cache = root.join("project-modules");
+        let codegen = project.build_checked_cached(&check, &executable, &options, &module_cache)?;
         action_cache.put_file(&project_key, &executable)?;
         println!("project cache: miss");
+        println!(
+            "module codegen: ir reused={} emitted={} objects reused={} compiled={}",
+            codegen.ir_reused.len(),
+            codegen.ir_emitted.len(),
+            codegen.objects_reused.len(),
+            codegen.objects_compiled.len()
+        );
     }
 
     println!("project: {}", path.display());

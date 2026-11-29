@@ -125,7 +125,7 @@ saq run examples/features.sqi
    coherence and generic impls as dynamic-dispatch targets.
 4. Nested enum payloads in codegen.
 5. Work-stealing pools, global executor shutdown, async drop; answer-type polymorphism, escaping continuations and aggregate continuation values.
-6. A cross-package dependency graph, per-module project codegen caching and a fully independent canonical IR type system.
+6. A cross-package dependency graph, incremental linking and a fully independent canonical IR type system.
 7. Formatter, linter and completion/rename in the LSP.
 8. Remote workers and richer registry operations.
 

@@ -256,7 +256,19 @@ target machine is a different action.
 - Static linking is the default for the stdlib in v1; dynamic linking is a
   later feature.
 - Linker flags and version are part of the link action key.
-- Incremental linking is a P3/P4 optimization; correctness first.
+- Project builds cache one relocatable object per module under
+  `<root>/project-modules/obj/<key>.o` and the emitted IR under
+  `<root>/project-modules/ir/<key>.ll`.
+- The IR key covers the canonical module (including the project body closure)
+  plus `CodegenOptions`; the object key covers the emitted IR text plus
+  `CodegenOptions`. An importer whose IR is unchanged after a private
+  dependency edit has the same object key, so clang links the cached object
+  without recompiling it.
+- `link_object_files` links cached objects plus the multi-shot runtime C file.
+  Unchanged modules reuse both IR and objects; a missing cache object is
+  recompiled.
+- Incremental linking (partial relinks) is still future work; the link step is
+  re-run. Correctness first.
 
 ## Determinism checklist
 

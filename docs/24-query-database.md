@@ -272,6 +272,13 @@ the bodies that recorded the type, so a stale cached program cannot hide a
 missing-field error. The project action key used by `saq build` includes every
 function fingerprint, so private body edits also invalidate the executable.
 
+Project codegen artifacts are not stored in SQLite. They live under
+`<root>/project-modules`: `ir/<key>.ll` is keyed by canonical module +
+`CodegenOptions`, and `obj/<key>.o` is keyed by emitted IR text +
+`CodegenOptions`. This keeps query-cache eviction independent of build
+artifacts. An importer whose IR is unchanged after a private dependency edit
+reuses its object even when the IR key changes.
+
 ## Eviction and quotas
 
 ```rust
@@ -425,7 +432,7 @@ per-kind stats, kind pruning and old-schema cleanup.
   re-enters its checker even when its bodies are reused.
 - The project graph is per project; cross-package/registry dependency nodes are
   not implemented.
-- Project codegen still emits every module; there is no per-module object cache.
+- Project codegen caches per-module IR/objects but still performs a full relink.
 - A body is cached only when it produced no diagnostics. A body with a
   non-fatal warning is re-checked rather than replaying cached diagnostics.
 - The backend consumes `CanonicalModule.program`; the cached artifact is still

@@ -150,7 +150,7 @@ flowchart LR
 | P0 | walking skeleton | done |
 | P1 | language core | partial: name/type/effect checking, NLL lifetimes, static/dynamic traits (`dyn A + B`, upcasting), associated types, thread-local runtime effects, generics, async state machines and pthread tasks; explicit lifetimes, dyn associated-type bindings, work-stealing pools, async drop, aggregate continuation values and answer-type polymorphism pending |
 | P2 | native codegen | partial: canonical IR v5 → IR-native LLVM → clang executable, async task runtime; debug info, ThinLTO and formal ABI lowering pending |
-| P3 | incremental compiler | partial: ActionKey, interface split, canonical IR, persistent check queries, function-granular value/body reuse, project-wide module/function dependency cache, IR-keyed codegen cache and LRU/byte quotas; cross-package graph and per-module object cache pending |
+| P3 | incremental compiler | partial: ActionKey, interface split, canonical IR, persistent check queries, function-granular value/body reuse, project-wide module/function dependency cache, IR-keyed codegen cache and LRU/byte quotas; cross-package graph and incremental linking pending |
 | P4 | multi-agent cache | partial: server/client, leases, roots, GC, actions, workers, dashboard; remote execution pending |
 | P5 | packages and tools | partial: manifest/lockfile/resolver, registry, LSP diagnostics; formatter, linter and completion/rename pending |
 | P6 | stable ABI | design + compatibility checker; conformance matrix and cross-version artifacts pending |
@@ -177,6 +177,5 @@ The script runs formatting, clippy with `-D warnings`, the full workspace test
 suite, and the compiler/package/action-key smoke tests. The expected tail is
 `OK`.
 
-The next engineering step is per-module project codegen caching and a
-cross-package dependency graph, which extend the project check cache to the
-artifact and package layers.
+The next engineering step is incremental linking and a cross-package dependency
+graph, which extend the project cache to the link and package layers.

@@ -52,6 +52,18 @@ cargo run -p saqima-cli -- check /tmp/saqima-check-project-query \
 cargo run -p saqima-cli -- check /tmp/saqima-check-project-query \
   --query-db /tmp/saqima-check-project-query.db --functions
 
+echo "==> project module object cache smoke test"
+rm -rf /tmp/saqima-check-modules-project /tmp/saqima-check-modules-root \
+  /tmp/saqima-check-modules-bin
+cp -R examples/project_multishot /tmp/saqima-check-modules-project
+cargo run -p saqima-cli -- build /tmp/saqima-check-modules-project \
+  --optimization release --root /tmp/saqima-check-modules-root \
+  --output /tmp/saqima-check-modules-bin
+rm -rf /tmp/saqima-check-modules-root/project-build
+cargo run -p saqima-cli -- build /tmp/saqima-check-modules-project \
+  --optimization release --root /tmp/saqima-check-modules-root \
+  --output /tmp/saqima-check-modules-bin
+
 echo "==> async task spawn smoke test"
 cargo run -p saqima-cli -- build examples/tasks.sqi --optimization release \
   --output /tmp/saqima-check-tasks
