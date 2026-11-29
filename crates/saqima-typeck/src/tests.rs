@@ -1864,3 +1864,265 @@ fn rejects_supertrait_cycle() {
         "SAQ1030",
     );
 }
+
+#[test]
+fn checks_dyn_associated_type_binding() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        trait Container {
+            type Item;
+            fn get(&self) -> Self::Item;
+        }
+        struct IntBox { value: i32 }
+        impl Container for IntBox {
+            type Item = i32;
+            fn get(&self) -> Self::Item { self.value }
+        }
+        fn read(value: &dyn Container<Item = i32>) -> i32 {
+            value.get()
+        }
+        fn main() -> i32 {
+            let boxed = IntBox { value: 42 };
+            read(&boxed)
+        }
+        "#,
+    );
+    assert_eq!(program.functions["read"].ret, Ty::I32);
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}
+
+#[test]
+fn rejects_missing_dyn_associated_type_binding() {
+    assert_error(
+        r#"
+        module demo;
+        trait Container {
+            type Item;
+            fn get(&self) -> i32;
+        }
+        fn read(value: &dyn Container) -> i32 { value.get() }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1026",
+    );
+}
+
+#[test]
+fn rejects_unknown_dyn_associated_type_binding() {
+    assert_error(
+        r#"
+        module demo;
+        trait Container {
+            type Item;
+            fn get(&self) -> i32;
+        }
+        fn read(value: &dyn Container<Missing = i32>) -> i32 { value.get() }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1026",
+    );
+}
+
+#[test]
+fn rejects_mismatched_dyn_associated_type_binding() {
+    assert_error(
+        r#"
+        module demo;
+        trait Container {
+            type Item;
+            fn get(&self) -> i32;
+        }
+        struct IntBox { value: i32 }
+        impl Container for IntBox {
+            type Item = i32;
+            fn get(&self) -> i32 { self.value }
+        }
+        fn take(value: &dyn Container<Item = i64>) -> i64 { value.get() as i64 }
+        fn main() -> i32 {
+            let boxed = IntBox { value: 1 };
+            let _ = take(&boxed);
+            0
+        }
+        "#,
+        "SAQ1025",
+    );
+}
+
+#[test]
+fn rejects_generic_associated_type_in_dyn() {
+    assert_error(
+        r#"
+        module demo;
+        trait Container {
+            type Item<T>;
+            fn get(&self) -> i32;
+        }
+        fn read(value: &dyn Container) -> i32 { value.get() }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1022",
+    );
+}
+
+#[test]
+fn checks_generic_associated_type_projection() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        trait Factory {
+            type Output<T>;
+            fn id(&self) -> i32;
+            fn make(&self) -> Self::Output<i32>;
+        }
+        struct IntFactory {}
+        impl Factory for IntFactory {
+            type Output<T> = T;
+            fn id(&self) -> i32 { 1 }
+            fn make(&self) -> Self::Output<i32> { 42 }
+        }
+        fn make() -> IntFactory::Output<i32> {
+            42
+        }
+        fn main() -> i32 { make() }
+        "#,
+    );
+    assert_eq!(program.functions["make"].ret, Ty::I32);
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}
+
+#[test]
+fn rejects_generic_associated_type_projection_arity() {
+    assert_error(
+        r#"
+        module demo;
+        trait Factory {
+            type Output<T>;
+            fn id(&self) -> i32;
+        }
+        struct IntFactory {}
+        impl Factory for IntFactory {
+            type Output<T> = T;
+            fn id(&self) -> i32 { 1 }
+        }
+        fn make() -> IntFactory::Output { 42 }
+        fn main() -> i32 { make() }
+        "#,
+        "SAQ1004",
+    );
+}
+
+#[test]
+fn rejects_generic_associated_type_impl_parameter_mismatch() {
+    assert_error(
+        r#"
+        module demo;
+        trait Factory { type Output<T>; }
+        struct IntFactory {}
+        impl Factory for IntFactory {
+            type Output<U> = U;
+        }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1026",
+    );
+}
+
+#[test]
+fn rejects_missing_generic_associated_type_in_impl() {
+    assert_error(
+        r#"
+        module demo;
+        trait Factory { type Output<T>; }
+        struct IntFactory {}
+        impl Factory for IntFactory {}
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1026",
+    );
+}
+
+#[test]
+fn checks_supertrait_dyn_associated_type_upcast() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        trait Base {
+            type Out;
+            fn base(&self) -> Self::Out;
+        }
+        trait Derived: Base {
+            fn derived(&self) -> i32;
+            fn derived_base(&self) -> Self::Out;
+        }
+        struct Value { a: i32 }
+        impl Base for Value {
+            type Out = i32;
+            fn base(&self) -> Self::Out { self.a }
+        }
+        impl Derived for Value {
+            fn derived(&self) -> i32 { 2 }
+            fn derived_base(&self) -> Self::Out { self.a + 1 }
+        }
+        fn read(value: &dyn Derived<Out = i32>) -> i32 {
+            let base: &dyn Base<Out = i32> = value;
+            let _ = value.derived_base();
+            base.base() + value.derived()
+        }
+        fn main() -> i32 {
+            let value = Value { a: 40 };
+            read(&value)
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}
+
+#[test]
+fn rejects_dyn_upcast_associated_type_mismatch() {
+    assert_error(
+        r#"
+        module demo;
+        trait Base {
+            type Out;
+            fn base(&self) -> Self::Out;
+        }
+        trait Derived: Base {
+            fn derived(&self) -> i32;
+        }
+        fn read(value: &dyn Derived<Out = i32>) -> i32 {
+            let _base: &dyn Base<Out = i64> = value;
+            0
+        }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1025",
+    );
+}
+
+#[test]
+fn checks_dyn_associated_type_binding_in_method_parameters() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        trait Mapper {
+            type Item;
+            fn echo(&self, value: Self::Item) -> Self::Item;
+        }
+        struct IntMapper { value: i32 }
+        impl Mapper for IntMapper {
+            type Item = i32;
+            fn echo(&self, value: Self::Item) -> Self::Item { value }
+        }
+        fn use_it(value: &dyn Mapper<Item = i32>) -> i32 {
+            value.echo(7)
+        }
+        fn main() -> i32 {
+            let mapper = IntMapper { value: 0 };
+            use_it(&mapper)
+        }
+        "#,
+    );
+    assert_eq!(program.functions["use_it"].body.ty, Ty::I32);
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}

@@ -1595,6 +1595,85 @@ mod tests {
     }
 
     #[test]
+    fn builds_and_runs_cross_module_dyn_associated_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            r#"
+            module lib.assoc;
+            pub trait Container {
+                type Item;
+                fn get(&self) -> Self::Item;
+            }
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import lib.assoc;
+            struct IntBox { value: i32 }
+            impl Container for IntBox {
+                type Item = i32;
+                fn get(&self) -> Self::Item { self.value }
+            }
+            fn read(value: &dyn Container<Item = i32>) -> i32 {
+                value.get()
+            }
+            fn main() -> i32 {
+                let boxed = IntBox { value: 42 };
+                read(&boxed)
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_generic_associated_type() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            r#"
+            module lib.gat;
+            pub trait Factory {
+                type Output<T>;
+                fn id(&self) -> i32;
+            }
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import lib.gat;
+            struct IntFactory {}
+            impl Factory for IntFactory {
+                type Output<T> = T;
+                fn id(&self) -> i32 { 1 }
+            }
+            fn make() -> IntFactory::Output<i32> { 42 }
+            fn main() -> i32 { make() }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
     fn builds_and_runs_cross_module_supertrait_upcast() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(

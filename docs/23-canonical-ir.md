@@ -1,6 +1,6 @@
 # 23 — Canonical IR
 
-Status: **v7 implemented**. Crate: `saqima-ir`.
+Status: **v8 implemented**. Crate: `saqima-ir`.
 
 ## Purpose
 
@@ -32,7 +32,7 @@ debugging.
 `saq ir examples/hello.sqi` prints:
 
 ```text
-saqima-ir v7
+saqima-ir v8
 module example.hello
 
 struct Point {
@@ -49,7 +49,7 @@ fn main() -> i32 {
   example.hello::add(40, 2)
 }
 
-ir hash: 4a6a43ada97d1c04f0f9ecd550a9e7f3951aeadb9bf384bf0bd33c45ec6c3371
+ir hash: dd8ed4edbbf4dba54d1906af0389095ca86e0cedfacb812a5004cf57620446c5
 ```
 
 The body text uses stable local IDs (`%v0`, `%v1`, ...), canonical type names
@@ -64,7 +64,7 @@ ir_hash  = BLAKE3(ir_bytes)
 ```
 
 The version is part of the serialized value, so any format change must bump
-`CANONICAL_IR_VERSION` (currently `2`). Source formatting, comments and
+`CANONICAL_IR_VERSION` (currently `8`). Source formatting, comments and
 non-semantic whitespace do not affect IR. A body change does.
 
 `CanonicalModule::from_typed` is deterministic; `to_json` / `from_json` and
@@ -143,4 +143,6 @@ layer keyed by body hashes and per-function dependency maps; see
 - canonical multi-module linking;
 - associated-type metadata in the structured program;
 - C FFI declarations in `program.ffi_functions`;
-- transitive supertrait closures in `program.trait_supertraits`.
+- transitive supertrait closures in `program.trait_supertraits`;
+- GAT parameters in `program.trait_assoc_type_params`, and generic associated
+  type templates in `assoc_impls[*].templates`.

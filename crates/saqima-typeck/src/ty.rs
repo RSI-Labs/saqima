@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -28,11 +28,23 @@ pub enum Ty {
     Struct(String),
     Enum(String),
     Generic(String, Vec<Ty>),
-    Dyn(BTreeSet<String>),
+    Dyn {
+        traits: BTreeSet<String>,
+        bindings: BTreeMap<String, Ty>,
+    },
     Task(Box<Ty>),
-    Ref { mutable: bool, inner: Box<Ty> },
-    Ptr { mutable: bool, inner: Box<Ty> },
-    Fn { params: Vec<Ty>, ret: Box<Ty> },
+    Ref {
+        mutable: bool,
+        inner: Box<Ty>,
+    },
+    Ptr {
+        mutable: bool,
+        inner: Box<Ty>,
+    },
+    Fn {
+        params: Vec<Ty>,
+        ret: Box<Ty>,
+    },
     Param(String),
     Never,
     Error,
@@ -125,10 +137,39 @@ impl Ty {
                 name,
                 args.iter().map(Ty::display).collect::<Vec<_>>().join(", ")
             ),
-            Ty::Dyn(traits) => format!(
-                "dyn {}",
-                traits.iter().cloned().collect::<Vec<_>>().join(" + ")
-            ),
+            Ty::Dyn { traits, bindings } => {
+                let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+                for key in bindings.keys() {
+                    if let Some((_, assoc)) = key.split_once("::") {
+                        *counts.entry(assoc).or_insert(0) += 1;
+                    }
+                }
+                let parts = traits
+                    .iter()
+                    .map(|trait_name| {
+                        let prefix = format!("{trait_name}::");
+                        let mut associated = bindings
+                            .iter()
+                            .filter_map(|(key, ty)| {
+                                key.strip_prefix(&prefix).map(|name| {
+                                    if counts.get(name).copied().unwrap_or(0) > 1 {
+                                        format!("{trait_name}::{name} = {}", ty.display())
+                                    } else {
+                                        format!("{name} = {}", ty.display())
+                                    }
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        associated.sort();
+                        if associated.is_empty() {
+                            trait_name.clone()
+                        } else {
+                            format!("{trait_name}<{}>", associated.join(", "))
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                format!("dyn {}", parts.join(" + "))
+            }
             Ty::Task(inner) => format!("Task<{}>", inner.display()),
             Ty::Ref { mutable, inner } => {
                 if *mutable {

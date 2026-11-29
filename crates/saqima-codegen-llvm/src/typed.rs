@@ -3678,10 +3678,10 @@ entry:
             Ty::Array(element, len) => {
                 format!("[{len} x {}]", self.llvm_ty(element)?)
             }
-            Ty::Dyn(_) => "{ ptr, ptr }".to_string(),
+            Ty::Dyn { .. } => "{ ptr, ptr }".to_string(),
             Ty::Task(_) => "ptr".to_string(),
             Ty::Ref { inner, .. } | Ty::Ptr { inner, .. }
-                if matches!(inner.as_ref(), Ty::Dyn(_)) =>
+                if matches!(inner.as_ref(), Ty::Dyn { .. }) =>
             {
                 "{ ptr, ptr }".to_string()
             }
@@ -4126,10 +4126,12 @@ fn type_size_align(program: &IrProgram, ty: &Ty) -> Result<(usize, usize), Codeg
         Ty::I16 | Ty::U16 => (2, 2),
         Ty::I32 | Ty::U32 | Ty::F32 | Ty::Char => (4, 4),
         Ty::I64 | Ty::U64 | Ty::Usize | Ty::Isize | Ty::F64 => (8, 8),
-        Ty::Dyn(_) => (16, 8),
+        Ty::Dyn { .. } => (16, 8),
         Ty::Task(_) => (8, 8),
         Ty::String | Ty::Str | Ty::Fn { .. } => (8, 8),
-        Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } if matches!(inner.as_ref(), Ty::Dyn(_)) => {
+        Ty::Ref { inner, .. } | Ty::Ptr { inner, .. }
+            if matches!(inner.as_ref(), Ty::Dyn { .. }) =>
+        {
             (16, 8)
         }
         Ty::Ref { .. } | Ty::Ptr { .. } => (8, 8),
@@ -4801,14 +4803,23 @@ fn ty_tag(ty: &Ty) -> String {
         ),
         Ty::Fn { .. } => "fn".to_string(),
         Ty::Never => "never".to_string(),
-        Ty::Dyn(traits) => format!(
-            "dyn_{}",
-            traits
+        Ty::Dyn { traits, bindings } => {
+            let traits = traits
                 .iter()
                 .map(|name| sanitize(name))
                 .collect::<Vec<_>>()
-                .join("_")
-        ),
+                .join("_");
+            let bindings = bindings
+                .iter()
+                .map(|(name, ty)| format!("{}_{}", sanitize(name), ty_tag(ty)))
+                .collect::<Vec<_>>()
+                .join("_");
+            if bindings.is_empty() {
+                format!("dyn_{traits}")
+            } else {
+                format!("dyn_{traits}_{bindings}")
+            }
+        }
         Ty::Task(inner) => format!("task_{}", ty_tag(inner)),
         Ty::Error => "error".to_string(),
     }
@@ -5097,9 +5108,9 @@ fn trait_id(name: &str) -> u32 {
 
 fn dyn_traits(ty: &Ty) -> Option<&BTreeSet<String>> {
     match ty {
-        Ty::Dyn(traits) => Some(traits),
+        Ty::Dyn { traits, .. } => Some(traits),
         Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => match inner.as_ref() {
-            Ty::Dyn(traits) => Some(traits),
+            Ty::Dyn { traits, .. } => Some(traits),
             _ => None,
         },
         _ => None,
@@ -5695,6 +5706,107 @@ mod tests {
             fn main() -> i32 {
                 let user = User { id: 42 };
                 read(&user)
+            }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn compiles_dyn_associated_type_binding() {
+        let (code, _) = run(r#"
+            module demo;
+            trait Container {
+                type Item;
+                fn get(&self) -> Self::Item;
+            }
+            struct IntBox { value: i32 }
+            impl Container for IntBox {
+                type Item = i32;
+                fn get(&self) -> Self::Item { self.value }
+            }
+            fn read(value: &dyn Container<Item = i32>) -> i32 {
+                value.get()
+            }
+            fn main() -> i32 {
+                let boxed = IntBox { value: 42 };
+                read(&boxed)
+            }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn compiles_dyn_associated_type_binding_arguments() {
+        let (code, _) = run(r#"
+            module demo;
+            trait Mapper {
+                type Item;
+                fn echo(&self, value: Self::Item) -> Self::Item;
+            }
+            struct IntMapper { value: i32 }
+            impl Mapper for IntMapper {
+                type Item = i32;
+                fn echo(&self, value: Self::Item) -> Self::Item { value }
+            }
+            fn use_it(value: &dyn Mapper<Item = i32>) -> i32 {
+                value.echo(7)
+            }
+            fn main() -> i32 {
+                let mapper = IntMapper { value: 0 };
+                use_it(&mapper)
+            }
+            "#);
+        assert_eq!(code, 7);
+    }
+
+    #[test]
+    fn compiles_generic_associated_type_projection() {
+        let (code, _) = run(r#"
+            module demo;
+            trait Factory {
+                type Output<T>;
+                fn id(&self) -> i32;
+            }
+            struct IntFactory {}
+            impl Factory for IntFactory {
+                type Output<T> = T;
+                fn id(&self) -> i32 { 1 }
+            }
+            fn make() -> IntFactory::Output<i32> { 42 }
+            fn main() -> i32 { make() }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn compiles_supertrait_dyn_associated_upcast() {
+        let (code, _) = run(r#"
+            module demo;
+            trait Base {
+                type Out;
+                fn base(&self) -> Self::Out;
+            }
+            trait Derived: Base {
+                fn derived(&self) -> i32;
+                fn derived_base(&self) -> Self::Out;
+            }
+            struct Value { a: i32 }
+            impl Base for Value {
+                type Out = i32;
+                fn base(&self) -> Self::Out { self.a }
+            }
+            impl Derived for Value {
+                fn derived(&self) -> i32 { 2 }
+                fn derived_base(&self) -> Self::Out { self.a + 1 }
+            }
+            fn read(value: &dyn Derived<Out = i32>) -> i32 {
+                let base: &dyn Base<Out = i32> = value;
+                let _ = value.derived_base();
+                base.base() + value.derived()
+            }
+            fn main() -> i32 {
+                let value = Value { a: 40 };
+                read(&value)
             }
             "#);
         assert_eq!(code, 42);

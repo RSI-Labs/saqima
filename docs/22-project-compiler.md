@@ -198,8 +198,9 @@ All errors carry the module/path context; the CLI exits non-zero.
    payloads are supported; nested enum payloads and 128-bit fields are rejected.
 4. Generic type arguments must be inferable from annotations, constructor
    arguments or receivers. Trait bounds are checked and propagate through
-   generic signatures. Associated types are supported for static dispatch;
-   GATs and `dyn Trait<Item = ...>` bindings are not.
+   generic signatures. Associated types, GAT projection and
+   `dyn Trait<Item = ...>` bindings are supported; GATs cannot be used through
+   a trait object.
 5. The body closure is project-wide; a standalone module with hand-written
    externals would need the same closure provided explicitly.
 6. There is no separate package/interface artifact on disk yet; project

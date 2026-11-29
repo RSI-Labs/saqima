@@ -70,7 +70,24 @@ pub fn format_type(ty: &Type) -> String {
             "dyn {}",
             bounds
                 .iter()
-                .map(format_path)
+                .map(|bound| {
+                    let mut text = format_path(&bound.path);
+                    if !bound.bindings.is_empty() {
+                        text.push('<');
+                        text.push_str(
+                            &bound
+                                .bindings
+                                .iter()
+                                .map(|binding| {
+                                    format!("{} = {}", binding.name.name, format_type(&binding.ty))
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        );
+                        text.push('>');
+                    }
+                    text
+                })
                 .collect::<Vec<_>>()
                 .join(" + ")
         ),

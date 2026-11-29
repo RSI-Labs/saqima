@@ -15,7 +15,7 @@ and compile to a native executable. It is the contract behind
 | `fn` / `pub fn` | yes | yes | yes | free functions |
 | `impl` inherent methods | yes | yes | yes | `self`, `&self`, `&mut self`; public/generic methods and generic receivers importable |
 | `impl Trait for Type` | yes | static dispatch | yes | methods are statically dispatched by receiver type |
-| `trait` declarations | yes | collected, not checked for coherence | n/a | dynamic dispatch pending |
+| `trait` declarations | yes | static + dynamic dispatch; coherence pending | n/a | supertraits, associated types/GATs, object safety |
 | generics | yes | inference + monomorphization + trait bounds | yes | generic structs/enums/functions/methods; imported bodies; bounds checked and propagated |
 | `effect` + `!{...}` | yes | declared/inferred, public enforcement, handler masking | yes | thread-local stack, one-shot + stackful multi-shot (`resume`, cross-function/module) |
 | `let` / `var` | yes | yes | yes | local inference |
@@ -32,7 +32,7 @@ and compile to a native executable. It is the contract behind
 | references/pointers | yes | NLL liveness | partial | inferred regions; no explicit lifetime syntax yet |
 | closures/lambdas | parsed as function types | pending | pending | |
 | slices/tuples | parsed | pending | pending | |
-| `dyn Trait` | yes | object safety, multi-trait + supertrait closure upcast | yes | `&dyn A + B`, `&dyn Derived -> &dyn Base`, header vtables |
+| `dyn Trait` | yes | object safety, multi-trait + supertrait closure upcast, associated-type bindings | yes | `&dyn A + B`, `&dyn Derived -> &dyn Base`, `&dyn Container<Item = i32>`, header vtables |
 | contracts/FFI/unsafe | parsed | C ABI declarations + safety checks | `extern "C"`/`#[ffi(C)]`, raw symbol calls | unsafe blocks and C exports pending |
 
 ## Example
@@ -88,8 +88,12 @@ saq run examples/features.sqi
   instantiations for bound checking.
 - `dyn A + B` supports multiple traits, subset and supertrait-closure
   upcasting, and runtime vtable header lookup. Ambiguous methods are rejected.
-- Traits may declare associated types; impls must bind them, and `T::Item` /
-  `Self::Item` projections are resolved through impls and monomorphization.
+- Traits may declare associated types and GATs; impls must bind them, and
+  `T::Item` / `Self::Item` / `IntFactory::Output<i32>` projections are resolved
+  through impls, templates and monomorphization.
+- Trait objects bind non-generic associated types (`dyn Container<Item = i32>`);
+  bindings are checked during coercion and substituted into dynamic method
+  signatures. GATs cannot be used through `dyn`.
 - Trait-bound method dispatch (`value.method()` inside `fn f<T: Trait>`) is
   monomorphized to the concrete impl.
 
@@ -121,7 +125,7 @@ saq run examples/features.sqi
 
 1. Nested enum payloads and `std.*` type checking.
 2. Explicit lifetime parameters, higher-ranked lifetimes and two-phase borrows.
-3. Trait-object associated-type bindings (`dyn Trait<Item = ...>`), trait
+3. Generic associated types in trait objects, trait
    coherence and generic impls as dynamic-dispatch targets.
 4. Nested enum payloads in codegen.
 5. Structured-concurrency scopes, `Send` checking and user-defined async destructors; answer-type polymorphism, escaping continuations and aggregate continuation values.

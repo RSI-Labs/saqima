@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (22 crates)
-total tests: 333
+total tests: 352
 ```
 
 Coverage includes:
@@ -46,7 +46,7 @@ Coverage includes:
 - project-level module loading, ordering, interface hashes, external symbols,
   imported methods/generic functions/generic methods, private-helper closure
   and cross-module linking;
-- canonical IR v7 serialization/hashing with a structured, span-free
+- canonical IR v8 serialization/hashing with a structured, span-free
   `IrProgram`, per-function IR hashes and a persistent query database shared by
   the driver and language server;
 - IR-native LLVM lowering: the backend consumes `CanonicalModule.program`,
@@ -62,6 +62,8 @@ Coverage includes:
 - C FFI declarations, ABI-safe type checking, raw symbol calls and linking;
 - supertrait declarations, closure validation, subset upcasting and expanded
   vtables;
+- trait-object associated-type bindings, binding compatibility checks and
+  concrete GAT projections;
 - async task spawn on a work-stealing pool, join/result propagation,
   cooperative cancellation, global shutdown, task async drop and thread-local
   effect handler isolation;
@@ -105,7 +107,7 @@ interface object: 96ade09585d781dc6ba8c4401c31b788e3ec60b6678a543c029de05734d709
 action key: 49b637a4958d778b9925334a2e25d2c6fd08344556c09b44cea442e12938ca98
 backend: llvm (clang)
 cache: miss
-ir hash: c4d897b5eb62b90ffbff1bcb097fd72fd1789ca30ea419048ab117ae17ed46b5
+ir hash: 37096edbadd4e77fdb7ec8e484b615f4c86016346c3d6ef158d4ccd7fefc897d
 output: examples/hello
 exit code: 42
 ```
@@ -205,7 +207,7 @@ exit code: 42
 ```text
 $ saq run examples/dyn.sqi
 backend: llvm (clang)
-ir hash: 46b094203208793ebac5a6d4bf88714ef2b55797b29661b3f003f4e7f0c8f169
+ir hash: bc2c109ed553289eef45f6018694a1922a37f9f3e5cc22e49a9b04319cf65c1c
 output: examples/dyn
 exit code: 42
 ```
@@ -228,7 +230,7 @@ effect, propagates both effects through `combined`, and installs both handlers:
 ```text
 $ saq run examples/effects.sqi
 backend: llvm (clang)
-ir hash: 4b0ec5a4164444291069faa6563e13fd7d34e90fca4c914cc945613603e187ad
+ir hash: 4908cb946d031e7e52afb1a48138a1f014f930e52d316cce1a3b7b4e3cd69e99
 output: examples/effects
 exit code: 42
 ```
@@ -258,7 +260,7 @@ Cross-module effects are covered by `examples/project`: the library declares
 ```text
 $ saq run examples/async_state.sqi
 backend: llvm (clang)
-ir hash: 2115101e8e940eb77a58df93e1b7f34d29cf4d7d16a40fdad9df2cda073011ec
+ir hash: 956d8aa284749a1b5e79a1480a095b7caeb4cff2a75c325bb6dbed76af705ec4
 output: examples/async_state
 exit code: 42
 ```
@@ -278,21 +280,21 @@ project links the state machine.
 `saq ir examples/hello.sqi` prints the versioned canonical IR:
 
 ```text
-saqima-ir v7
+saqima-ir v8
 module example.hello
 ...
-ir hash: 4a6a43ada97d1c04f0f9ecd550a9e7f3951aeadb9bf384bf0bd33c45ec6c3371
+ir hash: dd8ed4edbbf4dba54d1906af0389095ca86e0cedfacb812a5004cf57620446c5
 ```
 
 The persistent query database memoizes checks across processes:
 
 ```text
 $ saq check examples/hello.sqi --query-db /tmp/saq-query.db
-canonical ir: v7 4a6a43ad...
+canonical ir: v8 dd8ed4ed...
 query cache: hits=0 misses=1 entries=3
 
 $ saq check examples/hello.sqi --query-db /tmp/saq-query.db
-canonical ir: v7 4a6a43ad...
+canonical ir: v8 dd8ed4ed...
 query cache: hits=1 misses=0 entries=3
 
 $ saq check /tmp/changed.sqi --query-db /tmp/saq-query.db
@@ -310,14 +312,14 @@ $ saq build examples/hello.sqi --root /tmp/root-b --query-db /tmp/q.db
 codegen cache: hit (hits=1 misses=0)
 
 $ saq query stats --db /tmp/q.db
-queries: entries=4 bytes=12552 hits=2
-  check: entries=1 bytes=5914 hits=1
+queries: entries=4 bytes=12610 hits=2
+  check: entries=1 bytes=5972 hits=1
   codegen: entries=1 bytes=5186 hits=1
   function-body: entries=2 bytes=1452 hits=0
 
 $ saq query evict --db /tmp/q.db --max-entries 2
 evicted: 2
-remaining: entries=2 bytes=11100
+remaining: entries=2 bytes=11158
 
 $ saq ir examples/hello.sqi --functions
 add b2fcc8cf915014aa5ecbbb593c625d126a899b20479045495d19f564e9a20fc9
@@ -355,8 +357,8 @@ function bodies: skipped=2 checked=1
   invalidated changing
 
 $ saq query stats --db /tmp/fn.db
-queries: entries=11 bytes=14488 hits=10
-  check: entries=2 bytes=10904 hits=1
+queries: entries=11 bytes=14604 hits=10
+  check: entries=2 bytes=11020 hits=1
   function: entries=4 bytes=967 hits=5
   function-body: entries=4 bytes=2297 hits=2
   function-index: entries=1 bytes=320 hits=2
@@ -374,8 +376,8 @@ function bodies: skipped=1 checked=2
   checked typecheck: base, caller
 
 $ saq query stats --db /tmp/deps.db
-queries: entries=12 bytes=14338 hits=4
-  check: entries=2 bytes=10604 hits=0
+queries: entries=12 bytes=14454 hits=4
+  check: entries=2 bytes=10720 hits=0
   function: entries=5 bytes=1193 hits=1
   function-body: entries=4 bytes=2220 hits=2
   function-index: entries=1 bytes=321 hits=1
@@ -405,13 +407,13 @@ module to `CanonicalModule` and emit from `program`. The legacy
 
 ```text
 $ saq ir examples/hello.sqi
-saqima-ir v7
+saqima-ir v8
 module example.hello
 ...
-ir hash: 4a6a43ada97d1c04f0f9ecd550a9e7f3951aeadb9bf384bf0bd33c45ec6c3371
+ir hash: dd8ed4edbbf4dba54d1906af0389095ca86e0cedfacb812a5004cf57620446c5
 
 $ saq build examples/hello.sqi --optimization release --query-db /tmp/q.db
-canonical ir: v7 4a6a43ad...
+canonical ir: v8 dd8ed4ed...
 codegen cache: miss (hits=0 misses=1)
 backend: llvm (clang)
 ```
@@ -439,7 +441,7 @@ through `&dyn Left + Right`, and upcasts to `&dyn Left`:
 
 ```text
 $ saq run examples/dyn_multi.sqi
-ir hash: 6798e7dea6baf23289df4c7391f42e3327dd310dc12622d536603c3d7b9f63cf
+ir hash: 4d745518b4a96f14482b253b979fa25a805c1bf7c64bce75a9556c0cf612ca7b
 output: examples/dyn_multi
 exit code: 42
 ```
@@ -453,7 +455,7 @@ call scans the header for its trait. Ambiguous methods report `SAQ1025`.
 
 ```text
 $ saq run examples/associated.sqi
-ir hash: 1305591665fb54f019c58f7dfec45848ff5c8c53595297ccb4bbe80ab43016b2
+ir hash: 75f786f2d9c76e1ce35d7d3ede66c3d42c324600d84137963c12304f40db777f
 output: examples/associated
 exit code: 42
 ```
@@ -461,8 +463,7 @@ exit code: 42
 Tests also cover missing/unknown associated types (`SAQ1026`), a generic impl
 `impl<T> Container for Wrapper<T>`, missing impls for one multi-trait bound
 (`SAQ1018`), adding a trait during upcast (`SAQ1025`) and ambiguous methods.
-Trait objects with associated-type bindings (`dyn Trait<Item = ...>`) and GATs
-are not implemented.
+Trait-object associated-type bindings and GATs are covered in section 4r.
 
 ## 4j. Spawned async tasks and threaded executor
 
@@ -471,7 +472,7 @@ results:
 
 ```text
 $ saq run examples/tasks.sqi
-ir hash: 8a6c2c5bcd38923c077c373e50fee11698e421a851aa79de890c25496cbb0cb7
+ir hash: 889c6e90ce73baecaa3ea76e2cbd0715687ce20c03436cec7b26019ba1e502de
 output: examples/tasks
 exit code: 42
 ```
@@ -505,7 +506,7 @@ spawns two effectful tasks while the main thread has a different handler:
 
 ```text
 $ saq run examples/tasks_effects.sqi
-ir hash: b97b7b512037c654cb05f37fcd669325f9a143ff78a20cd7facd20dcf52a0661
+ir hash: bdd0e50d3345f6c76b82dbc2d641d8e758cd4efeb99eb478dcddc9d36c2c5531
 output: examples/tasks_effects
 exit code: 6
 ```
@@ -525,7 +526,7 @@ the continuation twice:
 
 ```text
 $ saq run examples/multishot.sqi
-ir hash: 72e024408e7b5ea6de17fe401d5aa48ea7309afded189d3c862acb24134caad1
+ir hash: 5b9483cd8ab881f0ff069b31d67e13f86439a016a0f82c306de0822b6fe3263a
 output: examples/multishot
 exit code: 30
 ```
@@ -617,9 +618,9 @@ Query database:
 
 ```text
 $ saq query stats --db /tmp/proj-inc.db
-queries: entries=9 bytes=9715 hits=6
+queries: entries=9 bytes=9947 hits=6
   function-body: entries=5 bytes=1987 hits=1
-  project-check: entries=4 bytes=7728 hits=5
+  project-check: entries=4 bytes=7960 hits=5
 ```
 
 A public signature change invalidates the importer module and only the
@@ -915,7 +916,7 @@ Build and run:
 ```text
 $ saq build examples/ffi.sqi --optimization release \
       --root /tmp/ffi-root --output /tmp/ffi-bin --emit-ir
-canonical ir: v7 d9193a8f...
+canonical ir: v8 c2b4fa1d...
 ir hash: cdaae212...
 output: /tmp/ffi-bin
 
@@ -1018,6 +1019,162 @@ Tests:
 - `rejects_supertrait_cycle`
 - `compiles_supertrait_upcast`
 - `builds_and_runs_cross_module_supertrait_upcast`
+
+## 4r. Trait-object associated bindings and GATs
+
+### `dyn Trait<Item = ...>`
+
+A trait object can bind an associated type:
+
+```rust
+trait Container {
+    type Item;
+    fn get(&self) -> Self::Item;
+}
+
+struct IntBox { value: i32 }
+impl Container for IntBox {
+    type Item = i32;
+    fn get(&self) -> Self::Item { self.value }
+}
+
+fn read(value: &dyn Container<Item = i32>) -> i32 {
+    value.get()
+}
+```
+
+The dynamic call substitutes `Self::Item` with the object's binding, so `read`
+returns `i32`; codegen emits the same vtable and indirect call as an unbound
+trait object.
+
+Evidence:
+
+```text
+$ cargo test -p saqima-typeck --quiet dyn_associated
+running 6 tests
+......
+test result: ok. 6 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet dyn_associated
+running 3 tests
+...
+test result: ok. 3 passed
+```
+
+The codegen test `compiles_dyn_associated_type_binding` exits 42.
+`builds_and_runs_cross_module_dyn_associated_binding` declares the trait in
+`lib.assoc`, implements it in `app.main`, coerces and links; the executable
+exits 42.
+
+Negative cases:
+
+| Program | Diagnostic |
+|---|---|
+| `&dyn Container` with an unbound associated type | `SAQ1026` |
+| `&dyn Container<Missing = i32>` | `SAQ1026` |
+| impl binds `Item = i32`, object asks `Item = i64` | `SAQ1025` |
+| `dyn` with a GAT (`type Item<T>;`) | `SAQ1022` |
+| supertrait upcast changes `Out = i32` to `Out = i64` | `SAQ1025` |
+
+Additional tests:
+
+- `checks_dyn_associated_type_binding`
+- `checks_dyn_associated_type_binding_in_method_parameters`
+- `rejects_missing_dyn_associated_type_binding`
+- `rejects_unknown_dyn_associated_type_binding`
+- `rejects_mismatched_dyn_associated_type_binding`
+- `rejects_generic_associated_type_in_dyn`
+- `checks_generic_associated_type_projection`
+- `rejects_generic_associated_type_projection_arity`
+- `rejects_generic_associated_type_impl_parameter_mismatch`
+- `rejects_missing_generic_associated_type_in_impl`
+- `checks_supertrait_dyn_associated_type_upcast`
+- `rejects_dyn_upcast_associated_type_mismatch`
+- `compiles_dyn_associated_type_binding`
+- `compiles_dyn_associated_type_binding_arguments`
+- `compiles_generic_associated_type_projection`
+- `compiles_supertrait_dyn_associated_upcast`
+- `builds_and_runs_cross_module_dyn_associated_binding`
+- `builds_and_runs_cross_module_generic_associated_type`
+- `parses_dyn_associated_bindings_and_generic_associated_types`
+
+### Generic associated types
+
+A GAT is declared with type parameters and bound in an impl template:
+
+```rust
+trait Factory {
+    type Output<T>;
+    fn id(&self) -> i32;
+}
+
+struct IntFactory {}
+impl Factory for IntFactory {
+    type Output<T> = T;
+    fn id(&self) -> i32 { 1 }
+}
+
+fn make() -> IntFactory::Output<i32> { 42 }
+```
+
+`IntFactory::Output<i32>` and `Self::Output<i32>` resolve through the impl
+template. A wrong argument count reports `SAQ1004`; mismatched impl parameter
+names report `SAQ1026`; a missing GAT binding reports `SAQ1026`.
+
+Evidence:
+
+```text
+$ cargo test -p saqima-typeck --quiet generic_associated
+running 5 tests
+.....
+test result: ok. 5 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet generic_associated
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-driver --quiet cross_module_generic_associated
+running 1 test
+.
+test result: ok. 1 passed
+```
+
+`compiles_generic_associated_type_projection` exits 42;
+`builds_and_runs_cross_module_generic_associated_type` declares the GAT trait in
+`lib.gat`, implements it in `app.main`, links and exits 42.
+
+### Supertrait binding upcast
+
+```rust
+trait Base { type Out; fn base(&self) -> Self::Out; }
+trait Derived: Base { fn derived(&self) -> i32; }
+
+fn read(value: &dyn Derived<Out = i32>) -> i32 {
+    let base: &dyn Base<Out = i32> = value;
+    base.base() + value.derived()
+}
+```
+
+The derived object binds the supertrait association (`Out`), the concrete impl
+provides it, and the upcast checks binding compatibility. The codegen test
+`compiles_supertrait_dyn_associated_upcast` exits 42.
+
+### Parser and runtime metadata
+
+`parses_dyn_associated_bindings_and_generic_associated_types` covers
+`dyn Container<Item = i32>`, `type Item;`, `type Output<T>;` and
+`type Output<T> = T;`.
+
+New IR/query metadata:
+
+```text
+CANONICAL_IR_VERSION = 8   (program.trait_assoc_type_params)
+QUERY_SCHEMA_VERSION = 13
+```
+
+Vtables do not carry binding dictionaries: bindings are erased after type
+checking, so method pointers and the fat-pointer layout are unchanged.
 
 ## 5. Global Manager end-to-end
 
@@ -1122,14 +1279,14 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 22 workspace crates
-~34,200 lines of Rust
+~35,100 lines of Rust
 ```
 
 ## 7. What this does not prove
 
 - explicit lifetime parameters/labels, higher-ranked lifetimes and two-phase
   borrows;
-- associated-type bindings on trait objects (`dyn Trait<Item = ...>`), GATs and
+- generic associated types in trait objects, generic impls as dyn targets and
   supertrait upcasting beyond the declared closure;
 - answer-type polymorphism, continuations that escape their handle, nested
   multi-shot fibers for different effects, and a stable cross-version

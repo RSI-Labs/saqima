@@ -397,7 +397,7 @@ fn trait_item(definition: &TraitDef) -> InterfaceItem {
         assoc_types: definition
             .assoc_types
             .iter()
-            .map(|item| item.name.clone())
+            .map(|item| item.name.name.clone())
             .collect(),
         methods: definition.methods.iter().map(format_fn_signature).collect(),
     }

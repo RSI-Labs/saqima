@@ -128,9 +128,19 @@ pub trait FunctionBodyCache {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssocTemplate {
+    /// Generic parameters declared by the GAT binding (`type Item<T> = T;`).
+    pub params: Vec<String>,
+    pub ty: Ty,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AssocImpl {
     pub pattern: Ty,
     pub types: BTreeMap<String, Ty>,
+    /// Generic associated type bindings, keyed by associated type name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub templates: BTreeMap<String, AssocTemplate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -174,6 +184,9 @@ pub struct TypedProgram {
     pub trait_impl_modules: BTreeMap<String, String>,
     /// Associated type names declared by each trait.
     pub trait_assoc_types: BTreeMap<String, Vec<String>>,
+    /// Generic parameters of each associated type (`Trait -> Assoc -> [T]`).
+    #[serde(default)]
+    pub trait_assoc_type_params: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     /// Associated type bindings per trait impl (`Trait|SelfType`).
     pub assoc_impls: BTreeMap<String, AssocImpl>,
     /// Effect implementations whose methods use `resume` (multi-shot).
@@ -203,6 +216,8 @@ pub struct Externals {
     #[serde(default)]
     pub trait_assoc_types: BTreeMap<String, Vec<String>>,
     #[serde(default)]
+    pub trait_assoc_type_params: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    #[serde(default)]
     pub assoc_impls: BTreeMap<String, AssocImpl>,
     #[serde(default)]
     pub multi_shot_effects: BTreeSet<String>,
@@ -226,6 +241,7 @@ impl Externals {
             && self.traits.is_empty()
             && self.trait_impl_modules.is_empty()
             && self.trait_assoc_types.is_empty()
+            && self.trait_assoc_type_params.is_empty()
             && self.assoc_impls.is_empty()
             && self.multi_shot_effects.is_empty()
             && self.effect_methods.is_empty()
@@ -314,6 +330,15 @@ impl Externals {
                 if !entry.contains(name) {
                     entry.push(name.clone());
                 }
+            }
+        }
+        for (trait_name, params) in &other.trait_assoc_type_params {
+            let entry = self
+                .trait_assoc_type_params
+                .entry(trait_name.clone())
+                .or_default();
+            for (assoc, names) in params {
+                entry.insert(assoc.clone(), names.clone());
             }
         }
         for (key, binding) in &other.assoc_impls {

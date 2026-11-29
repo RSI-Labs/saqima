@@ -40,6 +40,8 @@ pub struct IrProgram {
     pub traits: BTreeSet<String>,
     pub trait_impl_modules: BTreeMap<String, String>,
     pub trait_assoc_types: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub trait_assoc_type_params: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     pub assoc_impls: BTreeMap<String, AssocImpl>,
     pub multi_shot_effects: BTreeSet<String>,
     pub effect_methods: BTreeMap<String, BTreeMap<String, FnSig>>,
@@ -286,6 +288,7 @@ impl From<&TypedProgram> for IrProgram {
             traits: program.traits.clone(),
             trait_impl_modules: program.trait_impl_modules.clone(),
             trait_assoc_types: program.trait_assoc_types.clone(),
+            trait_assoc_type_params: program.trait_assoc_type_params.clone(),
             assoc_impls: program.assoc_impls.clone(),
             multi_shot_effects: program.multi_shot_effects.clone(),
             effect_methods: program.effect_methods.clone(),

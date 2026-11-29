@@ -352,11 +352,11 @@ The IR-native tests live in `crates/saqima-codegen-llvm/src/typed.rs`.
 
 - backend trait, options, target fields: implemented;
 - deterministic stub backend: implemented and tested;
-- canonical IR v7 with structured `IrProgram`: implemented, serialized and
+- canonical IR v8 with structured `IrProgram`: implemented, serialized and
   consumed directly by the LLVM emitter;
 - IR-native lowering for scalars, structs, enums (including struct/generic
   payloads and byte-buffer layouts), arrays, control flow, methods, traits,
-  generics, multi-trait dyn/supertrait upcasting, associated-type projections, effects,
+  generics, multi-trait dyn/supertrait upcasting, associated-type projections and trait-object bindings, effects,
   async state machines, work-stealing spawned tasks/cancellation, C FFI calls,
   matches, `?` and builtins: implemented and tested through the IR path;
 - object/executable emission and multi-module linking through `clang -x ir`:

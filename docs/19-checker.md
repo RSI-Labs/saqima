@@ -213,9 +213,10 @@ A trait is object safe when every method:
 - has no generic parameters;
 - does not mention `Self` in parameters or the return type.
 
-Supertraits are checked recursively for object safety. Traits with associated
-types are rejected as trait objects for now (`dyn Trait<Item = ...>` is not
-parsed). Unknown traits report `SAQ1019`.
+Supertraits are checked recursively for object safety. Associated types are
+allowed when every one is bound on the trait object; generic associated types
+(GATs) cannot appear in a trait object (`SAQ1022`). Unknown traits report
+`SAQ1019`.
 
 ### Coercion and upcasting
 
@@ -301,21 +302,28 @@ module can build a vtable for a type implemented in another module.
 
 ### Associated types
 
-A trait may declare associated types:
+A trait may declare associated types, optionally with generic parameters
+(GATs):
 
 ```rust
 trait Container {
     type Item;
+    type Output<T>;
     fn get(&self) -> Self::Item;
 }
 ```
 
 An impl must define every associated type; missing or unknown names report
-`SAQ1026`. The checker stores:
+`SAQ1026`. Bindings are stored as:
 
 ```text
-trait_assoc_types: Trait -> [Item, ...]
-assoc_impls:       "Trait|SelfType" -> { pattern, { Item: Ty } }
+trait_assoc_types:      Trait -> [Item, Output, ...]
+trait_assoc_type_params Trait -> { Output -> [T] }
+assoc_impls:            "Trait|SelfType" -> {
+                          pattern,
+                          types:     { Item: i32 },
+                          templates: { Output: { params: [T], ty: T } }
+                        }
 ```
 
 `Self::Item` in a trait signature becomes the synthetic type parameter
@@ -325,14 +333,50 @@ type and the projection is resolved from `assoc_impls`. In a generic function
 the concrete binding (for example `T -> IntBox`, `T::Item -> i32`) and codegen
 resolves generic impls such as `impl<T> Container for Wrapper<T>`.
 
-Associated types are supported for static dispatch and generic bounds. Trait
-objects with associated types are rejected until `dyn Trait<Item = ...>`
-syntax and per-object bindings exist. GATs are not supported.
+Concrete GAT projections are written `IntFactory::Output<i32>` (or
+`Self::Output<i32>` inside the impl) and are expanded through the impl template.
+A wrong argument count reports `SAQ1004`; impl template parameters must match the
+trait declaration (`SAQ1026`).
+
+### Trait-object associated-type bindings
+
+A trait object binds associated types in angle brackets:
+
+```rust
+fn read(value: &dyn Container<Item = i32>) -> i32 {
+    value.get()
+}
+```
+
+Rules:
+
+- every non-generic associated type in the trait's expanded supertrait closure
+  must be bound (`SAQ1026`);
+- a binding must name an associated type of the trait or one of its supertraits,
+  and each association may be bound once (`SAQ1026`);
+- a GAT cannot be bound on a trait object (`SAQ1022`);
+- coercing `&Concrete` to `&dyn Trait<...>` checks the concrete impl's binding;
+  a mismatch reports `SAQ1025`, a missing impl binding reports `SAQ1026`;
+- a `dyn` -> `dyn` upcast checks that every target binding exists in the source
+  with a compatible type (`SAQ1025`/`SAQ1026`).
+
+`Ty::Dyn { traits, bindings }` stores canonical keys such as
+`Container::Item`. A dynamic method call substitutes `Self::Item` in the
+selected trait method signature with the object's binding, so the call's
+arguments and result are statically typed without a runtime dictionary.
+
+Bindings are type-erased in the vtable: method pointers are the same
+monomorphized functions and no runtime type information is added. The binding
+exists only in the static type and in the method signature substitution.
+
+Associated types and GATs are supported for static dispatch and generic bounds.
+A derived trait may refer to a supertrait association as `Self::Out`; the
+expanded closure resolves the declaring trait. Trait objects support
+non-generic bindings; GATs cannot be used through `dyn`.
 
 ### Current limitations
 
-- no `dyn Trait<Item = ...>` / associated-type bindings on trait objects;
-- no generic associated types (GATs);
+- generic associated types cannot be used in trait objects;
 - generic impls are not yet eligible for dynamic dispatch (bound checking and
   static monomorphization still use them);
 - trait objects are not allowed as enum payload fields.
@@ -804,3 +848,4 @@ executor_shutdown()  explicit shutdown, returns dropped states
 - Borrow checking: implemented as NLL liveness, move/maybe-moved and
   storage-lifetime analysis; explicit lifetime syntax is pending.
 - Query database: persistent SQLite check memoization, per-function dependency hashing with skipped body checks, function-granular canonical value reuse, IR-keyed codegen caching and LRU/byte quotas; project-wide module/function dependency cache (P3); cross-package graph pending.
+- Type system: static/dynamic traits, supertrait upcasting, associated types, GAT projection and `dyn Trait<Item = ...>` bindings are implemented; generic-impl dyn targets and GAT trait objects are pending.

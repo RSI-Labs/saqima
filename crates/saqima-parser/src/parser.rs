@@ -919,10 +919,15 @@ impl Parser {
             let item_attrs = self.parse_attributes()?;
             let _ = self.parse_visibility();
             if self.at(&TokenKind::Type) {
-                self.bump();
-                let assoc = self.expect_ident()?;
-                self.expect(&TokenKind::Semicolon)?;
-                assoc_types.push(assoc);
+                let start = self.bump().span.start;
+                let name = self.expect_ident()?;
+                let generics = self.parse_generics()?;
+                let end = self.expect(&TokenKind::Semicolon)?.span.end;
+                assoc_types.push(AssocTypeDecl {
+                    name,
+                    generics,
+                    span: Span::new(start, end),
+                });
                 continue;
             }
             let is_async = self.eat(&TokenKind::Async);
@@ -1035,7 +1040,7 @@ impl Parser {
     fn parse_type_alias(&mut self, vis: Visibility) -> Result<TypeAlias, ParseError> {
         let start = self.expect(&TokenKind::Type)?.span.start;
         let name = self.expect_ident()?;
-        let _generics = self.parse_generics()?;
+        let generics = self.parse_generics()?;
         self.expect(&TokenKind::Eq)?;
         let ty = self.parse_type()?;
         let end = self.expect(&TokenKind::Semicolon)?.span.end;
@@ -1043,6 +1048,7 @@ impl Parser {
         Ok(TypeAlias {
             name,
             vis,
+            generics,
             ty,
             span: Span::new(start, end),
         })
@@ -1167,12 +1173,37 @@ impl Parser {
                 let start = self.bump().span.start;
                 let mut bounds = Vec::new();
                 loop {
-                    bounds.push(self.parse_path(true)?);
+                    let path = self.parse_path(false)?;
+                    let mut bindings = Vec::new();
+                    let mut end = path.span.end;
+                    if self.eat(&TokenKind::Lt) {
+                        loop {
+                            let name = self.expect_ident()?;
+                            self.expect(&TokenKind::Eq)?;
+                            let ty = self.parse_type()?;
+                            end = ty.span().end;
+                            bindings.push(AssocBinding {
+                                name,
+                                ty,
+                                span: Span::new(start, end),
+                            });
+                            if self.eat(&TokenKind::Comma) {
+                                continue;
+                            }
+                            self.expect(&TokenKind::Gt)?;
+                            break;
+                        }
+                    }
+                    bounds.push(DynBound {
+                        path,
+                        bindings,
+                        span: Span::new(start, end),
+                    });
                     if !self.eat(&TokenKind::Plus) {
                         break;
                     }
                 }
-                let end = bounds.last().map(|path| path.span.end).unwrap_or(start);
+                let end = bounds.last().map(|bound| bound.span.end).unwrap_or(start);
                 Ok(Type::Dyn {
                     bounds,
                     span: Span::new(start, end),
@@ -2095,4 +2126,53 @@ fn parses_extern_c_declarations() {
     assert!(functions[0].body.is_none());
     assert_eq!(functions[1].abi.as_deref(), Some("C"));
     assert!(functions[2].abi.is_none());
+}
+
+#[test]
+fn parses_dyn_associated_bindings_and_generic_associated_types() {
+    let source = r#"
+        module demo;
+        trait Container {
+            type Item;
+            type Output<T>;
+            fn get(&self) -> Self::Item;
+        }
+        fn read(value: &dyn Container<Item = i32>) -> i32 {
+            value.get()
+        }
+        struct IntBox {}
+        impl Container for IntBox {
+            type Item = i32;
+            type Output<T> = T;
+            fn get(&self) -> Self::Item { 1 }
+        }
+    "#;
+    let output = parse_module(source);
+    assert!(output.errors.is_empty(), "{:?}", output.errors);
+    let module = output.module.expect("module");
+    let trait_def = module
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Item::Trait(definition) => Some(definition),
+            _ => None,
+        })
+        .expect("trait");
+    assert_eq!(trait_def.assoc_types.len(), 2);
+    assert_eq!(trait_def.assoc_types[0].name.name, "Item");
+    assert!(trait_def.assoc_types[0].generics.is_empty());
+    assert_eq!(trait_def.assoc_types[1].name.name, "Output");
+    assert_eq!(trait_def.assoc_types[1].generics.len(), 1);
+    let alias = module
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Item::Impl(block) => block.items.iter().find_map(|item| match item {
+                Item::TypeAlias(alias) if alias.name.name == "Output" => Some(alias),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("gat alias");
+    assert_eq!(alias.generics.len(), 1);
 }

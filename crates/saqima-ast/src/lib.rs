@@ -225,6 +225,21 @@ pub struct Param {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DynBound {
+    pub path: Path,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bindings: Vec<AssocBinding>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssocBinding {
+    pub name: Ident,
+    pub ty: Type,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GenericParam {
     pub name: Ident,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -249,11 +264,19 @@ pub struct TraitDef {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supertraits: Vec<Path>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub assoc_types: Vec<Ident>,
+    pub assoc_types: Vec<AssocTypeDecl>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub methods: Vec<FnDef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attrs: Vec<Attribute>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssocTypeDecl {
+    pub name: Ident,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generics: Vec<GenericParam>,
     pub span: Span,
 }
 
@@ -295,6 +318,8 @@ pub struct ConstDef {
 pub struct TypeAlias {
     pub name: Ident,
     pub vis: Visibility,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generics: Vec<GenericParam>,
     pub ty: Type,
     pub span: Span,
 }
@@ -326,7 +351,7 @@ pub enum Type {
         span: Span,
     },
     Dyn {
-        bounds: Vec<Path>,
+        bounds: Vec<DynBound>,
         span: Span,
     },
     Never(Span),

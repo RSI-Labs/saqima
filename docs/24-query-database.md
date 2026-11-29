@@ -1,6 +1,6 @@
 # 24 — Persistent Query Database
 
-Status: **schema v12 implemented**. Crate: `saqima-query`.
+Status: **schema v13 implemented**. Crate: `saqima-query`.
 
 ## Why a separate database
 
@@ -71,7 +71,7 @@ output.
 
 `last_seq` is a monotonic counter stored in `meta`. SQLite's `now` has
 one-second resolution, which is too coarse to define a deterministic LRU order
-inside one build or test. Opening a database created before schema v12 deletes
+inside one build or test. Opening a database created before schema v13 deletes
 rows whose `schema_version` no longer matches, because their key digests already
 include the old schema version and can never be addressed again.
 
@@ -171,8 +171,8 @@ function bodies: skipped=2 checked=1
   invalidated changing
 
 $ saq query stats --db /tmp/fn.db
-queries: entries=11 bytes=14488 hits=10
-  check: entries=2 bytes=10904 hits=1
+queries: entries=11 bytes=14604 hits=10
+  check: entries=2 bytes=11020 hits=1
   function: entries=4 bytes=967 hits=5
   function-body: entries=4 bytes=2297 hits=2
   function-index: entries=1 bytes=320 hits=2
@@ -193,8 +193,8 @@ function bodies: skipped=1 checked=2
   checked typecheck: base, caller
 
 $ saq query stats --db /tmp/deps.db
-queries: entries=12 bytes=14338 hits=4
-  check: entries=2 bytes=10604 hits=0
+queries: entries=12 bytes=14454 hits=4
+  check: entries=2 bytes=10720 hits=0
   function: entries=5 bytes=1193 hits=1
   function-body: entries=4 bytes=2220 hits=2
   function-index: entries=1 bytes=321 hits=1
@@ -261,9 +261,9 @@ project reuse: modules reused=2 checked=1 functions reused=3 checked=1
 The `project-check` rows dominate the database:
 
 ```text
-queries: entries=9 bytes=9715 hits=6
+queries: entries=9 bytes=9947 hits=6
   function-body: entries=5 bytes=1987 hits=1
-  project-check: entries=4 bytes=7728 hits=5
+  project-check: entries=4 bytes=7960 hits=5
 ```
 
 A public signature change misses the importer module and re-checks only the
@@ -293,14 +293,14 @@ maintenance.
 
 ```text
 $ saq query stats --db /tmp/saqima-query.db
-queries: entries=4 bytes=12552 hits=2
-  check: entries=1 bytes=5914 hits=1
+queries: entries=4 bytes=12610 hits=2
+  check: entries=1 bytes=5972 hits=1
   codegen: entries=1 bytes=5186 hits=1
   function-body: entries=2 bytes=1452 hits=0
 
 $ saq query evict --db /tmp/saqima-query.db --max-entries 2
 evicted: 2
-remaining: entries=2 bytes=11100
+remaining: entries=2 bytes=11158
 ```
 
 ## Driver integration
