@@ -169,8 +169,8 @@ unhandled exported effects.
 | `block_on` thread executor | implemented |
 | capability set | implemented |
 | effect context | implemented |
-| runtime effect handler stack / vtable dispatch | implemented (thread-local, one-shot + replay multi-shot) |
-| multi-shot algebraic effects | restricted replay protocol (i32 results, direct body calls) |
+| runtime effect handler stack / vtable dispatch | implemented (thread-local, one-shot + stackful multi-shot) |
+| multi-shot algebraic effects | stackful fiber snapshot/restore, cross-function/module, scalar values |
 | async state machines / poll / suspension | implemented |
 | inline blocking executor bridge | implemented |
 | `spawn` task handles + pthread executor | implemented |

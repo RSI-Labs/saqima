@@ -13,7 +13,7 @@ use saqima_ast::Module;
 use saqima_codegen_llvm::{
     emit_llvm_ir_from_canonical, link_llvm_ir, CodegenError, CodegenOptions,
 };
-use saqima_common::{ContentHash, Diagnostic, Span};
+use saqima_common::{hash_str, ContentHash, Diagnostic, Span};
 use saqima_interface::ModuleInterface;
 use saqima_ir::CanonicalModule;
 use saqima_parser::parse_module;
@@ -345,10 +345,21 @@ impl Project {
             let canonical = CanonicalModule::from_typed(program);
             let ir =
                 emit_llvm_ir_from_canonical(&canonical, &module_options).map_err(codegen_error)?;
+            // Parallel builds of different projects can share the system temp
+            // directory, and module names repeat (`app.main`). Include the
+            // output path and interface hash so two builds never overwrite or
+            // remove each other's IR files.
+            let unique = hash_str(&format!(
+                "{}:{}:{}",
+                output.display(),
+                module.name,
+                module.interface_hash
+            ));
             let path = temp.join(format!(
-                "saqima-{}-{}.ll",
+                "saqima-{}-{}-{}.ll",
                 std::process::id(),
-                sanitize(&module.name)
+                sanitize(&module.name),
+                ContentHash::new(unique)
             ));
             std::fs::write(&path, ir).map_err(|source| ProjectError::Io {
                 path: path.clone(),
@@ -608,6 +619,47 @@ mod tests {
         assert!(checked.is_ok());
         let status = Command::new(&output).status().unwrap();
         assert_eq!(status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_multishot() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("choose.sqi"),
+            r#"
+            module lib.choose;
+            pub effect Choose { fn choose() -> i32; }
+            pub fn helper() -> i32 !{Choose} {
+                Choose.choose()
+            }
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import lib.choose;
+            struct Handler {}
+            impl Choose for Handler {
+                fn choose(&self) -> i32 {
+                    resume(1) + resume(2)
+                }
+            }
+            fn main() -> i32 {
+                handle Choose with Handler {} {
+                    helper() * 10
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(30));
     }
 
     #[test]

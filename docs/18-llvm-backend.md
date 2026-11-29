@@ -215,7 +215,15 @@ only in the module containing `main`.
 - Capability checks lower to calls into the runtime's effect context.
 - One-shot handlers lower to a handler table lookup + indirect call.
 - Effect IDs are constants with a stable numeric value.
-- Multi-shot continuations are not lowered in v1.
+- A multi-shot handle body is emitted as an internal function
+  `(env, hctx, vtable)` and runs on a fiber from `runtime/multishot.c`.
+- Every operation emits `saq_multishot_matches(effect_id, depth)`; a match
+  calls `saq_fiber_effect` and yields, otherwise the normal handler stack path
+  runs. `resume` calls `saq_resume`. Snapshots are stack + `ucontext` (and the
+  macOS `mcontext`) copies and are never mutated, so they can be resumed many
+  times.
+- The runtime C file is compiled by clang and linked with the emitted IR once
+  per executable. It is internal, not a stable ABI.
 
 ## Debug info
 

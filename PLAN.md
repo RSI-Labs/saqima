@@ -102,7 +102,7 @@ Implemented now:
 - `saqima-runtime` (`block_on`, capabilities) and `saqima-lsp` JSON-RPC loop.
 
 Not implemented yet: a project-wide function dependency graph, explicit lifetime
-syntax, general delimited continuations, remote worker execution, formatter, linter,
+syntax, aggregate continuation values, remote worker execution, formatter, linter,
 debug info/ThinLTO and cross-compiler-version ABI conformance.
 
 ## 3. The architecture in one diagram
@@ -148,7 +148,7 @@ flowchart LR
 | Phase | Deliverable | Status |
 |---|---|---|
 | P0 | walking skeleton | done |
-| P1 | language core | partial: name/type/effect checking, NLL lifetimes, static/dynamic traits (`dyn A + B`, upcasting), associated types, thread-local runtime effects, generics, async state machines and pthread tasks; explicit lifetimes, dyn associated-type bindings, work-stealing pools, async drop and general continuations pending |
+| P1 | language core | partial: name/type/effect checking, NLL lifetimes, static/dynamic traits (`dyn A + B`, upcasting), associated types, thread-local runtime effects, generics, async state machines and pthread tasks; explicit lifetimes, dyn associated-type bindings, work-stealing pools, async drop, aggregate continuation values and answer-type polymorphism pending |
 | P2 | native codegen | partial: canonical IR v5 → IR-native LLVM → clang executable, async task runtime; debug info, ThinLTO and formal ABI lowering pending |
 | P3 | incremental compiler | partial: ActionKey, interface split, canonical IR, persistent check queries, function-granular value/body reuse, IR-keyed codegen cache and LRU/byte quotas; project-wide dependency graph pending |
 | P4 | multi-agent cache | partial: server/client, leases, roots, GC, actions, workers, dashboard; remote execution pending |

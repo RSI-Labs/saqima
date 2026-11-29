@@ -23,6 +23,17 @@ use saqima_typeck::{AssocImpl, LocalId, Ty, TypedProgram};
 
 use crate::{CodegenError, CodegenOptions, OptLevel};
 
+/// Stackful multi-shot continuation runtime, compiled by clang next to the
+/// emitted LLVM IR. It is an internal runtime, not a stable ABI.
+const MULTISHOT_RUNTIME: &str = include_str!("../runtime/multishot.c");
+
+fn write_multishot_runtime(output: &Path) -> Result<std::path::PathBuf, CodegenError> {
+    let path = output.with_extension("multishot.c");
+    std::fs::write(&path, MULTISHOT_RUNTIME)
+        .map_err(|error| CodegenError::Io(error.to_string()))?;
+    Ok(path)
+}
+
 /// Emit textual LLVM IR from the canonical structured IR.
 ///
 /// This is the IR-native entry point: the backend reads `CanonicalModule`
@@ -65,19 +76,25 @@ pub fn compile_ir_text_to_executable(
 ) -> Result<(), CodegenError> {
     let ir_path = output.with_extension("ll");
     std::fs::write(&ir_path, ir).map_err(|error| CodegenError::Io(error.to_string()))?;
-    let status = Command::new(clang_binary())
+    let runtime_path = write_multishot_runtime(output)?;
+    let output_result = Command::new(clang_binary())
         .arg("-x")
         .arg("ir")
         .arg(&ir_path)
+        .arg("-x")
+        .arg("c")
+        .arg(&runtime_path)
         .arg("-o")
         .arg(output)
         .arg(opt_flag(options.opt_level))
         .arg("-Wno-override-module")
-        .status()
+        .output()
         .map_err(|error| CodegenError::Io(error.to_string()))?;
-    if !status.success() {
+    if !output_result.status.success() {
         return Err(CodegenError::ClangFailed(format!(
-            "clang exited with {status}"
+            "clang exited with {}: {}",
+            output_result.status,
+            String::from_utf8_lossy(&output_result.stderr).trim()
         )));
     }
     Ok(())
@@ -97,6 +114,8 @@ pub fn link_llvm_ir(
     for file in ir_files {
         command.arg(file);
     }
+    let runtime_path = write_multishot_runtime(output)?;
+    command.arg("-x").arg("c").arg(&runtime_path);
     command
         .arg("-o")
         .arg(output)
@@ -216,15 +235,6 @@ struct Emitter<'a> {
     terminated: bool,
     deferred_functions: Vec<String>,
     next_continuation: usize,
-    multi_handle: Option<MultiHandleCtx>,
-}
-
-#[derive(Clone)]
-struct MultiHandleCtx {
-    effect: String,
-    mctx: String,
-    hctx: String,
-    vtable: String,
 }
 
 impl<'a> Emitter<'a> {
@@ -248,7 +258,6 @@ impl<'a> Emitter<'a> {
             terminated: false,
             deferred_functions: Vec::new(),
             next_continuation: 0,
-            multi_handle: None,
         }
     }
 
@@ -340,6 +349,16 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_effect_runtime(&mut self) {
+        self.out.push_str(
+            "declare i32 @saq_multishot_matches(i32, i32)\n\
+             declare i64 @saq_fiber_effect(i32, i32, i64, i64, i64, i64)\n\
+             declare i64 @saq_resume(i64)\n\
+             declare ptr @saq_fiber_new(ptr, ptr, ptr, i32, i32)\n\
+             declare i64 @saq_fiber_run(ptr, ptr, ptr)\n\
+             declare void @saq_fiber_free(ptr)\n\
+             declare i32 @saq_fiber_op(ptr)\n\
+             declare i64 @saq_fiber_arg(ptr, i32)\n",
+        );
         if !self.options.effect_runtime {
             self.out.push_str(
                 "declare void @saq_effect_push(i32, ptr, ptr)\n\
@@ -347,8 +366,7 @@ impl<'a> Emitter<'a> {
                  declare ptr @saq_effect_context(i32)\n\
                  declare ptr @saq_effect_slot(i32, i32)\n\
                  declare void @saq_effect_missing(i32)\n\
-                 @saq_current_mctx = external thread_local global ptr\n\
-                 declare i64 @saq_multishot_resume(ptr, i64)\n\n",
+                 @saq_effect_depth = external thread_local global i32\n\n",
             );
             return;
         }
@@ -356,7 +374,7 @@ impl<'a> Emitter<'a> {
             r#"%saq_effect_frame = type { i32, ptr, ptr }
 
 @saq_effect_stack = internal thread_local global [64 x %saq_effect_frame] zeroinitializer
-@saq_effect_depth = internal thread_local global i32 0
+@saq_effect_depth = thread_local global i32 0
 
 define void @saq_effect_push(i32 %id, ptr %ctx, ptr %vtable) {
 entry:
@@ -450,49 +468,6 @@ entry:
   call i32 (ptr, ...) @printf(ptr @.fmt_effect_missing, i32 %id)
   call void @exit(i32 101)
   unreachable
-}
-
-@saq_current_mctx = thread_local global ptr null
-
-%saq.mctx = type { ptr, ptr, ptr, i32, i32, [64 x i64], ptr }
-
-define i64 @saq_multishot_resume(ptr %mctx, i64 %value) {
-entry:
-  %is_null = icmp eq ptr %mctx, null
-  br i1 %is_null, label %fail, label %ok
-fail:
-  call void @exit(i32 103)
-  unreachable
-ok:
-  %lenp = getelementptr inbounds %saq.mctx, ptr %mctx, i32 0, i32 3
-  %len = load i32, ptr %lenp
-  %full = icmp sge i32 %len, 64
-  br i1 %full, label %overflow, label %store
-overflow:
-  call void @exit(i32 105)
-  unreachable
-store:
-  %idx = sext i32 %len to i64
-  %logp = getelementptr inbounds %saq.mctx, ptr %mctx, i32 0, i32 5
-  %slot = getelementptr inbounds [64 x i64], ptr %logp, i64 0, i64 %idx
-  store i64 %value, ptr %slot
-  %new_len = add i32 %len, 1
-  store i32 %new_len, ptr %lenp
-  %indexp = getelementptr inbounds %saq.mctx, ptr %mctx, i32 0, i32 4
-  store i32 0, ptr %indexp
-  %fnp = getelementptr inbounds %saq.mctx, ptr %mctx, i32 0, i32 0
-  %fn = load ptr, ptr %fnp
-  %hctxp = getelementptr inbounds %saq.mctx, ptr %mctx, i32 0, i32 1
-  %hctx = load ptr, ptr %hctxp
-  %vtp = getelementptr inbounds %saq.mctx, ptr %mctx, i32 0, i32 2
-  %vt = load ptr, ptr %vtp
-  %envp = getelementptr inbounds %saq.mctx, ptr %mctx, i32 0, i32 6
-  %env = load ptr, ptr %envp
-  %result = call i64 %fn(ptr %mctx, ptr %env, ptr %hctx, ptr %vt)
-  %len2 = load i32, ptr %lenp
-  %dec = sub i32 %len2, 1
-  store i32 %dec, ptr %lenp
-  ret i64 %result
 }
 
 "#,
@@ -2014,13 +1989,9 @@ cleanup:
                 } else {
                     self.encode_i64(&value)?
                 };
-                let mctx = self.new_temp();
-                self.out
-                    .push_str(&format!("  {mctx} = load ptr, ptr @saq_current_mctx\n"));
                 let result = self.new_temp();
-                self.out.push_str(&format!(
-                    "  {result} = call i64 @saq_multishot_resume(ptr {mctx}, i64 {bits})\n"
-                ));
+                self.out
+                    .push_str(&format!("  {result} = call i64 @saq_resume(i64 {bits})\n"));
                 if expr.ty == Ty::Unit {
                     Ok(Value::unit())
                 } else {
@@ -3185,118 +3156,6 @@ cleanup:
         }
     }
 
-    fn gen_multishot_effect_call(
-        &mut self,
-        ctx: &MultiHandleCtx,
-        method: &str,
-        args: &[IrExpr],
-        result_ty: &Ty,
-    ) -> Result<Value, CodegenError> {
-        let lenp = self.new_temp();
-        self.out.push_str(&format!(
-            "  {lenp} = getelementptr inbounds %saq.mctx, ptr {}, i32 0, i32 3\n",
-            ctx.mctx
-        ));
-        let len = self.new_temp();
-        self.out
-            .push_str(&format!("  {len} = load i32, ptr {lenp}\n"));
-        let indexp = self.new_temp();
-        self.out.push_str(&format!(
-            "  {indexp} = getelementptr inbounds %saq.mctx, ptr {}, i32 0, i32 4\n",
-            ctx.mctx
-        ));
-        let index = self.new_temp();
-        self.out
-            .push_str(&format!("  {index} = load i32, ptr {indexp}\n"));
-        let has_value = self.new_temp();
-        self.out
-            .push_str(&format!("  {has_value} = icmp ult i32 {index}, {len}\n"));
-        let replay = self.new_label();
-        let dispatch = self.new_label();
-        let done = self.new_label();
-        self.out.push_str(&format!(
-            "  br i1 {has_value}, label %{replay}, label %{dispatch}\n{replay}:\n"
-        ));
-        let idx64 = self.new_temp();
-        self.out
-            .push_str(&format!("  {idx64} = zext i32 {index} to i64\n"));
-        let logp = self.new_temp();
-        self.out.push_str(&format!(
-            "  {logp} = getelementptr inbounds %saq.mctx, ptr {}, i32 0, i32 5\n",
-            ctx.mctx
-        ));
-        let slot = self.new_temp();
-        self.out.push_str(&format!(
-            "  {slot} = getelementptr inbounds [64 x i64], ptr {logp}, i64 0, i64 {idx64}\n"
-        ));
-        let bits = self.new_temp();
-        self.out
-            .push_str(&format!("  {bits} = load i64, ptr {slot}\n"));
-        let decoded = if *result_ty == Ty::Unit {
-            "0".to_string()
-        } else {
-            self.decode_i64(&bits, result_ty)?
-        };
-        let next_index = self.new_temp();
-        self.out.push_str(&format!(
-            "  {next_index} = add i32 {index}, 1\n  store i32 {next_index}, ptr {indexp}\n  br label %{done}\n{dispatch}:\n"
-        ));
-        let old_ctx = self.new_temp();
-        self.out.push_str(&format!(
-            "  {old_ctx} = load ptr, ptr @saq_current_mctx\n  store ptr {}, ptr @saq_current_mctx\n",
-            ctx.mctx
-        ));
-        let values = args
-            .iter()
-            .map(|arg| self.gen_expr(arg))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut operands = vec![format!("ptr {}", ctx.hctx)];
-        for value in &values {
-            operands.push(self.typed_operand(value)?);
-        }
-        let operands = operands.join(", ");
-        let methods = self.effect_method_names(&ctx.effect)?;
-        let index = methods
-            .iter()
-            .position(|candidate| candidate == method)
-            .ok_or_else(|| {
-                CodegenError::Unsupported(format!(
-                    "effect `{}` has no operation `{method}`",
-                    ctx.effect
-                ))
-            })?;
-        let slot = self.new_temp();
-        self.out.push_str(&format!(
-            "  {slot} = getelementptr ptr, ptr {}, i64 {index}\n",
-            ctx.vtable
-        ));
-        let function = self.new_temp();
-        self.out
-            .push_str(&format!("  {function} = load ptr, ptr {slot}\n"));
-        if *result_ty == Ty::Unit {
-            self.out.push_str(&format!(
-                "  call void {function}({operands})\n  store ptr {old_ctx}, ptr @saq_current_mctx\n  ret i64 0\n{done}:\n"
-            ));
-        } else {
-            let result = self.new_temp();
-            let llvm_ty = self.llvm_ty(result_ty)?;
-            self.out.push_str(&format!(
-                "  {result} = call {llvm_ty} {function}({operands})\n  store ptr {old_ctx}, ptr @saq_current_mctx\n"
-            ));
-            let value = Value {
-                operand: result,
-                ty: result_ty.clone(),
-            };
-            let result64 = self.encode_i64(&value)?;
-            self.out
-                .push_str(&format!("  ret i64 {result64}\n{done}:\n"));
-        }
-        Ok(Value {
-            operand: decoded,
-            ty: result_ty.clone(),
-        })
-    }
-
     fn effect_method_names(&self, effect: &str) -> Result<Vec<String>, CodegenError> {
         let methods = self.program.effect_methods.get(effect).ok_or_else(|| {
             CodegenError::Unsupported(format!("effect `{effect}` is not visible to this module"))
@@ -3362,11 +3221,6 @@ cleanup:
         args: &[IrExpr],
         result_ty: &Ty,
     ) -> Result<Value, CodegenError> {
-        if let Some(ctx) = self.multi_handle.clone() {
-            if ctx.effect == effect {
-                return self.gen_multishot_effect_call(&ctx, method, args, result_ty);
-            }
-        }
         let methods = self.effect_method_names(effect)?;
         let index = methods
             .iter()
@@ -3375,6 +3229,87 @@ cleanup:
                 CodegenError::Unsupported(format!("effect `{effect}` has no operation `{method}`"))
             })?;
         let id = effect_id(effect);
+        let values = args
+            .iter()
+            .map(|arg| self.gen_expr(arg))
+            .collect::<Result<Vec<_>, _>>()?;
+        let capture = values.len() <= 4
+            && values.iter().all(|value| scalar_bits_supported(&value.ty))
+            && (*result_ty == Ty::Unit || scalar_bits_supported(result_ty));
+        if !capture {
+            return self.gen_stacked_effect_call(id, index, &values, result_ty);
+        }
+
+        let depth = self.new_temp();
+        self.out
+            .push_str(&format!("  {depth} = load i32, ptr @saq_effect_depth\n"));
+        let matched = self.new_temp();
+        self.out.push_str(&format!(
+            "  {matched} = call i32 @saq_multishot_matches(i32 {id}, i32 {depth})\n"
+        ));
+        let condition = self.new_temp();
+        self.out
+            .push_str(&format!("  {condition} = icmp ne i32 {matched}, 0\n"));
+        let capture_label = self.new_label();
+        let stacked_label = self.new_label();
+        let merge_label = self.new_label();
+        self.out.push_str(&format!(
+            "  br i1 {condition}, label %{capture_label}, label %{stacked_label}\n{capture_label}:\n"
+        ));
+        let mut bits = Vec::new();
+        for value in &values {
+            if value.ty == Ty::Unit {
+                bits.push("0".to_string());
+            } else {
+                bits.push(self.encode_i64(value)?);
+            }
+        }
+        while bits.len() < 4 {
+            bits.push("0".to_string());
+        }
+        let bits_result = self.new_temp();
+        self.out.push_str(&format!(
+            "  {bits_result} = call i64 @saq_fiber_effect(i32 {index}, i32 {}, i64 {}, i64 {}, i64 {}, i64 {})\n",
+            values.len(),
+            bits[0],
+            bits[1],
+            bits[2],
+            bits[3]
+        ));
+        let captured = if *result_ty == Ty::Unit {
+            None
+        } else {
+            Some(self.decode_i64(&bits_result, result_ty)?)
+        };
+        self.out
+            .push_str(&format!("  br label %{merge_label}\n{stacked_label}:\n"));
+        let stacked = self.gen_stacked_effect_call(id, index, &values, result_ty)?;
+        self.out
+            .push_str(&format!("  br label %{merge_label}\n{merge_label}:\n"));
+        match captured {
+            None => Ok(Value::unit()),
+            Some(captured) => {
+                let ret = self.llvm_ty(result_ty)?;
+                let merged = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {merged} = phi {ret} [ {captured}, %{capture_label} ], [ {}, %{stacked_label} ]\n",
+                    stacked.operand
+                ));
+                Ok(Value {
+                    operand: merged,
+                    ty: result_ty.clone(),
+                })
+            }
+        }
+    }
+
+    fn gen_stacked_effect_call(
+        &mut self,
+        id: u32,
+        index: usize,
+        values: &[Value],
+        result_ty: &Ty,
+    ) -> Result<Value, CodegenError> {
         let context = self.new_temp();
         self.out.push_str(&format!(
             "  {context} = call ptr @saq_effect_context(i32 {id})\n"
@@ -3383,12 +3318,8 @@ cleanup:
         self.out.push_str(&format!(
             "  {function} = call ptr @saq_effect_slot(i32 {id}, i32 {index})\n"
         ));
-        let values = args
-            .iter()
-            .map(|arg| self.gen_expr(arg))
-            .collect::<Result<Vec<_>, _>>()?;
         let mut operands = vec![format!("ptr {context}")];
-        for value in &values {
+        for value in values {
             operands.push(self.typed_operand(value)?);
         }
         let operands = operands.join(", ");
@@ -3475,7 +3406,7 @@ cleanup:
     fn gen_multi_handle(
         &mut self,
         effect: &str,
-        handler_value: Value,
+        _handler_value: Value,
         context: String,
         vtable: String,
         body: &IrBlock,
@@ -3486,8 +3417,10 @@ cleanup:
                 "`return` inside a multi-shot handle body is not supported".into(),
             ));
         }
-        let body_symbol = format!("__saq_multibody_{}", self.next_continuation);
+        let index = self.next_continuation;
         self.next_continuation += 1;
+        let body_symbol = format!("__saq_multibody_{index}");
+        let dispatch_symbol = format!("__saq_multidispatch_{index}");
         let locals: Vec<(LocalId, (String, Ty))> = self
             .locals
             .iter()
@@ -3498,64 +3431,31 @@ cleanup:
             "  {env} = alloca [{} x ptr]\n",
             locals.len().max(1)
         ));
-        for (index, (_, (slot, _))) in locals.iter().enumerate() {
+        for (position, (_, (slot, _))) in locals.iter().enumerate() {
             let slot_ptr = self.new_temp();
             self.out.push_str(&format!(
-                "  {slot_ptr} = getelementptr inbounds [{} x ptr], ptr {env}, i64 0, i64 {index}\n",
+                "  {slot_ptr} = getelementptr inbounds [{} x ptr], ptr {env}, i64 0, i64 {position}\n",
                 locals.len().max(1)
             ));
             self.out
                 .push_str(&format!("  store ptr {slot}, ptr {slot_ptr}\n"));
         }
-        let mctx = self.new_temp();
-        self.out.push_str(&format!("  {mctx} = alloca %saq.mctx\n"));
-        let bodyp = self.new_temp();
-        self.out.push_str(&format!(
-            "  {bodyp} = getelementptr inbounds %saq.mctx, ptr {mctx}, i32 0, i32 0\n"
-        ));
+        self.emit_multi_body(body_symbol.clone(), body, &locals)?;
+        self.emit_multi_dispatch(dispatch_symbol.clone(), effect)?;
+        let depth = self.new_temp();
         self.out
-            .push_str(&format!("  store ptr @{body_symbol}, ptr {bodyp}\n"));
-        let hctxp = self.new_temp();
+            .push_str(&format!("  {depth} = load i32, ptr @saq_effect_depth\n"));
+        let fiber = self.new_temp();
         self.out.push_str(&format!(
-            "  {hctxp} = getelementptr inbounds %saq.mctx, ptr {mctx}, i32 0, i32 1\n"
+            "  {fiber} = call ptr @saq_fiber_new(ptr @{body_symbol}, ptr {env}, ptr @{dispatch_symbol}, i32 {}, i32 {depth})\n",
+            effect_id(effect)
         ));
-        self.out
-            .push_str(&format!("  store ptr {context}, ptr {hctxp}\n"));
-        let vtp = self.new_temp();
-        self.out.push_str(&format!(
-            "  {vtp} = getelementptr inbounds %saq.mctx, ptr {mctx}, i32 0, i32 2\n"
-        ));
-        self.out
-            .push_str(&format!("  store ptr {vtable}, ptr {vtp}\n"));
-        let lenp = self.new_temp();
-        self.out.push_str(&format!(
-            "  {lenp} = getelementptr inbounds %saq.mctx, ptr {mctx}, i32 0, i32 3\n"
-        ));
-        self.out.push_str(&format!("  store i32 0, ptr {lenp}\n"));
-        let indexp = self.new_temp();
-        self.out.push_str(&format!(
-            "  {indexp} = getelementptr inbounds %saq.mctx, ptr {mctx}, i32 0, i32 4\n"
-        ));
-        self.out.push_str(&format!("  store i32 0, ptr {indexp}\n"));
-        let envp = self.new_temp();
-        self.out.push_str(&format!(
-            "  {envp} = getelementptr inbounds %saq.mctx, ptr {mctx}, i32 0, i32 6\n"
-        ));
-        self.out
-            .push_str(&format!("  store ptr {env}, ptr {envp}\n"));
-        self.emit_multi_body(
-            body_symbol.clone(),
-            body,
-            effect,
-            mctx.clone(),
-            env.clone(),
-            locals.clone(),
-        )?;
         let result = self.new_temp();
         self.out.push_str(&format!(
-            "  {result} = call i64 @{body_symbol}(ptr {mctx}, ptr {env}, ptr {context}, ptr {vtable})\n"
+            "  {result} = call i64 @saq_fiber_run(ptr {fiber}, ptr {context}, ptr {vtable})\n"
         ));
-        let _ = handler_value;
+        self.out
+            .push_str(&format!("  call void @saq_fiber_free(ptr {fiber})\n"));
         if *ty == Ty::Unit {
             return Ok(Value::unit());
         }
@@ -3570,26 +3470,22 @@ cleanup:
         &mut self,
         symbol: String,
         body: &IrBlock,
-        effect: &str,
-        mctx: String,
-        _env: String,
-        _locals: Vec<(LocalId, (String, Ty))>,
+        locals: &[(LocalId, (String, Ty))],
     ) -> Result<(), CodegenError> {
         let saved_out = std::mem::take(&mut self.out);
         let saved_locals = std::mem::take(&mut self.locals);
         let saved_breaks = std::mem::take(&mut self.break_targets);
         let saved_ret = self.current_ret.take();
         let saved_terminated = self.terminated;
-        let saved_multi = self.multi_handle.take();
         self.terminated = false;
         let mut declared = BTreeSet::new();
         ir_declared_locals(body, &mut declared);
         let mut function = String::new();
         function.push_str(&format!(
-            "define internal i64 @{symbol}(ptr %mctx, ptr %env, ptr %hctx, ptr %vtable) {{\nentry:\n"
+            "define internal i64 @{symbol}(ptr %env, ptr %hctx, ptr %vtable) {{\nentry:\n"
         ));
         let mut new_locals = BTreeMap::new();
-        for (index, (id, (_, ty))) in saved_locals.iter().enumerate() {
+        for (position, (id, (_, ty))) in locals.iter().enumerate() {
             let llvm_ty = self.llvm_ty(ty)?;
             if declared.contains(id) {
                 let slot = self.new_temp();
@@ -3598,8 +3494,8 @@ cleanup:
             } else {
                 let slot_ptr = self.new_temp();
                 function.push_str(&format!(
-                    "  {slot_ptr} = getelementptr inbounds [{} x ptr], ptr %env, i64 0, i64 {index}\n",
-                    saved_locals.len().max(1)
+                    "  {slot_ptr} = getelementptr inbounds [{} x ptr], ptr %env, i64 0, i64 {position}\n",
+                    locals.len().max(1)
                 ));
                 let slot = self.new_temp();
                 function.push_str(&format!("  {slot} = load ptr, ptr {slot_ptr}\n"));
@@ -3608,24 +3504,14 @@ cleanup:
         }
         self.locals = new_locals;
         self.out = function;
-        let _ = mctx;
-        self.multi_handle = Some(MultiHandleCtx {
-            effect: effect.to_string(),
-            mctx: "%mctx".to_string(),
-            hctx: "%hctx".to_string(),
-            vtable: "%vtable".to_string(),
-        });
         let value = self.emit_block_value(body)?;
         if !self.terminated {
-            if let Some(value) = value {
-                if value.ty == Ty::Unit {
-                    self.out.push_str("  ret i64 0\n");
-                } else {
+            match value {
+                Some(value) if value.ty != Ty::Unit => {
                     let bits = self.encode_i64(&value)?;
                     self.out.push_str(&format!("  ret i64 {bits}\n"));
                 }
-            } else {
-                self.out.push_str("  ret i64 0\n");
+                _ => self.out.push_str("  ret i64 0\n"),
             }
         }
         self.out.push_str("}\n\n");
@@ -3636,7 +3522,91 @@ cleanup:
         self.break_targets = saved_breaks;
         self.current_ret = saved_ret;
         self.terminated = saved_terminated;
-        self.multi_handle = saved_multi;
+        Ok(())
+    }
+
+    fn emit_multi_dispatch(&mut self, symbol: String, effect: &str) -> Result<(), CodegenError> {
+        let methods = self.effect_method_names(effect)?;
+        let signatures = methods
+            .iter()
+            .map(|method| {
+                self.program
+                    .effect_methods
+                    .get(effect)
+                    .and_then(|table| table.get(method))
+                    .cloned()
+                    .ok_or_else(|| {
+                        CodegenError::Unsupported(format!(
+                            "missing effect method signature for `{effect}::{method}`"
+                        ))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for (method, signature) in methods.iter().zip(&signatures) {
+            if signature.params.len() > 4 {
+                return Err(CodegenError::Unsupported(format!(
+                    "multi-shot effect `{effect}::{method}` has more than four parameters"
+                )));
+            }
+        }
+        let saved_out = std::mem::take(&mut self.out);
+        self.out.push_str(&format!(
+            "define internal i64 @{symbol}(ptr %fiber, ptr %hctx, ptr %vtable) {{\nentry:\n  %op = call i32 @saq_fiber_op(ptr %fiber)\n  switch i32 %op, label %bad [\n"
+        ));
+        for (index, _) in methods.iter().enumerate() {
+            self.out
+                .push_str(&format!("    i32 {index}, label %op{index}\n"));
+        }
+        self.out
+            .push_str("  ]\nbad:\n  call void @exit(i32 104)\n  unreachable\n");
+        for (index, (method, signature)) in methods.iter().zip(&signatures).enumerate() {
+            let _ = method;
+            self.out.push_str(&format!("op{index}:\n"));
+            let params = signature.params.iter().collect::<Vec<_>>();
+            let mut operands = vec!["ptr %hctx".to_string()];
+            for (position, ty) in params.iter().enumerate() {
+                let bits = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {bits} = call i64 @saq_fiber_arg(ptr %fiber, i32 {position})\n"
+                ));
+                let value = if matches!(ty, Ty::Unit) {
+                    "0".to_string()
+                } else {
+                    self.decode_i64(&bits, ty)?
+                };
+                let llvm_ty = self.llvm_ty(ty)?;
+                operands.push(format!("{llvm_ty} {value}"));
+            }
+            let slot = self.new_temp();
+            self.out.push_str(&format!(
+                "  {slot} = getelementptr ptr, ptr %vtable, i64 {index}\n"
+            ));
+            let function = self.new_temp();
+            self.out
+                .push_str(&format!("  {function} = load ptr, ptr {slot}\n"));
+            let operands = operands.join(", ");
+            if signature.ret == Ty::Unit {
+                self.out.push_str(&format!(
+                    "  call void {function}({operands})\n  ret i64 0\n"
+                ));
+            } else {
+                let ret_ty = self.llvm_ty(&signature.ret)?;
+                let result = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {result} = call {ret_ty} {function}({operands})\n"
+                ));
+                let value = Value {
+                    operand: result,
+                    ty: signature.ret.clone(),
+                };
+                let bits = self.encode_i64(&value)?;
+                self.out.push_str(&format!("  ret i64 {bits}\n"));
+            }
+        }
+        self.out.push_str("}\n\n");
+        let function = std::mem::take(&mut self.out);
+        self.deferred_functions.push(function);
+        self.out = saved_out;
         Ok(())
     }
 
@@ -4988,6 +4958,32 @@ fn ir_declared_pattern(pattern: &IrPattern, out: &mut BTreeSet<LocalId>) {
     }
 }
 
+fn scalar_bits_supported(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Unit
+            | Ty::Bool
+            | Ty::I8
+            | Ty::I16
+            | Ty::I32
+            | Ty::I64
+            | Ty::U8
+            | Ty::U16
+            | Ty::U32
+            | Ty::U64
+            | Ty::Usize
+            | Ty::Isize
+            | Ty::F32
+            | Ty::F64
+            | Ty::Char
+            | Ty::String
+            | Ty::Str
+            | Ty::Ref { .. }
+            | Ty::Ptr { .. }
+            | Ty::Fn { .. }
+    )
+}
+
 fn block_has_return(block: &IrBlock) -> bool {
     block.stmts.iter().any(|stmt| match stmt {
         IrStmt::Return(_) => true,
@@ -5944,6 +5940,110 @@ mod tests {
             }
             "#);
         assert_eq!(code, 30);
+    }
+
+    #[test]
+    fn propagates_multishot_effect_through_a_function() {
+        let (code, _) = run(r#"
+            module demo;
+            effect Choose { fn choose() -> i32; }
+            struct Handler {}
+            impl Choose for Handler {
+                fn choose(&self) -> i32 { resume(1) + resume(2) }
+            }
+            fn helper() -> i32 { Choose.choose() }
+            fn main() -> i32 {
+                handle Choose with Handler {} {
+                    helper() * 10
+                }
+            }
+            "#);
+        assert_eq!(code, 30);
+    }
+
+    #[test]
+    fn resumes_multishot_operation_with_arguments() {
+        let (code, _) = run(r#"
+            module demo;
+            effect Choose { fn choose(n: i32) -> i32; }
+            struct Handler {}
+            impl Choose for Handler {
+                fn choose(&self, n: i32) -> i32 {
+                    resume(n) + resume(n + 1)
+                }
+            }
+            fn main() -> i32 {
+                handle Choose with Handler {} {
+                    Choose.choose(1) * 10
+                }
+            }
+            "#);
+        assert_eq!(code, 30);
+    }
+
+    #[test]
+    fn dispatches_nested_multishot_operations() {
+        let (code, _) = run(r#"
+            module demo;
+            effect Ask { fn ask(tag: i32) -> i32; }
+            struct Handler {}
+            impl Ask for Handler {
+                fn ask(&self, tag: i32) -> i32 {
+                    if tag == 0 { resume(1) } else { resume(2) }
+                }
+            }
+            fn main() -> i32 {
+                handle Ask with Handler {} {
+                    let a = Ask.ask(0);
+                    let b = Ask.ask(1);
+                    a + b
+                }
+            }
+            "#);
+        assert_eq!(code, 3);
+    }
+
+    #[test]
+    fn runs_two_multishot_handles_in_sequence() {
+        let (code, _) = run(r#"
+            module demo;
+            effect Choose { fn choose() -> i32; }
+            struct Handler {}
+            impl Choose for Handler {
+                fn choose(&self) -> i32 { resume(1) + resume(2) }
+            }
+            fn main() -> i32 {
+                let first = handle Choose with Handler {} { Choose.choose() };
+                let second = handle Choose with Handler {} { Choose.choose() };
+                first + second
+            }
+            "#);
+        assert_eq!(code, 6);
+    }
+
+    #[test]
+    fn multishot_snapshots_do_not_replay_prior_side_effects() {
+        let (code, _) = run(r#"
+            module demo;
+            effect Choose { fn choose() -> i32; }
+            struct Handler {}
+            impl Choose for Handler {
+                fn choose(&self) -> i32 { resume(1) + resume(2) }
+            }
+            fn main() -> i32 {
+                let answer = handle Choose with Handler {} {
+                    let mut local = 0;
+                    local = local + 1;
+                    let value = Choose.choose();
+                    local = local + 10;
+                    local + value
+                };
+                answer
+            }
+            "#);
+        // Each resume restores `local == 1`; the pre-yield increment runs once.
+        // Resume results are 12 and 13, so the handler returns 25.
+        assert_eq!(code, 25);
     }
 
     #[test]

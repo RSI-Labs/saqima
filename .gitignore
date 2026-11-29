@@ -8,6 +8,7 @@
 *.smap
 .DS_Store
 /examples/*.ll
+/examples/*.multishot.c
 /examples/*.out
 /examples/borrows
 /examples/dyn

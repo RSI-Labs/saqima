@@ -1,0 +1,9 @@
+module lib.choose;
+
+pub effect Choose {
+    fn choose() -> i32;
+}
+
+pub fn helper() -> i32 !{Choose} {
+    Choose.choose()
+}

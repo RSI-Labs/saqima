@@ -1667,3 +1667,38 @@ fn rejects_return_inside_multishot_body() {
         "SAQ1028",
     );
 }
+
+#[test]
+fn rejects_multishot_operation_with_aggregate_parameter() {
+    assert_error(
+        r#"
+        module demo;
+        struct Payload { value: i32 }
+        effect Ask { fn ask(payload: Payload) -> i32; }
+        struct Handler {}
+        impl Ask for Handler {
+            fn ask(&self, payload: Payload) -> i32 { resume(payload.value) }
+        }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1028",
+    );
+}
+
+#[test]
+fn rejects_multishot_operation_with_too_many_parameters() {
+    assert_error(
+        r#"
+        module demo;
+        effect Ask { fn ask(a: i32, b: i32, c: i32, d: i32, e: i32) -> i32; }
+        struct Handler {}
+        impl Ask for Handler {
+            fn ask(&self, a: i32, b: i32, c: i32, d: i32, e: i32) -> i32 {
+                resume(a + b + c + d + e)
+            }
+        }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1028",
+    );
+}

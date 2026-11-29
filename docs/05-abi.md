@@ -222,15 +222,20 @@ EffectContext
   rejects functions whose declared effects are unhandled.
 - Handler frames are scoped and popped by `handle`; cancellation joins the
   worker before destroying its state.
-- v0 supports one-shot handlers plus a restricted multi-shot replay protocol:
-  `resume(value)` re-runs an internal handle-body function with a thread-local
-  log of operation results. Operation results use scalar value types; aggregates
-  and 128-bit integers are not yet supported. The body may capture outer
-  locals but cannot `return`.
-- The replay context (`body_fn`, handler context, vtable, log) is compiler
-  internal and is not a stable cross-version continuation ABI. Cross-module
-  continuation transfer and general delimited continuations remain future
-  versioned protocols.
+- v0 supports one-shot handlers plus stackful multi-shot continuations. A
+  multi-shot `handle` body runs on its own fiber stack; an effect operation
+  yields to the handler and `resume(value)` restores an immutable snapshot of
+  the fiber (stack plus platform context) with `value` as the operation result.
+- The snapshot is taken at the operation call site, so an effect can cross
+  function and module boundaries inside one executable. Handlers may resume the
+  same snapshot repeatedly.
+- Operation parameters/results and the handle body are scalar values; aggregates
+  and 128-bit integers are not yet in the continuation ABI. An operation has at
+  most four parameters.
+- The fiber/continuation context is compiler internal (`runtime/multishot.c`)
+  and is not a stable cross-version continuation ABI. A versioned protocol for
+  continuations that escape their handle or cross a dynamic boundary remains
+  future work.
 
 ## FFI
 

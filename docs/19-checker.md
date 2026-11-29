@@ -411,42 +411,63 @@ fn main() -> i32 {
 }
 ```
 
-The handler is marked multi-shot when any of its methods contains `resume`.
-The handle body is compiled as an internal function and runs with a replay
-context:
+The effect/handler pair is marked multi-shot when any handler method contains
+`resume`. The handle body is compiled as a fiber body:
 
 ```text
-%saq.mctx = { body_fn, handler_context, vtable, log_len, call_index, [64 x i64] }
+define internal i64 @__saq_multibody_N(ptr env, ptr hctx, ptr vtable)
 ```
 
-- The first direct effect call dispatches to the handler method.
-- `resume(v)` appends `v` to the replay log, resets the call index and re-runs
-  the handle body function from the start.
-- The body consumes logged values at direct effect calls; when it reaches the
-  end, the continuation result is returned to `resume`.
-- A handler may call `resume` multiple times; each call re-runs the continuation
-  and returns its result. The handler return value becomes the handle result.
-- The replay log is thread-local through the handler call context; `resume`
-  outside a handler reports `SAQ1028`.
+`env` holds pointers to the caller's captured locals. Locals declared inside the
+body get fresh stack slots; captured locals are read and written in place. A
+snapshot restores the fiber's own stack, not the caller's captured variables, so
+mutations to captured locals persist across resumptions. This matches closure
+capture-by-reference semantics.
+
+At run time:
+
+- `saq_fiber_new` allocates a 256 KiB stack and `saq_fiber_run` enters the body
+  with `getcontext`/`makecontext`/`swapcontext`.
+- Every effect operation emits a runtime check
+  `saq_multishot_matches(effect_id, effect_depth)`. If it matches, the operation
+  encodes its arguments into i64 words and calls `saq_fiber_effect`, which
+  yields to the handler. If it does not, the ordinary handler stack is used.
+  The check is emitted at the call site, so an operation reaches the
+  continuation through any number of function or module boundaries.
+- At a yield the runtime snapshots the fiber stack and platform context. On
+  macOS the `ucontext_t` plus its `mcontext` are copied; on other platforms the
+  embedded context is copied with the stack.
+- `resume(v)` restores that immutable snapshot, writes `v` as the operation
+  result and re-enters the fiber. A handler may resume the same snapshot many
+  times; each resume starts from the same point.
+- `resume` returns the continuation's final answer, not the operation's
+  immediate value. If the continuation yields again, the runtime dispatches the
+  handler for that operation on the caller stack and uses its return value as
+  the continuation answer.
+- A handler that returns without resuming discards the suspended continuation;
+  its return value becomes the handle result.
+- `saq_fiber_free` releases the stack when the handle completes.
+
+The runtime is `crates/saqima-codegen-llvm/runtime/multishot.c`. It is compiled
+and linked by clang next to the emitted LLVM IR. It is an internal runtime, not
+a stable cross-version continuation protocol.
 
 Restrictions in v0:
 
-- operation results and the handle body must be a scalar value type (unit,
-  bool, integers up to 64 bits, floats, char, string/reference/pointer,
-  function pointer); aggregates and 128-bit integers are rejected;
-- the handle body may capture outer locals by reference; captured writes are
-  visible across resumptions;
+- operation parameters, operation results and the handle body result are scalar
+  value types (unit, bool, 8/16/32/64-bit integers, floats, char, strings,
+  references, pointers, function pointers); aggregates and 128-bit integers are
+  rejected (`SAQ1028`);
+- at most four operation parameters per operation (`SAQ1028`);
 - the handle body cannot contain `return` or `await`;
-- only direct effect calls in the handle body are intercepted; an effect call
-  through a callee still uses the ordinary handler stack;
-- the replay log holds at most 64 resumptions;
-- replay re-executes side effects in the handle body before the effect call;
-  handlers should be written with that in mind.
+- a nested multi-shot handle of a *different* effect inside a multi-shot body is
+  not captured across the inner fiber; nested operations of the same effect are
+  supported;
+- continuations cannot escape their handle and there is no answer-type
+  polymorphism.
 
 ### Limitations
 
-- multi-shot is the restricted replay form above; no general delimited
-  continuations or cross-module continuation transfer;
 - the handler stack is thread-local; handlers are not inherited by spawned
   tasks;
 - nested handlers cannot be removed early, and `return` cannot cross a handler;
@@ -645,8 +666,9 @@ Each task handle has:
 - Name resolution: implemented for module-local names.
 - Type checking: implemented for primitives, structs, enums, methods, static
   traits, generics and the executable expression subset.
-- Effects: declared/inferred sets with public enforcement, handler masking and
-  runtime `handle` dispatch; multi-shot algebraic effects are pending.
+- Effects: declared/inferred sets with public enforcement, handler masking,
+  runtime `handle` dispatch and stackful multi-shot continuations; aggregate
+  answers, escaping continuations and a stable cross-version protocol are pending.
 - Borrow checking: implemented as NLL liveness, move/maybe-moved and
   storage-lifetime analysis; explicit lifetime syntax is pending.
 - Query database: persistent SQLite check memoization, per-function dependency hashing with skipped body checks, function-granular canonical value reuse, IR-keyed codegen caching and LRU/byte quotas (P3); project-wide dependency graph pending.

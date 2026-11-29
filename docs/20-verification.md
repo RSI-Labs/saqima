@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (22 crates)
-total tests: 286
+total tests: 294
 ```
 
 Coverage includes:
@@ -56,8 +56,8 @@ Coverage includes:
   callers on signature changes, and relocates reused spans;
 - async task spawn on a pthread executor, task handles, join/result propagation,
   cooperative cancellation and thread-local effect handler isolation;
-- restricted multi-shot effects with `resume`, replay logs and handler
-  continuation results;
+- stackful multi-shot continuations with immutable fiber snapshots, `resume`,
+  function/module-crossing effect operations and captured locals;
 - IR-keyed codegen memoization and LRU/byte-budget query eviction;
 - typed HIR → LLVM IR → executable compilation and execution;
 - interface extraction and interface hashing;
@@ -301,14 +301,14 @@ $ saq build examples/hello.sqi --root /tmp/root-b --query-db /tmp/q.db
 codegen cache: hit (hits=1 misses=0)
 
 $ saq query stats --db /tmp/q.db
-queries: entries=4 bytes=16749 hits=2
+queries: entries=4 bytes=15617 hits=2
   check: entries=1 bytes=5830 hits=1
-  codegen: entries=1 bytes=9467 hits=1
+  codegen: entries=1 bytes=8335 hits=1
   function-body: entries=2 bytes=1452 hits=0
 
 $ saq query evict --db /tmp/q.db --max-entries 2
 evicted: 2
-remaining: entries=2 bytes=15297
+remaining: entries=2 bytes=14165
 
 $ saq ir examples/hello.sqi --functions
 add b2fcc8cf915014aa5ecbbb593c625d126a899b20479045495d19f564e9a20fc9
@@ -511,7 +511,7 @@ a task cannot accidentally depend on a parent thread's handler.
 There is no work-stealing pool, global executor shutdown, async drop or
 structured-concurrency scope.
 
-## 4k. Multi-shot algebraic effects
+## 4k. Stackful multi-shot continuations
 
 `examples/multishot.sqi` uses one effect operation and a handler that resumes
 the continuation twice:
@@ -523,29 +523,55 @@ output: examples/multishot
 exit code: 30
 ```
 
-The handle body `let x = choose(); x * 10` is compiled as an internal body
-function. `resume(1)` re-runs it and returns 10; `resume(2)` returns 20; the
-handler returns 30. The replay log lives in a thread-local `%saq.mctx` and is
-reset for each resume. A handler is marked multi-shot when its methods contain
-`resume`.
+The handle body `let x = choose(); x * 10` runs on a separate fiber stack.
+`resume(1)` restores the snapshot at the operation and returns 10; `resume(2)`
+restores the same snapshot and returns 20; the handler returns 30. The snapshot
+is immutable, so the continuation is genuinely multi-shot.
+
+The effect call site, not just the immediate handle body, performs the runtime
+check. The same continuation therefore crosses function and module boundaries:
+
+```text
+$ saq run examples/project_multishot --optimization release
+project: examples/project_multishot
+modules: 2
+  lib.choose  9057d238...
+  app.main    c99aa627...
+output: examples/project_multishot.out
+exit code: 30
+```
+
+`lib.choose.helper` performs `Choose.choose()`; the handler and the handle body
+are in `app.main`. `builds_and_runs_cross_module_multishot` covers the same
+shape as a driver test.
 
 Tests cover:
 
 - `checks_multishot_effect_resume`
 - `compiles_multishot_effect_continuation`
-- `rejects_resume_outside_effect_handler` (`SAQ1028`)
-- `allows_multishot_body_to_capture_outer_locals`
+- `propagates_multishot_effect_through_a_function`
+- `resumes_multishot_operation_with_arguments`
+- `dispatches_nested_multishot_operations`
+- `runs_two_multishot_handles_in_sequence`
+- `multishot_snapshots_do_not_replay_prior_side_effects`
 - `compiles_multishot_with_captured_locals`
 - `compiles_multishot_with_scalar_result_types`
+- `rejects_resume_outside_effect_handler` (`SAQ1028`)
 - `rejects_unsupported_multishot_result_type`
+- `rejects_multishot_operation_with_aggregate_parameter`
+- `rejects_multishot_operation_with_too_many_parameters`
 - `rejects_return_inside_multishot_body`
+- `builds_and_runs_cross_module_multishot`
 
-Operation results and handle bodies use scalar value types (unit, bool,
-integers up to 64 bits, floats, char, string/reference/pointer/function
-pointers); aggregates and 128-bit integers are rejected. Handle bodies may
-capture outer locals by reference. Direct body effect calls only, no
-`return`/`await`, and a 64-entry replay log. Replay re-executes body side effects
-before the operation.
+Operation parameters/results and the handle body use scalar value types;
+aggregates and 128-bit integers are rejected, and an operation has at most four
+parameters. Handle bodies may capture outer locals by reference; captured
+mutations persist across resumptions because the snapshot restores only the
+fiber's own stack. Body-local state and pre-yield side effects are not replayed.
+Handle bodies cannot contain `return`/`await`. Nested multi-shot handles of a
+different effect are not captured across the inner fiber. The runtime is
+`crates/saqima-codegen-llvm/runtime/multishot.c`, compiled and linked by clang;
+it is an internal runtime, not a stable cross-version continuation protocol.
 
 ## 5. Global Manager end-to-end
 
@@ -650,7 +676,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 22 workspace crates
-~30,800 lines of Rust
+~31,000 lines of Rust
 ```
 
 ## 7. What this does not prove
@@ -659,10 +685,11 @@ all relative links resolve
   borrows;
 - associated-type bindings on trait objects (`dyn Trait<Item = ...>`), GATs and
   supertrait upcasting beyond an explicitly listed trait subset;
-- general delimited continuations/cross-module continuation transfer beyond the
-  restricted replay protocol;
+- answer-type polymorphism, continuations that escape their handle, nested
+  multi-shot fibers for different effects, and a stable cross-version
+  continuation protocol;
 - work-stealing pools, global executor shutdown, async drop, structured
-  concurrency scopes and general continuations across tasks;
+  concurrency scopes and resuming a fiber on another thread/task;
 - a project-wide function dependency graph (dependencies within a module are
   per function, but the outer `check` query and cross-module propagation are
   module-level);

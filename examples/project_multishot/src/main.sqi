@@ -1,0 +1,17 @@
+module app.main;
+
+import lib.choose;
+
+struct Handler {}
+
+impl Choose for Handler {
+    fn choose(&self) -> i32 {
+        resume(1) + resume(2)
+    }
+}
+
+fn main() -> i32 {
+    handle Choose with Handler {} {
+        helper() * 10
+    }
+}

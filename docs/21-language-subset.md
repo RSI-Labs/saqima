@@ -17,7 +17,7 @@ and compile to a native executable. It is the contract behind
 | `impl Trait for Type` | yes | static dispatch | yes | methods are statically dispatched by receiver type |
 | `trait` declarations | yes | collected, not checked for coherence | n/a | dynamic dispatch pending |
 | generics | yes | inference + monomorphization + trait bounds | yes | generic structs/enums/functions/methods; imported bodies; bounds checked and propagated |
-| `effect` + `!{...}` | yes | declared/inferred, public enforcement, handler masking | yes | thread-local stack, one-shot + restricted replay multi-shot (`resume`) |
+| `effect` + `!{...}` | yes | declared/inferred, public enforcement, handler masking | yes | thread-local stack, one-shot + stackful multi-shot (`resume`, cross-function/module) |
 | `let` / `var` | yes | yes | yes | local inference |
 | `if` / `else` | yes | yes | yes | |
 | `while` / `loop` | yes | yes | yes | `break` / `continue` |
@@ -105,7 +105,7 @@ saq run examples/features.sqi
 - Runtime dispatch is through a thread-local handler stack and
   module-private vtables. Handlers are not inherited by spawned tasks. Missing
   handlers trap with exit code 101.
-- Multi-shot algebraic effects and continuations are not implemented.
+- Multi-shot continuations use stackful fibers; answer-type polymorphism, escaping continuations, aggregate results and nested multi-shot fibers for different effects are not implemented.
 
 ### Async
 
@@ -124,7 +124,7 @@ saq run examples/features.sqi
 3. Trait-object associated-type bindings (`dyn Trait<Item = ...>`), trait
    coherence and generic impls as dynamic-dispatch targets.
 4. Nested enum payloads in codegen.
-5. Work-stealing pools, global executor shutdown, async drop; general delimited continuations beyond replay multi-shot.
+5. Work-stealing pools, global executor shutdown, async drop; answer-type polymorphism, escaping continuations and aggregate continuation values.
 6. A project-wide function dependency graph and a fully independent canonical IR type system.
 7. Formatter, linter and completion/rename in the LSP.
 8. Remote workers and richer registry operations.

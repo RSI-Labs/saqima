@@ -925,16 +925,29 @@ impl TypeChecker {
                     matches!(item, Item::Fn(function) if function.body.as_ref().is_some_and(block_uses_resume))
                 });
                 if uses_resume {
-                    if let Some(methods) = self.effect_methods.get(effect_name) {
-                        if methods
-                            .values()
-                            .any(|signature| !multi_shot_value_ty(&signature.ret))
-                        {
-                            self.error(
-                                "SAQ1028",
-                                "multi-shot effects do not support this operation result type yet",
-                                block.span,
-                            );
+                    if let Some(methods) = self.effect_methods.get(effect_name).cloned() {
+                        for signature in methods.values() {
+                            if !multi_shot_value_ty(&signature.ret) {
+                                self.error(
+                                    "SAQ1028",
+                                    "multi-shot effects do not support this operation result type yet",
+                                    block.span,
+                                );
+                            }
+                            if signature.params.len() > 4 {
+                                self.error(
+                                    "SAQ1028",
+                                    "multi-shot effects support at most four operation parameters",
+                                    block.span,
+                                );
+                            }
+                            if signature.params.iter().any(|ty| !multi_shot_value_ty(ty)) {
+                                self.error(
+                                    "SAQ1028",
+                                    "multi-shot effects do not support this operation parameter type yet",
+                                    block.span,
+                                );
+                            }
                         }
                     }
                     let exact = format!("{effect_name}|{}", self_type.display());
