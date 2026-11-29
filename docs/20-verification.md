@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (27 crates)
-total tests: 455
+total tests: 459
 ```
 
 Coverage includes:
@@ -89,6 +89,8 @@ Coverage includes:
 - optional ThinLTO bitcode objects, cached summaries and a ThinLTO-aware
   project link path;
 - trait coherence, overlap detection and the module-scoped orphan rule;
+- LSP workspace indexing, cross-file definition/references, workspace symbols
+  and pre-dispatch request cancellation;
 - async task spawn on a work-stealing pool, join/result propagation,
   cooperative cancellation, global shutdown, task async drop and thread-local
   effect handler isolation;
@@ -2445,6 +2447,119 @@ orphan rule is module-scoped rather than package-scoped; a future package
 identity should replace the module owner check. Specialization is not
 implemented.
 
+## 4af. LSP workspace index and cancellation
+
+`initialize` accepts `rootUri` (or `rootPath`) and scans every `.sqi` file under
+the root. The scan skips `.git`, `target`, `.saqima` and `node_modules`. Each
+file is parsed with the same AST symbol walker used for single-document
+completion.
+
+### Cross-file definition
+
+Given:
+
+```text
+lib.sqi:  module lib;  pub fn helper() -> i32 { 1 }
+main.sqi: module app; import lib; fn main() -> i32 { helper() }
+```
+
+opening `main.sqi` and requesting definition on `helper` returns:
+
+```json
+{
+  "uri": "file:///tmp/workspace/lib.sqi",
+  "range": { "start": { "line": 1, "character": 7 }, "end": { "line": 1, "character": 13 } }
+}
+```
+
+The local index is tried first, so local variables and declarations retain
+exact spans. The workspace fallback is used only when the open document has no
+matching declaration.
+
+### References and workspace symbols
+
+`textDocument/references` on the `lib.sqi` declaration returns locations in both
+files. `includeDeclaration: false` removes the declaration spans:
+
+```text
+references include=true  -> lib.sqi declaration + main.sqi call
+references include=false -> main.sqi call only
+```
+
+`workspace/symbol` searches top-level symbols:
+
+```json
+[
+  {
+    "name": "helper",
+    "kind": 12,
+    "containerName": "lib.sqi",
+    "location": { "uri": "file:///tmp/workspace/lib.sqi", "range": ... }
+  }
+]
+```
+
+Both `referencesProvider` and `workspaceSymbolProvider` are advertised in the
+`initialize` response.
+
+### Cancellation
+
+`$/cancelRequest` records the request ID. If the request has not been
+dispatched yet, the next JSON-RPC response is:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "error": { "code": -32800, "message": "request cancelled" }
+}
+```
+
+A later request with a different ID runs normally. Because the server currently
+dispatches requests synchronously, cancellation of an already-running request
+is best-effort rather than an interrupt.
+
+### Evidence
+
+```text
+$ cargo test -p saqima-lsp --quiet workspace
+running 3 tests
+...
+test result: ok. 3 passed
+
+$ cargo test -p saqima-lsp --quiet cancellation
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-lsp --quiet
+running 33 tests
+.................................
+test result: ok. 33 passed
+```
+
+Coverage:
+
+- `workspace_definition_and_references_across_files`
+- `workspace_symbol_search_and_empty_index`
+- `json_rpc_workspace_definition_references_and_symbols`
+- `json_rpc_cancellation_skips_the_cancelled_request`
+
+`scripts/check.sh` adds:
+
+```text
+==> LSP workspace index and cancellation smoke test
+```
+
+It initializes over a framed root URI, verifies `workspaceSymbolProvider`,
+checks a cancelled `workspace/symbol` request returns `-32800`, and verifies an
+uncancelled request finds `helper`.
+
+Limitations: the workspace index is name-based and reparses files on open/change;
+it does not resolve imports or types across files, reports duplicate names in URI
+order, has no file-watcher/persistent index, and `textDocument/rename` remains
+single-document. Cancellation is checked before dispatch, not mid-request.
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -2548,7 +2663,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 27 workspace crates
-~46,400 lines of Rust
+~47,200 lines of Rust
 ```
 
 ## 7. What this does not prove

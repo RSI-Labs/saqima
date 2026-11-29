@@ -17,6 +17,7 @@ use saqima_lint::{lint_source_with, LintOptions, PARSE_ERROR};
 mod hover;
 mod semantic;
 mod symbols;
+mod workspace;
 use serde_json::{json, Value};
 
 #[derive(Debug, Default, Clone)]
@@ -25,6 +26,11 @@ pub struct LanguageServer {
     /// Latest text for each open document. LSP formatting and code actions use
     /// this snapshot rather than re-reading files from disk.
     documents: RefCell<BTreeMap<String, String>>,
+    /// Parsed `.sqi` files under the workspace root.
+    workspace: RefCell<workspace::WorkspaceIndex>,
+    workspace_root: RefCell<Option<std::path::PathBuf>>,
+    /// Request IDs cancelled before dispatch (LSP `$/cancelRequest`).
+    cancelled: RefCell<std::collections::BTreeSet<String>>,
 }
 
 impl LanguageServer {
@@ -32,6 +38,9 @@ impl LanguageServer {
         Self {
             compiler: Compiler::new(),
             documents: RefCell::new(BTreeMap::new()),
+            workspace: RefCell::new(workspace::WorkspaceIndex::default()),
+            workspace_root: RefCell::new(None),
+            cancelled: RefCell::new(std::collections::BTreeSet::new()),
         }
     }
 
@@ -40,6 +49,9 @@ impl LanguageServer {
         Ok(Self {
             compiler: Compiler::open_query_database(path)?,
             documents: RefCell::new(BTreeMap::new()),
+            workspace: RefCell::new(workspace::WorkspaceIndex::default()),
+            workspace_root: RefCell::new(None),
+            cancelled: RefCell::new(std::collections::BTreeSet::new()),
         })
     }
 
@@ -60,11 +72,35 @@ impl LanguageServer {
         self.documents
             .borrow_mut()
             .insert(uri.to_string(), source.to_string());
+        self.workspace.borrow_mut().update(uri, source);
     }
 
     /// Remove a closed document.
     pub fn remove_document(&self, uri: &str) {
         self.documents.borrow_mut().remove(uri);
+        self.workspace.borrow_mut().reload(uri);
+    }
+
+    /// Scan a directory for `.sqi` files and build the workspace symbol index.
+    pub fn set_workspace_root(&self, root: impl AsRef<Path>) {
+        let root = root.as_ref().to_path_buf();
+        let index = workspace::WorkspaceIndex::load(&root);
+        *self.workspace_root.borrow_mut() = Some(root);
+        *self.workspace.borrow_mut() = index;
+    }
+
+    pub fn workspace_file_count(&self) -> usize {
+        self.workspace.borrow().file_count()
+    }
+
+    /// Mark a request as cancelled. Cancellation is checked when the request
+    /// reaches the dispatcher (the LSP client may send it before dispatch).
+    pub fn cancel_request(&self, id: &Value) {
+        self.cancelled.borrow_mut().insert(id.to_string());
+    }
+
+    pub(crate) fn take_cancelled(&self, id: &Value) -> bool {
+        self.cancelled.borrow_mut().remove(&id.to_string())
     }
 
     pub fn document(&self, uri: &str) -> Option<String> {
@@ -190,17 +226,117 @@ impl LanguageServer {
             .collect()
     }
 
-    /// Resolve the symbol at `position` to its declaration.
+    /// Resolve the symbol at `position` to its declaration, preferring the
+    /// open document and falling back to the workspace index.
     pub fn definition(&self, uri: &str, line: usize, character: usize) -> Option<Value> {
         let source = self.document(uri)?;
-        let index = symbols::SymbolIndex::build(&source)?;
         let offset = symbols::offset_at(&source, line, character);
         let (name, _) = symbols::identifier_at(&source, offset)?;
-        let definition = index.resolve(&name, offset)?;
+        if let Some(index) = symbols::SymbolIndex::build(&source) {
+            if let Some(definition) = index.resolve(&name, offset) {
+                return Some(json!({
+                    "uri": uri,
+                    "range": span_to_range(&source, definition.span),
+                }));
+            }
+        }
+        let workspace = self.workspace.borrow();
+        let (definition_uri, definition_span) = workspace.definition(&name)?;
+        let definition_source = workspace
+            .source(&definition_uri)
+            .map(str::to_string)
+            .or_else(|| (definition_uri == uri).then(|| source.clone()))?;
         Some(json!({
-            "uri": uri,
-            "range": span_to_range(&source, definition.span),
+            "uri": definition_uri,
+            "range": span_to_range(&definition_source, definition_span),
         }))
+    }
+
+    /// Find all references to the symbol at `position`.
+    ///
+    /// Locals are restricted to their lexical scope. Module-level symbols are
+    /// scanned across the workspace snapshot. The search is name-based, not
+    /// type-directed, so unrelated same-name declarations can appear.
+    pub fn references(
+        &self,
+        uri: &str,
+        line: usize,
+        character: usize,
+        include_declaration: bool,
+    ) -> Option<Vec<Value>> {
+        let source = self.document(uri)?;
+        let offset = symbols::offset_at(&source, line, character);
+        let (name, _) = symbols::identifier_at(&source, offset)?;
+        let local_definition = symbols::SymbolIndex::build(&source)
+            .and_then(|index| index.resolve(&name, offset).cloned());
+        let workspace = self.workspace.borrow();
+        let mut declarations = Vec::new();
+        let mut occurrences = Vec::new();
+        if let Some(definition) = &local_definition {
+            if definition.local {
+                declarations.push((uri.to_string(), definition.span));
+                let scope = definition.scope;
+                for span in symbols::occurrences(&source, &name, scope) {
+                    occurrences.push((uri.to_string(), span));
+                }
+            }
+        }
+        if occurrences.is_empty() {
+            declarations.extend(workspace.declarations(&name));
+            occurrences.extend(workspace.occurrences(&name));
+            if workspace.source(uri).is_none() {
+                for span in symbols::occurrences(&source, &name, None) {
+                    occurrences.push((uri.to_string(), span));
+                }
+            }
+        }
+        if occurrences.is_empty() {
+            return None;
+        }
+        occurrences.sort_by_key(|(uri, span)| (uri.clone(), span.start, span.end));
+        occurrences.dedup_by_key(|(uri, span)| (uri.clone(), span.start, span.end));
+        let declarations: std::collections::BTreeSet<(String, usize, usize)> = declarations
+            .into_iter()
+            .map(|(uri, span)| (uri, span.start, span.end))
+            .collect();
+        let mut locations = Vec::new();
+        for (occurrence_uri, span) in occurrences {
+            if !include_declaration
+                && declarations.contains(&(occurrence_uri.clone(), span.start, span.end))
+            {
+                continue;
+            }
+            let occurrence_source = workspace
+                .source(&occurrence_uri)
+                .map(str::to_string)
+                .or_else(|| (occurrence_uri == uri).then(|| source.clone()))?;
+            locations.push(json!({
+                "uri": occurrence_uri,
+                "range": span_to_range(&occurrence_source, span),
+            }));
+        }
+        Some(locations)
+    }
+
+    /// Workspace symbol search over all indexed `.sqi` files.
+    pub fn workspace_symbols(&self, query: &str) -> Vec<Value> {
+        let workspace = self.workspace.borrow();
+        workspace
+            .symbols(query)
+            .into_iter()
+            .filter_map(|symbol| {
+                let source = workspace.source(&symbol.uri)?;
+                Some(json!({
+                    "name": symbol.name,
+                    "kind": symbol.kind,
+                    "containerName": symbol.container,
+                    "location": {
+                        "uri": symbol.uri,
+                        "range": span_to_range(source, symbol.span),
+                    }
+                }))
+            })
+            .collect()
     }
 
     /// Prepare a rename at `position`.
@@ -436,8 +572,39 @@ pub fn run_loop<R: BufRead, W: Write>(
 
         let method = message.get("method").and_then(Value::as_str);
         let id = message.get("id").cloned();
+        if let Some(id) = &id {
+            if server.take_cancelled(id) {
+                send(
+                    writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32800,
+                            "message": "request cancelled"
+                        }
+                    }),
+                )?;
+                continue;
+            }
+        }
         match method {
             Some("initialize") => {
+                if let Some(params) = message.get("params") {
+                    let root = params
+                        .get("rootUri")
+                        .and_then(Value::as_str)
+                        .and_then(workspace::path_for_uri)
+                        .or_else(|| {
+                            params
+                                .get("rootPath")
+                                .and_then(Value::as_str)
+                                .map(std::path::PathBuf::from)
+                        });
+                    if let Some(root) = root {
+                        server.set_workspace_root(root);
+                    }
+                }
                 send(
                     writer,
                     &json!({
@@ -448,6 +615,8 @@ pub fn run_loop<R: BufRead, W: Write>(
                                 "textDocumentSync": 1,
                                 "hoverProvider": true,
                                 "definitionProvider": true,
+                                "referencesProvider": true,
+                                "workspaceSymbolProvider": true,
                                 "completionProvider": {
                                     "triggerCharacters": [".", ":"]
                                 },
@@ -476,6 +645,11 @@ pub fn run_loop<R: BufRead, W: Write>(
                 )?;
             }
             Some("initialized") => {}
+            Some("$/cancelRequest") => {
+                if let Some(id) = message.pointer("/params/id") {
+                    server.cancel_request(id);
+                }
+            }
             Some("shutdown") => {
                 send(
                     writer,
@@ -549,6 +723,39 @@ pub fn run_loop<R: BufRead, W: Write>(
                 send(
                     writer,
                     &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                )?;
+            }
+            Some("textDocument/references") => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let (line, character) = lsp_position(&message, "/params/position");
+                let include_declaration = message
+                    .pointer("/params/context/includeDeclaration")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let result = match server.references(uri, line, character, include_declaration) {
+                    Some(locations) => Value::Array(locations),
+                    None => Value::Null,
+                };
+                send(
+                    writer,
+                    &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                )?;
+            }
+            Some("workspace/symbol") => {
+                let query = message
+                    .pointer("/params/query")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                send(
+                    writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": Value::Array(server.workspace_symbols(query)),
+                    }),
                 )?;
             }
             Some("textDocument/completion") => {
@@ -1418,6 +1625,243 @@ mod tests {
         run_loop(&LanguageServer::new(), &mut reader, &mut output).unwrap();
         let output = String::from_utf8(output).unwrap();
         assert!(output.contains("-32601"));
+    }
+    #[test]
+    fn workspace_definition_and_references_across_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let lib_source = "module lib;\npub fn helper() -> i32 {\n    1\n}\n";
+        let main_source = "module app;\nimport lib;\nfn main() -> i32 {\n    helper()\n}\n";
+        std::fs::write(directory.path().join("lib.sqi"), lib_source).unwrap();
+        std::fs::write(directory.path().join("main.sqi"), main_source).unwrap();
+        let lib_uri = crate::workspace::uri_for_path(&directory.path().join("lib.sqi"));
+        let main_uri = crate::workspace::uri_for_path(&directory.path().join("main.sqi"));
+
+        let server = LanguageServer::new();
+        server.set_workspace_root(directory.path());
+        assert_eq!(server.workspace_file_count(), 2);
+        server.set_document(&lib_uri, lib_source);
+        server.set_document(&main_uri, main_source);
+
+        let (line, character) = position_of(main_source, "helper()", 0);
+        let definition = server.definition(&main_uri, line, character).unwrap();
+        assert_eq!(definition["uri"], lib_uri);
+        assert_eq!(definition["range"]["start"]["line"], 1);
+
+        let (line, character) = position_of(lib_source, "helper", 0);
+        let references = server.references(&lib_uri, line, character, true).unwrap();
+        let uris = references
+            .iter()
+            .filter_map(|location| location["uri"].as_str())
+            .collect::<Vec<_>>();
+        assert!(uris.contains(&lib_uri.as_str()));
+        assert!(uris.contains(&main_uri.as_str()));
+        let without_declaration = server.references(&lib_uri, line, character, false).unwrap();
+        assert!(without_declaration.len() < references.len());
+    }
+
+    #[test]
+    fn workspace_symbol_search_and_empty_index() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("lib.sqi"),
+            "module lib;\npub fn helper() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let server = LanguageServer::new();
+        server.set_workspace_root(directory.path());
+        let symbols = server.workspace_symbols("help");
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0]["name"], "helper");
+        assert_eq!(symbols[0]["containerName"], "lib.sqi");
+        assert!(!server.workspace_symbols("").is_empty());
+
+        let empty = LanguageServer::new();
+        assert!(empty.workspace_symbols("").is_empty());
+        empty.set_document(
+            "file:///standalone.sqi",
+            "module demo; fn main() -> i32 { 0 }",
+        );
+        assert!(empty.definition("file:///standalone.sqi", 0, 0).is_none());
+        assert!(empty
+            .references("file:///standalone.sqi", 0, 0, true)
+            .is_none());
+    }
+
+    #[test]
+    fn json_rpc_workspace_definition_references_and_symbols() {
+        let directory = tempfile::tempdir().unwrap();
+        let lib_source = "module lib;\npub fn helper() -> i32 {\n    1\n}\n";
+        let main_source = "module app;\nimport lib;\nfn main() -> i32 {\n    helper()\n}\n";
+        std::fs::write(directory.path().join("lib.sqi"), lib_source).unwrap();
+        std::fs::write(directory.path().join("main.sqi"), main_source).unwrap();
+        let root_uri = format!("file://{}", directory.path().display());
+        let lib_uri = crate::workspace::uri_for_path(&directory.path().join("lib.sqi"));
+        let main_uri = crate::workspace::uri_for_path(&directory.path().join("main.sqi"));
+        let (line, character) = position_of(main_source, "helper()", 0);
+        let (lib_line, lib_character) = position_of(lib_source, "helper", 0);
+
+        let mut input = Vec::new();
+        let initialize = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "rootUri": root_uri }
+        });
+        write_message(
+            &mut input,
+            serde_json::to_vec(&initialize).unwrap().as_slice(),
+        )
+        .unwrap();
+        for (uri, text) in [(&lib_uri, lib_source), (&main_uri, main_source)] {
+            let open = json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": { "textDocument": { "uri": uri, "text": text } }
+            });
+            write_message(&mut input, serde_json::to_vec(&open).unwrap().as_slice()).unwrap();
+        }
+        let definition = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/definition",
+            "params": {
+                "textDocument": { "uri": main_uri },
+                "position": { "line": line, "character": character }
+            }
+        });
+        write_message(
+            &mut input,
+            serde_json::to_vec(&definition).unwrap().as_slice(),
+        )
+        .unwrap();
+        let references = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "textDocument/references",
+            "params": {
+                "textDocument": { "uri": lib_uri },
+                "position": { "line": lib_line, "character": lib_character },
+                "context": { "includeDeclaration": true }
+            }
+        });
+        write_message(
+            &mut input,
+            serde_json::to_vec(&references).unwrap().as_slice(),
+        )
+        .unwrap();
+        let symbols = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "workspace/symbol",
+            "params": { "query": "helper" }
+        });
+        write_message(&mut input, serde_json::to_vec(&symbols).unwrap().as_slice()).unwrap();
+        write_message(
+            &mut input,
+            br#"{"jsonrpc":"2.0","id":5,"method":"shutdown","params":null}"#,
+        )
+        .unwrap();
+        write_message(
+            &mut input,
+            br#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        )
+        .unwrap();
+
+        let mut reader = std::io::Cursor::new(input);
+        let mut output = Vec::new();
+        run_loop(&LanguageServer::new(), &mut reader, &mut output).unwrap();
+        let messages = decode_messages(output);
+        let initialize = response(&messages, 1);
+        assert_eq!(
+            initialize["result"]["capabilities"]["referencesProvider"],
+            true
+        );
+        assert_eq!(
+            initialize["result"]["capabilities"]["workspaceSymbolProvider"],
+            true
+        );
+        let definition = response(&messages, 2);
+        assert_eq!(definition["result"]["uri"], lib_uri);
+        let references = response(&messages, 3);
+        assert!(references["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|location| location["uri"] == main_uri));
+        let symbols = response(&messages, 4);
+        assert!(symbols["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|symbol| symbol["name"] == "helper"));
+    }
+
+    #[test]
+    fn json_rpc_cancellation_skips_the_cancelled_request() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = "module demo; fn main() -> i32 { 0 }\n";
+        let uri = crate::workspace::uri_for_path(&directory.path().join("main.sqi"));
+        let (line, character) = position_of(source, "main", 0);
+        let mut input = Vec::new();
+        write_message(
+            &mut input,
+            br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        )
+        .unwrap();
+        let open = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri, "text": source } }
+        });
+        write_message(&mut input, serde_json::to_vec(&open).unwrap().as_slice()).unwrap();
+        write_message(
+            &mut input,
+            br#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":2}}"#,
+        )
+        .unwrap();
+        let cancelled = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/references",
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character },
+                "context": { "includeDeclaration": true }
+            }
+        });
+        write_message(
+            &mut input,
+            serde_json::to_vec(&cancelled).unwrap().as_slice(),
+        )
+        .unwrap();
+        let normal = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "textDocument/references",
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character },
+                "context": { "includeDeclaration": true }
+            }
+        });
+        write_message(&mut input, serde_json::to_vec(&normal).unwrap().as_slice()).unwrap();
+        write_message(
+            &mut input,
+            br#"{"jsonrpc":"2.0","id":4,"method":"shutdown","params":null}"#,
+        )
+        .unwrap();
+        write_message(
+            &mut input,
+            br#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        )
+        .unwrap();
+
+        let mut reader = std::io::Cursor::new(input);
+        let mut output = Vec::new();
+        run_loop(&LanguageServer::new(), &mut reader, &mut output).unwrap();
+        let messages = decode_messages(output);
+        assert_eq!(response(&messages, 2)["error"]["code"], -32800);
+        assert!(response(&messages, 3)["result"].is_array());
     }
 }
 

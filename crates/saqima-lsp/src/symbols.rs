@@ -30,7 +30,7 @@ pub(crate) enum SymbolKind {
 }
 
 impl SymbolKind {
-    fn completion_kind(self) -> u32 {
+    pub(crate) fn completion_kind(self) -> u32 {
         match self {
             SymbolKind::Function => 3,
             SymbolKind::Method => 2,

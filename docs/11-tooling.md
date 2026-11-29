@@ -71,8 +71,15 @@ never block on a full project build.
   variants, trait/effect members, impl methods, parameters, locals) plus
   keywords/builtins, filtered by the identifier prefix. Incomplete source still
   gets keyword/builtin completion.
-- `textDocument/definition` resolves the identifier under the cursor to its
-  declaration in the open document.
+- `initialize` reads `rootUri` (or `rootPath`) and scans every `.sqi` file
+  under that root, skipping `.git`, `target`, `.saqima` and `node_modules`.
+- `textDocument/definition` resolves the identifier under the cursor locally,
+  then falls back to the workspace index for cross-file declarations.
+- `textDocument/references` returns local-scope occurrences for locals and
+  name-based workspace occurrences for module-level symbols;
+  `includeDeclaration` filters declaration spans.
+- `workspace/symbol` searches indexed top-level symbols by name and returns
+  `WorkspaceSymbol` locations.
 - `textDocument/rename` / `textDocument/prepareRename` validate identifiers and
   return a `WorkspaceEdit`. Module symbols rename by name across the file;
   locals are restricted to their enclosing function.
@@ -86,15 +93,21 @@ never block on a full project build.
   symbol references are classified as struct/enum/interface/function/method/
   property/enumMember/parameter/variable; literals, keywords, operators and
   comments are included. Multi-line comments are split per line.
+- `$/cancelRequest` records a request ID; the dispatcher returns JSON-RPC
+  error `-32800` (`request cancelled`) if the request has not started yet.
+  Requests currently run synchronously, so cancellation of an in-flight
+  request is cooperative/best-effort rather than an interrupt.
 - `read_message` / `write_message` implement `Content-Length` framing.
 - `initialize` advertises `definitionProvider`, `completionProvider`,
   `renameProvider` (`prepareProvider`) and the formatting/code-action
   capabilities.
 
-The symbol index is document-local and name-based: there is no project-wide
-index or cross-file definition yet. Hover and signature help require the
+The workspace index is filesystem/name-based, not a compiler query graph: it
+reparses files on open/change, does not resolve imports or types across files,
+and reports duplicate names in URI order. Hover and signature help require the
 document to type-check; incomplete code falls back to completion keywords but
-not typed hover. Semantic tokens and cancellation are still planned.
+not typed hover. Cancellation is checked before dispatch; true mid-flight
+interruption and workspace-wide rename edits are still future work.
 
 ## Formatter (`saqfmt`)
 
@@ -322,11 +335,12 @@ status it can poll.
 | LSP diagnostics + framing | implemented |
 | JSON-RPC initialize / didOpen / didChange / shutdown | implemented |
 | hover / signature help | implemented from typed HIR |
-| definition / completion / rename | implemented (document-local AST index) |
+| definition / references / completion / rename | implemented (document + workspace AST index) |
 | formatting (`textDocument/formatting`) | implemented |
 | lint quick fixes (`textDocument/codeAction`) | implemented |
 | semantic tokens (`textDocument/semanticTokens/full`) | implemented |
-| cancellation | planned |
+| workspace symbols / cross-file references | implemented |
+| cancellation (pre-dispatch `$/cancelRequest`) | implemented |
 | formatter (`saq fmt` / `saqfmt`) | implemented |
 | linter (`saq lint` / `saqlint`) | implemented (4 AST rules) |
 | test runner (`saq test` / `saqtest`) | implemented |

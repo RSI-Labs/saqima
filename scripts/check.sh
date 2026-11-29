@@ -117,6 +117,29 @@ set -e
 test "$thin_status" -eq 42
 file /tmp/saqima-check-thin-root/project-modules/obj/*.o | grep -q "LLVM bitcode"
 
+echo "==> LSP workspace index and cancellation smoke test"
+rm -rf /tmp/saqima-check-lsp-workspace
+mkdir -p /tmp/saqima-check-lsp-workspace
+cat > /tmp/saqima-check-lsp-workspace/lib.sqi <<'EOF'
+module lib;
+pub fn helper() -> i32 { 42 }
+EOF
+ws_init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file:///tmp/saqima-check-lsp-workspace"}}'
+ws_cancel='{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":2}}'
+ws_cancelled='{"jsonrpc":"2.0","id":2,"method":"workspace/symbol","params":{"query":"helper"}}'
+ws_symbol='{"jsonrpc":"2.0","id":3,"method":"workspace/symbol","params":{"query":"helper"}}'
+ws_exit='{"jsonrpc":"2.0","method":"exit","params":null}'
+ws_output=$({
+  printf 'Content-Length: %s\r\n\r\n%s' "${#ws_init}" "$ws_init"
+  printf 'Content-Length: %s\r\n\r\n%s' "${#ws_cancel}" "$ws_cancel"
+  printf 'Content-Length: %s\r\n\r\n%s' "${#ws_cancelled}" "$ws_cancelled"
+  printf 'Content-Length: %s\r\n\r\n%s' "${#ws_symbol}" "$ws_symbol"
+  printf 'Content-Length: %s\r\n\r\n%s' "${#ws_exit}" "$ws_exit"
+} | cargo run --quiet -p saqima-cli -- lsp)
+printf '%s' "$ws_output" | grep -q workspaceSymbolProvider
+printf '%s' "$ws_output" | grep -q '"code":-32800'
+printf '%s' "$ws_output" | grep -q helper
+
 echo "==> trait coherence smoke test"
 cat > /tmp/saqima-check-coherence.sqi <<'EOF'
 module demo;
