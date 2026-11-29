@@ -10,9 +10,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use saqima_ast::Module;
-use saqima_codegen_llvm::{emit_llvm_ir, link_llvm_ir, CodegenError, CodegenOptions};
+use saqima_codegen_llvm::{
+    emit_llvm_ir_from_canonical, link_llvm_ir, CodegenError, CodegenOptions,
+};
 use saqima_common::{ContentHash, Diagnostic, Span};
 use saqima_interface::ModuleInterface;
+use saqima_ir::CanonicalModule;
 use saqima_parser::parse_module;
 use saqima_typeck::{collect_exports, exports_from_program, Externals, TypeChecker, TypedProgram};
 use thiserror::Error;
@@ -338,7 +341,9 @@ impl Project {
             };
             let mut module_options = options.clone();
             module_options.effect_runtime = program.functions.contains_key("main");
-            let ir = emit_llvm_ir(program, &module_options).map_err(codegen_error)?;
+            let canonical = CanonicalModule::from_typed(program);
+            let ir =
+                emit_llvm_ir_from_canonical(&canonical, &module_options).map_err(codegen_error)?;
             let path = temp.join(format!(
                 "saqima-{}-{}.ll",
                 std::process::id(),

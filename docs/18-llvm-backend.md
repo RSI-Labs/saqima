@@ -3,19 +3,52 @@
 ## Position in the pipeline
 
 ```text
-typed HIR -> MIR -> canonical Saqima IR -> LLVM IR -> object -> linker
+typed HIR -> CanonicalModule { metadata + IrProgram } -> LLVM IR -> clang -> executable
 ```
 
-The LLVM backend is the **only** consumer of canonical Saqima IR. It does not
-read the AST, the type checker or the query database directly. This keeps the
-backend replaceable and makes the IR the stable optimization boundary.
+`CanonicalModule` carries a structured, span-free `IrProgram` (functions, locals,
+expressions, patterns, layouts, trait/effect tables). The LLVM emitter consumes
+that program directly. It never reads `TypedProgram`, `TypedExpr` or typed HIR.
 
 The v0 crate `saqima-codegen-llvm` defines the backend trait, codegen options and
 target fields, and contains a working textual LLVM IR backend plus a
-deterministic stub used by cache tests. The remaining P2 work is canonical IR
-serialization, full debug info, ThinLTO and the formal ABI lowering pass.
+deterministic stub used by cache tests. `emit_llvm_ir(TypedProgram, ..)` remains
+as a convenience wrapper: it projects to canonical IR and then calls
+`emit_llvm_ir_from_canonical`; every production call path goes through the
+IR-native entry.
+
+## IR-native entry point
+
+```rust
+pub fn emit_llvm_ir_from_canonical(
+    module: &CanonicalModule,
+    options: &CodegenOptions,
+) -> Result<String, CodegenError> {
+    let mut emitter = Emitter::new(&module.program, options);
+    emitter.emit_module()
+}
+```
+
+`IrProgram` mirrors the executable typed subset but:
+
+- has no source spans, so formatting and file position cannot change the IR;
+- uses stable local IDs and canonical maps;
+- is serialized as part of `CanonicalModule` and versioned by
+  `CANONICAL_IR_VERSION`;
+- is what the driver's codegen cache hashes and the backend lowers.
+
+The wrapper for legacy callers is intentionally thin:
+
+```rust
+let canonical = CanonicalModule::from_typed(program);
+emit_llvm_ir_from_canonical(&canonical, options)
+```
 
 ## Backend contract
+
+`CodegenBackend` is the object-backend boundary used by cache tests and future
+LLVM library integration. The current textual LLVM path uses
+`emit_llvm_ir_from_canonical`; both are driven by canonical IR.
 
 ```rust
 pub trait CodegenBackend {
@@ -109,8 +142,10 @@ entry:
 }
 ```
 
-The real backend emits this through `inkwell`/`llvm-sys`, not by string
-concatenation. A textual golden test is still useful for review.
+The current backend emits this text itself and passes it to `clang -x ir`.
+`clang` performs validation, optimization and object/executable emission. An
+`inkwell`/`llvm-sys` object backend remains an alternative path behind the same
+canonical IR boundary.
 
 ## Control flow
 
@@ -211,24 +246,34 @@ target machine is a different action.
 
 ## Testing
 
-1. **IR golden tests**: source -> canonical IR -> expected LLVM IR text.
-2. **Object tests**: emit an object, inspect symbols and sections.
-3. **Link tests**: link two modules and run.
-4. **ABI tests**: call across a stable boundary with every stable type.
-5. **Debug tests**: break on a source line, inspect a local.
-6. **Reproducibility**: build twice, compare bytes.
-7. **Differential tests**: LLVM `-O0` vs interpreter for the executable subset.
+1. **IR-native codegen**: `canonical_ir_emits_and_runs` builds a program only
+   from `CanonicalModule`, emits LLVM IR and runs the executable.
+2. **JSON roundtrip**: `canonical_ir_roundtrips_through_json` proves the
+   structured program survives serialization and still lowers.
+3. **Negative codegen**: `canonical_ir_rejects_error_nodes` proves an invalid
+   canonical node fails closed instead of producing wrong code.
+4. **Link tests**: `links_two_canonical_modules` links a library module and an
+   application module, both emitted from canonical IR, and runs the result.
+5. **Negative link**: `linking_without_an_external_declaration_fails` checks the
+   missing-symbol failure path.
+6. **Driver IR-only path**: `codegen_uses_canonical_ir_without_typed_hir` removes
+   `CheckOutput.typed` and still emits from `CanonicalModule`.
+7. **Existing backend corpus**: scalars, structs, enums, arrays, loops, methods,
+   traits, generics, dyn, effects, async, `?` and builtins.
+8. **Reproducibility** and **debug info** remain planned.
+
+The IR-native tests live in `crates/saqima-codegen-llvm/src/typed.rs`.
 
 ## P2 milestones
 
 | Milestone | Deliverable | Exit |
 |---|---|---|
-| P2a | canonical IR | serialized IR roundtrips; golden tests |
-| P2b | LLVM hello world | `add` emits a valid object |
-| P2c | control flow and aggregates | if/match/loops/structs work |
-| P2d | calls and linking | two modules link and run |
-| P2e | debug info | breakpoints and locals work |
-| P2f | determinism | double-build byte equality |
+| P2a | canonical IR | serialized IR roundtrips; golden tests — done (v2) |
+| P2b | LLVM hello world | `add` emits a valid object — done |
+| P2c | control flow and aggregates | if/match/loops/structs work — done |
+| P2d | calls and linking | two modules link and run — done |
+| P2e | debug info | breakpoints and locals work — pending |
+| P2f | determinism | double-build byte equality — pending |
 
 ## Risks
 
@@ -245,11 +290,15 @@ target machine is a different action.
 
 - backend trait, options, target fields: implemented;
 - deterministic stub backend: implemented and tested;
-- textual LLVM IR lowering for scalars, structs, unit/scalar-payload enums,
-  arrays and indexing, `for`/`while`/`loop`, methods, static traits, generics,
-  matches, the `?` operator and print/exit: implemented and tested;
-- object and executable emission through `clang -x ir`: implemented and tested;
-- frontend → interface → ActionKey → LLVM IR → executable: wired through
-  `saq build`, with local and server action caches;
-- debug info, formal canonical IR serialization, ThinLTO and cross-version ABI
+- canonical IR v2 with structured `IrProgram`: implemented, serialized and
+  consumed directly by the LLVM emitter;
+- IR-native lowering for scalars, structs, enums (including struct/generic
+  payloads and byte-buffer layouts), arrays, control flow, methods, traits,
+  generics, dyn, effects, async state machines, matches, `?` and builtins:
+  implemented and tested through the IR path;
+- object/executable emission and multi-module linking through `clang -x ir`:
+  implemented and tested;
+- frontend → interface → ActionKey → canonical IR → LLVM IR → executable: wired
+  through `saq build`, project builds and the codegen query cache;
+- debug info, ThinLTO, a fully independent IR type system and cross-version ABI
   lowering: pending.

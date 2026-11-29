@@ -1,6 +1,6 @@
 # 24 — Persistent Query Database
 
-Status: **schema v3 implemented**. Crate: `saqima-query`.
+Status: **schema v4 implemented**. Crate: `saqima-query`.
 
 ## Why a separate database
 
@@ -70,7 +70,7 @@ output.
 
 `last_seq` is a monotonic counter stored in `meta`. SQLite's `now` has
 one-second resolution, which is too coarse to define a deterministic LRU order
-inside one build or test. Opening a database created before schema v3 deletes
+inside one build or test. Opening a database created before schema v4 deletes
 rows whose `schema_version` no longer matches, because their key digests already
 include the old schema version and can never be addressed again.
 
@@ -170,8 +170,8 @@ function bodies: skipped=2 checked=1
   invalidated changing
 
 $ saq query stats --db /tmp/fn.db
-queries: entries=11 bytes=10890 hits=10
-  check: entries=2 bytes=7306 hits=1
+queries: entries=11 bytes=14064 hits=10
+  check: entries=2 bytes=10480 hits=1
   function: entries=4 bytes=967 hits=5
   function-body: entries=4 bytes=2297 hits=2
   function-index: entries=1 bytes=320 hits=2
@@ -192,8 +192,8 @@ function bodies: skipped=1 checked=2
   checked typecheck: base, caller
 
 $ saq query stats --db /tmp/deps.db
-queries: entries=12 bytes=10862 hits=4
-  check: entries=2 bytes=7128 hits=0
+queries: entries=12 bytes=13914 hits=4
+  check: entries=2 bytes=10180 hits=0
   function: entries=5 bytes=1193 hits=1
   function-body: entries=4 bytes=2220 hits=2
   function-index: entries=1 bytes=321 hits=1
@@ -228,14 +228,14 @@ maintenance.
 
 ```text
 $ saq query stats --db /tmp/saqima-query.db
-queries: entries=4 bytes=10128 hits=2
-  check: entries=1 bytes=4172 hits=1
+queries: entries=4 bytes=11658 hits=2
+  check: entries=1 bytes=5702 hits=1
   codegen: entries=1 bytes=4504 hits=1
   function-body: entries=2 bytes=1452 hits=0
 
 $ saq query evict --db /tmp/saqima-query.db --max-entries 2
 evicted: 2
-remaining: entries=2 bytes=8676
+remaining: entries=2 bytes=10206
 ```
 
 ## Driver integration
@@ -366,8 +366,8 @@ per-kind stats, kind pruning and old-schema cleanup.
   the outer cache and a project-wide dependency graph is not implemented.
 - A body is cached only when it produced no diagnostics. A body with a
   non-fatal warning is re-checked rather than replaying cached diagnostics.
-- The LLVM backend consumes typed HIR, not `CanonicalModule` directly. The
-  cached artifact is the emitted IR, not an IR-native codegen result.
+- The backend consumes `CanonicalModule.program`; the cached artifact is still
+  textual LLVM IR rather than a serialized object/MIR stage.
 - The IR is stored inside `CheckOutput`; a separate `ir` kind is reserved for
   MIR/codegen artifacts.
 - Function rows are keyed by module plus name, so moving a function between

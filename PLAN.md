@@ -66,7 +66,7 @@ The skeleton covers the whole loop:
 source -> lexer -> parser -> typeck/effects/ownership -> .smi + ABI
                                               |
                                               v
-                                    typed HIR -> LLVM IR -> clang
+                                    canonical IR v2 -> LLVM IR -> clang
                                               |
                                               v
                                     ActionKey -> local action cache
@@ -92,16 +92,18 @@ Implemented now:
 - `saqima-server` with register/heartbeat/artifact/root/GC/action/worker/stats
   endpoints, a dashboard and Prometheus metrics;
 - `saqima-client` with HTTP client, shared action lookup and offline local cache;
-- `saqima-codegen-llvm` lowering typed HIR to LLVM IR and executables via
+- `saqima-ir` canonical IR v2 with a structured, span-free `IrProgram`;
+- `saqima-query` persistent SQLite query database;
+- `saqima-codegen-llvm` lowering canonical IR to LLVM IR and executables via
   `clang`;
 - `saqima-package` with manifest, lockfile and a deterministic semver resolver;
 - `saqima-registry` with a self-hostable package registry HTTP service and client;
 - `saqima-driver`, `saqima-cli` (build/run/check/lsp/abi/package resolve);
 - `saqima-runtime` (`block_on`, capabilities) and `saqima-lsp` JSON-RPC loop.
 
-Not implemented yet: a project-wide function dependency graph, an LLVM backend that consumes
-canonical IR directly, explicit lifetime syntax, multi-shot effects, remote
-worker execution, formatter, linter and cross-compiler-version ABI conformance.
+Not implemented yet: a project-wide function dependency graph, explicit lifetime
+syntax, multi-shot effects, remote worker execution, formatter, linter,
+debug info/ThinLTO and cross-compiler-version ABI conformance.
 
 ## 3. The architecture in one diagram
 
@@ -147,8 +149,8 @@ flowchart LR
 |---|---|---|
 | P0 | walking skeleton | done |
 | P1 | language core | partial: name/type/effect checking, NLL borrow/storage lifetimes, static and dynamic traits, runtime effect handlers, generics, async state machines; explicit lifetimes and multi-shot effects pending |
-| P2 | native codegen | partial: typed HIR → LLVM IR → clang executable, canonical IR; IR-native backend, debug info and formal ABI lowering pending |
-| P3 | incremental compiler | partial: ActionKey, interface split, canonical IR, persistent check queries, function-granular canonical value reuse, per-function dependency body-check skipping, IR-keyed codegen cache and LRU/byte quotas; project-wide dependency graph pending |
+| P2 | native codegen | partial: canonical IR v2 → IR-native LLVM → clang executable; debug info, ThinLTO and formal ABI lowering pending |
+| P3 | incremental compiler | partial: ActionKey, interface split, canonical IR, persistent check queries, function-granular value/body reuse, IR-keyed codegen cache and LRU/byte quotas; project-wide dependency graph pending |
 | P4 | multi-agent cache | partial: server/client, leases, roots, GC, actions, workers, dashboard; remote execution pending |
 | P5 | packages and tools | partial: manifest/lockfile/resolver, registry, LSP diagnostics; formatter, linter and completion/rename pending |
 | P6 | stable ABI | design + compatibility checker; conformance matrix and cross-version artifacts pending |
@@ -175,6 +177,5 @@ The script runs formatting, clippy with `-D warnings`, the full workspace test
 suite, and the compiler/package/action-key smoke tests. The expected tail is
 `OK`.
 
-The next engineering step is a project-wide function dependency graph and an
-IR-native backend, which turn the current per-function body cache into a fully
-incremental compiler and code generator.
+The next engineering step is a project-wide function dependency graph, which
+turns the per-module check cache into a fully incremental project compiler.

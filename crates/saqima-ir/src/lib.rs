@@ -12,6 +12,12 @@
 //! golden tests. A compact binary encoding can replace the JSON representation
 //! without changing the versioned identity.
 
+pub mod nodes;
+
+pub use nodes::{
+    IrArm, IrBlock, IrExpr, IrExprKind, IrFunction, IrParam, IrPattern, IrProgram, IrStmt,
+};
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use saqima_common::{hash_bytes, ContentHash, Hash, CANONICAL_IR_VERSION};
@@ -103,7 +109,7 @@ pub struct CanonicalSignature {
     pub is_public: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CanonicalModule {
     pub ir_version: u32,
     pub module: String,
@@ -115,6 +121,9 @@ pub struct CanonicalModule {
     pub externals: BTreeMap<String, CanonicalSignature>,
     pub traits: BTreeSet<String>,
     pub effects: BTreeSet<String>,
+    /// Structured canonical program consumed by the LLVM backend. Spans are
+    /// omitted so formatting changes cannot alter the IR.
+    pub program: IrProgram,
 }
 
 impl CanonicalModule {
@@ -150,6 +159,7 @@ impl CanonicalModule {
             externals,
             traits: program.traits.clone(),
             effects: program.effects.clone(),
+            program: IrProgram::from(program),
         }
     }
 
@@ -714,7 +724,7 @@ mod tests {
             "module demo; struct P { x: i32 } fn main() -> i32 { let p = P { x: 40 }; p.x + 2 }",
         );
         let text = module.to_text();
-        assert!(text.starts_with("saqima-ir v1\nmodule demo\n"));
+        assert!(text.starts_with(&format!("saqima-ir v{CANONICAL_IR_VERSION}\nmodule demo\n")));
         assert!(text.contains("struct P"));
         assert!(text.contains("fn main()"));
         assert!(text.contains("%v0"));

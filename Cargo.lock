@@ -984,6 +984,7 @@ version = "0.1.0"
 dependencies = [
  "saqima-ast",
  "saqima-common",
+ "saqima-ir",
  "saqima-parser",
  "saqima-typeck",
  "serde",
@@ -1051,6 +1052,7 @@ dependencies = [
 name = "saqima-ir"
 version = "0.1.0"
 dependencies = [
+ "saqima-ast",
  "saqima-common",
  "saqima-parser",
  "saqima-typeck",

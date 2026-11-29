@@ -19,7 +19,7 @@ use thiserror::Error;
 pub mod typed;
 pub use typed::{
     compile_ir_text_to_executable, compile_ir_text_to_object, compile_ir_to_object,
-    compile_to_executable, emit_llvm_ir, link_llvm_ir,
+    compile_to_executable, emit_llvm_ir, emit_llvm_ir_from_canonical, link_llvm_ir,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

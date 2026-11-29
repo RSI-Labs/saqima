@@ -25,7 +25,7 @@ Rust workspace that proves the architecture end to end:
   checking (`saqima-typeck`);
 - structs, enums, traits (static dispatch), inherent methods, generics with
   monomorphization, `if`/`while`/`loop`/`match`, casts and print/exit builtins;
-- textual LLVM IR lowering and native executable generation through `clang`;
+- IR-native canonical-IR lowering to LLVM IR and native executable generation through `clang`;
 - immutable `.smi` module interfaces and interface hashing;
 - stable ABI descriptors and compatibility checking;
 - complete `ActionKey` construction, a local action cache and in-flight
@@ -40,7 +40,7 @@ Rust workspace that proves the architecture end to end:
 - static trait bounds and dynamic `&dyn Trait` dispatch with private vtables;
 - runtime effect handlers with `handle Effect with Handler { ... }`;
 - async functions as resumable state machines with `poll`/`destroy` and an inline executor;
-- versioned canonical IR, per-function hashes and a persistent SQLite query database with function-environment body-check skipping, function-granular reuse, IR-keyed codegen caching and LRU quotas;
+- versioned canonical IR, per-function hashes and a persistent SQLite query database with per-function dependency body-check skipping, function-granular reuse, IR-keyed codegen caching and LRU quotas;
 - project-level multi-module loading, ordering, interface hashes and linking;
 - runtime `block_on` and capability vocabulary;
 - LSP diagnostics and JSON-RPC framing.
@@ -105,7 +105,9 @@ crates/
   saqima-server/        Global Manager HTTP server
   saqima-client/        Global Manager client + local offline cache
   saqima-driver/        compiler frontend driver
-  saqima-codegen-llvm/  typed HIR -> LLVM IR -> object/executable via clang
+  saqima-ir/            canonical IR v2: metadata + structured IrProgram
+  saqima-query/         persistent query database
+  saqima-codegen-llvm/  canonical IR -> LLVM IR -> object/executable via clang
   saqima-package/       manifest, lockfile and semver resolver
   saqima-registry/      package registry HTTP service and client
   saqima-cli/           `saq` command line
@@ -129,7 +131,7 @@ Agent / CLI / LSP
        |            Scheduler / Workers      CAS (content-addressed)
        |                 |
        v                 v
-  Compiler frontend -> canonical IR -> LLVM -> object -> linker
+  Compiler frontend -> canonical IR v2 (IrProgram) -> IR-native LLVM -> object -> linker
 ```
 
 The critical invariant is that **cache identity is derived from a complete

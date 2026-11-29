@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+saqima-ast = { path = "../saqima-ast" }
 saqima-common = { path = "../saqima-common" }
 saqima-typeck = { path = "../saqima-typeck" }
 serde.workspace = true

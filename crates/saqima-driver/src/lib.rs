@@ -25,7 +25,9 @@ use saqima_abi::{
     OwnershipContract, StableType, TargetInfo,
 };
 use saqima_build::{ActionKey, ActionKeyBuilder, ActionKind};
-use saqima_codegen_llvm::{emit_llvm_ir, CodegenOptions, CodegenUnit, FunctionDef};
+use saqima_codegen_llvm::{
+    emit_llvm_ir, emit_llvm_ir_from_canonical, CodegenOptions, CodegenUnit, FunctionDef,
+};
 use saqima_common::{
     hash_canonical_json, ContentHash, Diagnostic, INTERFACE_FORMAT_VERSION, MODULE_ABI_VERSION,
     RUNTIME_ABI_VERSION,
@@ -342,10 +344,6 @@ impl Compiler {
         output: &CheckOutput,
         options: &CodegenOptions,
     ) -> Result<String, DriverError> {
-        let typed = output
-            .typed
-            .as_ref()
-            .ok_or_else(|| DriverError::MissingTyped(output.module.clone()))?;
         let input_hash = ContentHash::new(hash_canonical_json(&(output.ir_hash(), options))?);
         let key = QueryKey::new(
             "codegen",
@@ -378,7 +376,16 @@ impl Compiler {
             self.codegen_misses.fetch_add(1, Ordering::Relaxed);
         }
 
-        let ir = emit_llvm_ir(typed, options)?;
+        let ir = match &output.ir {
+            Some(canonical) => emit_llvm_ir_from_canonical(canonical, options)?,
+            None => {
+                let typed = output
+                    .typed
+                    .as_ref()
+                    .ok_or_else(|| DriverError::MissingTyped(output.module.clone()))?;
+                emit_llvm_ir(typed, options)?
+            }
+        };
         if let Some(query) = &self.query {
             if let Ok(mut database) = query.lock() {
                 if database.put(&key, ir.as_bytes()).is_err() {
@@ -874,7 +881,10 @@ mod tests {
         assert!(ir.functions.contains_key("add"));
         assert_eq!(output.ir_hash(), Some(ir.content_hash()));
         let text = ir.to_text();
-        assert!(text.contains("saqima-ir v1"));
+        assert!(text.contains(&format!(
+            "saqima-ir v{}",
+            saqima_common::CANONICAL_IR_VERSION
+        )));
         assert!(text.contains("fn add"));
     }
 
@@ -1214,6 +1224,23 @@ mod tests {
         assert!(report.is_none());
         let output = compiler.check_source("module demo.reuse; fn f() -> i32 { 1 }", "fallback");
         assert!(compiler.cached_function(&output, "f").unwrap().is_none());
+    }
+
+    #[test]
+    fn codegen_uses_canonical_ir_without_typed_hir() {
+        let compiler = Compiler::new();
+        let mut output = compiler.check_source("module demo; fn main() -> i32 { 42 }", "fallback");
+        output.typed = None;
+        let ir = compiler
+            .emit_llvm_ir(&output, &CodegenOptions::default())
+            .expect("canonical IR is sufficient");
+        assert!(ir.contains("ret i32 42"));
+
+        output.ir = None;
+        let error = compiler
+            .emit_llvm_ir(&output, &CodegenOptions::default())
+            .unwrap_err();
+        assert!(error.to_string().contains("typed HIR"));
     }
 
     #[test]

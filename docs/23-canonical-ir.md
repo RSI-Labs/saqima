@@ -1,6 +1,6 @@
 # 23 — Canonical IR
 
-Status: **v1 implemented**. Crate: `saqima-ir`.
+Status: **v2 implemented**. Crate: `saqima-ir`.
 
 ## Purpose
 
@@ -8,31 +8,30 @@ Canonical IR is the versioned, deterministic representation between the
 checker and the backend. It is also a persisted query value, so a second
 process can reuse a checked module without re-running type checking.
 
-The v0 IR is a projection of `saqima_typeck::TypedProgram`:
+The IR is a projection of `saqima_typeck::TypedProgram`:
 
 ```text
 TypedProgram
   -> CanonicalModule
        ir_version
        module
-       structs (BTreeMap)
-       enums (BTreeMap)
-       functions (BTreeMap, includes Type::method)
-       externals (BTreeMap)
-       traits (BTreeSet)
-       effects (BTreeSet)
+       structs / enums / externals / traits / effects (metadata)
+       functions (CanonicalFunction: signature + text body)
+       program: IrProgram (structured, span-free functions/locals/expressions)
 ```
 
 Every map/set is ordered, so iteration and JSON serialization are canonical.
-Each function contains typed parameters, return type, effects, generic
-parameters/bounds, locals and a fully-parenthesized textual body.
+`IrProgram` is the executable IR consumed by the LLVM backend: it has stable
+local IDs, full `Ty` annotations and no source spans. The textual
+`CanonicalFunction` bodies are a deterministic view for `saq ir`, hashing and
+debugging.
 
 ## Example
 
 `saq ir examples/hello.sqi` prints:
 
 ```text
-saqima-ir v1
+saqima-ir v2
 module example.hello
 
 struct Point {
@@ -49,7 +48,7 @@ fn main() -> i32 {
   example.hello::add(40, 2)
 }
 
-ir hash: 824e975734c9d4d4c66882351ac216a43c715bde9e4d5689865fb0cd0b6e7e04
+ir hash: b5bbbbe49de769583de930915bdc7aa72c781eda4ec30fd5725c1b045cf4a121
 ```
 
 The body text uses stable local IDs (`%v0`, `%v1`, ...), canonical type names
@@ -64,11 +63,13 @@ ir_hash  = BLAKE3(ir_bytes)
 ```
 
 The version is part of the serialized value, so any format change must bump
-`CANONICAL_IR_VERSION` (currently `1`). Source formatting, comments and
+`CANONICAL_IR_VERSION` (currently `2`). Source formatting, comments and
 non-semantic whitespace do not affect IR. A body change does.
 
 `CanonicalModule::from_typed` is deterministic; `to_json` / `from_json` and
-`to_bytes` / `from_bytes` roundtrip the identity.
+`to_bytes` / `from_bytes` roundtrip the identity, including `program`.
+Because `IrProgram` has no spans, formatting and file-position changes do not
+change the structured hash; a semantic body change does.
 
 ## Function identity
 
@@ -100,6 +101,8 @@ layer keyed by body hashes and per-function dependency maps; see
   source/compiler identity.
 - The LLVM IR query is keyed by `(ir_hash, CodegenOptions)`, so a codegen cache
   hit survives a fresh CAS root and a whitespace-only source edit.
+- The LLVM backend calls `emit_llvm_ir_from_canonical(&CanonicalModule, ..)` and
+  reads `module.program`; it never reads typed HIR.
 
 ## What changes the hash
 
@@ -112,14 +115,12 @@ layer keyed by body hashes and per-function dependency maps; see
 
 ## Current limitations
 
-- The LLVM backend still consumes typed HIR directly. Migrating the backend to
-  consume `CanonicalModule` is the next step; the artifact and hash are stable
-  in the meantime.
-- Canonical function values are reused across module edits, but type checking
-  is still whole-module. Skipping a function body requires a separate
-  environment/dependency analysis and is not implemented.
-- The IR is not yet an SSA/low-level IR: it is a canonical typed tree with
-  textual bodies. MIR lowering and dataflow artifacts are future work.
+- `IrProgram` is a canonical typed tree, not SSA/low-level MIR. MIR lowering and
+  dataflow artifacts are future work.
+- The structured nodes share `Ty`, layout and signature types with
+  `saqima-typeck`; a fully independent IR type system is future work.
+- Function-level body reuse is implemented in the checker with per-function
+  dependency maps; see [`24-query-database.md`](24-query-database.md).
 - JSON is the current encoding. A compact binary encoding can replace it
   without changing `ir_version` semantics if a version bump is made for the
   identity change.
@@ -135,4 +136,7 @@ layer keyed by body hashes and per-function dependency maps; see
 - stable text and canonical bodies;
 - generic/effect metadata in the IR;
 - per-function hashes stable across unrelated edits;
-- function hash content-addressing.
+- function hash content-addressing;
+- structured `IrProgram` JSON roundtrip;
+- IR-native emission and execution;
+- canonical multi-module linking.

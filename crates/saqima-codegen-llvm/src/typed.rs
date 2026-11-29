@@ -1,4 +1,9 @@
-//! Lower typed Saqima HIR to textual LLVM IR and invoke clang.
+//! Lower canonical Saqima IR to textual LLVM IR and invoke clang.
+//!
+//! The backend consumes `CanonicalModule` and its structured `IrProgram`; it
+//! does not read typed HIR. The `emit_llvm_ir(TypedProgram)` wrapper exists only
+//! for callers that have not projected to canonical IR yet and immediately
+//! calls `CanonicalModule::from_typed` before lowering.
 //!
 //! This is a deliberately small but real backend: it emits functions, locals,
 //! arithmetic, branches, loops, calls, structs and the print/exit builtins. It
@@ -10,20 +15,35 @@ use std::path::Path;
 use std::process::Command;
 
 use saqima_ast::{BinOp, UnOp};
-use saqima_typeck::{
-    LocalId, Ty, TypedBlock, TypedExpr, TypedExprKind, TypedFunction, TypedPattern, TypedProgram,
-    TypedStmt,
+use saqima_ir::{
+    CanonicalModule, IrArm, IrBlock, IrExpr, IrExprKind, IrFunction, IrParam, IrPattern, IrProgram,
+    IrStmt,
 };
+use saqima_typeck::{LocalId, Ty, TypedProgram};
 
 use crate::{CodegenError, CodegenOptions, OptLevel};
 
-/// Emit textual LLVM IR for a typed program.
+/// Emit textual LLVM IR from the canonical structured IR.
+///
+/// This is the IR-native entry point: the backend reads `CanonicalModule`
+/// (including its structured `IrProgram`) and never touches typed HIR.
+pub fn emit_llvm_ir_from_canonical(
+    module: &CanonicalModule,
+    options: &CodegenOptions,
+) -> Result<String, CodegenError> {
+    let mut emitter = Emitter::new(&module.program, options);
+    emitter.emit_module()
+}
+
+/// Convenience wrapper used by callers that only have typed HIR. It projects
+/// the program into canonical IR first, so all code generation still goes
+/// through `emit_llvm_ir_from_canonical`.
 pub fn emit_llvm_ir(
     program: &TypedProgram,
     options: &CodegenOptions,
 ) -> Result<String, CodegenError> {
-    let mut emitter = Emitter::new(program, options);
-    emitter.emit_module()
+    let canonical = CanonicalModule::from_typed(program);
+    emit_llvm_ir_from_canonical(&canonical, options)
 }
 
 /// Compile a typed program to an executable using the system `clang`.
@@ -82,12 +102,14 @@ pub fn link_llvm_ir(
         .arg(output)
         .arg(opt_flag(options.opt_level))
         .arg("-Wno-override-module");
-    let status = command
-        .status()
+    let output = command
+        .output()
         .map_err(|error| CodegenError::Io(error.to_string()))?;
-    if !status.success() {
+    if !output.status.success() {
         return Err(CodegenError::ClangFailed(format!(
-            "clang exited with {status}"
+            "clang exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
     Ok(())
@@ -176,7 +198,7 @@ struct EnumInstance {
 }
 
 struct Emitter<'a> {
-    program: &'a TypedProgram,
+    program: &'a IrProgram,
     options: &'a CodegenOptions,
     out: String,
     globals: Vec<String>,
@@ -185,7 +207,7 @@ struct Emitter<'a> {
     next_label: usize,
     locals: BTreeMap<LocalId, (String, Ty)>,
     break_targets: Vec<(String, String)>,
-    resolved: BTreeMap<String, TypedFunction>,
+    resolved: BTreeMap<String, IrFunction>,
     struct_instances: BTreeMap<String, StructInstance>,
     enum_instances: BTreeMap<String, EnumInstance>,
     vtables: BTreeMap<String, String>,
@@ -195,7 +217,7 @@ struct Emitter<'a> {
 }
 
 impl<'a> Emitter<'a> {
-    fn new(program: &'a TypedProgram, options: &'a CodegenOptions) -> Self {
+    fn new(program: &'a IrProgram, options: &'a CodegenOptions) -> Self {
         Self {
             program,
             options,
@@ -284,7 +306,7 @@ impl<'a> Emitter<'a> {
         self.out.push('\n');
         self.emit_effect_runtime();
 
-        let functions: Vec<TypedFunction> = self.resolved.values().cloned().collect();
+        let functions: Vec<IrFunction> = self.resolved.values().cloned().collect();
         for function in &functions {
             if function.is_async {
                 self.emit_async_function(function)?;
@@ -596,7 +618,7 @@ entry:
             .map(|signature| signature.ret.clone())
     }
 
-    fn async_state_type(&self, function: &TypedFunction) -> Result<String, CodegenError> {
+    fn async_state_type(&self, function: &IrFunction) -> Result<String, CodegenError> {
         let mut fields = vec!["i32".to_string()];
         for local in &function.locals {
             fields.push(self.llvm_ty(&local.ty)?);
@@ -612,7 +634,7 @@ entry:
     }
 
     fn emit_async_type_defs(&mut self) -> Result<(), CodegenError> {
-        let functions: Vec<TypedFunction> = self.resolved.values().cloned().collect();
+        let functions: Vec<IrFunction> = self.resolved.values().cloned().collect();
         for function in &functions {
             if !function.is_async {
                 continue;
@@ -626,7 +648,7 @@ entry:
         Ok(())
     }
 
-    fn emit_async_function(&mut self, function: &TypedFunction) -> Result<(), CodegenError> {
+    fn emit_async_function(&mut self, function: &IrFunction) -> Result<(), CodegenError> {
         if async_has_nested_return(&function.body, true) {
             return Err(CodegenError::Unsupported(
                 "`return` inside async control flow is not supported yet".into(),
@@ -645,7 +667,7 @@ entry:
 
     fn emit_async_create(
         &mut self,
-        function: &TypedFunction,
+        function: &IrFunction,
         base: &str,
         state_ty: &str,
     ) -> Result<(), CodegenError> {
@@ -691,11 +713,7 @@ entry:
         Ok(())
     }
 
-    fn emit_async_result(
-        &mut self,
-        function: &TypedFunction,
-        base: &str,
-    ) -> Result<(), CodegenError> {
+    fn emit_async_result(&mut self, function: &IrFunction, base: &str) -> Result<(), CodegenError> {
         let state_ty = format!("%async.{base}");
         let ret = self.llvm_ty(&function.ret)?;
         let index = 1 + function.locals.len();
@@ -707,7 +725,7 @@ entry:
 
     fn emit_async_poll(
         &mut self,
-        function: &TypedFunction,
+        function: &IrFunction,
         base: &str,
         state_ty: &str,
     ) -> Result<(), CodegenError> {
@@ -803,7 +821,7 @@ entry:
 
     fn emit_async_body(
         &mut self,
-        function: &TypedFunction,
+        function: &IrFunction,
         ctx: &mut AsyncCtx,
     ) -> Result<(), CodegenError> {
         for stmt in &function.body.stmts {
@@ -811,9 +829,9 @@ entry:
                 break;
             }
             match stmt {
-                TypedStmt::Let { local, init, .. } => {
+                IrStmt::Let { local, init, .. } => {
                     if let Some(init) = init {
-                        let value = if let TypedExprKind::Await { expr } = &init.kind {
+                        let value = if let IrExprKind::Await { expr } = &init.kind {
                             self.emit_async_await(expr, ctx)?
                         } else {
                             Some(self.gen_expr(init)?)
@@ -831,22 +849,22 @@ entry:
                         }
                     }
                 }
-                TypedStmt::Expr(expr) => {
-                    if let TypedExprKind::Await { expr } = &expr.kind {
+                IrStmt::Expr(expr) => {
+                    if let IrExprKind::Await { expr } = &expr.kind {
                         self.emit_async_await(expr, ctx)?;
                     } else {
                         self.gen_expr(expr)?;
                     }
                 }
-                TypedStmt::While { cond, body, .. } => self.emit_while(cond, body)?,
-                TypedStmt::Loop { body, .. } => self.emit_loop(body)?,
-                TypedStmt::For {
+                IrStmt::While { cond, body, .. } => self.emit_while(cond, body)?,
+                IrStmt::Loop { body, .. } => self.emit_loop(body)?,
+                IrStmt::For {
                     local, iter, body, ..
                 } => self.emit_for(*local, iter, body)?,
-                TypedStmt::Return(value, _) => {
+                IrStmt::Return(value) => {
                     let value = match value {
                         Some(value) => {
-                            if let TypedExprKind::Await { expr } = &value.kind {
+                            if let IrExprKind::Await { expr } = &value.kind {
                                 self.emit_async_await(expr, ctx)?
                             } else {
                                 Some(self.gen_expr(value)?)
@@ -863,7 +881,7 @@ entry:
                     }
                     self.finish_async_poll(ctx);
                 }
-                TypedStmt::Break(_) | TypedStmt::Continue(_) => {
+                IrStmt::Break | IrStmt::Continue => {
                     return Err(CodegenError::Unsupported(
                         "break/continue at the top level of an async function".into(),
                     ));
@@ -874,7 +892,7 @@ entry:
             return Ok(());
         }
         if let Some(tail) = &function.body.tail {
-            let value = if let TypedExprKind::Await { expr } = &tail.kind {
+            let value = if let IrExprKind::Await { expr } = &tail.kind {
                 self.emit_async_await(expr, ctx)?
             } else {
                 Some(self.gen_expr(tail)?)
@@ -893,10 +911,10 @@ entry:
 
     fn emit_async_await(
         &mut self,
-        inner: &TypedExpr,
+        inner: &IrExpr,
         ctx: &mut AsyncCtx,
     ) -> Result<Option<Value>, CodegenError> {
-        if let TypedExprKind::Builtin { name, args } = &inner.kind {
+        if let IrExprKind::Builtin { name, args } = &inner.kind {
             if name == "yield_now" {
                 let site = ctx.next_site + 1;
                 ctx.next_site += 1;
@@ -913,7 +931,7 @@ entry:
             }
         }
 
-        if let TypedExprKind::Call {
+        if let IrExprKind::Call {
             module,
             function,
             args,
@@ -986,7 +1004,7 @@ entry:
         &mut self,
         module: &str,
         function: &str,
-        args: &[TypedExpr],
+        args: &[IrExpr],
         ret_ty: &Ty,
     ) -> Result<Value, CodegenError> {
         let values = args
@@ -1030,7 +1048,7 @@ entry:
         Ok(result.unwrap_or_else(Value::unit))
     }
 
-    fn emit_function(&mut self, function: &TypedFunction) -> Result<(), CodegenError> {
+    fn emit_function(&mut self, function: &IrFunction) -> Result<(), CodegenError> {
         self.locals.clear();
         self.break_targets.clear();
         self.current_ret = Some(function.ret.clone());
@@ -1193,13 +1211,13 @@ entry:
         }
     }
 
-    fn emit_block_value(&mut self, block: &TypedBlock) -> Result<Option<Value>, CodegenError> {
+    fn emit_block_value(&mut self, block: &IrBlock) -> Result<Option<Value>, CodegenError> {
         for stmt in &block.stmts {
             if self.terminated {
                 break;
             }
             match stmt {
-                TypedStmt::Let { local, init, .. } => {
+                IrStmt::Let { local, init, .. } => {
                     if let Some(init) = init {
                         let value = self.gen_expr(init)?;
                         if value.ty != Ty::Unit {
@@ -1213,15 +1231,15 @@ entry:
                         }
                     }
                 }
-                TypedStmt::Expr(expr) => {
+                IrStmt::Expr(expr) => {
                     self.gen_expr(expr)?;
                 }
-                TypedStmt::While { cond, body, .. } => self.emit_while(cond, body)?,
-                TypedStmt::Loop { body, .. } => self.emit_loop(body)?,
-                TypedStmt::For {
+                IrStmt::While { cond, body, .. } => self.emit_while(cond, body)?,
+                IrStmt::Loop { body, .. } => self.emit_loop(body)?,
+                IrStmt::For {
                     local, iter, body, ..
                 } => self.emit_for(*local, iter, body)?,
-                TypedStmt::Return(value, _) => {
+                IrStmt::Return(value) => {
                     match value {
                         Some(value) => {
                             let value = self.gen_expr(value)?;
@@ -1233,13 +1251,13 @@ entry:
                     }
                     self.terminated = true;
                 }
-                TypedStmt::Break(_) => {
+                IrStmt::Break => {
                     if let Some((target, _)) = self.break_targets.last() {
                         self.out.push_str(&format!("  br label %{target}\n"));
                     }
                     self.terminated = true;
                 }
-                TypedStmt::Continue(_) => {
+                IrStmt::Continue => {
                     if let Some((_, target)) = self.break_targets.last() {
                         self.out.push_str(&format!("  br label %{target}\n"));
                     }
@@ -1257,7 +1275,7 @@ entry:
         Ok(None)
     }
 
-    fn emit_while(&mut self, cond: &TypedExpr, body: &TypedBlock) -> Result<(), CodegenError> {
+    fn emit_while(&mut self, cond: &IrExpr, body: &IrBlock) -> Result<(), CodegenError> {
         let cond_label = self.new_label();
         let body_label = self.new_label();
         let exit_label = self.new_label();
@@ -1282,7 +1300,7 @@ entry:
         Ok(())
     }
 
-    fn emit_loop(&mut self, body: &TypedBlock) -> Result<(), CodegenError> {
+    fn emit_loop(&mut self, body: &IrBlock) -> Result<(), CodegenError> {
         let body_label = self.new_label();
         let exit_label = self.new_label();
         self.out.push_str(&format!("  br label %{body_label}\n"));
@@ -1303,8 +1321,8 @@ entry:
     fn emit_for(
         &mut self,
         local: LocalId,
-        iter: &TypedExpr,
-        body: &TypedBlock,
+        iter: &IrExpr,
+        body: &IrBlock,
     ) -> Result<(), CodegenError> {
         let value = self.gen_expr(iter)?;
         let Ty::Array(element, len) = &value.ty else {
@@ -1313,7 +1331,7 @@ entry:
             ));
         };
         let array_ty = self.llvm_ty(&value.ty)?;
-        let element_ty = self.llvm_ty(element)?;
+        let element_ty = self.llvm_ty(element.as_ref())?;
         let array_slot = self.new_temp();
         self.out.push_str(&format!(
             "  {array_slot} = alloca {array_ty}\n  store {array_ty} {}, ptr {array_slot}\n",
@@ -1380,33 +1398,33 @@ entry:
         Ok(())
     }
 
-    fn gen_expr(&mut self, expr: &TypedExpr) -> Result<Value, CodegenError> {
+    fn gen_expr(&mut self, expr: &IrExpr) -> Result<Value, CodegenError> {
         match &expr.kind {
-            TypedExprKind::Unit => Ok(Value::unit()),
-            TypedExprKind::Int(value) => Ok(Value {
+            IrExprKind::Unit => Ok(Value::unit()),
+            IrExprKind::Int(value) => Ok(Value {
                 operand: value.to_string(),
                 ty: expr.ty.clone(),
             }),
-            TypedExprKind::Float(value) => Ok(Value {
+            IrExprKind::Float(value) => Ok(Value {
                 operand: format!("{value:.6e}"),
                 ty: expr.ty.clone(),
             }),
-            TypedExprKind::Bool(value) => Ok(Value {
+            IrExprKind::Bool(value) => Ok(Value {
                 operand: value.to_string(),
                 ty: Ty::Bool,
             }),
-            TypedExprKind::Char(value) => Ok(Value {
+            IrExprKind::Char(value) => Ok(Value {
                 operand: (*value as u32).to_string(),
                 ty: Ty::Char,
             }),
-            TypedExprKind::Str(value) => {
+            IrExprKind::Str(value) => {
                 let label = self.string_literal(value);
                 Ok(Value {
                     operand: label,
                     ty: Ty::String,
                 })
             }
-            TypedExprKind::Local(id) => {
+            IrExprKind::Local(id) => {
                 let (slot, ty) = self
                     .locals
                     .get(id)
@@ -1418,10 +1436,10 @@ entry:
                     .push_str(&format!("  {temp} = load {llvm_ty}, ptr {slot}\n"));
                 Ok(Value { operand: temp, ty })
             }
-            TypedExprKind::Function(_) => Err(CodegenError::Unsupported(
+            IrExprKind::Function(_) => Err(CodegenError::Unsupported(
                 "first-class function values".into(),
             )),
-            TypedExprKind::Call {
+            IrExprKind::Call {
                 module,
                 function,
                 args,
@@ -1462,14 +1480,14 @@ entry:
                     })
                 }
             }
-            TypedExprKind::DynamicCall {
+            IrExprKind::DynamicCall {
                 trait_name,
                 method,
                 receiver,
                 args,
                 ..
             } => self.gen_dynamic_call(trait_name, method, receiver, args, &expr.ty),
-            TypedExprKind::DynCoerce {
+            IrExprKind::DynCoerce {
                 expr: inner,
                 trait_name,
             } => {
@@ -1493,23 +1511,23 @@ entry:
                     ty: expr.ty.clone(),
                 })
             }
-            TypedExprKind::EffectCall {
+            IrExprKind::EffectCall {
                 effect,
                 method,
                 args,
             } => self.gen_effect_call(effect, method, args, &expr.ty),
-            TypedExprKind::HandleEffect {
+            IrExprKind::HandleEffect {
                 effect,
                 handler,
                 body,
             } => self.gen_handle(effect, handler, body, &expr.ty),
-            TypedExprKind::Builtin { name, args } => self.gen_builtin(name, args),
-            TypedExprKind::Binary { op, lhs, rhs } => {
+            IrExprKind::Builtin { name, args } => self.gen_builtin(name, args),
+            IrExprKind::Binary { op, lhs, rhs } => {
                 let lhs = self.gen_expr(lhs)?;
                 let rhs = self.gen_expr(rhs)?;
                 self.gen_binary(*op, &lhs, &rhs, &expr.ty)
             }
-            TypedExprKind::Unary { op, expr: inner } => match op {
+            IrExprKind::Unary { op, expr: inner } => match op {
                 UnOp::Ref | UnOp::RefMut => {
                     let place = self.gen_place(inner)?;
                     Ok(Value {
@@ -1533,7 +1551,7 @@ entry:
                     self.gen_unary(*op, &value, &expr.ty)
                 }
             },
-            TypedExprKind::Assign { target, value } => {
+            IrExprKind::Assign { target, value } => {
                 let place = self.gen_place(target)?;
                 let value = self.gen_expr(value)?;
                 let ty = self.llvm_ty(&value.ty)?;
@@ -1541,7 +1559,7 @@ entry:
                     .push_str(&format!("  store {ty} {}, ptr {place}\n", value.operand));
                 Ok(Value::unit())
             }
-            TypedExprKind::Field { .. } | TypedExprKind::Index { .. } => {
+            IrExprKind::Field { .. } | IrExprKind::Index { .. } => {
                 let place = self.gen_place(expr)?;
                 let ty = self.llvm_ty(&expr.ty)?;
                 let temp = self.new_temp();
@@ -1552,14 +1570,14 @@ entry:
                     ty: expr.ty.clone(),
                 })
             }
-            TypedExprKind::Array(items) => {
+            IrExprKind::Array(items) => {
                 let Ty::Array(element, len) = &expr.ty else {
                     return Err(CodegenError::Unsupported(
                         "array literal without an array type".into(),
                     ));
                 };
                 let array_ty = self.llvm_ty(&expr.ty)?;
-                let element_ty = self.llvm_ty(element)?;
+                let element_ty = self.llvm_ty(element.as_ref())?;
                 let slot = self.new_temp();
                 self.out
                     .push_str(&format!("  {slot} = alloca {array_ty}\n"));
@@ -1583,7 +1601,7 @@ entry:
                     ty: expr.ty.clone(),
                 })
             }
-            TypedExprKind::StructInit {
+            IrExprKind::StructInit {
                 name,
                 type_args,
                 fields,
@@ -1629,7 +1647,7 @@ entry:
                     ty: expr.ty.clone(),
                 })
             }
-            TypedExprKind::EnumInit {
+            IrExprKind::EnumInit {
                 enum_name,
                 type_args,
                 variant,
@@ -1690,24 +1708,24 @@ entry:
                     ty: expr.ty.clone(),
                 })
             }
-            TypedExprKind::If {
+            IrExprKind::If {
                 cond,
                 then_block,
                 else_branch,
             } => self.gen_if(cond, then_block, else_branch.as_deref(), &expr.ty),
-            TypedExprKind::Match { scrutinee, arms } => self.gen_match(scrutinee, arms, &expr.ty),
-            TypedExprKind::Block(block) => {
+            IrExprKind::Match { scrutinee, arms } => self.gen_match(scrutinee, arms, &expr.ty),
+            IrExprKind::Block(block) => {
                 let value = self.emit_block_value(block)?;
                 Ok(value.unwrap_or_else(Value::unit))
             }
-            TypedExprKind::Cast { expr: inner } => self.gen_cast(inner, &expr.ty),
+            IrExprKind::Cast { expr: inner } => self.gen_cast(inner, &expr.ty),
             // v0 executes async functions eagerly: an `await` on an already
             // evaluated call is the identity. The real task/state-machine
             // lowering is isolated behind the same typed node, so it can be
             // replaced without changing the frontend or the ABI plan.
-            TypedExprKind::Await { expr: inner } => self.gen_expr(inner),
-            TypedExprKind::Try { expr: inner } => self.gen_try(inner, &expr.ty),
-            TypedExprKind::Return(value) => {
+            IrExprKind::Await { expr: inner } => self.gen_expr(inner),
+            IrExprKind::Try { expr: inner } => self.gen_try(inner, &expr.ty),
+            IrExprKind::Return(value) => {
                 match value {
                     Some(value) => {
                         let value = self.gen_expr(value)?;
@@ -1720,21 +1738,21 @@ entry:
                 self.terminated = true;
                 Ok(Value::unit())
             }
-            TypedExprKind::Break => {
+            IrExprKind::Break => {
                 if let Some((target, _)) = self.break_targets.last() {
                     self.out.push_str(&format!("  br label %{target}\n"));
                 }
                 self.terminated = true;
                 Ok(Value::unit())
             }
-            TypedExprKind::Continue => {
+            IrExprKind::Continue => {
                 if let Some((_, target)) = self.break_targets.last() {
                     self.out.push_str(&format!("  br label %{target}\n"));
                 }
                 self.terminated = true;
                 Ok(Value::unit())
             }
-            TypedExprKind::Error => Err(CodegenError::Unsupported(
+            IrExprKind::Error => Err(CodegenError::Unsupported(
                 "cannot generate code for an error node".into(),
             )),
         }
@@ -1742,9 +1760,9 @@ entry:
 
     fn gen_if(
         &mut self,
-        cond: &TypedExpr,
-        then_block: &TypedBlock,
-        else_branch: Option<&TypedExpr>,
+        cond: &IrExpr,
+        then_block: &IrBlock,
+        else_branch: Option<&IrExpr>,
         ty: &Ty,
     ) -> Result<Value, CodegenError> {
         let then_label = self.new_label();
@@ -1811,8 +1829,8 @@ entry:
 
     fn gen_match(
         &mut self,
-        scrutinee: &TypedExpr,
-        arms: &[saqima_typeck::TypedArm],
+        scrutinee: &IrExpr,
+        arms: &[IrArm],
         ty: &Ty,
     ) -> Result<Value, CodegenError> {
         if arms.is_empty() {
@@ -1871,7 +1889,7 @@ entry:
             )?;
             self.out.push_str(&format!("{}:\n", arm_labels[index]));
             self.terminated = false;
-            if let TypedPattern::Binding(local) = &arm.pattern {
+            if let IrPattern::Binding(local) = &arm.pattern {
                 if let Some((slot, local_ty)) = self.locals.get(local).cloned() {
                     let local_llvm_ty = self.llvm_ty(&local_ty)?;
                     self.out.push_str(&format!(
@@ -1880,7 +1898,7 @@ entry:
                     ));
                 }
             }
-            if let TypedPattern::EnumVariant {
+            if let IrPattern::EnumVariant {
                 variant, fields, ..
             } = &arm.pattern
             {
@@ -1898,10 +1916,7 @@ entry:
                 }
                 self.out.push_str(&format!("  br label %{merge_label}\n"));
             }
-            catch_all = matches!(
-                arm.pattern,
-                TypedPattern::Wildcard | TypedPattern::Binding(_)
-            );
+            catch_all = matches!(arm.pattern, IrPattern::Wildcard | IrPattern::Binding(_));
         }
 
         self.out.push_str(&format!("{merge_label}:\n"));
@@ -1919,7 +1934,7 @@ entry:
         }
     }
 
-    fn gen_try(&mut self, inner: &TypedExpr, result_ty: &Ty) -> Result<Value, CodegenError> {
+    fn gen_try(&mut self, inner: &IrExpr, result_ty: &Ty) -> Result<Value, CodegenError> {
         let value = self.gen_expr(inner)?;
         let Some((enum_name, enum_args)) = enum_parts(&value.ty) else {
             return Err(CodegenError::Unsupported(
@@ -2046,7 +2061,7 @@ entry:
 
     fn emit_pattern_branch(
         &mut self,
-        pattern: &TypedPattern,
+        pattern: &IrPattern,
         scrutinee: &Value,
         scrutinee_ty: &str,
         enum_slot: Option<&str>,
@@ -2054,11 +2069,11 @@ entry:
         next_label: &str,
     ) -> Result<(), CodegenError> {
         match pattern {
-            TypedPattern::Wildcard | TypedPattern::Binding(_) => {
+            IrPattern::Wildcard | IrPattern::Binding(_) => {
                 self.out.push_str(&format!("  br label %{arm_label}\n"));
                 Ok(())
             }
-            TypedPattern::Int(value) => {
+            IrPattern::Int(value) => {
                 let temp = self.new_temp();
                 self.out.push_str(&format!(
                     "  {temp} = icmp eq {scrutinee_ty} {}, {value}\n",
@@ -2069,7 +2084,7 @@ entry:
                 ));
                 Ok(())
             }
-            TypedPattern::Bool(value) => {
+            IrPattern::Bool(value) => {
                 let temp = self.new_temp();
                 self.out.push_str(&format!(
                     "  {temp} = icmp eq i1 {}, {value}\n",
@@ -2080,7 +2095,7 @@ entry:
                 ));
                 Ok(())
             }
-            TypedPattern::EnumVariant {
+            IrPattern::EnumVariant {
                 enum_name, variant, ..
             } => {
                 let info = self
@@ -2113,7 +2128,7 @@ entry:
                 ));
                 Ok(())
             }
-            TypedPattern::Struct { .. } => Err(CodegenError::Unsupported(
+            IrPattern::Struct { .. } => Err(CodegenError::Unsupported(
                 "struct patterns in codegen".into(),
             )),
         }
@@ -2125,7 +2140,7 @@ entry:
         scrutinee_ty: &Ty,
         enum_ty: &str,
         variant: &str,
-        fields: &[TypedPattern],
+        fields: &[IrPattern],
     ) -> Result<(), CodegenError> {
         let Some((enum_name, enum_args)) = enum_parts(scrutinee_ty) else {
             return Err(CodegenError::Unsupported(
@@ -2153,8 +2168,8 @@ entry:
         ));
         for (field_index, pattern) in fields.iter().enumerate() {
             match pattern {
-                TypedPattern::Wildcard => {}
-                TypedPattern::Binding(local) => {
+                IrPattern::Wildcard => {}
+                IrPattern::Binding(local) => {
                     let Some((local_slot, local_ty)) = self.locals.get(local).cloned() else {
                         continue;
                     };
@@ -2374,7 +2389,7 @@ entry:
         })
     }
 
-    fn gen_cast(&mut self, inner: &TypedExpr, target: &Ty) -> Result<Value, CodegenError> {
+    fn gen_cast(&mut self, inner: &IrExpr, target: &Ty) -> Result<Value, CodegenError> {
         let value = self.gen_expr(inner)?;
         let source_ty = value.ty.clone();
         let temp = self.new_temp();
@@ -2430,7 +2445,7 @@ entry:
         })
     }
 
-    fn gen_builtin(&mut self, name: &str, args: &[TypedExpr]) -> Result<Value, CodegenError> {
+    fn gen_builtin(&mut self, name: &str, args: &[IrExpr]) -> Result<Value, CodegenError> {
         let values = args
             .iter()
             .map(|arg| self.gen_expr(arg))
@@ -2652,8 +2667,8 @@ entry:
         &mut self,
         trait_name: &str,
         method: &str,
-        receiver: &TypedExpr,
-        args: &[TypedExpr],
+        receiver: &IrExpr,
+        args: &[IrExpr],
         result_ty: &Ty,
     ) -> Result<Value, CodegenError> {
         let value = self.gen_expr(receiver)?;
@@ -2771,7 +2786,7 @@ entry:
         &mut self,
         effect: &str,
         method: &str,
-        args: &[TypedExpr],
+        args: &[IrExpr],
         result_ty: &Ty,
     ) -> Result<Value, CodegenError> {
         let methods = self.effect_method_names(effect)?;
@@ -2818,8 +2833,8 @@ entry:
     fn gen_handle(
         &mut self,
         effect: &str,
-        handler: &TypedExpr,
-        body: &TypedBlock,
+        handler: &IrExpr,
+        body: &IrBlock,
         ty: &Ty,
     ) -> Result<Value, CodegenError> {
         let handler_value = self.gen_expr(handler)?;
@@ -2869,9 +2884,9 @@ entry:
         }
     }
 
-    fn gen_place(&mut self, expr: &TypedExpr) -> Result<String, CodegenError> {
+    fn gen_place(&mut self, expr: &IrExpr) -> Result<String, CodegenError> {
         match &expr.kind {
-            TypedExprKind::Local(id) => {
+            IrExprKind::Local(id) => {
                 let (slot, _) = self
                     .locals
                     .get(id)
@@ -2879,10 +2894,12 @@ entry:
                     .ok_or_else(|| CodegenError::Unsupported("unknown local place".into()))?;
                 Ok(slot)
             }
-            TypedExprKind::Field { base, index, .. } => {
+            IrExprKind::Field { base, index, .. } => {
                 let struct_ty = match &base.ty {
                     Ty::Struct(_) | Ty::Generic(_, _) => self.llvm_ty(&base.ty)?,
-                    Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => self.llvm_ty(inner)?,
+                    Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => {
+                        self.llvm_ty(inner.as_ref())?
+                    }
                     _ => {
                         return Err(CodegenError::Unsupported(
                             "field access on a non-struct".into(),
@@ -2902,14 +2919,14 @@ entry:
                 ));
                 Ok(temp)
             }
-            TypedExprKind::Index { base, index } => {
+            IrExprKind::Index { base, index } => {
                 let Ty::Array(element, len) = &base.ty else {
                     return Err(CodegenError::Unsupported(
                         "indexing a non-array place".into(),
                     ));
                 };
                 let array_ty = self.llvm_ty(&base.ty)?;
-                let element_ty = self.llvm_ty(element)?;
+                let element_ty = self.llvm_ty(element.as_ref())?;
                 let base_ptr = self.gen_place(base)?;
                 let index_value = self.gen_expr(index)?;
                 let index_bits = self.encode_i64(&index_value)?;
@@ -2920,7 +2937,7 @@ entry:
                 let _ = (len, element_ty);
                 Ok(temp)
             }
-            TypedExprKind::Unary {
+            IrExprKind::Unary {
                 op: UnOp::Deref,
                 expr: inner,
             } => Ok(self.gen_expr(inner)?.operand),
@@ -3017,9 +3034,9 @@ entry:
 }
 
 struct FunctionResolver {
-    definitions: BTreeMap<(String, String), TypedFunction>,
-    resolved: BTreeMap<String, TypedFunction>,
-    queue: Vec<TypedFunction>,
+    definitions: BTreeMap<(String, String), IrFunction>,
+    resolved: BTreeMap<String, IrFunction>,
+    queue: Vec<IrFunction>,
     local_module: String,
     trait_impl_modules: BTreeMap<String, String>,
 }
@@ -3077,9 +3094,7 @@ impl FunctionResolver {
     }
 }
 
-fn resolve_program(
-    program: &TypedProgram,
-) -> Result<BTreeMap<String, TypedFunction>, CodegenError> {
+fn resolve_program(program: &IrProgram) -> Result<BTreeMap<String, IrFunction>, CodegenError> {
     let mut definitions = BTreeMap::new();
     for function in program.functions.values() {
         definitions.insert(
@@ -3118,7 +3133,7 @@ fn resolve_program(
         );
     }
 
-    let seeds: Vec<TypedFunction> = definitions
+    let seeds: Vec<IrFunction> = definitions
         .iter()
         .filter(|((module, _), function)| {
             module == &program.module && function.generic_params.is_empty()
@@ -3140,33 +3155,30 @@ fn resolve_program(
     Ok(resolver.resolved)
 }
 
-fn rewrite_block(
-    block: &mut TypedBlock,
-    resolver: &mut FunctionResolver,
-) -> Result<(), CodegenError> {
+fn rewrite_block(block: &mut IrBlock, resolver: &mut FunctionResolver) -> Result<(), CodegenError> {
     for stmt in &mut block.stmts {
         match stmt {
-            TypedStmt::Let { init, .. } => {
+            IrStmt::Let { init, .. } => {
                 if let Some(init) = init {
                     rewrite_expr(init, resolver)?;
                 }
             }
-            TypedStmt::Expr(expr) => rewrite_expr(expr, resolver)?,
-            TypedStmt::While { cond, body, .. } => {
+            IrStmt::Expr(expr) => rewrite_expr(expr, resolver)?,
+            IrStmt::While { cond, body, .. } => {
                 rewrite_expr(cond, resolver)?;
                 rewrite_block(body, resolver)?;
             }
-            TypedStmt::Loop { body, .. } => rewrite_block(body, resolver)?,
-            TypedStmt::For { iter, body, .. } => {
+            IrStmt::Loop { body, .. } => rewrite_block(body, resolver)?,
+            IrStmt::For { iter, body, .. } => {
                 rewrite_expr(iter, resolver)?;
                 rewrite_block(body, resolver)?;
             }
-            TypedStmt::Return(value, _) => {
+            IrStmt::Return(value) => {
                 if let Some(value) = value {
                     rewrite_expr(value, resolver)?;
                 }
             }
-            TypedStmt::Break(_) | TypedStmt::Continue(_) => {}
+            IrStmt::Break | IrStmt::Continue => {}
         }
     }
     if let Some(tail) = &mut block.tail {
@@ -3175,9 +3187,9 @@ fn rewrite_block(
     Ok(())
 }
 
-fn rewrite_expr(expr: &mut TypedExpr, resolver: &mut FunctionResolver) -> Result<(), CodegenError> {
+fn rewrite_expr(expr: &mut IrExpr, resolver: &mut FunctionResolver) -> Result<(), CodegenError> {
     match &mut expr.kind {
-        TypedExprKind::Call {
+        IrExprKind::Call {
             module,
             function,
             args,
@@ -3239,57 +3251,57 @@ fn rewrite_expr(expr: &mut TypedExpr, resolver: &mut FunctionResolver) -> Result
                 type_args.clear();
             }
         }
-        TypedExprKind::Builtin { args, .. } => {
+        IrExprKind::Builtin { args, .. } => {
             for arg in args {
                 rewrite_expr(arg, resolver)?;
             }
         }
-        TypedExprKind::DynamicCall { receiver, args, .. } => {
+        IrExprKind::DynamicCall { receiver, args, .. } => {
             rewrite_expr(receiver, resolver)?;
             for arg in args {
                 rewrite_expr(arg, resolver)?;
             }
         }
-        TypedExprKind::DynCoerce { expr, .. } => rewrite_expr(expr, resolver)?,
-        TypedExprKind::EffectCall { args, .. } => {
+        IrExprKind::DynCoerce { expr, .. } => rewrite_expr(expr, resolver)?,
+        IrExprKind::EffectCall { args, .. } => {
             for arg in args {
                 rewrite_expr(arg, resolver)?;
             }
         }
-        TypedExprKind::HandleEffect { handler, body, .. } => {
+        IrExprKind::HandleEffect { handler, body, .. } => {
             rewrite_expr(handler, resolver)?;
             rewrite_block(body, resolver)?;
         }
-        TypedExprKind::Binary { lhs, rhs, .. } => {
+        IrExprKind::Binary { lhs, rhs, .. } => {
             rewrite_expr(lhs, resolver)?;
             rewrite_expr(rhs, resolver)?;
         }
-        TypedExprKind::Unary { expr, .. } => rewrite_expr(expr, resolver)?,
-        TypedExprKind::Assign { target, value } => {
+        IrExprKind::Unary { expr, .. } => rewrite_expr(expr, resolver)?,
+        IrExprKind::Assign { target, value } => {
             rewrite_expr(target, resolver)?;
             rewrite_expr(value, resolver)?;
         }
-        TypedExprKind::Field { base, .. } => rewrite_expr(base, resolver)?,
-        TypedExprKind::Index { base, index } => {
+        IrExprKind::Field { base, .. } => rewrite_expr(base, resolver)?,
+        IrExprKind::Index { base, index } => {
             rewrite_expr(base, resolver)?;
             rewrite_expr(index, resolver)?;
         }
-        TypedExprKind::Array(items) => {
+        IrExprKind::Array(items) => {
             for item in items {
                 rewrite_expr(item, resolver)?;
             }
         }
-        TypedExprKind::StructInit { fields, .. } => {
+        IrExprKind::StructInit { fields, .. } => {
             for (_, value) in fields {
                 rewrite_expr(value, resolver)?;
             }
         }
-        TypedExprKind::EnumInit { fields, .. } => {
+        IrExprKind::EnumInit { fields, .. } => {
             for value in fields {
                 rewrite_expr(value, resolver)?;
             }
         }
-        TypedExprKind::If {
+        IrExprKind::If {
             cond,
             then_block,
             else_branch,
@@ -3300,7 +3312,7 @@ fn rewrite_expr(expr: &mut TypedExpr, resolver: &mut FunctionResolver) -> Result
                 rewrite_expr(else_branch, resolver)?;
             }
         }
-        TypedExprKind::Match { scrutinee, arms } => {
+        IrExprKind::Match { scrutinee, arms } => {
             rewrite_expr(scrutinee, resolver)?;
             for arm in arms {
                 if let Some(guard) = &mut arm.guard {
@@ -3309,27 +3321,25 @@ fn rewrite_expr(expr: &mut TypedExpr, resolver: &mut FunctionResolver) -> Result
                 rewrite_expr(&mut arm.body, resolver)?;
             }
         }
-        TypedExprKind::Block(block) => rewrite_block(block, resolver)?,
-        TypedExprKind::Cast { expr } => rewrite_expr(expr, resolver)?,
-        TypedExprKind::Await { expr } | TypedExprKind::Try { expr } => {
-            rewrite_expr(expr, resolver)?
-        }
-        TypedExprKind::Return(value) => {
+        IrExprKind::Block(block) => rewrite_block(block, resolver)?,
+        IrExprKind::Cast { expr } => rewrite_expr(expr, resolver)?,
+        IrExprKind::Await { expr } | IrExprKind::Try { expr } => rewrite_expr(expr, resolver)?,
+        IrExprKind::Return(value) => {
             if let Some(value) = value {
                 rewrite_expr(value, resolver)?;
             }
         }
-        TypedExprKind::Unit
-        | TypedExprKind::Int(_)
-        | TypedExprKind::Float(_)
-        | TypedExprKind::Bool(_)
-        | TypedExprKind::Char(_)
-        | TypedExprKind::Str(_)
-        | TypedExprKind::Local(_)
-        | TypedExprKind::Function(_)
-        | TypedExprKind::Break
-        | TypedExprKind::Continue
-        | TypedExprKind::Error => {}
+        IrExprKind::Unit
+        | IrExprKind::Int(_)
+        | IrExprKind::Float(_)
+        | IrExprKind::Bool(_)
+        | IrExprKind::Char(_)
+        | IrExprKind::Str(_)
+        | IrExprKind::Local(_)
+        | IrExprKind::Function(_)
+        | IrExprKind::Break
+        | IrExprKind::Continue
+        | IrExprKind::Error => {}
     }
     Ok(())
 }
@@ -3366,7 +3376,7 @@ fn align_up(value: usize, align: usize) -> usize {
     }
 }
 
-fn type_size_align(program: &TypedProgram, ty: &Ty) -> Result<(usize, usize), CodegenError> {
+fn type_size_align(program: &IrProgram, ty: &Ty) -> Result<(usize, usize), CodegenError> {
     Ok(match ty {
         Ty::Unit | Ty::Bool | Ty::I8 | Ty::U8 => (1, 1),
         Ty::I16 | Ty::U16 => (2, 2),
@@ -3420,7 +3430,7 @@ fn type_size_align(program: &TypedProgram, ty: &Ty) -> Result<(usize, usize), Co
 }
 
 fn struct_layout(
-    program: &TypedProgram,
+    program: &IrProgram,
     name: &str,
     args: &[Ty],
 ) -> Result<(usize, usize, Vec<usize>), CodegenError> {
@@ -3449,7 +3459,7 @@ fn struct_layout(
 type EnumPayloadLayout = (usize, usize, Vec<Vec<(Ty, usize)>>);
 
 fn enum_payload_layout(
-    program: &TypedProgram,
+    program: &IrProgram,
     name: &str,
     args: &[Ty],
 ) -> Result<EnumPayloadLayout, CodegenError> {
@@ -3558,7 +3568,7 @@ fn instantiate_enum_variants(
         .collect())
 }
 
-fn collect_function_types(function: &TypedFunction, queue: &mut Vec<Ty>) {
+fn collect_function_types(function: &IrFunction, queue: &mut Vec<Ty>) {
     for param in &function.params {
         queue.push(param.ty.clone());
     }
@@ -3569,30 +3579,30 @@ fn collect_function_types(function: &TypedFunction, queue: &mut Vec<Ty>) {
     collect_block_types(&function.body, queue);
 }
 
-fn collect_block_types(block: &TypedBlock, queue: &mut Vec<Ty>) {
+fn collect_block_types(block: &IrBlock, queue: &mut Vec<Ty>) {
     for stmt in &block.stmts {
         match stmt {
-            TypedStmt::Let { init, .. } => {
+            IrStmt::Let { init, .. } => {
                 if let Some(init) = init {
                     collect_expr_types(init, queue);
                 }
             }
-            TypedStmt::Expr(expr) => collect_expr_types(expr, queue),
-            TypedStmt::While { cond, body, .. } => {
+            IrStmt::Expr(expr) => collect_expr_types(expr, queue),
+            IrStmt::While { cond, body, .. } => {
                 collect_expr_types(cond, queue);
                 collect_block_types(body, queue);
             }
-            TypedStmt::Loop { body, .. } => collect_block_types(body, queue),
-            TypedStmt::For { iter, body, .. } => {
+            IrStmt::Loop { body, .. } => collect_block_types(body, queue),
+            IrStmt::For { iter, body, .. } => {
                 collect_expr_types(iter, queue);
                 collect_block_types(body, queue);
             }
-            TypedStmt::Return(value, _) => {
+            IrStmt::Return(value) => {
                 if let Some(value) = value {
                     collect_expr_types(value, queue);
                 }
             }
-            TypedStmt::Break(_) | TypedStmt::Continue(_) => {}
+            IrStmt::Break | IrStmt::Continue => {}
         }
     }
     if let Some(tail) = &block.tail {
@@ -3600,10 +3610,10 @@ fn collect_block_types(block: &TypedBlock, queue: &mut Vec<Ty>) {
     }
 }
 
-fn collect_expr_types(expr: &TypedExpr, queue: &mut Vec<Ty>) {
+fn collect_expr_types(expr: &IrExpr, queue: &mut Vec<Ty>) {
     queue.push(expr.ty.clone());
     match &expr.kind {
-        TypedExprKind::Call {
+        IrExprKind::Call {
             args, type_args, ..
         } => {
             for arg in args {
@@ -3611,47 +3621,47 @@ fn collect_expr_types(expr: &TypedExpr, queue: &mut Vec<Ty>) {
             }
             queue.extend(type_args.iter().cloned());
         }
-        TypedExprKind::Builtin { args, .. } => {
+        IrExprKind::Builtin { args, .. } => {
             for arg in args {
                 collect_expr_types(arg, queue);
             }
         }
-        TypedExprKind::DynamicCall { receiver, args, .. } => {
+        IrExprKind::DynamicCall { receiver, args, .. } => {
             collect_expr_types(receiver, queue);
             for arg in args {
                 collect_expr_types(arg, queue);
             }
         }
-        TypedExprKind::DynCoerce { expr, .. } => collect_expr_types(expr, queue),
-        TypedExprKind::EffectCall { args, .. } => {
+        IrExprKind::DynCoerce { expr, .. } => collect_expr_types(expr, queue),
+        IrExprKind::EffectCall { args, .. } => {
             for arg in args {
                 collect_expr_types(arg, queue);
             }
         }
-        TypedExprKind::HandleEffect { handler, body, .. } => {
+        IrExprKind::HandleEffect { handler, body, .. } => {
             collect_expr_types(handler, queue);
             collect_block_types(body, queue);
         }
-        TypedExprKind::Binary { lhs, rhs, .. } => {
+        IrExprKind::Binary { lhs, rhs, .. } => {
             collect_expr_types(lhs, queue);
             collect_expr_types(rhs, queue);
         }
-        TypedExprKind::Unary { expr, .. } => collect_expr_types(expr, queue),
-        TypedExprKind::Assign { target, value } => {
+        IrExprKind::Unary { expr, .. } => collect_expr_types(expr, queue),
+        IrExprKind::Assign { target, value } => {
             collect_expr_types(target, queue);
             collect_expr_types(value, queue);
         }
-        TypedExprKind::Field { base, .. } => collect_expr_types(base, queue),
-        TypedExprKind::Index { base, index } => {
+        IrExprKind::Field { base, .. } => collect_expr_types(base, queue),
+        IrExprKind::Index { base, index } => {
             collect_expr_types(base, queue);
             collect_expr_types(index, queue);
         }
-        TypedExprKind::Array(items) => {
+        IrExprKind::Array(items) => {
             for item in items {
                 collect_expr_types(item, queue);
             }
         }
-        TypedExprKind::StructInit {
+        IrExprKind::StructInit {
             type_args, fields, ..
         } => {
             queue.extend(type_args.iter().cloned());
@@ -3659,7 +3669,7 @@ fn collect_expr_types(expr: &TypedExpr, queue: &mut Vec<Ty>) {
                 collect_expr_types(value, queue);
             }
         }
-        TypedExprKind::EnumInit {
+        IrExprKind::EnumInit {
             type_args, fields, ..
         } => {
             queue.extend(type_args.iter().cloned());
@@ -3667,7 +3677,7 @@ fn collect_expr_types(expr: &TypedExpr, queue: &mut Vec<Ty>) {
                 collect_expr_types(value, queue);
             }
         }
-        TypedExprKind::If {
+        IrExprKind::If {
             cond,
             then_block,
             else_branch,
@@ -3678,7 +3688,7 @@ fn collect_expr_types(expr: &TypedExpr, queue: &mut Vec<Ty>) {
                 collect_expr_types(else_branch, queue);
             }
         }
-        TypedExprKind::Match { scrutinee, arms } => {
+        IrExprKind::Match { scrutinee, arms } => {
             collect_expr_types(scrutinee, queue);
             for arm in arms {
                 if let Some(guard) = &arm.guard {
@@ -3687,18 +3697,16 @@ fn collect_expr_types(expr: &TypedExpr, queue: &mut Vec<Ty>) {
                 collect_expr_types(&arm.body, queue);
             }
         }
-        TypedExprKind::Block(block) => collect_block_types(block, queue),
-        TypedExprKind::Cast { expr } => collect_expr_types(expr, queue),
-        TypedExprKind::Await { expr } | TypedExprKind::Try { expr } => {
-            collect_expr_types(expr, queue)
-        }
-        TypedExprKind::Return(Some(value)) => collect_expr_types(value, queue),
-        TypedExprKind::Return(None) => {}
+        IrExprKind::Block(block) => collect_block_types(block, queue),
+        IrExprKind::Cast { expr } => collect_expr_types(expr, queue),
+        IrExprKind::Await { expr } | IrExprKind::Try { expr } => collect_expr_types(expr, queue),
+        IrExprKind::Return(Some(value)) => collect_expr_types(value, queue),
+        IrExprKind::Return(None) => {}
         _ => {}
     }
 }
 
-fn signature_from_typed(function: &TypedFunction) -> saqima_typeck::FnSig {
+fn signature_from_typed(function: &IrFunction) -> saqima_typeck::FnSig {
     saqima_typeck::FnSig {
         module: function.module.clone(),
         name: function.name.clone(),
@@ -3717,10 +3725,10 @@ fn signature_from_typed(function: &TypedFunction) -> saqima_typeck::FnSig {
 }
 
 fn substitute_function(
-    definition: &TypedFunction,
+    definition: &IrFunction,
     substitution: &BTreeMap<String, Ty>,
     name: String,
-) -> TypedFunction {
+) -> IrFunction {
     let mut function = definition.clone();
     function.name = name;
     function.generic_params.clear();
@@ -3728,7 +3736,7 @@ fn substitute_function(
     function.params = definition
         .params
         .iter()
-        .map(|param| saqima_typeck::TypedParam {
+        .map(|param| IrParam {
             name: param.name.clone(),
             ty: substitute_ty(&param.ty, substitution),
         })
@@ -3748,34 +3756,34 @@ fn substitute_function(
     function
 }
 
-fn substitute_block(block: &TypedBlock, substitution: &BTreeMap<String, Ty>) -> TypedBlock {
+fn substitute_block(block: &IrBlock, substitution: &BTreeMap<String, Ty>) -> IrBlock {
     let mut block = block.clone();
     block.ty = substitute_ty(&block.ty, substitution);
     for stmt in &mut block.stmts {
         match stmt {
-            TypedStmt::Let { init, .. } => {
+            IrStmt::Let { init, .. } => {
                 if let Some(init) = init {
                     substitute_expr(init, substitution);
                 }
             }
-            TypedStmt::Expr(expr) => substitute_expr(expr, substitution),
-            TypedStmt::While { cond, body, .. } => {
+            IrStmt::Expr(expr) => substitute_expr(expr, substitution),
+            IrStmt::While { cond, body, .. } => {
                 substitute_expr(cond, substitution);
                 *body = substitute_block(body, substitution);
             }
-            TypedStmt::Loop { body, .. } => {
+            IrStmt::Loop { body, .. } => {
                 *body = substitute_block(body, substitution);
             }
-            TypedStmt::For { iter, body, .. } => {
+            IrStmt::For { iter, body, .. } => {
                 substitute_expr(iter, substitution);
                 *body = substitute_block(body, substitution);
             }
-            TypedStmt::Return(value, _) => {
+            IrStmt::Return(value) => {
                 if let Some(value) = value {
                     substitute_expr(value, substitution);
                 }
             }
-            TypedStmt::Break(_) | TypedStmt::Continue(_) => {}
+            IrStmt::Break | IrStmt::Continue => {}
         }
     }
     if let Some(tail) = &mut block.tail {
@@ -3784,10 +3792,10 @@ fn substitute_block(block: &TypedBlock, substitution: &BTreeMap<String, Ty>) -> 
     block
 }
 
-fn substitute_expr(expr: &mut TypedExpr, substitution: &BTreeMap<String, Ty>) {
+fn substitute_expr(expr: &mut IrExpr, substitution: &BTreeMap<String, Ty>) {
     expr.ty = substitute_ty(&expr.ty, substitution);
     match &mut expr.kind {
-        TypedExprKind::Call {
+        IrExprKind::Call {
             args, type_args, ..
         } => {
             for arg in args {
@@ -3797,47 +3805,47 @@ fn substitute_expr(expr: &mut TypedExpr, substitution: &BTreeMap<String, Ty>) {
                 *ty = substitute_ty(ty, substitution);
             }
         }
-        TypedExprKind::Builtin { args, .. } => {
+        IrExprKind::Builtin { args, .. } => {
             for arg in args {
                 substitute_expr(arg, substitution);
             }
         }
-        TypedExprKind::DynamicCall { receiver, args, .. } => {
+        IrExprKind::DynamicCall { receiver, args, .. } => {
             substitute_expr(receiver, substitution);
             for arg in args {
                 substitute_expr(arg, substitution);
             }
         }
-        TypedExprKind::DynCoerce { expr, .. } => substitute_expr(expr, substitution),
-        TypedExprKind::EffectCall { args, .. } => {
+        IrExprKind::DynCoerce { expr, .. } => substitute_expr(expr, substitution),
+        IrExprKind::EffectCall { args, .. } => {
             for arg in args {
                 substitute_expr(arg, substitution);
             }
         }
-        TypedExprKind::HandleEffect { handler, body, .. } => {
+        IrExprKind::HandleEffect { handler, body, .. } => {
             substitute_expr(handler, substitution);
             *body = substitute_block(body, substitution);
         }
-        TypedExprKind::Binary { lhs, rhs, .. } => {
+        IrExprKind::Binary { lhs, rhs, .. } => {
             substitute_expr(lhs, substitution);
             substitute_expr(rhs, substitution);
         }
-        TypedExprKind::Unary { expr, .. } => substitute_expr(expr, substitution),
-        TypedExprKind::Assign { target, value } => {
+        IrExprKind::Unary { expr, .. } => substitute_expr(expr, substitution),
+        IrExprKind::Assign { target, value } => {
             substitute_expr(target, substitution);
             substitute_expr(value, substitution);
         }
-        TypedExprKind::Field { base, .. } => substitute_expr(base, substitution),
-        TypedExprKind::Index { base, index } => {
+        IrExprKind::Field { base, .. } => substitute_expr(base, substitution),
+        IrExprKind::Index { base, index } => {
             substitute_expr(base, substitution);
             substitute_expr(index, substitution);
         }
-        TypedExprKind::Array(items) => {
+        IrExprKind::Array(items) => {
             for item in items {
                 substitute_expr(item, substitution);
             }
         }
-        TypedExprKind::StructInit {
+        IrExprKind::StructInit {
             type_args, fields, ..
         } => {
             for ty in type_args.iter_mut() {
@@ -3847,7 +3855,7 @@ fn substitute_expr(expr: &mut TypedExpr, substitution: &BTreeMap<String, Ty>) {
                 substitute_expr(value, substitution);
             }
         }
-        TypedExprKind::EnumInit {
+        IrExprKind::EnumInit {
             type_args, fields, ..
         } => {
             for ty in type_args.iter_mut() {
@@ -3857,7 +3865,7 @@ fn substitute_expr(expr: &mut TypedExpr, substitution: &BTreeMap<String, Ty>) {
                 substitute_expr(value, substitution);
             }
         }
-        TypedExprKind::If {
+        IrExprKind::If {
             cond,
             then_block,
             else_branch,
@@ -3868,7 +3876,7 @@ fn substitute_expr(expr: &mut TypedExpr, substitution: &BTreeMap<String, Ty>) {
                 substitute_expr(else_branch, substitution);
             }
         }
-        TypedExprKind::Match { scrutinee, arms } => {
+        IrExprKind::Match { scrutinee, arms } => {
             substitute_expr(scrutinee, substitution);
             for arm in arms {
                 if let Some(guard) = &mut arm.guard {
@@ -3877,15 +3885,15 @@ fn substitute_expr(expr: &mut TypedExpr, substitution: &BTreeMap<String, Ty>) {
                 substitute_expr(&mut arm.body, substitution);
             }
         }
-        TypedExprKind::Block(block) => {
+        IrExprKind::Block(block) => {
             *block = substitute_block(block, substitution);
         }
-        TypedExprKind::Cast { expr } => substitute_expr(expr, substitution),
-        TypedExprKind::Await { expr } | TypedExprKind::Try { expr } => {
+        IrExprKind::Cast { expr } => substitute_expr(expr, substitution),
+        IrExprKind::Await { expr } | IrExprKind::Try { expr } => {
             substitute_expr(expr, substitution)
         }
-        TypedExprKind::Return(Some(value)) => substitute_expr(value, substitution),
-        TypedExprKind::Return(None) => {}
+        IrExprKind::Return(Some(value)) => substitute_expr(value, substitution),
+        IrExprKind::Return(None) => {}
         _ => {}
     }
 }
@@ -3998,40 +4006,40 @@ fn bit_width(ty: &Ty) -> u32 {
     }
 }
 
-fn async_has_nested_return(block: &TypedBlock, top: bool) -> bool {
+fn async_has_nested_return(block: &IrBlock, top: bool) -> bool {
     for stmt in &block.stmts {
         match stmt {
-            TypedStmt::Return(_, _) => {
+            IrStmt::Return(_) => {
                 if !top {
                     return true;
                 }
             }
-            TypedStmt::Let { init, .. } => {
+            IrStmt::Let { init, .. } => {
                 if init.as_ref().is_some_and(expr_has_return) {
                     return true;
                 }
             }
-            TypedStmt::Expr(expr) => {
+            IrStmt::Expr(expr) => {
                 if expr_has_return(expr) {
                     return true;
                 }
             }
-            TypedStmt::While { cond, body, .. } => {
+            IrStmt::While { cond, body, .. } => {
                 if expr_has_return(cond) || async_has_nested_return(body, false) {
                     return true;
                 }
             }
-            TypedStmt::Loop { body, .. } => {
+            IrStmt::Loop { body, .. } => {
                 if async_has_nested_return(body, false) {
                     return true;
                 }
             }
-            TypedStmt::For { iter, body, .. } => {
+            IrStmt::For { iter, body, .. } => {
                 if expr_has_return(iter) || async_has_nested_return(body, false) {
                     return true;
                 }
             }
-            TypedStmt::Break(_) | TypedStmt::Continue(_) => {}
+            IrStmt::Break | IrStmt::Continue => {}
         }
     }
     block
@@ -4040,32 +4048,30 @@ fn async_has_nested_return(block: &TypedBlock, top: bool) -> bool {
         .is_some_and(|tail| expr_has_return(tail))
 }
 
-fn expr_has_return(expr: &TypedExpr) -> bool {
+fn expr_has_return(expr: &IrExpr) -> bool {
     match &expr.kind {
-        TypedExprKind::Return(_) => true,
-        TypedExprKind::Call { args, .. }
-        | TypedExprKind::Builtin { args, .. }
-        | TypedExprKind::EffectCall { args, .. } => args.iter().any(expr_has_return),
-        TypedExprKind::DynamicCall { receiver, args, .. } => {
+        IrExprKind::Return(_) => true,
+        IrExprKind::Call { args, .. }
+        | IrExprKind::Builtin { args, .. }
+        | IrExprKind::EffectCall { args, .. } => args.iter().any(expr_has_return),
+        IrExprKind::DynamicCall { receiver, args, .. } => {
             expr_has_return(receiver) || args.iter().any(expr_has_return)
         }
-        TypedExprKind::Binary { lhs, rhs, .. } => expr_has_return(lhs) || expr_has_return(rhs),
-        TypedExprKind::Unary { expr, .. }
-        | TypedExprKind::Cast { expr }
-        | TypedExprKind::Await { expr }
-        | TypedExprKind::Try { expr }
-        | TypedExprKind::DynCoerce { expr, .. } => expr_has_return(expr),
-        TypedExprKind::Assign { target, value } => {
-            expr_has_return(target) || expr_has_return(value)
-        }
-        TypedExprKind::Field { base, .. } => expr_has_return(base),
-        TypedExprKind::Index { base, index } => expr_has_return(base) || expr_has_return(index),
-        TypedExprKind::Array(items) => items.iter().any(expr_has_return),
-        TypedExprKind::StructInit { fields, .. } => {
+        IrExprKind::Binary { lhs, rhs, .. } => expr_has_return(lhs) || expr_has_return(rhs),
+        IrExprKind::Unary { expr, .. }
+        | IrExprKind::Cast { expr }
+        | IrExprKind::Await { expr }
+        | IrExprKind::Try { expr }
+        | IrExprKind::DynCoerce { expr, .. } => expr_has_return(expr),
+        IrExprKind::Assign { target, value } => expr_has_return(target) || expr_has_return(value),
+        IrExprKind::Field { base, .. } => expr_has_return(base),
+        IrExprKind::Index { base, index } => expr_has_return(base) || expr_has_return(index),
+        IrExprKind::Array(items) => items.iter().any(expr_has_return),
+        IrExprKind::StructInit { fields, .. } => {
             fields.iter().any(|(_, value)| expr_has_return(value))
         }
-        TypedExprKind::EnumInit { fields, .. } => fields.iter().any(expr_has_return),
-        TypedExprKind::If {
+        IrExprKind::EnumInit { fields, .. } => fields.iter().any(expr_has_return),
+        IrExprKind::If {
             cond,
             then_block,
             else_branch,
@@ -4076,41 +4082,41 @@ fn expr_has_return(expr: &TypedExpr) -> bool {
                     .as_ref()
                     .is_some_and(|expr| expr_has_return(expr))
         }
-        TypedExprKind::Match { scrutinee, arms } => {
+        IrExprKind::Match { scrutinee, arms } => {
             expr_has_return(scrutinee)
                 || arms.iter().any(|arm| {
                     arm.guard.as_ref().is_some_and(expr_has_return) || expr_has_return(&arm.body)
                 })
         }
-        TypedExprKind::Block(block) | TypedExprKind::HandleEffect { body: block, .. } => {
+        IrExprKind::Block(block) | IrExprKind::HandleEffect { body: block, .. } => {
             async_has_nested_return(block, false)
         }
         _ => false,
     }
 }
 
-fn count_async_awaits(block: &TypedBlock) -> usize {
+fn count_async_awaits(block: &IrBlock) -> usize {
     async_await_kinds(block).len()
 }
 
-fn async_await_kinds(block: &TypedBlock) -> Vec<bool> {
+fn async_await_kinds(block: &IrBlock) -> Vec<bool> {
     let mut kinds = Vec::new();
     for stmt in &block.stmts {
         match stmt {
-            TypedStmt::Let {
+            IrStmt::Let {
                 init: Some(expr), ..
             } => {
-                if let TypedExprKind::Await { expr } = &expr.kind {
+                if let IrExprKind::Await { expr } = &expr.kind {
                     kinds.push(is_yield_inner(expr));
                 }
             }
-            TypedStmt::Expr(expr) => {
-                if let TypedExprKind::Await { expr } = &expr.kind {
+            IrStmt::Expr(expr) => {
+                if let IrExprKind::Await { expr } = &expr.kind {
                     kinds.push(is_yield_inner(expr));
                 }
             }
-            TypedStmt::Return(Some(expr), _) => {
-                if let TypedExprKind::Await { expr } = &expr.kind {
+            IrStmt::Return(Some(expr)) => {
+                if let IrExprKind::Await { expr } = &expr.kind {
                     kinds.push(is_yield_inner(expr));
                 }
             }
@@ -4118,18 +4124,18 @@ fn async_await_kinds(block: &TypedBlock) -> Vec<bool> {
         }
     }
     if let Some(tail) = &block.tail {
-        if let TypedExprKind::Await { expr } = &tail.kind {
+        if let IrExprKind::Await { expr } = &tail.kind {
             kinds.push(is_yield_inner(expr));
         }
     }
     kinds
 }
 
-fn is_yield_inner(expr: &TypedExpr) -> bool {
-    matches!(&expr.kind, TypedExprKind::Builtin { name, .. } if name == "yield_now")
+fn is_yield_inner(expr: &IrExpr) -> bool {
+    matches!(&expr.kind, IrExprKind::Builtin { name, .. } if name == "yield_now")
 }
 
-fn is_yield_await(function: &TypedFunction, index: usize) -> bool {
+fn is_yield_await(function: &IrFunction, index: usize) -> bool {
     async_await_kinds(&function.body)
         .get(index.saturating_sub(1))
         .copied()
@@ -4192,6 +4198,7 @@ fn saqima_abi_target() -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::process::Command;
 
     use saqima_parser::parse_module;
@@ -4209,6 +4216,10 @@ mod tests {
             checked.diagnostics
         );
         checked.program.expect("typed program")
+    }
+
+    fn canonical(source: &str) -> CanonicalModule {
+        CanonicalModule::from_typed(&typed(source))
     }
 
     fn options() -> CodegenOptions {
@@ -4230,6 +4241,139 @@ mod tests {
             result.status.code().unwrap_or(-1),
             String::from_utf8_lossy(&result.stdout).to_string(),
         )
+    }
+
+    #[test]
+    fn canonical_ir_emits_and_runs() {
+        let module = canonical(
+            r#"
+            module demo;
+            fn twice(value: i32) -> i32 { value * 2 }
+            fn main() -> i32 { twice(21) }
+            "#,
+        );
+        let ir = emit_llvm_ir_from_canonical(&module, &options()).unwrap();
+        assert!(ir.contains("define i32 @saq_demo_twice(i32 %arg0)"));
+        assert!(ir.contains("call i32 @saq_demo_twice(i32 21)"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("canonical");
+        compile_ir_text_to_executable(&ir, &options(), &output).unwrap();
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn canonical_ir_roundtrips_through_json() {
+        let module = canonical("module demo; fn main() -> i32 { 7 }");
+        let encoded = module.to_json().unwrap();
+        let decoded = CanonicalModule::from_json(&encoded).unwrap();
+        assert_eq!(module.program, decoded.program);
+        let ir = emit_llvm_ir_from_canonical(&decoded, &options()).unwrap();
+        assert!(ir.contains("define i32 @main()"));
+    }
+
+    #[test]
+    fn canonical_ir_rejects_error_nodes() {
+        let mut module = canonical("module demo; fn main() -> i32 { 0 }");
+        let main = module.program.functions.get_mut("main").unwrap();
+        main.body.tail = Some(Box::new(IrExpr {
+            kind: IrExprKind::Error,
+            ty: Ty::I32,
+        }));
+        let error = emit_llvm_ir_from_canonical(&module, &options()).unwrap_err();
+        assert!(error.to_string().contains("error node"));
+    }
+
+    fn canonical_app_calling_lib(declare_external: bool) -> CanonicalModule {
+        let mut app = canonical("module demo.app; fn main() -> i32 { 0 }");
+        app.module = "demo.app".to_string();
+        app.program.module = "demo.app".to_string();
+        let main = app.program.functions.get_mut("main").unwrap();
+        main.module = "demo.app".to_string();
+        main.body.tail = Some(Box::new(IrExpr {
+            kind: IrExprKind::Call {
+                module: "demo.lib".to_string(),
+                function: "add".to_string(),
+                args: vec![
+                    IrExpr {
+                        kind: IrExprKind::Int(40),
+                        ty: Ty::I32,
+                    },
+                    IrExpr {
+                        kind: IrExprKind::Int(2),
+                        ty: Ty::I32,
+                    },
+                ],
+                type_args: Vec::new(),
+            },
+            ty: Ty::I32,
+        }));
+        main.body.ty = Ty::I32;
+        if declare_external {
+            app.program.externals.insert(
+                "add".to_string(),
+                saqima_typeck::FnSig {
+                    module: "demo.lib".to_string(),
+                    name: "add".to_string(),
+                    params: vec![Ty::I32, Ty::I32],
+                    ret: Ty::I32,
+                    effects: BTreeSet::new(),
+                    generic_params: Vec::new(),
+                    generic_bounds: BTreeMap::new(),
+                    is_async: false,
+                    is_public: true,
+                },
+            );
+        }
+        app
+    }
+
+    #[test]
+    fn links_two_canonical_modules() {
+        let lib = canonical(
+            r#"
+            module demo.lib;
+            pub fn add(a: i32, b: i32) -> i32 { a + b }
+            "#,
+        );
+        let app = canonical_app_calling_lib(true);
+        let dir = tempfile::tempdir().unwrap();
+        let lib_ir = dir.path().join("lib.ll");
+        let app_ir = dir.path().join("app.ll");
+        let lib_options = CodegenOptions {
+            effect_runtime: false,
+            ..options()
+        };
+        std::fs::write(
+            &lib_ir,
+            emit_llvm_ir_from_canonical(&lib, &lib_options).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &app_ir,
+            emit_llvm_ir_from_canonical(&app, &options()).unwrap(),
+        )
+        .unwrap();
+        let output = dir.path().join("linked");
+        link_llvm_ir(&[lib_ir, app_ir], &output, &options()).unwrap();
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn linking_without_an_external_declaration_fails() {
+        let app = canonical_app_calling_lib(false);
+        let dir = tempfile::tempdir().unwrap();
+        let app_ir = dir.path().join("app.ll");
+        std::fs::write(
+            &app_ir,
+            emit_llvm_ir_from_canonical(&app, &options()).unwrap(),
+        )
+        .unwrap();
+        let output = dir.path().join("linked");
+        let error = link_llvm_ir(&[app_ir], &output, &options()).unwrap_err();
+        assert!(error.to_string().contains("clang"));
     }
 
     #[test]

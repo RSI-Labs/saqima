@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (22 crates)
-total tests: 248
+total tests: 254
 ```
 
 Coverage includes:
@@ -46,8 +46,11 @@ Coverage includes:
 - project-level module loading, ordering, interface hashes, external symbols,
   imported methods/generic functions/generic methods, private-helper closure
   and cross-module linking;
-- canonical IR serialization/hashing, per-function IR hashes and a persistent
-  query database shared by the driver and language server;
+- canonical IR v2 serialization/hashing with a structured, span-free
+  `IrProgram`, per-function IR hashes and a persistent query database shared by
+  the driver and language server;
+- IR-native LLVM lowering: the backend consumes `CanonicalModule.program`,
+  emits IR, links modules and runs executables;
 - function-granular canonical value reuse with single-function invalidation;
 - per-function dependency hashing that skips unchanged body checks, re-checks
   callers on signature changes, and relocates reused spans;
@@ -261,21 +264,21 @@ project links the state machine.
 `saq ir examples/hello.sqi` prints the versioned canonical IR:
 
 ```text
-saqima-ir v1
+saqima-ir v2
 module example.hello
 ...
-ir hash: 824e975734c9d4d4c66882351ac216a43c715bde9e4d5689865fb0cd0b6e7e04
+ir hash: b5bbbbe49de769583de930915bdc7aa72c781eda4ec30fd5725c1b045cf4a121
 ```
 
 The persistent query database memoizes checks across processes:
 
 ```text
 $ saq check examples/hello.sqi --query-db /tmp/saq-query.db
-canonical ir: v1 824e9757...
+canonical ir: v2 b5bbbbe4...
 query cache: hits=0 misses=1 entries=3
 
 $ saq check examples/hello.sqi --query-db /tmp/saq-query.db
-canonical ir: v1 824e9757...
+canonical ir: v2 b5bbbbe4...
 query cache: hits=1 misses=0 entries=3
 
 $ saq check /tmp/changed.sqi --query-db /tmp/saq-query.db
@@ -293,14 +296,14 @@ $ saq build examples/hello.sqi --root /tmp/root-b --query-db /tmp/q.db
 codegen cache: hit (hits=1 misses=0)
 
 $ saq query stats --db /tmp/q.db
-queries: entries=4 bytes=10128 hits=2
-  check: entries=1 bytes=4172 hits=1
+queries: entries=4 bytes=11658 hits=2
+  check: entries=1 bytes=5702 hits=1
   codegen: entries=1 bytes=4504 hits=1
   function-body: entries=2 bytes=1452 hits=0
 
 $ saq query evict --db /tmp/q.db --max-entries 2
 evicted: 2
-remaining: entries=2 bytes=8676
+remaining: entries=2 bytes=10206
 
 $ saq ir examples/hello.sqi --functions
 add b2fcc8cf915014aa5ecbbb593c625d126a899b20479045495d19f564e9a20fc9
@@ -338,8 +341,8 @@ function bodies: skipped=2 checked=1
   invalidated changing
 
 $ saq query stats --db /tmp/fn.db
-queries: entries=11 bytes=10890 hits=10
-  check: entries=2 bytes=7306 hits=1
+queries: entries=11 bytes=14064 hits=10
+  check: entries=2 bytes=10480 hits=1
   function: entries=4 bytes=967 hits=5
   function-body: entries=4 bytes=2297 hits=2
   function-index: entries=1 bytes=320 hits=2
@@ -357,8 +360,8 @@ function bodies: skipped=1 checked=2
   checked typecheck: base, caller
 
 $ saq query stats --db /tmp/deps.db
-queries: entries=12 bytes=10862 hits=4
-  check: entries=2 bytes=7128 hits=0
+queries: entries=12 bytes=13914 hits=4
+  check: entries=2 bytes=10180 hits=0
   function: entries=5 bytes=1193 hits=1
   function-body: entries=4 bytes=2220 hits=2
   function-index: entries=1 bytes=321 hits=1
@@ -373,6 +376,47 @@ The driver tests additionally drop and reopen the database to prove
 cross-process persistence, check that a whitespace-only edit still hits
 codegen, verify option changes miss, and tamper with a row to prove corrupt
 values are rejected and removed.
+
+## 4h. IR-native LLVM backend
+
+The backend's public IR-native entry takes the canonical module:
+
+```rust
+emit_llvm_ir_from_canonical(&output.ir.unwrap(), &options)
+```
+
+`saq build` uses this path for single-file builds; project builds project each
+module to `CanonicalModule` and emit from `program`. The legacy
+`emit_llvm_ir(TypedProgram)` wrapper projects to canonical IR first.
+
+```text
+$ saq ir examples/hello.sqi
+saqima-ir v2
+module example.hello
+...
+ir hash: b5bbbbe49de769583de930915bdc7aa72c781eda4ec30fd5725c1b045cf4a121
+
+$ saq build examples/hello.sqi --optimization release --query-db /tmp/q.db
+canonical ir: v2 b5bbbbe4...
+codegen cache: miss (hits=0 misses=1)
+backend: llvm (clang)
+```
+
+IR-native tests cover:
+
+- `canonical_ir_emits_and_runs` — build an executable only from
+  `CanonicalModule`, run it, exit 42;
+- `canonical_ir_roundtrips_through_json` — serialize/deserialize the structured
+  program and lower the decoded module;
+- `canonical_ir_rejects_error_nodes` — negative codegen fails closed;
+- `links_two_canonical_modules` — link a canonical library and application module
+  and run the result;
+- `linking_without_an_external_declaration_fails` — negative link path;
+- driver `codegen_uses_canonical_ir_without_typed_hir` — sets `typed = None`
+  and still emits and runs from `CanonicalModule`.
+
+`examples/project` builds both modules through the IR-native emitter and exits
+42.
 
 ## 5. Global Manager end-to-end
 
@@ -477,7 +521,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 22 workspace crates
-~26,400 lines of Rust
+~28,300 lines of Rust
 ```
 
 ## 7. What this does not prove
@@ -491,8 +535,8 @@ all relative links resolve
 - a project-wide function dependency graph (dependencies within a module are
   per function, but the outer `check` query and cross-module propagation are
   module-level);
-- a backend that consumes `CanonicalModule` directly (codegen is IR-keyed, but
-  still emits from typed HIR);
+- a fully independent canonical IR type system (`IrProgram` shares `Ty`,
+  layout and signature types with `saqima-typeck`);
 - remote worker execution;
 - cross-compiler-version ABI conformance.
 
