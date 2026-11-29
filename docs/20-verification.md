@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 520
+total tests: 526
 ```
 
 Coverage includes:
@@ -101,6 +101,8 @@ Coverage includes:
   metadata cache and verified offline vendor bundles;
 - versioned cross-compiler ABI admission and a real old-artifact/current-module
   stable-boundary link and run;
+- method-bearing disjoint trait impls with impl-self-type method keys, static
+  and dynamic dispatch, and unchanged overlap rejection;
 - async task spawn on a work-stealing pool, join/result propagation,
   cooperative cancellation, global shutdown, task async drop and thread-local
   effect handler isolation;
@@ -1194,9 +1196,9 @@ Evidence:
 
 ```text
 $ cargo test -p saqima-typeck --quiet generic_associated
-running 5 tests
-.....
-test result: ok. 5 passed
+running 6 tests
+......
+test result: ok. 6 passed
 
 $ cargo test -p saqima-codegen-llvm --quiet generic_associated
 running 1 test
@@ -2450,7 +2452,10 @@ Coverage:
 - `rejects_overlapping_generic_and_concrete_impls`
 - `rejects_alpha_renamed_generic_impls`
 - `accepts_disjoint_concrete_impls`
+- `accepts_disjoint_method_bearing_impls`
 - `accepts_disjoint_repeated_parameter_impls`
+- `rejects_overlapping_method_bearing_impls`
+- `rejects_duplicate_methods_on_the_same_self_type`
 - `rejects_orphan_trait_impl`
 - `allows_local_trait_for_imported_type`
 - `rejects_orphan_impl_across_modules`
@@ -2461,12 +2466,10 @@ Coverage:
 `scripts/check.sh` adds a coherence smoke test that asserts `SAQ1031` for a
 duplicate impl and `SAQ1032` for an imported-trait/imported-type orphan impl.
 
-Limitations: v0 method keys are not specialized per concrete impl instance, so
-two method-bearing concrete impls for the same head type are still rejected as
-duplicate methods (`SAQ1002`); marker traits cover the disjoint-impl case. The
-orphan rule is module-scoped rather than package-scoped; a future package
-identity should replace the module owner check. Specialization is not
-implemented.
+Method keys include the impl self type, so method-bearing disjoint impls no
+longer collide. The orphan rule is module-scoped rather than package-scoped; a
+future package identity should replace the module owner check. Specialization is
+not implemented.
 
 ## 4af. LSP workspace index and cancellation
 
@@ -3216,6 +3219,132 @@ conformance, Windows target ABI and a full multi-version conformance matrix are
 still pending. Dependency ABI hashes are represented by dependency names in the
 descriptor rather than a populated digest map.
 
+## 4al. Method-bearing disjoint trait impls
+
+Method keys now include the impl self type instead of only the head type:
+
+```text
+Thing::show                 (non-generic self type)
+Wrapper<i32>::show          (concrete disjoint impl)
+Wrapper<T>::show            (generic impl pattern)
+```
+
+Registration, call resolution, vtables, effect handler tables and project
+exports all use the same key shape.
+
+### Resolution
+
+`lookup_method` searches for:
+
+1. an exact impl self-type match (`Wrapper<i32>::show`);
+2. otherwise a generic pattern key whose self type unifies with the receiver
+   (`Wrapper<T>::show` with `T = i32`).
+
+This preserves generic method monomorphization. Vtable generation uses the same
+exact-then-generic lookup and reads method bodies by name from either local
+methods or imported method bodies.
+
+### Positive: static and dynamic dispatch
+
+`examples/disjoint_impls.sqi`:
+
+```saqima
+trait Show { fn show(&self) -> i32; }
+struct Wrapper<T> { value: T }
+
+impl Show for Wrapper<i32> {
+    fn show(&self) -> i32 { self.value }
+}
+impl Show for Wrapper<bool> {
+    fn show(&self) -> i32 { if self.value { 2 } else { 0 } }
+}
+
+fn read(value: &dyn Show) -> i32 { value.show() }
+
+fn main() -> i32 {
+    let number = Wrapper { value: 40 };
+    let flag = Wrapper { value: true };
+    read(&number) + read(&flag)
+}
+```
+
+```text
+$ saq build examples/disjoint_impls.sqi --optimization release \
+    --root /tmp/saq-disjoint-root --output /tmp/saq-disjoint
+...
+output: /tmp/saq-disjoint
+$ /tmp/saq-disjoint; echo $?
+42
+```
+
+The IR contains separate vtable entries:
+
+```text
+@vtable.Show.Wrapper_i32 = ... @saq_example_disjoint_Wrapper_i32___show
+@vtable.Show.Wrapper_bool = ... @saq_example_disjoint_Wrapper_bool___show
+```
+
+Static calls and `&dyn Show` calls both pass codegen tests. A multi-module
+project test builds the same disjoint impls in `lib.sqi`, links from `app.sqi`
+and runs the executable.
+
+### Negative: overlapping impls
+
+Overlap is still governed by coherence (`SAQ1031`), independent of method keys:
+
+```text
+impl<T> Show for Wrapper<T> { fn show(&self) -> i32 { 1 } }
+impl Show for Wrapper<i32> { fn show(&self) -> i32 { 2 } }
+```
+
+```text
+$ saq check /tmp/saqima-check-overlap-method.sqi
+Error[SAQ1031]: conflicting implementations of `Show` for `Wrapper<i32>`
+                (previous implementation in module `demo`)
+```
+
+Duplicate methods for the *same* impl self type still produce `SAQ1002`.
+
+### Evidence
+
+```text
+$ cargo test -p saqima-typeck --quiet disjoint
+running 5 tests
+.....
+test result: ok. 5 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet disjoint_concrete
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-driver --quiet disjoint_impls_in_a_project
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test --workspace --quiet
+tests=526
+```
+
+Coverage:
+
+- `accepts_disjoint_method_bearing_impls`
+- `rejects_overlapping_method_bearing_impls`
+- `rejects_duplicate_methods_on_the_same_self_type`
+- `compiles_method_bearing_disjoint_concrete_impls_statically`
+- `compiles_method_bearing_disjoint_concrete_impls_dynamically`
+- `builds_and_runs_method_bearing_disjoint_impls_in_a_project`
+
+`scripts/check.sh` builds `examples/disjoint_impls.sqi`, asserts exit 42, and
+asserts a method-bearing generic/concrete overlap reports `SAQ1031`.
+
+Limitations: method keys use the type's display form; there is no user-facing
+method namespace or specialization. A generic impl and a concrete impl for the
+same self type remain overlapping and are rejected. Method visibility and
+cross-module exported method bodies still follow the existing public-method
+rules.
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -3319,7 +3448,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 27 workspace crates
-~51,950 lines of Rust
+~52,200 lines of Rust
 ```
 
 ## 7. What this does not prove

@@ -1204,13 +1204,8 @@ entry:
         if !self.program.trait_impls.contains(&exact) && !self.program.trait_impls.contains(&head) {
             return None;
         }
-        let key = format!("{name}::drop");
-        let method = self.program.methods.get(&key).or_else(|| {
-            self.program
-                .external_method_bodies
-                .values()
-                .find(|method| method.name == key)
-        })?;
+        let key = program_method_key(self.program, ty, "drop")?;
+        let method = program_method(self.program, &key)?;
         if !method.generic_params.is_empty() {
             return None;
         }
@@ -3644,17 +3639,14 @@ entry:
                 .cloned()
                 .unwrap_or_else(|| self.program.module.clone());
             for method in methods {
-                let method_key = format!("{type_name}::{method}");
-                let definition = self
-                    .program
-                    .methods
-                    .get(&method_key)
-                    .or_else(|| {
-                        self.program
-                            .external_method_bodies
-                            .values()
-                            .find(|function| function.module == module && function.name == method_key)
-                    })
+                let method_key =
+                    program_method_key(self.program, concrete, method).ok_or_else(|| {
+                        CodegenError::Unsupported(format!(
+                            "dynamic dispatch for `{}` is missing implementation method `{method}`",
+                            concrete.display()
+                        ))
+                    })?;
+                let definition = program_method(self.program, &method_key)
                     .ok_or_else(|| {
                         CodegenError::Unsupported(format!(
                             "dynamic dispatch for `{}` is missing implementation method `{method_key}` in module `{module}`",
@@ -3860,26 +3852,19 @@ entry:
                 handler.display()
             ))
         })?;
-        let exact = format!("{effect}|{}", handler.display());
-        let head = format!("{effect}|{type_name}");
-        let module = self
-            .program
-            .effect_impl_modules
-            .get(&exact)
-            .or_else(|| self.program.effect_impl_modules.get(&head))
-            .cloned()
-            .unwrap_or_else(|| self.program.module.clone());
+        let _ = type_name;
         let mut entries = Vec::new();
         for method in &methods {
-            let method_key = format!("{type_name}::{method}");
+            let method_key =
+                program_method_key(self.program, handler, method).ok_or_else(|| {
+                    CodegenError::Unsupported(format!(
+                        "effect handler `{}` is missing method `{method}`",
+                        handler.display()
+                    ))
+                })?;
             let symbol = if self.program.methods.contains_key(&method_key) {
                 symbol(&self.program.module, &method_key)
-            } else if let Some(function) = self
-                .program
-                .external_method_bodies
-                .values()
-                .find(|function| function.module == module && function.name == method_key)
-            {
+            } else if let Some(function) = program_method(self.program, &method_key) {
                 symbol(&function.module, &function.name)
             } else {
                 return Err(CodegenError::Unsupported(format!(
@@ -4457,6 +4442,15 @@ struct FunctionResolver {
 }
 
 impl FunctionResolver {
+    fn method_key(&self, concrete: &Ty, method: &str) -> Option<String> {
+        let keys = self
+            .definitions
+            .keys()
+            .map(|(_, name)| name.clone())
+            .collect::<Vec<_>>();
+        method_key_from_keys(concrete, method, &keys)
+    }
+
     fn specialize(
         &mut self,
         module: &str,
@@ -4635,7 +4629,9 @@ fn specialize_dyn_coerce(
             .cloned()
             .unwrap_or_else(|| resolver.local_module.clone());
         for method in methods.keys() {
-            let method_key = format!("{type_name}::{method}");
+            let Some(method_key) = resolver.method_key(concrete, method) else {
+                continue;
+            };
             let Some(definition) = resolver
                 .definitions
                 .get(&(module.clone(), method_key.clone()))
@@ -4722,8 +4718,10 @@ fn rewrite_expr(expr: &mut IrExpr, resolver: &mut FunctionResolver) -> Result<()
                                 .or_else(|| resolver.trait_impl_modules.get(&head_key).cloned())
                                 .unwrap_or_else(|| resolver.local_module.clone());
                             *module = definition_module.clone();
-                            *function = format!("{head}::{method}");
-                            let method_key = function.clone();
+                            let method_key = resolver
+                                .method_key(&receiver.ty, method)
+                                .unwrap_or_else(|| format!("{head}::{method}"));
+                            *function = method_key.clone();
                             let method_is_generic = resolver
                                 .definitions
                                 .get(&(definition_module.clone(), method_key.clone()))
@@ -4864,6 +4862,71 @@ fn generic_type_args(ty: &Ty) -> Option<Vec<Ty>> {
         Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => generic_type_args(inner),
         _ => None,
     }
+}
+
+fn strip_refs(ty: &Ty) -> &Ty {
+    match ty {
+        Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => strip_refs(inner),
+        other => other,
+    }
+}
+
+fn method_key_from_keys(concrete: &Ty, method: &str, keys: &[String]) -> Option<String> {
+    let concrete = strip_refs(concrete);
+    let exact = format!("{}::{method}", concrete.display());
+    if keys.iter().any(|key| key == &exact) {
+        return Some(exact);
+    }
+    let head = concrete_type_name(concrete)?;
+    let prefix = format!("{head}<");
+    let suffix = format!("::{method}");
+    keys.iter()
+        .filter(|key| key.ends_with(&suffix) && key.starts_with(&prefix))
+        .min_by_key(|key| key.len())
+        .cloned()
+}
+
+fn program_method_keys(program: &IrProgram) -> Vec<String> {
+    let mut keys = program.methods.keys().cloned().collect::<Vec<_>>();
+    keys.extend(
+        program
+            .external_method_bodies
+            .values()
+            .map(|function| function.name.clone()),
+    );
+    keys.extend(program.external_generic_methods.keys().cloned());
+    keys.extend(
+        program
+            .external_generic_methods
+            .values()
+            .map(|function| function.name.clone()),
+    );
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+fn program_method_key(program: &IrProgram, concrete: &Ty, method: &str) -> Option<String> {
+    method_key_from_keys(concrete, method, &program_method_keys(program))
+}
+
+fn program_method<'a>(program: &'a IrProgram, key: &str) -> Option<&'a IrFunction> {
+    program
+        .methods
+        .get(key)
+        .or_else(|| {
+            program
+                .external_method_bodies
+                .values()
+                .find(|function| function.name == key)
+        })
+        .or_else(|| program.external_generic_methods.get(key))
+        .or_else(|| {
+            program
+                .external_generic_methods
+                .values()
+                .find(|function| function.name == key)
+        })
 }
 
 fn concrete_type_name(ty: &Ty) -> Option<String> {
@@ -7789,5 +7852,47 @@ mod tests {
         assert!(ir.contains("@saq_demo_Resource__drop_create"));
         assert!(ir.contains("define %struct.Resource @saq_demo_make_result"));
         assert!(ir.contains("and i32"));
+    }
+    #[test]
+    fn compiles_method_bearing_disjoint_concrete_impls_statically() {
+        let (code, _) = run(r#"
+            module demo;
+            trait Show { fn show(&self) -> i32; }
+            struct Wrapper<T> { value: T }
+            impl Show for Wrapper<i32> {
+                fn show(&self) -> i32 { self.value }
+            }
+            impl Show for Wrapper<bool> {
+                fn show(&self) -> i32 { if self.value { 2 } else { 0 } }
+            }
+            fn main() -> i32 {
+                let number = Wrapper { value: 40 };
+                let flag = Wrapper { value: true };
+                number.show() + flag.show()
+            }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn compiles_method_bearing_disjoint_concrete_impls_dynamically() {
+        let (code, _) = run(r#"
+            module demo;
+            trait Show { fn show(&self) -> i32; }
+            struct Wrapper<T> { value: T }
+            impl Show for Wrapper<i32> {
+                fn show(&self) -> i32 { self.value }
+            }
+            impl Show for Wrapper<bool> {
+                fn show(&self) -> i32 { if self.value { 2 } else { 0 } }
+            }
+            fn read(value: &dyn Show) -> i32 { value.show() }
+            fn main() -> i32 {
+                let number = Wrapper { value: 40 };
+                let flag = Wrapper { value: true };
+                read(&number) + read(&flag)
+            }
+            "#);
+        assert_eq!(code, 42);
     }
 }

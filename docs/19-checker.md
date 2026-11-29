@@ -410,8 +410,11 @@ Trait impls are checked when the impl is collected:
 - **orphan (`SAQ1032`)**: a trait impl must be in a module that declares either
   the trait or the self type; an impl of an imported trait for an imported type
   is rejected;
-- duplicate methods on the same head type remain a separate `SAQ1002` error
-  because v0 method keys are not specialized per concrete impl instance.
+- duplicate methods for the *same impl self type* remain a separate `SAQ1002`
+  error;
+- method keys include the full impl self type (`Wrapper<i32>::show`,
+  `Wrapper<T>::show`), so disjoint concrete impls of the same head type can
+  each define a method.
 
 Overlap uses alpha-renamed impl parameters and unification:
 
@@ -434,12 +437,17 @@ orphan rule is defined only for traits.
 
 - `impl<T> Trait for Wrapper<T>` and a concrete `Wrapper<i32>` impl are
   rejected as overlapping (`SAQ1031`);
-- methods on disjoint concrete impls of the same head type still collide at
-  the method-key level (`SAQ1002`), so marker traits are the supported v0
-  disjoint-impl case;
+- disjoint concrete impls may define methods because the key contains the impl
+  self type; overlapping generic/concrete impls are still rejected by
+  coherence;
+- method lookup tries an exact self-type key first and then a generic pattern
+  key, so `Wrapper<i32>::show` wins over `Wrapper<T>::show` when both are
+  present;
 - generic impl methods are monomorphized for each concrete receiver type when
   building a vtable; method generics beyond the impl/receiver parameters are
   still rejected by object safety;
+- a method-bearing disjoint impl still requires non-overlapping self types;
+  specialization/overlap resolution is not implemented;
 - trait objects are not allowed as enum payload fields.
 
 ## 4c. Runtime effect handlers

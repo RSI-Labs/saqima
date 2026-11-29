@@ -1221,7 +1221,7 @@ impl TypeChecker {
                 let Item::Fn(function) = item else {
                     continue;
                 };
-                let key = format!("{type_name}::{}", function.name.name);
+                let key = format!("{}::{}", self_type.display(), function.name.name);
                 if let Some(trait_name) = &impl_trait {
                     self.method_traits.insert(key.clone(), trait_name.clone());
                 }
@@ -1330,7 +1330,7 @@ impl TypeChecker {
                     .cloned()
                     .unwrap_or_default();
                 for (method, operation) in &operations {
-                    let key = format!("{type_name}::{method}");
+                    let key = format!("{}::{method}", self_type.display());
                     let Some((_, signature)) = self.method_defs.get(&key).cloned() else {
                         self.error(
                             "SAQ1023",
@@ -1407,6 +1407,38 @@ impl TypeChecker {
                 method.span,
             );
         }
+    }
+
+    fn lookup_method(&self, receiver: &Ty, method: &str) -> Option<(String, FnSig)> {
+        let receiver = strip_receiver(receiver);
+        let head = struct_name_of(receiver)?;
+        let mut fallback = None;
+        let candidates = self
+            .method_defs
+            .iter()
+            .map(|(key, (_, signature))| (key, signature))
+            .chain(self.external_methods.iter());
+        for (key, signature) in candidates {
+            if !key.ends_with(&format!("::{method}")) {
+                continue;
+            }
+            let Some(self_type) = signature.params.first() else {
+                continue;
+            };
+            let self_type = strip_receiver(self_type);
+            if struct_name_of(self_type) != Some(head.clone()) {
+                continue;
+            }
+            if self_type == receiver {
+                return Some((key.clone(), signature.clone()));
+            }
+            let mut substitution = BTreeMap::new();
+            unify_pattern(self_type, receiver, &mut substitution);
+            if !substitution.is_empty() && fallback.is_none() {
+                fallback = Some((key.clone(), signature.clone()));
+            }
+        }
+        fallback
     }
 
     fn check_impl_coherence(
@@ -3469,21 +3501,7 @@ impl TypeChecker {
                 );
                 return TypedExpr::error(span);
             };
-            let key = format!("{struct_name}::{}", field.name);
-            let signature = if let Some((_, signature)) = self.method_defs.get(&key) {
-                signature.clone()
-            } else if let Some(signature) = self.external_methods.get(&key).cloned() {
-                if !signature.generic_params.is_empty()
-                    && !self.externals.generic_methods.contains_key(&key)
-                {
-                    self.error(
-                        "SAQ1014",
-                        "imported generic method has no exported body",
-                        span,
-                    );
-                }
-                signature
-            } else {
+            let Some((key, signature)) = self.lookup_method(&receiver.ty, &field.name) else {
                 self.error(
                     "SAQ1002",
                     format!("struct `{struct_name}` has no method `{}`", field.name),
@@ -3491,6 +3509,16 @@ impl TypeChecker {
                 );
                 return TypedExpr::error(span);
             };
+            if self.external_methods.contains_key(&key)
+                && !signature.generic_params.is_empty()
+                && !self.externals.generic_methods.contains_key(&key)
+            {
+                self.error(
+                    "SAQ1014",
+                    "imported generic method has no exported body",
+                    span,
+                );
+            }
             let self_ty = signature.params.first().cloned().unwrap_or(Ty::Error);
             let is_generic = !signature.generic_params.is_empty();
             let mut substitution = BTreeMap::new();
@@ -5340,7 +5368,7 @@ impl DependencyKeys {
         } else if function.contains("::") {
             self.world.insert(format!("method:{module}:{function}"));
             if let Some((type_name, _)) = function.split_once("::") {
-                self.add_type_name(type_name);
+                self.add_type_name(type_name.split('<').next().unwrap_or(type_name));
             }
         } else {
             self.world.insert(format!("fn:{module}:{function}"));
@@ -5852,6 +5880,15 @@ fn generic_bounds(params: &[GenericParam]) -> BTreeMap<String, Vec<String>> {
 
 fn type_key(ty: &Ty) -> String {
     ty.display()
+}
+
+fn strip_receiver(mut ty: &Ty) -> &Ty {
+    loop {
+        match ty {
+            Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => ty = inner,
+            _ => return ty,
+        }
+    }
 }
 
 fn struct_name_of(ty: &Ty) -> Option<String> {

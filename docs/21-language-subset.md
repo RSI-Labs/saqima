@@ -14,7 +14,7 @@ and compile to a native executable. It is the contract behind
 | `enum` + payloads | yes | yes | yes | struct, nested generic struct and multi-field payloads; byte-buffer layout with computed offsets |
 | `fn` / `pub fn` | yes | yes | yes | free functions |
 | `impl` inherent methods | yes | yes | yes | `self`, `&self`, `&mut self`; public/generic methods and generic receivers importable |
-| `impl Trait for Type` | yes | static dispatch | yes | methods are statically dispatched by receiver type |
+| `impl Trait for Type` | yes | static + dynamic dispatch | yes | receiver-type dispatch; method keys include the impl self type, so disjoint concrete impls can define the same method |
 | `trait` declarations | yes | static + dynamic dispatch, coherence + orphan rule | n/a | supertraits, associated types/GATs, object safety |
 | generics | yes | inference + monomorphization + trait bounds | yes | generic structs/enums/functions/methods; imported bodies; bounds checked and propagated |
 | `effect` + `!{...}` | yes | declared/inferred, public enforcement, handler masking | yes | thread-local stack, one-shot + stackful multi-shot (`resume`, cross-function/module) |

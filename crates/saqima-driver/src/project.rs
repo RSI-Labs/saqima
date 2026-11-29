@@ -2009,6 +2009,46 @@ mod tests {
     }
 
     #[test]
+    fn builds_and_runs_method_bearing_disjoint_impls_in_a_project() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            r#"
+            module lib;
+            pub trait Show { fn show(&self) -> i32; }
+            pub struct Wrapper<T> { pub value: T }
+            impl Show for Wrapper<i32> {
+                fn show(&self) -> i32 { self.value }
+            }
+            impl Show for Wrapper<bool> {
+                fn show(&self) -> i32 { if self.value { 2 } else { 0 } }
+            }
+            pub fn score() -> i32 {
+                let number = Wrapper { value: 40 };
+                let flag = Wrapper { value: true };
+                number.show() + flag.show()
+            }
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app;
+            import lib;
+            fn main() -> i32 { score() }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app-disjoint-impls");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let status = Command::new(&output).status().unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[test]
     fn builds_thin_lto_project_through_direct_ir_link() {
         let dir = tempfile::tempdir().unwrap();
         write_three_module_project(dir.path());

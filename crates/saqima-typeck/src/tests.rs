@@ -436,7 +436,7 @@ fn checks_generic_structs_and_methods() {
         "#,
     );
     assert_eq!(program.functions["main"].body.ty, Ty::I32);
-    assert!(program.methods.contains_key("Pair::first"));
+    assert!(program.methods.contains_key("Pair<T>::first"));
 }
 
 #[test]
@@ -2349,6 +2349,67 @@ fn accepts_disjoint_concrete_impls() {
         impl Marker for Wrapper<bool> {}
         fn main() -> i32 { 0 }
         "#,
+    );
+}
+
+#[test]
+fn accepts_disjoint_method_bearing_impls() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        trait Show { fn show(&self) -> i32; }
+        struct Wrapper<T> { value: T }
+        impl Show for Wrapper<i32> {
+            fn show(&self) -> i32 { self.value }
+        }
+        impl Show for Wrapper<bool> {
+            fn show(&self) -> i32 {
+                if self.value { 2 } else { 0 }
+            }
+        }
+        fn main() -> i32 {
+            let number = Wrapper { value: 40 };
+            let flag = Wrapper { value: true };
+            number.show() + flag.show()
+        }
+        "#,
+    );
+    assert!(program.methods.contains_key("Wrapper<i32>::show"));
+    assert!(program.methods.contains_key("Wrapper<bool>::show"));
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}
+
+#[test]
+fn rejects_overlapping_method_bearing_impls() {
+    assert_error(
+        r#"
+        module demo;
+        trait Show { fn show(&self) -> i32; }
+        struct Wrapper<T> { value: T }
+        impl<T> Show for Wrapper<T> {
+            fn show(&self) -> i32 { 1 }
+        }
+        impl Show for Wrapper<i32> {
+            fn show(&self) -> i32 { 2 }
+        }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1031",
+    );
+}
+
+#[test]
+fn rejects_duplicate_methods_on_the_same_self_type() {
+    assert_error(
+        r#"
+        module demo;
+        trait Show { fn show(&self) -> i32; }
+        struct Wrapper<T> { value: T }
+        impl Show for Wrapper<i32> { fn show(&self) -> i32 { 1 } }
+        impl Show for Wrapper<i32> { fn show(&self) -> i32 { 2 } }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1002",
     );
 }
 

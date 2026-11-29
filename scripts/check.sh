@@ -168,6 +168,29 @@ printf '%s' "$ws_output" | grep -q workspaceSymbolProvider
 printf '%s' "$ws_output" | grep -q '"code":-32800'
 printf '%s' "$ws_output" | grep -q helper
 
+echo "==> disjoint method-bearing impls smoke test"
+cargo run --quiet -p saqima-cli -- build examples/disjoint_impls.sqi \
+  --optimization release --output /tmp/saqima-check-disjoint
+set +e
+/tmp/saqima-check-disjoint
+DISJOINT_STATUS=$?
+set -e
+test "$DISJOINT_STATUS" -eq 42
+cat > /tmp/saqima-check-overlap-method.sqi <<'EOF'
+module demo;
+trait Show { fn show(&self) -> i32; }
+struct Wrapper<T> { value: T }
+impl<T> Show for Wrapper<T> { fn show(&self) -> i32 { 1 } }
+impl Show for Wrapper<i32> { fn show(&self) -> i32 { 2 } }
+fn main() -> i32 { 0 }
+EOF
+if cargo run --quiet -p saqima-cli -- check /tmp/saqima-check-overlap-method.sqi \
+  > /tmp/saqima-check-overlap-method.log 2>&1; then
+  echo "overlapping method-bearing impls unexpectedly passed"
+  exit 1
+fi
+grep -q "SAQ1031" /tmp/saqima-check-overlap-method.log
+
 echo "==> trait coherence smoke test"
 cat > /tmp/saqima-check-coherence.sqi <<'EOF'
 module demo;

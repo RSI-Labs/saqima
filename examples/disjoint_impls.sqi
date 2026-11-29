@@ -1,0 +1,31 @@
+module example.disjoint;
+
+trait Show {
+    fn show(&self) -> i32;
+}
+
+struct Wrapper<T> {
+    value: T,
+}
+
+impl Show for Wrapper<i32> {
+    fn show(&self) -> i32 {
+        self.value
+    }
+}
+
+impl Show for Wrapper<bool> {
+    fn show(&self) -> i32 {
+        if self.value { 2 } else { 0 }
+    }
+}
+
+fn read(value: &dyn Show) -> i32 {
+    value.show()
+}
+
+fn main() -> i32 {
+    let number = Wrapper { value: 40 };
+    let flag = Wrapper { value: true };
+    read(&number) + read(&flag)
+}
