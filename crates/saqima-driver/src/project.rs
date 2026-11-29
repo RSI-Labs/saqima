@@ -458,6 +458,8 @@ mod tests {
             r#"
             module lib.math;
             pub struct Counter { pub value: i32 }
+            pub struct Pair<T> { pub first: T, pub second: T }
+            pub enum Choice<T> { None, Some(T) }
             fn private_identity<T>(value: T) -> T { value }
             impl Counter {
                 pub fn add(&mut self, delta: i32) -> i32 {
@@ -468,8 +470,17 @@ mod tests {
                     private_identity(value)
                 }
             }
+            impl<T> Pair<T> {
+                pub fn first(&self) -> T { self.first }
+            }
             pub fn make(value: i32) -> Counter {
                 Counter { value }
+            }
+            pub fn make_pair<T>(first: T, second: T) -> Pair<T> {
+                Pair<T> { first, second }
+            }
+            pub fn choose<T>(value: T) -> Choice<T> {
+                Choice::Some(value)
             }
             pub fn identity<T>(value: T) -> T { value }
             pub fn twice<T>(value: T) -> T { identity(value) }
@@ -482,10 +493,16 @@ mod tests {
             module app.main;
             import lib.math;
             fn main() -> i32 {
-                let base = twice(40);
+                let pair: Pair<i32> = make_pair(40, 2);
+                let base = twice(pair.first());
                 let mut counter = make(base);
                 let echoed = counter.echo(0);
-                counter.add(echoed + 2)
+                let choice: Choice<i32> = choose(pair.second);
+                let extra = match choice {
+                    Choice::Some(value) => value,
+                    Choice::None => 0,
+                };
+                counter.add(extra + echoed)
             }
             "#,
         )

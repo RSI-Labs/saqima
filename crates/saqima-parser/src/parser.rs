@@ -266,7 +266,7 @@ impl Parser {
                             self.tokens
                                 .get(self.pos + offset + 1)
                                 .map(|token| &token.kind),
-                            Some(TokenKind::LParen)
+                            Some(TokenKind::LParen) | Some(TokenKind::LBrace)
                         );
                     }
                 }

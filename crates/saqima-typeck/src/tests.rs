@@ -414,6 +414,49 @@ fn checks_arrays_and_indexing() {
 }
 
 #[test]
+fn checks_generic_structs_and_methods() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        struct Pair<T> {
+            first: T,
+            second: T,
+        }
+        impl<T> Pair<T> {
+            fn first(&self) -> T { self.first }
+        }
+        fn main() -> i32 {
+            let pair: Pair<i32> = Pair { first: 40, second: 2 };
+            pair.first()
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+    assert!(program.methods.contains_key("Pair::first"));
+}
+
+#[test]
+fn checks_generic_enums_and_patterns() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        enum Maybe<T> {
+            None,
+            Some(T),
+        }
+        fn main() -> i32 {
+            let value: Maybe<i32> = Maybe::Some(42);
+            match value {
+                Maybe::Some(inner) => inner,
+                Maybe::None => 0,
+            }
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}
+
+#[test]
 fn checks_result_try_operator() {
     let program = assert_ok(
         r#"

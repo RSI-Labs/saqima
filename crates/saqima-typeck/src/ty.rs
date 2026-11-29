@@ -25,6 +25,7 @@ pub enum Ty {
     Array(Box<Ty>, usize),
     Struct(String),
     Enum(String),
+    Generic(String, Vec<Ty>),
     Ref { mutable: bool, inner: Box<Ty> },
     Ptr { mutable: bool, inner: Box<Ty> },
     Fn { params: Vec<Ty>, ret: Box<Ty> },
@@ -115,6 +116,11 @@ impl Ty {
             Ty::Array(element, len) => format!("[{}; {}]", element.display(), len),
             Ty::Struct(name) => name.clone(),
             Ty::Enum(name) => name.clone(),
+            Ty::Generic(name, args) => format!(
+                "{}<{}>",
+                name,
+                args.iter().map(Ty::display).collect::<Vec<_>>().join(", ")
+            ),
             Ty::Ref { mutable, inner } => {
                 if *mutable {
                     format!("&mut {}", inner.display())

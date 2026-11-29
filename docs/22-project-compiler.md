@@ -49,12 +49,12 @@ feeds the build cache.
 `saqima_typeck::collect_exports` exposes signatures, and
 `exports_from_program` additionally exposes typed bodies:
 
-- public structs and layouts;
-- public enums and payload layouts;
+- public structs and layouts, including generic definitions;
+- public enums and payload layouts, including generic definitions;
 - public free-function signatures, including their defining module;
 - public methods (`Type::method`) with receiver signatures;
 - public generic function bodies for cross-module monomorphization;
-- public generic method bodies;
+- public generic method bodies and generic receivers (`impl<T> Pair<T>`);
 - the complete function/method body closure of the project for codegen;
 - effect names.
 
@@ -65,11 +65,14 @@ shadow an imported name.
 Cross-module calls support:
 
 - free functions;
-- public non-generic methods on imported structs, including `&self` and
-  `&mut self` receivers;
+- public methods on imported structs, including `&self` / `&mut self`
+  receivers;
+- generic structs and enums (`Pair<T>`, `Choice<T>`), including field access,
+  construction, pattern matching and per-instantiation layouts;
 - public generic functions, whose typed bodies are monomorphized into the
   importing module;
-- public generic methods, inferred from the receiver and arguments;
+- public generic methods on generic receivers (`impl<T> Pair<T>`), inferred
+  from the receiver and arguments;
 - private generic/non-generic helpers called by imported generic bodies.
 
 The project compiler exports the complete function/method body closure after
@@ -125,13 +128,15 @@ All errors carry the module/path context; the CLI exits non-zero.
 
 1. Imports are flattened by module path, not by an explicit item list.
 2. `std.*` imports are not type-checked against a stdlib.
-3. Generic structs/enums are not implemented; generic methods are limited to
-   type parameters that can be inferred from concrete arguments/receivers.
-4. The body closure is project-wide; a standalone module with hand-written
+3. Generic enum payloads must be scalar/pointer types; struct or nested generic
+   payloads are not lowered yet.
+4. Generic type arguments must be inferable from annotations, constructor
+   arguments or receivers; there is no higher-kinded or trait-bound solving.
+5. The body closure is project-wide; a standalone module with hand-written
    externals would need the same closure provided explicitly.
-5. There is no separate package/interface artifact on disk yet; the project
+6. There is no separate package/interface artifact on disk yet; the project
    compiler keeps interfaces in memory and feeds the build cache key.
-6. Project builds are local; the Global Manager shared-cache path is currently
+7. Project builds are local; the Global Manager shared-cache path is currently
    used by single-file builds.
 
 These are the next steps for the package/module infrastructure, tracked in
@@ -146,6 +151,9 @@ These are the next steps for the package/module infrastructure, tracked in
 - imported `&mut self` methods;
 - imported generic functions, including a generic calling another generic;
 - imported generic methods;
+- generic structs with per-instantiation layouts;
+- generic enums with payload matching;
+- generic methods on generic receivers (`impl<T> Pair<T>`);
 - private generic helper called from an imported generic method;
 - building and executing a multi-module binary (exit 42);
 - missing imports;

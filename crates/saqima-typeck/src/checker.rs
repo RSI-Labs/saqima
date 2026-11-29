@@ -173,7 +173,7 @@ pub struct TypeChecker {
     functions: BTreeMap<String, FnSig>,
     fn_defs: BTreeMap<String, FnDef>,
     method_defs: BTreeMap<String, (FnDef, FnSig)>,
-    impl_type: Option<String>,
+    impl_type: Option<Ty>,
     effects: BTreeSet<String>,
     diagnostics: Vec<Diagnostic>,
     current: Option<CurrentFn>,
@@ -507,13 +507,19 @@ impl TypeChecker {
             // Both inherent impls and trait impls are collected as static
             // methods on the self type. Dynamic dispatch through `dyn Trait`
             // is a later milestone; static dispatch covers the 0.1 programs.
-            let type_name = match &block.self_ty {
-                Type::Path(path) if path.args.is_empty() => path.as_string(),
+            let impl_generics = generic_names(&block.generics);
+            let self_type = self.resolve_type(&block.self_ty, &impl_generics);
+            let type_name = match &self_type {
+                Ty::Struct(name) | Ty::Generic(name, _) => name.clone(),
+                Ty::Error => continue,
                 other => {
                     self.error(
                         "SAQ1014",
-                        "only inherent impls for named structs are supported",
-                        other.span(),
+                        format!(
+                            "methods are only supported on structs, found `{}`",
+                            other.display()
+                        ),
+                        block.self_ty.span(),
                     );
                     continue;
                 }
@@ -527,22 +533,23 @@ impl TypeChecker {
                 continue;
             }
 
-            self.impl_type = Some(type_name.clone());
+            self.impl_type = Some(self_type.clone());
             for item in &block.items {
                 let Item::Fn(function) = item else {
                     continue;
                 };
                 let key = format!("{type_name}::{}", function.name.name);
-                let generics = generic_names(&function.generics);
+                let mut generics = impl_generics.clone();
+                generics.extend(generic_names(&function.generics));
                 let mut params = Vec::new();
                 for param in &function.params {
                     if param.is_self {
                         let ty = match &param.ty {
                             Type::Ref { mutable, .. } => Ty::Ref {
                                 mutable: *mutable,
-                                inner: Box::new(Ty::Struct(type_name.clone())),
+                                inner: Box::new(self_type.clone()),
                             },
-                            Type::Infer(_) => Ty::Struct(type_name.clone()),
+                            Type::Infer(_) => self_type.clone(),
                             other => self.resolve_type(other, &generics),
                         };
                         params.push(ty);
@@ -593,50 +600,115 @@ impl TypeChecker {
         match ty {
             Type::Path(path) => {
                 let name = path.as_string();
-                if !path.args.is_empty() {
-                    self.error(
-                        "SAQ1014",
-                        "generic type arguments are not supported yet",
-                        path.span,
-                    );
+                let args: Vec<Ty> = path
+                    .args
+                    .iter()
+                    .map(|arg| self.resolve_type(arg, generics))
+                    .collect();
+                let primitive = match name.as_str() {
+                    "()" => Some(Ty::Unit),
+                    "bool" => Some(Ty::Bool),
+                    "i8" => Some(Ty::I8),
+                    "i16" => Some(Ty::I16),
+                    "i32" => Some(Ty::I32),
+                    "i64" => Some(Ty::I64),
+                    "i128" => Some(Ty::I128),
+                    "u8" => Some(Ty::U8),
+                    "u16" => Some(Ty::U16),
+                    "u32" => Some(Ty::U32),
+                    "u64" => Some(Ty::U64),
+                    "u128" => Some(Ty::U128),
+                    "usize" => Some(Ty::Usize),
+                    "isize" => Some(Ty::Isize),
+                    "f32" => Some(Ty::F32),
+                    "f64" => Some(Ty::F64),
+                    "char" => Some(Ty::Char),
+                    "String" => Some(Ty::String),
+                    "str" => Some(Ty::Str),
+                    _ => None,
+                };
+                if let Some(primitive) = primitive {
+                    if !args.is_empty() {
+                        self.error(
+                            "SAQ1004",
+                            format!("primitive type `{name}` cannot take type arguments"),
+                            path.span,
+                        );
+                    }
+                    return primitive;
                 }
-                match name.as_str() {
-                    "()" => Ty::Unit,
-                    "bool" => Ty::Bool,
-                    "i8" => Ty::I8,
-                    "i16" => Ty::I16,
-                    "i32" => Ty::I32,
-                    "i64" => Ty::I64,
-                    "i128" => Ty::I128,
-                    "u8" => Ty::U8,
-                    "u16" => Ty::U16,
-                    "u32" => Ty::U32,
-                    "u64" => Ty::U64,
-                    "u128" => Ty::U128,
-                    "usize" => Ty::Usize,
-                    "isize" => Ty::Isize,
-                    "f32" => Ty::F32,
-                    "f64" => Ty::F64,
-                    "char" => Ty::Char,
-                    "String" => Ty::String,
-                    "str" => Ty::Str,
-                    "Self" => match &self.impl_type {
-                        Some(name) => Ty::Struct(name.clone()),
+                if name == "Self" {
+                    if !args.is_empty() {
+                        self.error("SAQ1004", "`Self` cannot take type arguments", path.span);
+                    }
+                    return match &self.impl_type {
+                        Some(ty) => ty.clone(),
                         None => {
                             self.error("SAQ1001", "`Self` is only valid inside an impl", path.span);
                             Ty::Error
                         }
-                    },
-                    other if generics.iter().any(|param| param == other) => {
-                        Ty::Param(other.to_string())
-                    }
-                    other if self.structs.contains_key(other) => Ty::Struct(other.to_string()),
-                    other if self.enums.contains_key(other) => Ty::Enum(other.to_string()),
-                    other => {
-                        self.error("SAQ1001", format!("unknown type `{other}`"), path.span);
-                        Ty::Error
-                    }
+                    };
                 }
+                if generics.iter().any(|param| param == &name) {
+                    if !args.is_empty() {
+                        self.error(
+                            "SAQ1004",
+                            format!("generic parameter `{name}` cannot take type arguments"),
+                            path.span,
+                        );
+                    }
+                    return Ty::Param(name);
+                }
+                if let Some(info) = self.structs.get(&name) {
+                    if info.generic_params.is_empty() {
+                        if !args.is_empty() {
+                            self.error(
+                                "SAQ1004",
+                                format!("struct `{name}` does not take type arguments"),
+                                path.span,
+                            );
+                        }
+                        return Ty::Struct(name);
+                    }
+                    if args.len() != info.generic_params.len() {
+                        self.error(
+                            "SAQ1004",
+                            format!(
+                                "struct `{name}` expects {} type argument(s), found {}",
+                                info.generic_params.len(),
+                                args.len()
+                            ),
+                            path.span,
+                        );
+                    }
+                    return Ty::Generic(name, args);
+                }
+                if let Some(info) = self.enums.get(&name) {
+                    if info.generic_params.is_empty() {
+                        if !args.is_empty() {
+                            self.error(
+                                "SAQ1004",
+                                format!("enum `{name}` does not take type arguments"),
+                                path.span,
+                            );
+                        }
+                        return Ty::Enum(name);
+                    }
+                    if args.len() != info.generic_params.len() {
+                        self.error(
+                            "SAQ1004",
+                            format!(
+                                "enum `{name}` expects {} type argument(s), found {}",
+                                info.generic_params.len(),
+                                args.len()
+                            ),
+                            path.span,
+                        );
+                    }
+                    return Ty::Generic(name, args);
+                }
+                self.error("SAQ1001", format!("unknown type `{name}`"), path.span);
+                Ty::Error
             }
             Type::Ref { mutable, inner, .. } => Ty::Ref {
                 mutable: *mutable,
@@ -1068,7 +1140,7 @@ impl TypeChecker {
     fn check_expr(&mut self, expr: &Expr, expected: Option<&Ty>) -> TypedExpr {
         match expr {
             Expr::Literal(literal) => self.check_literal(literal, expected),
-            Expr::Path(path) => self.check_path(path),
+            Expr::Path(path) => self.check_path(path, expected),
             Expr::Call { callee, args, span } => self.check_call(callee, args, *span, None),
             Expr::Binary { op, lhs, rhs, span } => self.check_binary(*op, lhs, rhs, *span),
             Expr::Unary { op, expr, span } => self.check_unary(*op, expr, *span),
@@ -1078,7 +1150,9 @@ impl TypeChecker {
                 span,
             } => self.check_assign(target, value, *span),
             Expr::Field { base, field, span } => self.check_field(base, field, *span),
-            Expr::StructInit { path, fields, span } => self.check_struct_init(path, fields, *span),
+            Expr::StructInit { path, fields, span } => {
+                self.check_struct_init(path, fields, *span, expected)
+            }
             Expr::If {
                 cond,
                 then_branch,
@@ -1365,7 +1439,7 @@ impl TypeChecker {
         }
     }
 
-    fn check_path(&mut self, path: &Path) -> TypedExpr {
+    fn check_path(&mut self, path: &Path, expected: Option<&Ty>) -> TypedExpr {
         if path.segments.len() == 1 {
             let name = &path.segments[0].name;
             if let Some(local) = self.lookup_local(name) {
@@ -1386,16 +1460,45 @@ impl TypeChecker {
         if path.segments.len() == 2 {
             let enum_name = &path.segments[0].name;
             let variant_name = &path.segments[1].name;
-            if let Some(info) = self.enums.get(enum_name) {
-                if let Some(variant) = info.variant(variant_name) {
+            if let Some(info) = self.enums.get(enum_name).cloned() {
+                if let Some(variant) = info.variant(variant_name).cloned() {
                     if variant.fields.is_empty() {
+                        let type_args = if info.generic_params.is_empty() {
+                            Vec::new()
+                        } else if let Some(Ty::Generic(expected_name, args)) = expected {
+                            if expected_name == enum_name {
+                                args.clone()
+                            } else {
+                                self.error(
+                                    "SAQ1004",
+                                    format!("cannot infer type arguments for `{enum_name}`"),
+                                    path.span,
+                                );
+                                Vec::new()
+                            }
+                        } else {
+                            self.error(
+                                "SAQ1004",
+                                format!(
+                                    "cannot infer type arguments for `{enum_name}`; add a type annotation"
+                                ),
+                                path.span,
+                            );
+                            Vec::new()
+                        };
+                        let ty = if info.generic_params.is_empty() {
+                            Ty::Enum(enum_name.clone())
+                        } else {
+                            Ty::Generic(enum_name.clone(), type_args.clone())
+                        };
                         return TypedExpr::new(
                             TypedExprKind::EnumInit {
                                 enum_name: enum_name.clone(),
+                                type_args,
                                 variant: variant_name.clone(),
                                 fields: Vec::new(),
                             },
-                            Ty::Enum(enum_name.clone()),
+                            ty,
                             path.span,
                         );
                     }
@@ -1418,7 +1521,6 @@ impl TypeChecker {
         span: Span,
         expected: Option<&Ty>,
     ) -> TypedExpr {
-        let _ = expected;
         if let Expr::Path(path) = callee {
             if path.segments.len() == 1 {
                 let name = path.segments[0].name.clone();
@@ -1432,40 +1534,117 @@ impl TypeChecker {
             if path.segments.len() == 2 {
                 let enum_name = path.segments[0].name.clone();
                 let variant_name = path.segments[1].name.clone();
-                if let Some(variant) = self
-                    .enums
-                    .get(&enum_name)
-                    .and_then(|info| info.variant(&variant_name))
-                    .cloned()
-                {
-                    if args.len() != variant.fields.len() {
-                        self.error(
-                            "SAQ1005",
-                            format!(
-                                "variant `{enum_name}::{variant_name}` expects {} field(s), found {}",
-                                variant.fields.len(),
-                                args.len()
-                            ),
+                if let Some(info) = self.enums.get(&enum_name).cloned() {
+                    if let Some(variant) = info.variant(&variant_name).cloned() {
+                        if args.len() != variant.fields.len() {
+                            self.error(
+                                "SAQ1005",
+                                format!(
+                                    "variant `{enum_name}::{variant_name}` expects {} field(s), found {}",
+                                    variant.fields.len(),
+                                    args.len()
+                                ),
+                                span,
+                            );
+                        }
+                        let generics = self.current_generics();
+                        let mut type_args: Vec<Ty> = path
+                            .args
+                            .iter()
+                            .map(|arg| self.resolve_type(arg, &generics))
+                            .collect();
+                        if !info.generic_params.is_empty() && type_args.is_empty() {
+                            if let Some(Ty::Generic(expected_name, expected_args)) = expected {
+                                if expected_name == &enum_name {
+                                    type_args = expected_args.clone();
+                                }
+                            }
+                        }
+                        let mut substitution: BTreeMap<String, Ty> = info
+                            .generic_params
+                            .iter()
+                            .cloned()
+                            .zip(type_args.iter().cloned())
+                            .collect();
+                        let mut checked = Vec::new();
+                        for (index, arg) in args.iter().enumerate() {
+                            let field_ty = variant.fields.get(index).cloned();
+                            let mut value = self.check_expr(
+                                arg,
+                                if info.generic_params.is_empty() {
+                                    field_ty.as_ref()
+                                } else {
+                                    None
+                                },
+                            );
+                            if let Some(field_ty) = &field_ty {
+                                if !info.generic_params.is_empty() {
+                                    unify_pattern(field_ty, &value.ty, &mut substitution);
+                                }
+                                let expected_ty = substitute(field_ty, &substitution);
+                                if matches!(value.kind, TypedExprKind::Int(_))
+                                    && expected_ty.is_integer()
+                                {
+                                    value.ty = expected_ty.clone();
+                                }
+                                if matches!(value.kind, TypedExprKind::Float(_))
+                                    && expected_ty.is_float()
+                                {
+                                    value.ty = expected_ty.clone();
+                                }
+                                if !compatible(&expected_ty, &value.ty) {
+                                    self.error(
+                                        "SAQ1004",
+                                        format!(
+                                            "variant field {} expects `{}`, found `{}`",
+                                            index + 1,
+                                            expected_ty.display(),
+                                            value.ty.display()
+                                        ),
+                                        value.span,
+                                    );
+                                }
+                            }
+                            checked.push(value);
+                        }
+                        if !info.generic_params.is_empty() {
+                            if type_args.is_empty() {
+                                type_args = info
+                                    .generic_params
+                                    .iter()
+                                    .map(|param| {
+                                        substitution.get(param).cloned().unwrap_or(Ty::Error)
+                                    })
+                                    .collect();
+                            }
+                            for param in &info.generic_params {
+                                if !substitution.contains_key(param) {
+                                    self.error(
+                                        "SAQ1004",
+                                        format!(
+                                            "cannot infer type parameter `{param}` for `{enum_name}::{variant_name}`"
+                                        ),
+                                        span,
+                                    );
+                                }
+                            }
+                        }
+                        let ty = if info.generic_params.is_empty() {
+                            Ty::Enum(enum_name.clone())
+                        } else {
+                            Ty::Generic(enum_name.clone(), type_args.clone())
+                        };
+                        return TypedExpr::new(
+                            TypedExprKind::EnumInit {
+                                enum_name: enum_name.clone(),
+                                type_args,
+                                variant: variant_name,
+                                fields: checked,
+                            },
+                            ty,
                             span,
                         );
                     }
-                    let fields: Vec<TypedExpr> = args
-                        .iter()
-                        .enumerate()
-                        .map(|(index, arg)| {
-                            let expected = variant.fields.get(index);
-                            self.check_expr(arg, expected)
-                        })
-                        .collect();
-                    return TypedExpr::new(
-                        TypedExprKind::EnumInit {
-                            enum_name: enum_name.clone(),
-                            variant: variant_name,
-                            fields,
-                        },
-                        Ty::Enum(enum_name),
-                        span,
-                    );
                 }
             }
         }
@@ -1509,30 +1688,35 @@ impl TypeChecker {
             let self_ty = signature.params.first().cloned().unwrap_or(Ty::Error);
             let is_generic = !signature.generic_params.is_empty();
             let mut substitution = BTreeMap::new();
-            if is_generic {
-                unify_pattern(&self_ty, &receiver.ty, &mut substitution);
-            }
             let receiver = match (&self_ty, &receiver.ty) {
-                (Ty::Ref { mutable, .. }, Ty::Struct(_)) => {
+                (Ty::Ref { mutable, .. }, Ty::Struct(_) | Ty::Generic(_, _)) => {
                     let op = if *mutable { UnOp::RefMut } else { UnOp::Ref };
                     let receiver_span = receiver.span;
+                    let receiver_ty = Ty::Ref {
+                        mutable: *mutable,
+                        inner: Box::new(receiver.ty.clone()),
+                    };
                     TypedExpr::new(
                         TypedExprKind::Unary {
                             op,
                             expr: Box::new(receiver),
                         },
-                        self_ty.clone(),
+                        receiver_ty,
                         receiver_span,
                     )
                 }
                 _ => receiver,
             };
-            if !compatible(&self_ty, &receiver.ty) {
+            if is_generic {
+                unify_pattern(&self_ty, &receiver.ty, &mut substitution);
+            }
+            let expected_receiver = substitute(&self_ty, &substitution);
+            if !compatible(&expected_receiver, &receiver.ty) {
                 self.error(
                     "SAQ1004",
                     format!(
                         "method `{key}` expects receiver `{}`, found `{}`",
-                        self_ty.display(),
+                        expected_receiver.display(),
                         receiver.ty.display()
                     ),
                     span,
@@ -2020,14 +2204,16 @@ impl TypeChecker {
     fn check_field(&mut self, base: &Expr, field: &Ident, span: Span) -> TypedExpr {
         let base = self.check_expr(base, None);
         let struct_name = match &base.ty {
-            Ty::Struct(name) => Some(name.clone()),
+            Ty::Struct(name) => Some((name.clone(), Vec::new())),
+            Ty::Generic(name, args) => Some((name.clone(), args.clone())),
             Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => match inner.as_ref() {
-                Ty::Struct(name) => Some(name.clone()),
+                Ty::Struct(name) => Some((name.clone(), Vec::new())),
+                Ty::Generic(name, args) => Some((name.clone(), args.clone())),
                 _ => None,
             },
             _ => None,
         };
-        let Some(struct_name) = struct_name else {
+        let Some((struct_name, args)) = struct_name else {
             self.error(
                 "SAQ1007",
                 format!(
@@ -2051,7 +2237,9 @@ impl TypeChecker {
             );
             return TypedExpr::error(span);
         };
-        let ty = field_info.ty.clone();
+        let substitution: BTreeMap<String, Ty> =
+            info.generic_params.iter().cloned().zip(args).collect();
+        let ty = substitute(&field_info.ty, &substitution);
         let index = field_info.index;
         TypedExpr::new(
             TypedExprKind::Field {
@@ -2064,12 +2252,64 @@ impl TypeChecker {
         )
     }
 
-    fn check_struct_init(&mut self, path: &Path, fields: &[FieldInit], span: Span) -> TypedExpr {
+    fn check_struct_init(
+        &mut self,
+        path: &Path,
+        fields: &[FieldInit],
+        span: Span,
+        expected: Option<&Ty>,
+    ) -> TypedExpr {
         let name = path.as_string();
         let Some(info) = self.structs.get(&name).cloned() else {
             self.error("SAQ1007", format!("unknown struct `{name}`"), span);
             return TypedExpr::error(span);
         };
+        let generics = self.current_generics();
+        let mut type_args: Vec<Ty> = path
+            .args
+            .iter()
+            .map(|arg| self.resolve_type(arg, &generics))
+            .collect();
+        if info.generic_params.is_empty() {
+            if !type_args.is_empty() {
+                self.error(
+                    "SAQ1004",
+                    format!("struct `{name}` does not take type arguments"),
+                    span,
+                );
+                type_args.clear();
+            }
+        } else {
+            if type_args.is_empty() {
+                if let Some(Ty::Generic(expected_name, expected_args)) = expected {
+                    if expected_name == &name {
+                        type_args = expected_args.clone();
+                    }
+                }
+            }
+            if type_args.len() != info.generic_params.len() {
+                self.error(
+                    "SAQ1004",
+                    format!(
+                        "struct `{name}` expects {} type argument(s), found {}",
+                        info.generic_params.len(),
+                        type_args.len()
+                    ),
+                    span,
+                );
+                while type_args.len() < info.generic_params.len() {
+                    type_args.push(Ty::Error);
+                }
+                type_args.truncate(info.generic_params.len());
+            }
+        }
+        let substitution: BTreeMap<String, Ty> = info
+            .generic_params
+            .iter()
+            .cloned()
+            .zip(type_args.iter().cloned())
+            .collect();
+
         let mut typed_fields = Vec::new();
         let mut seen = HashSet::new();
         for field in fields {
@@ -2088,14 +2328,15 @@ impl TypeChecker {
                 );
                 continue;
             };
-            let value = self.check_expr(&field.value, Some(&field_info.ty));
-            if !compatible(&field_info.ty, &value.ty) {
+            let field_ty = substitute(&field_info.ty, &substitution);
+            let value = self.check_expr(&field.value, Some(&field_ty));
+            if !compatible(&field_ty, &value.ty) {
                 self.error(
                     "SAQ1004",
                     format!(
                         "field `{}` expects `{}`, found `{}`",
                         field.name.name,
-                        field_info.ty.display(),
+                        field_ty.display(),
                         value.ty.display()
                     ),
                     field.span,
@@ -2112,12 +2353,18 @@ impl TypeChecker {
                 );
             }
         }
+        let ty = if info.generic_params.is_empty() {
+            Ty::Struct(info.name)
+        } else {
+            Ty::Generic(info.name, type_args.clone())
+        };
         TypedExpr::new(
             TypedExprKind::StructInit {
                 name,
+                type_args,
                 fields: typed_fields,
             },
-            Ty::Struct(info.name),
+            ty,
             span,
         )
     }
@@ -2291,36 +2538,44 @@ impl TypeChecker {
                 if path.segments.len() == 2 {
                     let enum_name = path.segments[0].name.clone();
                     let variant_name = path.segments[1].name.clone();
-                    if let Some(variant) = self
-                        .enums
-                        .get(&enum_name)
-                        .and_then(|info| info.variant(&variant_name))
-                        .cloned()
-                    {
-                        if elems.len() != variant.fields.len() {
-                            self.error(
-                                "SAQ1005",
-                                format!(
-                                    "variant `{enum_name}::{variant_name}` binds {} field(s), found {}",
-                                    variant.fields.len(),
-                                    elems.len()
-                                ),
-                                *span,
-                            );
+                    if let Some(info) = self.enums.get(&enum_name).cloned() {
+                        if let Some(variant) = info.variant(&variant_name).cloned() {
+                            if elems.len() != variant.fields.len() {
+                                self.error(
+                                    "SAQ1005",
+                                    format!(
+                                        "variant `{enum_name}::{variant_name}` binds {} field(s), found {}",
+                                        variant.fields.len(),
+                                        elems.len()
+                                    ),
+                                    *span,
+                                );
+                            }
+                            let type_args = match scrutinee {
+                                Ty::Generic(name, args) if name == &enum_name => args.clone(),
+                                _ => Vec::new(),
+                            };
+                            let substitution: BTreeMap<String, Ty> =
+                                info.generic_params.iter().cloned().zip(type_args).collect();
+                            let fields = elems
+                                .iter()
+                                .enumerate()
+                                .map(|(index, pattern)| {
+                                    let ty = variant
+                                        .fields
+                                        .get(index)
+                                        .cloned()
+                                        .map(|ty| substitute(&ty, &substitution))
+                                        .unwrap_or(Ty::Error);
+                                    self.check_pattern(pattern, &ty)
+                                })
+                                .collect();
+                            return TypedPattern::EnumVariant {
+                                enum_name,
+                                variant: variant_name,
+                                fields,
+                            };
                         }
-                        let fields = elems
-                            .iter()
-                            .enumerate()
-                            .map(|(index, pattern)| {
-                                let ty = variant.fields.get(index).cloned().unwrap_or(Ty::Error);
-                                self.check_pattern(pattern, &ty)
-                            })
-                            .collect();
-                        return TypedPattern::EnumVariant {
-                            enum_name,
-                            variant: variant_name,
-                            fields,
-                        };
                     }
                 }
                 self.error("SAQ1014", "unsupported tuple pattern", *span);
@@ -2334,6 +2589,12 @@ impl TypeChecker {
                     self.error("SAQ1007", format!("unknown struct `{name}`"), *span);
                     return TypedPattern::Wildcard;
                 };
+                let type_args = match scrutinee {
+                    Ty::Generic(generic_name, args) if generic_name == &name => args.clone(),
+                    _ => Vec::new(),
+                };
+                let substitution: BTreeMap<String, Ty> =
+                    info.generic_params.iter().cloned().zip(type_args).collect();
                 let mut typed = Vec::new();
                 for (field_name, field_pattern) in fields {
                     let Some(field_info) = info.field(&field_name.name) else {
@@ -2344,7 +2605,8 @@ impl TypeChecker {
                         );
                         continue;
                     };
-                    let pattern = self.check_pattern(field_pattern, &field_info.ty);
+                    let field_ty = substitute(&field_info.ty, &substitution);
+                    let pattern = self.check_pattern(field_pattern, &field_ty);
                     typed.push((field_name.name.clone(), pattern));
                 }
                 TypedPattern::Struct {
@@ -2475,7 +2737,7 @@ fn generic_names(params: &[GenericParam]) -> Vec<String> {
 
 fn struct_name_of(ty: &Ty) -> Option<String> {
     match ty {
-        Ty::Struct(name) => Some(name.clone()),
+        Ty::Struct(name) | Ty::Generic(name, _) => Some(name.clone()),
         Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => struct_name_of(inner),
         _ => None,
     }
@@ -2501,7 +2763,7 @@ fn unify_branch_types(a: &Ty, b: &Ty) -> Option<Ty> {
     }
 }
 
-fn substitute(ty: &Ty, substitution: &BTreeMap<String, Ty>) -> Ty {
+pub(crate) fn substitute(ty: &Ty, substitution: &BTreeMap<String, Ty>) -> Ty {
     match ty {
         Ty::Param(name) => substitution
             .get(name)
@@ -2522,6 +2784,10 @@ fn substitute(ty: &Ty, substitution: &BTreeMap<String, Ty>) -> Ty {
                 .collect(),
             ret: Box::new(substitute(ret, substitution)),
         },
+        Ty::Generic(name, args) => Ty::Generic(
+            name.clone(),
+            args.iter().map(|ty| substitute(ty, substitution)).collect(),
+        ),
         other => other.clone(),
     }
 }
@@ -2567,6 +2833,13 @@ fn unify_pattern(param: &Ty, arg: &Ty, substitution: &mut BTreeMap<String, Ty>) 
                 unify_pattern(a, b, substitution);
             }
             unify_pattern(a_ret, b_ret, substitution);
+        }
+        (Ty::Generic(a_name, a_args), Ty::Generic(b_name, b_args))
+            if a_name == b_name && a_args.len() == b_args.len() =>
+        {
+            for (a, b) in a_args.iter().zip(b_args) {
+                unify_pattern(a, b, substitution);
+            }
         }
         _ => {}
     }

@@ -9,14 +9,14 @@ and compile to a native executable. It is the contract behind
 | Feature | Parse | Type/effect/ownership | LLVM codegen | Notes |
 |---|---|---|---|---|
 | `module`, `import` | yes | project mode cross-module | n/a | multi-module builds supported; std imports pending |
-| `struct` + fields | yes | yes | yes | named fields; tuple structs parse |
-| `enum` + unit variants | yes | yes | yes | |
-| `enum` + scalar payloads | yes | yes | yes | one or more scalar/pointer fields; `{i32, [N x i64]}` layout |
+| `struct` + fields | yes | yes | yes | named fields; generic `Pair<T>`; tuple structs parse |
+| `enum` + unit variants | yes | yes | yes | generic `Choice<T>` supported |
+| `enum` + scalar payloads | yes | yes | yes | generic payloads limited to scalar/pointer fields; `{i32, [N x i64]}` layout |
 | `fn` / `pub fn` | yes | yes | yes | free functions |
-| `impl` inherent methods | yes | yes | yes | `self`, `&self`, `&mut self`; public and generic methods importable |
+| `impl` inherent methods | yes | yes | yes | `self`, `&self`, `&mut self`; public/generic methods and generic receivers importable |
 | `impl Trait for Type` | yes | static dispatch | yes | methods are statically dispatched by receiver type |
 | `trait` declarations | yes | collected, not checked for coherence | n/a | dynamic dispatch pending |
-| generics | yes | inference + monomorphization | yes | scalar/struct/array type arguments; imported generic bodies; no bounds solving |
+| generics | yes | inference + monomorphization | yes | generic structs/enums/functions/methods; imported bodies; no bounds solving |
 | `effect` + `!{...}` | yes | declared/inferred, public enforcement | metadata only | runtime handlers pending |
 | `let` / `var` | yes | yes | yes | local inference |
 | `if` / `else` | yes | yes | yes | |
@@ -74,7 +74,9 @@ saq run examples/features.sqi
 - Generic functions are monomorphized per concrete call.
 - Type parameters are inferred from argument types; explicit type arguments in
   call position are supported by the parser.
-- Generic structs/enums and trait-bound solving are not yet implemented.
+- Generic structs/enums are supported with monomorphized layouts; generic enum
+  payloads are limited to scalar/pointer fields, and trait-bound solving is not
+  implemented.
 
 ### Effects
 
@@ -94,7 +96,7 @@ saq run examples/features.sqi
 
 ## Known gaps
 
-1. Generic imported methods over generic structs/enums, and `std.*` type checking.
+1. Struct/nested generic enum payloads, trait-bound solving, and `std.*` type checking.
 2. Full NLL borrow checking and lifetime elision.
 3. Dynamic trait objects and trait coherence.
 4. Struct/nested enum payloads in codegen.

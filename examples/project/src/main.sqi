@@ -3,8 +3,14 @@ module app.main;
 import lib.math;
 
 fn main() -> i32 {
-    let base = twice(40);
+    let pair: Pair<i32> = make_pair(40, 2);
+    let base = twice(pair.first());
     let mut counter = make(base);
     let echoed = counter.echo(0);
-    counter.add(echoed + 2)
+    let choice: Choice<i32> = choose(pair.second);
+    let extra = match choice {
+        Choice::Some(value) => value,
+        Choice::None => 0,
+    };
+    counter.add(extra + echoed)
 }

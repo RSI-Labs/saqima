@@ -195,6 +195,21 @@ impl TypedProgram {
                 .get(name)
                 .map(|info| info.fields.iter().all(|field| self.is_copy(&field.ty)))
                 .unwrap_or(false),
+            Ty::Generic(name, args) => self
+                .structs
+                .get(name)
+                .map(|info| {
+                    let substitution: BTreeMap<String, Ty> = info
+                        .generic_params
+                        .iter()
+                        .cloned()
+                        .zip(args.iter().cloned())
+                        .collect();
+                    info.fields.iter().all(|field| {
+                        self.is_copy(&crate::checker::substitute(&field.ty, &substitution))
+                    })
+                })
+                .unwrap_or(false),
             Ty::Enum(name) => self
                 .enums
                 .get(name)
@@ -309,10 +324,12 @@ pub enum TypedExprKind {
     Array(Vec<TypedExpr>),
     StructInit {
         name: String,
+        type_args: Vec<Ty>,
         fields: Vec<(String, TypedExpr)>,
     },
     EnumInit {
         enum_name: String,
+        type_args: Vec<Ty>,
         variant: String,
         fields: Vec<TypedExpr>,
     },

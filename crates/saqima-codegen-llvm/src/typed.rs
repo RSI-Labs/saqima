@@ -134,6 +134,14 @@ impl Value {
     }
 }
 
+struct StructInstance {
+    fields: Vec<saqima_typeck::FieldInfo>,
+}
+
+struct EnumInstance {
+    variants: Vec<saqima_typeck::VariantInfo>,
+}
+
 struct Emitter<'a> {
     program: &'a TypedProgram,
     options: &'a CodegenOptions,
@@ -145,6 +153,8 @@ struct Emitter<'a> {
     locals: BTreeMap<LocalId, (String, Ty)>,
     break_targets: Vec<(String, String)>,
     resolved: BTreeMap<String, TypedFunction>,
+    struct_instances: BTreeMap<String, StructInstance>,
+    enum_instances: BTreeMap<String, EnumInstance>,
     current_ret: Option<Ty>,
     terminated: bool,
 }
@@ -162,6 +172,8 @@ impl<'a> Emitter<'a> {
             locals: BTreeMap::new(),
             break_targets: Vec::new(),
             resolved: BTreeMap::new(),
+            struct_instances: BTreeMap::new(),
+            enum_instances: BTreeMap::new(),
             current_ret: None,
             terminated: false,
         }
@@ -179,6 +191,10 @@ impl<'a> Emitter<'a> {
             .push_str(&format!("target triple = \"{triple}\"\n\n"));
 
         self.emit_struct_types()?;
+        self.resolved = resolve_program(self.program)?;
+        self.collect_instantiations()?;
+        self.emit_generic_type_defs()?;
+
         self.out
             .push_str("declare i32 @printf(ptr, ...)\ndeclare void @exit(i32)\n\n");
 
@@ -217,7 +233,6 @@ impl<'a> Emitter<'a> {
         }
         self.out.push('\n');
 
-        self.resolved = resolve_program(self.program)?;
         let functions: Vec<TypedFunction> = self.resolved.values().cloned().collect();
         for function in &functions {
             self.emit_function(function)?;
@@ -229,8 +244,150 @@ impl<'a> Emitter<'a> {
         Ok(self.out.clone())
     }
 
+    fn collect_instantiations(&mut self) -> Result<(), CodegenError> {
+        let mut queue: Vec<Ty> = Vec::new();
+        for info in self.program.structs.values() {
+            if info.generic_params.is_empty() {
+                for field in &info.fields {
+                    queue.push(field.ty.clone());
+                }
+            }
+        }
+        for info in self.program.enums.values() {
+            if info.generic_params.is_empty() {
+                for variant in &info.variants {
+                    for field in &variant.fields {
+                        queue.push(field.clone());
+                    }
+                }
+            }
+        }
+        for function in self.resolved.values() {
+            collect_function_types(function, &mut queue);
+        }
+        for function in self
+            .program
+            .external_function_bodies
+            .values()
+            .chain(self.program.external_method_bodies.values())
+        {
+            if function.generic_params.is_empty() {
+                collect_function_types(function, &mut queue);
+            }
+        }
+        for signature in self
+            .program
+            .externals
+            .values()
+            .chain(self.program.external_methods.values())
+        {
+            for param in &signature.params {
+                queue.push(param.clone());
+            }
+            queue.push(signature.ret.clone());
+        }
+
+        while let Some(ty) = queue.pop() {
+            self.collect_instance(&ty, &mut queue)?;
+        }
+        Ok(())
+    }
+
+    fn collect_instance(&mut self, ty: &Ty, queue: &mut Vec<Ty>) -> Result<(), CodegenError> {
+        match ty {
+            Ty::Generic(name, args) => {
+                if args.iter().any(contains_type_param) {
+                    return Ok(());
+                }
+                for arg in args {
+                    queue.push(arg.clone());
+                }
+                let key = generic_type_key(name, args);
+                if let Some(info) = self.program.structs.get(name) {
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        self.struct_instances.entry(key)
+                    {
+                        let fields = instantiate_struct_fields(info, args)?;
+                        for field in &fields {
+                            queue.push(field.ty.clone());
+                        }
+                        entry.insert(StructInstance { fields });
+                    }
+                } else if let Some(info) = self.program.enums.get(name) {
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        self.enum_instances.entry(key)
+                    {
+                        let variants = instantiate_enum_variants(info, args)?;
+                        for variant in &variants {
+                            for field in &variant.fields {
+                                queue.push(field.clone());
+                            }
+                        }
+                        entry.insert(EnumInstance { variants });
+                    }
+                } else {
+                    return Err(CodegenError::Unsupported(format!(
+                        "unknown generic type `{name}`"
+                    )));
+                }
+            }
+            Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } | Ty::Array(inner, _) => {
+                queue.push(*inner.clone())
+            }
+            Ty::Fn { params, ret } => {
+                for param in params {
+                    queue.push(param.clone());
+                }
+                queue.push(*ret.clone());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn emit_generic_type_defs(&mut self) -> Result<(), CodegenError> {
+        for (key, instance) in &self.struct_instances {
+            let fields = instance
+                .fields
+                .iter()
+                .map(|field| self.llvm_ty(&field.ty))
+                .collect::<Result<Vec<_>, _>>()?
+                .join(", ");
+            self.out
+                .push_str(&format!("%struct.{key} = type {{ {fields} }}\n"));
+        }
+        for (key, instance) in &self.enum_instances {
+            let slots = instance
+                .variants
+                .iter()
+                .map(|variant| variant.fields.len())
+                .max()
+                .unwrap_or(0)
+                .max(1);
+            for variant in &instance.variants {
+                for field in &variant.fields {
+                    if !is_payload_slot(field) {
+                        return Err(CodegenError::Unsupported(format!(
+                            "generic enum payload type `{}` is not supported",
+                            field.display()
+                        )));
+                    }
+                }
+            }
+            self.out.push_str(&format!(
+                "%enum.{key} = type {{ i32, [{} x i64] }}\n",
+                slots
+            ));
+        }
+        self.out.push('\n');
+        Ok(())
+    }
+
     fn emit_struct_types(&mut self) -> Result<(), CodegenError> {
         for (name, info) in &self.program.structs {
+            if !info.generic_params.is_empty() {
+                continue;
+            }
             let fields = info
                 .fields
                 .iter()
@@ -244,6 +401,9 @@ impl<'a> Emitter<'a> {
             ));
         }
         for (name, info) in &self.program.enums {
+            if !info.generic_params.is_empty() {
+                continue;
+            }
             let slots = info
                 .variants
                 .iter()
@@ -735,16 +895,25 @@ impl<'a> Emitter<'a> {
                     ty: expr.ty.clone(),
                 })
             }
-            TypedExprKind::StructInit { name, fields } => {
+            TypedExprKind::StructInit {
+                name,
+                type_args,
+                fields,
+            } => {
                 let info =
-                    self.program.structs.get(name).ok_or_else(|| {
+                    self.program.structs.get(name).cloned().ok_or_else(|| {
                         CodegenError::Unsupported(format!("unknown struct `{name}`"))
                     })?;
+                let instantiated = if info.generic_params.is_empty() {
+                    info.fields.clone()
+                } else {
+                    instantiate_struct_fields(&info, type_args)?
+                };
                 let slot = self.new_temp();
-                let struct_ty = format!("%struct.{}", sanitize(name));
+                let struct_ty = self.llvm_ty(&expr.ty)?;
                 self.out
                     .push_str(&format!("  {slot} = alloca {struct_ty}\n"));
-                for field in &info.fields {
+                for field in &instantiated {
                     let Some((_, value)) = fields.iter().find(|(name, _)| name == &field.name)
                     else {
                         return Err(CodegenError::Unsupported(format!(
@@ -769,11 +938,12 @@ impl<'a> Emitter<'a> {
                     .push_str(&format!("  {temp} = load {struct_ty}, ptr {slot}\n"));
                 Ok(Value {
                     operand: temp,
-                    ty: Ty::Struct(name.clone()),
+                    ty: expr.ty.clone(),
                 })
             }
             TypedExprKind::EnumInit {
                 enum_name,
+                type_args: _,
                 variant,
                 fields,
             } => {
@@ -787,7 +957,7 @@ impl<'a> Emitter<'a> {
                     .iter()
                     .position(|candidate| candidate.name == *variant)
                     .ok_or_else(|| CodegenError::Unsupported("unknown variant".into()))?;
-                let enum_ty = format!("%enum.{}", sanitize(enum_name));
+                let enum_ty = self.llvm_ty(&expr.ty)?;
                 let slot = self.new_temp();
                 self.out.push_str(&format!("  {slot} = alloca {enum_ty}\n"));
                 let tag_ptr = self.new_temp();
@@ -811,7 +981,7 @@ impl<'a> Emitter<'a> {
                     .push_str(&format!("  {temp} = load {enum_ty}, ptr {slot}\n"));
                 Ok(Value {
                     operand: temp,
-                    ty: Ty::Enum(enum_name.clone()),
+                    ty: expr.ty.clone(),
                 })
             }
             TypedExprKind::If {
@@ -944,7 +1114,12 @@ impl<'a> Emitter<'a> {
         }
         let scrutinee_value = self.gen_expr(scrutinee)?;
         let scrutinee_ty = self.llvm_ty(&scrutinee_value.ty)?;
-        let enum_slot = if let Ty::Enum(_) = &scrutinee_value.ty {
+        let is_enum = match &scrutinee_value.ty {
+            Ty::Enum(_) => true,
+            Ty::Generic(name, _) => self.program.enums.contains_key(name),
+            _ => false,
+        };
+        let enum_slot = if is_enum {
             let slot = self.new_temp();
             self.out.push_str(&format!(
                 "  {slot} = alloca {scrutinee_ty}\n  store {scrutinee_ty} {}, ptr {slot}\n",
@@ -1196,10 +1371,9 @@ impl<'a> Emitter<'a> {
                     .position(|candidate| candidate.name == *variant)
                     .ok_or_else(|| CodegenError::Unsupported("unknown variant".into()))?;
                 let tag = if let Some(slot) = enum_slot {
-                    let enum_ty = format!("%enum.{}", sanitize(enum_name));
                     let tag_ptr = self.new_temp();
                     self.out.push_str(&format!(
-                        "  {tag_ptr} = getelementptr inbounds {enum_ty}, ptr {slot}, i32 0, i32 0\n"
+                        "  {tag_ptr} = getelementptr inbounds {scrutinee_ty}, ptr {slot}, i32 0, i32 0\n"
                     ));
                     let tag = self.new_temp();
                     self.out
@@ -1721,15 +1895,8 @@ impl<'a> Emitter<'a> {
             }
             TypedExprKind::Field { base, index, .. } => {
                 let struct_ty = match &base.ty {
-                    Ty::Struct(name) => format!("%struct.{}", sanitize(name)),
-                    Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => match inner.as_ref() {
-                        Ty::Struct(name) => format!("%struct.{}", sanitize(name)),
-                        _ => {
-                            return Err(CodegenError::Unsupported(
-                                "field access on a non-struct pointer".into(),
-                            ));
-                        }
-                    },
+                    Ty::Struct(_) | Ty::Generic(_, _) => self.llvm_ty(&base.ty)?,
+                    Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => self.llvm_ty(inner)?,
                     _ => {
                         return Err(CodegenError::Unsupported(
                             "field access on a non-struct".into(),
@@ -1737,7 +1904,7 @@ impl<'a> Emitter<'a> {
                     }
                 };
                 let base_ptr = match &base.ty {
-                    Ty::Struct(_) => self.gen_place(base)?,
+                    Ty::Struct(_) | Ty::Generic(_, _) => self.gen_place(base)?,
                     Ty::Ref { .. } | Ty::Ptr { .. } => self.gen_expr(base)?.operand,
                     _ => {
                         return Err(CodegenError::Unsupported("unsupported field base".into()));
@@ -1796,6 +1963,18 @@ impl<'a> Emitter<'a> {
             Ty::Ref { .. } | Ty::Ptr { .. } | Ty::Fn { .. } => "ptr".to_string(),
             Ty::Struct(name) => format!("%struct.{}", sanitize(name)),
             Ty::Enum(name) => format!("%enum.{}", sanitize(name)),
+            Ty::Generic(name, args) => {
+                let key = generic_type_key(name, args);
+                if self.program.structs.contains_key(name) {
+                    format!("%struct.{key}")
+                } else if self.program.enums.contains_key(name) {
+                    format!("%enum.{key}")
+                } else {
+                    return Err(CodegenError::Unsupported(format!(
+                        "unknown generic type `{name}`"
+                    )));
+                }
+            }
             Ty::Param(name) => {
                 return Err(CodegenError::Unsupported(format!(
                     "unresolved type parameter `{name}`"
@@ -2099,6 +2278,205 @@ fn rewrite_expr(expr: &mut TypedExpr, resolver: &mut FunctionResolver) -> Result
     Ok(())
 }
 
+fn contains_type_param(ty: &Ty) -> bool {
+    match ty {
+        Ty::Param(_) => true,
+        Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } | Ty::Array(inner, _) => {
+            contains_type_param(inner)
+        }
+        Ty::Fn { params, ret } => {
+            params.iter().any(contains_type_param) || contains_type_param(ret)
+        }
+        Ty::Generic(_, args) => args.iter().any(contains_type_param),
+        _ => false,
+    }
+}
+
+fn instantiate_struct_fields(
+    info: &saqima_typeck::StructInfo,
+    args: &[Ty],
+) -> Result<Vec<saqima_typeck::FieldInfo>, CodegenError> {
+    if info.generic_params.len() != args.len() {
+        return Err(CodegenError::Unsupported(format!(
+            "struct `{}` expects {} type argument(s), found {}",
+            info.name,
+            info.generic_params.len(),
+            args.len()
+        )));
+    }
+    let substitution: BTreeMap<String, Ty> = info
+        .generic_params
+        .iter()
+        .cloned()
+        .zip(args.iter().cloned())
+        .collect();
+    Ok(info
+        .fields
+        .iter()
+        .map(|field| saqima_typeck::FieldInfo {
+            name: field.name.clone(),
+            ty: substitute_ty(&field.ty, &substitution),
+            index: field.index,
+        })
+        .collect())
+}
+
+fn instantiate_enum_variants(
+    info: &saqima_typeck::EnumInfo,
+    args: &[Ty],
+) -> Result<Vec<saqima_typeck::VariantInfo>, CodegenError> {
+    if info.generic_params.len() != args.len() {
+        return Err(CodegenError::Unsupported(format!(
+            "enum `{}` expects {} type argument(s), found {}",
+            info.name,
+            info.generic_params.len(),
+            args.len()
+        )));
+    }
+    let substitution: BTreeMap<String, Ty> = info
+        .generic_params
+        .iter()
+        .cloned()
+        .zip(args.iter().cloned())
+        .collect();
+    Ok(info
+        .variants
+        .iter()
+        .map(|variant| saqima_typeck::VariantInfo {
+            name: variant.name.clone(),
+            fields: variant
+                .fields
+                .iter()
+                .map(|ty| substitute_ty(ty, &substitution))
+                .collect(),
+        })
+        .collect())
+}
+
+fn collect_function_types(function: &TypedFunction, queue: &mut Vec<Ty>) {
+    for param in &function.params {
+        queue.push(param.ty.clone());
+    }
+    queue.push(function.ret.clone());
+    for local in &function.locals {
+        queue.push(local.ty.clone());
+    }
+    collect_block_types(&function.body, queue);
+}
+
+fn collect_block_types(block: &TypedBlock, queue: &mut Vec<Ty>) {
+    for stmt in &block.stmts {
+        match stmt {
+            TypedStmt::Let { init, .. } => {
+                if let Some(init) = init {
+                    collect_expr_types(init, queue);
+                }
+            }
+            TypedStmt::Expr(expr) => collect_expr_types(expr, queue),
+            TypedStmt::While { cond, body, .. } => {
+                collect_expr_types(cond, queue);
+                collect_block_types(body, queue);
+            }
+            TypedStmt::Loop { body, .. } => collect_block_types(body, queue),
+            TypedStmt::For { iter, body, .. } => {
+                collect_expr_types(iter, queue);
+                collect_block_types(body, queue);
+            }
+            TypedStmt::Return(value, _) => {
+                if let Some(value) = value {
+                    collect_expr_types(value, queue);
+                }
+            }
+            TypedStmt::Break(_) | TypedStmt::Continue(_) => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        collect_expr_types(tail, queue);
+    }
+}
+
+fn collect_expr_types(expr: &TypedExpr, queue: &mut Vec<Ty>) {
+    queue.push(expr.ty.clone());
+    match &expr.kind {
+        TypedExprKind::Call {
+            args, type_args, ..
+        } => {
+            for arg in args {
+                collect_expr_types(arg, queue);
+            }
+            queue.extend(type_args.iter().cloned());
+        }
+        TypedExprKind::Builtin { args, .. } => {
+            for arg in args {
+                collect_expr_types(arg, queue);
+            }
+        }
+        TypedExprKind::Binary { lhs, rhs, .. } => {
+            collect_expr_types(lhs, queue);
+            collect_expr_types(rhs, queue);
+        }
+        TypedExprKind::Unary { expr, .. } => collect_expr_types(expr, queue),
+        TypedExprKind::Assign { target, value } => {
+            collect_expr_types(target, queue);
+            collect_expr_types(value, queue);
+        }
+        TypedExprKind::Field { base, .. } => collect_expr_types(base, queue),
+        TypedExprKind::Index { base, index } => {
+            collect_expr_types(base, queue);
+            collect_expr_types(index, queue);
+        }
+        TypedExprKind::Array(items) => {
+            for item in items {
+                collect_expr_types(item, queue);
+            }
+        }
+        TypedExprKind::StructInit {
+            type_args, fields, ..
+        } => {
+            queue.extend(type_args.iter().cloned());
+            for (_, value) in fields {
+                collect_expr_types(value, queue);
+            }
+        }
+        TypedExprKind::EnumInit {
+            type_args, fields, ..
+        } => {
+            queue.extend(type_args.iter().cloned());
+            for value in fields {
+                collect_expr_types(value, queue);
+            }
+        }
+        TypedExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            collect_expr_types(cond, queue);
+            collect_block_types(then_block, queue);
+            if let Some(else_branch) = else_branch {
+                collect_expr_types(else_branch, queue);
+            }
+        }
+        TypedExprKind::Match { scrutinee, arms } => {
+            collect_expr_types(scrutinee, queue);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    collect_expr_types(guard, queue);
+                }
+                collect_expr_types(&arm.body, queue);
+            }
+        }
+        TypedExprKind::Block(block) => collect_block_types(block, queue),
+        TypedExprKind::Cast { expr } => collect_expr_types(expr, queue),
+        TypedExprKind::Await { expr } | TypedExprKind::Try { expr } => {
+            collect_expr_types(expr, queue)
+        }
+        TypedExprKind::Return(Some(value)) => collect_expr_types(value, queue),
+        TypedExprKind::Return(None) => {}
+        _ => {}
+    }
+}
+
 fn signature_from_typed(function: &TypedFunction) -> saqima_typeck::FnSig {
     saqima_typeck::FnSig {
         module: function.module.clone(),
@@ -2221,12 +2599,22 @@ fn substitute_expr(expr: &mut TypedExpr, substitution: &BTreeMap<String, Ty>) {
                 substitute_expr(item, substitution);
             }
         }
-        TypedExprKind::StructInit { fields, .. } => {
+        TypedExprKind::StructInit {
+            type_args, fields, ..
+        } => {
+            for ty in type_args.iter_mut() {
+                *ty = substitute_ty(ty, substitution);
+            }
             for (_, value) in fields {
                 substitute_expr(value, substitution);
             }
         }
-        TypedExprKind::EnumInit { fields, .. } => {
+        TypedExprKind::EnumInit {
+            type_args, fields, ..
+        } => {
+            for ty in type_args.iter_mut() {
+                *ty = substitute_ty(ty, substitution);
+            }
             for value in fields {
                 substitute_expr(value, substitution);
             }
@@ -2285,6 +2673,12 @@ fn substitute_ty(ty: &Ty, substitution: &BTreeMap<String, Ty>) -> Ty {
                 .collect(),
             ret: Box::new(substitute_ty(ret, substitution)),
         },
+        Ty::Generic(name, args) => Ty::Generic(
+            name.clone(),
+            args.iter()
+                .map(|ty| substitute_ty(ty, substitution))
+                .collect(),
+        ),
         other => other.clone(),
     }
 }
@@ -2318,6 +2712,11 @@ fn ty_tag(ty: &Ty) -> String {
         Ty::String => "string".to_string(),
         Ty::Str => "str".to_string(),
         Ty::Array(element, len) => format!("array{len}_{}", ty_tag(element)),
+        Ty::Generic(name, args) => format!(
+            "{}_{}",
+            sanitize(name),
+            args.iter().map(ty_tag).collect::<Vec<_>>().join("_")
+        ),
         Ty::Struct(name) | Ty::Enum(name) | Ty::Param(name) => sanitize(name),
         Ty::Ref { mutable, inner } => format!(
             "{}ref_{}",
@@ -2383,6 +2782,14 @@ fn bit_width(ty: &Ty) -> u32 {
         Ty::I128 | Ty::U128 => 128,
         _ => 0,
     }
+}
+
+fn generic_type_key(name: &str, args: &[Ty]) -> String {
+    format!(
+        "{}__{}",
+        sanitize(name),
+        args.iter().map(ty_tag).collect::<Vec<_>>().join("_")
+    )
 }
 
 fn symbol(module: &str, function: &str) -> String {
@@ -2672,6 +3079,38 @@ mod tests {
         let (code, stdout) = run("module demo; fn main() -> i32 { panic(\"boom\"); 42 }");
         assert_eq!(code, 1);
         assert!(stdout.contains("boom"));
+    }
+
+    #[test]
+    fn compiles_generic_structs_and_method_receivers() {
+        let (code, _) = run(r#"
+            module demo;
+            struct Pair<T> { first: T, second: T }
+            impl<T> Pair<T> {
+                fn first(&self) -> T { self.first }
+            }
+            fn main() -> i32 {
+                let pair: Pair<i32> = Pair { first: 40, second: 2 };
+                pair.first() + pair.second
+            }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn compiles_generic_enums() {
+        let (code, _) = run(r#"
+            module demo;
+            enum Maybe<T> { None, Some(T) }
+            fn main() -> i32 {
+                let value: Maybe<i32> = Maybe::Some(42);
+                match value {
+                    Maybe::Some(inner) => inner,
+                    Maybe::None => 0,
+                }
+            }
+            "#);
+        assert_eq!(code, 42);
     }
 
     #[test]
