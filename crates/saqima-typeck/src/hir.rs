@@ -116,6 +116,8 @@ pub struct TypedProgram {
     pub trait_impls: BTreeSet<String>,
     /// Trait method signatures, keyed by trait then method.
     pub trait_methods: BTreeMap<String, BTreeMap<String, FnSig>>,
+    /// Trait names visible in this module (local and imported).
+    pub traits: BTreeSet<String>,
     /// Defining module for each trait implementation key.
     pub trait_impl_modules: BTreeMap<String, String>,
 }
@@ -130,6 +132,7 @@ pub struct Externals {
     pub generic_methods: BTreeMap<String, TypedFunction>,
     pub trait_impls: BTreeSet<String>,
     pub trait_methods: BTreeMap<String, BTreeMap<String, FnSig>>,
+    pub traits: BTreeSet<String>,
     pub trait_impl_modules: BTreeMap<String, String>,
     pub effects: BTreeSet<String>,
 }
@@ -144,6 +147,7 @@ impl Externals {
             && self.generic_methods.is_empty()
             && self.trait_impls.is_empty()
             && self.trait_methods.is_empty()
+            && self.traits.is_empty()
             && self.trait_impl_modules.is_empty()
             && self.effects.is_empty()
     }
@@ -200,6 +204,9 @@ impl Externals {
         }
         for implementation in &other.trait_impls {
             self.trait_impls.insert(implementation.clone());
+        }
+        for trait_name in &other.traits {
+            self.traits.insert(trait_name.clone());
         }
         for (trait_name, methods) in &other.trait_methods {
             let entry = self.trait_methods.entry(trait_name.clone()).or_default();
@@ -321,6 +328,17 @@ pub enum TypedExprKind {
         function: String,
         args: Vec<TypedExpr>,
         type_args: Vec<Ty>,
+    },
+    DynamicCall {
+        trait_name: String,
+        method: String,
+        receiver: Box<TypedExpr>,
+        args: Vec<TypedExpr>,
+        mutable: bool,
+    },
+    DynCoerce {
+        expr: Box<TypedExpr>,
+        trait_name: String,
     },
     Builtin {
         name: String,

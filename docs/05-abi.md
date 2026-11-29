@@ -52,7 +52,8 @@ compatibility manifest records all four.
 - monomorphized generic symbols as required dependencies;
 - implicit drop glue;
 - unwinding across the boundary;
-- trait objects whose vtable layout is compiler-defined;
+- trait objects whose vtable layout is compiler-defined (the internal
+  `{ data, vtable }` fat pointer is not a stable-boundary representation);
 - `String`/`Vec`/`HashMap` layouts that can change with the stdlib.
 
 Rich types cross as opaque handles. A `String` crosses as `(ptr, len)` plus an

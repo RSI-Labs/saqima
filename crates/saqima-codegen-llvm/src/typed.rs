@@ -156,6 +156,8 @@ struct Emitter<'a> {
     resolved: BTreeMap<String, TypedFunction>,
     struct_instances: BTreeMap<String, StructInstance>,
     enum_instances: BTreeMap<String, EnumInstance>,
+    vtables: BTreeMap<String, String>,
+    vtable_globals: Vec<String>,
     current_ret: Option<Ty>,
     terminated: bool,
 }
@@ -175,6 +177,8 @@ impl<'a> Emitter<'a> {
             resolved: BTreeMap::new(),
             struct_instances: BTreeMap::new(),
             enum_instances: BTreeMap::new(),
+            vtables: BTreeMap::new(),
+            vtable_globals: Vec::new(),
             current_ret: None,
             terminated: false,
         }
@@ -487,6 +491,9 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_globals(&mut self) {
+        for global in &self.vtable_globals {
+            self.globals.push(global.clone());
+        }
         self.globals
             .push("@.fmt_i32 = private unnamed_addr constant [3 x i8] c\"%d\\00\"".to_string());
         self.globals.push(
@@ -787,6 +794,37 @@ impl<'a> Emitter<'a> {
                         ty: expr.ty.clone(),
                     })
                 }
+            }
+            TypedExprKind::DynamicCall {
+                trait_name,
+                method,
+                receiver,
+                args,
+                ..
+            } => self.gen_dynamic_call(trait_name, method, receiver, args, &expr.ty),
+            TypedExprKind::DynCoerce {
+                expr: inner,
+                trait_name,
+            } => {
+                let value = self.gen_expr(inner)?;
+                let concrete = match &inner.ty {
+                    Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => inner.as_ref().clone(),
+                    other => other.clone(),
+                };
+                let vtable = self.vtable_for(trait_name, &concrete)?;
+                let first = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {first} = insertvalue {{ ptr, ptr }} undef, ptr {}, 0\n",
+                    value.operand
+                ));
+                let second = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {second} = insertvalue {{ ptr, ptr }} {first}, ptr {vtable}, 1\n"
+                ));
+                Ok(Value {
+                    operand: second,
+                    ty: expr.ty.clone(),
+                })
             }
             TypedExprKind::Builtin { name, args } => self.gen_builtin(name, args),
             TypedExprKind::Binary { op, lhs, rhs } => {
@@ -1872,6 +1910,127 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    fn trait_method_names(&self, trait_name: &str) -> Result<Vec<String>, CodegenError> {
+        let methods = self.program.trait_methods.get(trait_name).ok_or_else(|| {
+            CodegenError::Unsupported(format!(
+                "trait `{trait_name}` is not visible to this module"
+            ))
+        })?;
+        Ok(methods.keys().cloned().collect())
+    }
+
+    fn vtable_for(&mut self, trait_name: &str, concrete: &Ty) -> Result<String, CodegenError> {
+        let key = format!("{}.{}", sanitize(trait_name), ty_tag(concrete));
+        let global = format!("@vtable.{key}");
+        if self.vtables.contains_key(&key) {
+            return Ok(global);
+        }
+        let methods = self.trait_method_names(trait_name)?;
+        let type_name = concrete_type_name(concrete).ok_or_else(|| {
+            CodegenError::Unsupported(format!(
+                "dynamic dispatch requires a struct concrete type, found `{}`",
+                concrete.display()
+            ))
+        })?;
+        let exact = format!("{trait_name}|{}", concrete.display());
+        let head = format!("{trait_name}|{type_name}");
+        let module = self
+            .program
+            .trait_impl_modules
+            .get(&exact)
+            .or_else(|| self.program.trait_impl_modules.get(&head))
+            .cloned()
+            .unwrap_or_else(|| self.program.module.clone());
+        let mut entries = Vec::new();
+        for method in &methods {
+            let method_key = format!("{type_name}::{method}");
+            let symbol = if self.program.methods.contains_key(&method_key) {
+                symbol(&self.program.module, &method_key)
+            } else if let Some(function) = self
+                .program
+                .external_method_bodies
+                .values()
+                .find(|function| function.module == module && function.name == method_key)
+            {
+                symbol(&function.module, &function.name)
+            } else {
+                return Err(CodegenError::Unsupported(format!(
+                    "dynamic dispatch for `{}` is missing implementation method `{method_key}` in module `{module}`",
+                    concrete.display()
+                )));
+            };
+            entries.push(format!("ptr @{symbol}"));
+        }
+        self.vtable_globals.push(format!(
+            "{global} = private unnamed_addr constant [{} x ptr] [{}]",
+            entries.len(),
+            entries.join(", ")
+        ));
+        self.vtables.insert(key, global.clone());
+        Ok(global)
+    }
+
+    fn gen_dynamic_call(
+        &mut self,
+        trait_name: &str,
+        method: &str,
+        receiver: &TypedExpr,
+        args: &[TypedExpr],
+        result_ty: &Ty,
+    ) -> Result<Value, CodegenError> {
+        let value = self.gen_expr(receiver)?;
+        let pair_ty = "{ ptr, ptr }";
+        let data = self.new_temp();
+        self.out.push_str(&format!(
+            "  {data} = extractvalue {pair_ty} {}, 0\n",
+            value.operand
+        ));
+        let table = self.new_temp();
+        self.out.push_str(&format!(
+            "  {table} = extractvalue {pair_ty} {}, 1\n",
+            value.operand
+        ));
+        let methods = self.trait_method_names(trait_name)?;
+        let index = methods
+            .iter()
+            .position(|candidate| candidate == method)
+            .ok_or_else(|| {
+                CodegenError::Unsupported(format!("trait `{trait_name}` has no method `{method}`"))
+            })?;
+        let slot = self.new_temp();
+        self.out.push_str(&format!(
+            "  {slot} = getelementptr inbounds [{} x ptr], ptr {table}, i64 0, i64 {index}\n",
+            methods.len()
+        ));
+        let function = self.new_temp();
+        self.out
+            .push_str(&format!("  {function} = load ptr, ptr {slot}\n"));
+
+        let values = args
+            .iter()
+            .map(|arg| self.gen_expr(arg))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut operands = vec![format!("ptr {data}")];
+        for value in &values {
+            operands.push(self.typed_operand(value)?);
+        }
+        let operands = operands.join(", ");
+        if *result_ty == Ty::Unit {
+            self.out
+                .push_str(&format!("  call void {function}({operands})\n"));
+            Ok(Value::unit())
+        } else {
+            let ret = self.llvm_ty(result_ty)?;
+            let temp = self.new_temp();
+            self.out
+                .push_str(&format!("  {temp} = call {ret} {function}({operands})\n"));
+            Ok(Value {
+                operand: temp,
+                ty: result_ty.clone(),
+            })
+        }
+    }
+
     fn gen_place(&mut self, expr: &TypedExpr) -> Result<String, CodegenError> {
         match &expr.kind {
             TypedExprKind::Local(id) => {
@@ -1948,6 +2107,12 @@ impl<'a> Emitter<'a> {
             Ty::String | Ty::Str => "ptr".to_string(),
             Ty::Array(element, len) => {
                 format!("[{len} x {}]", self.llvm_ty(element)?)
+            }
+            Ty::Dyn(_) => "{ ptr, ptr }".to_string(),
+            Ty::Ref { inner, .. } | Ty::Ptr { inner, .. }
+                if matches!(inner.as_ref(), Ty::Dyn(_)) =>
+            {
+                "{ ptr, ptr }".to_string()
             }
             Ty::Ref { .. } | Ty::Ptr { .. } | Ty::Fn { .. } => "ptr".to_string(),
             Ty::Struct(name) => format!("%struct.{}", sanitize(name)),
@@ -2241,6 +2406,13 @@ fn rewrite_expr(expr: &mut TypedExpr, resolver: &mut FunctionResolver) -> Result
                 rewrite_expr(arg, resolver)?;
             }
         }
+        TypedExprKind::DynamicCall { receiver, args, .. } => {
+            rewrite_expr(receiver, resolver)?;
+            for arg in args {
+                rewrite_expr(arg, resolver)?;
+            }
+        }
+        TypedExprKind::DynCoerce { expr, .. } => rewrite_expr(expr, resolver)?,
         TypedExprKind::Binary { lhs, rhs, .. } => {
             rewrite_expr(lhs, resolver)?;
             rewrite_expr(rhs, resolver)?;
@@ -2353,7 +2525,12 @@ fn type_size_align(program: &TypedProgram, ty: &Ty) -> Result<(usize, usize), Co
         Ty::I16 | Ty::U16 => (2, 2),
         Ty::I32 | Ty::U32 | Ty::F32 | Ty::Char => (4, 4),
         Ty::I64 | Ty::U64 | Ty::Usize | Ty::Isize | Ty::F64 => (8, 8),
-        Ty::String | Ty::Str | Ty::Ref { .. } | Ty::Ptr { .. } | Ty::Fn { .. } => (8, 8),
+        Ty::Dyn(_) => (16, 8),
+        Ty::String | Ty::Str | Ty::Fn { .. } => (8, 8),
+        Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } if matches!(inner.as_ref(), Ty::Dyn(_)) => {
+            (16, 8)
+        }
+        Ty::Ref { .. } | Ty::Ptr { .. } => (8, 8),
         Ty::Array(element, len) => {
             let (size, align) = type_size_align(program, element)?;
             (align_up(size, align) * len, align)
@@ -2592,6 +2769,13 @@ fn collect_expr_types(expr: &TypedExpr, queue: &mut Vec<Ty>) {
                 collect_expr_types(arg, queue);
             }
         }
+        TypedExprKind::DynamicCall { receiver, args, .. } => {
+            collect_expr_types(receiver, queue);
+            for arg in args {
+                collect_expr_types(arg, queue);
+            }
+        }
+        TypedExprKind::DynCoerce { expr, .. } => collect_expr_types(expr, queue),
         TypedExprKind::Binary { lhs, rhs, .. } => {
             collect_expr_types(lhs, queue);
             collect_expr_types(rhs, queue);
@@ -2762,6 +2946,13 @@ fn substitute_expr(expr: &mut TypedExpr, substitution: &BTreeMap<String, Ty>) {
                 substitute_expr(arg, substitution);
             }
         }
+        TypedExprKind::DynamicCall { receiver, args, .. } => {
+            substitute_expr(receiver, substitution);
+            for arg in args {
+                substitute_expr(arg, substitution);
+            }
+        }
+        TypedExprKind::DynCoerce { expr, .. } => substitute_expr(expr, substitution),
         TypedExprKind::Binary { lhs, rhs, .. } => {
             substitute_expr(lhs, substitution);
             substitute_expr(rhs, substitution);
@@ -2912,6 +3103,7 @@ fn ty_tag(ty: &Ty) -> String {
         ),
         Ty::Fn { .. } => "fn".to_string(),
         Ty::Never => "never".to_string(),
+        Ty::Dyn(name) => format!("dyn_{}", sanitize(name)),
         Ty::Error => "error".to_string(),
     }
 }
@@ -3351,6 +3543,62 @@ mod tests {
             }
             "#);
         assert_eq!(code, 3);
+    }
+
+    #[test]
+    fn compiles_dynamic_trait_dispatch() {
+        let (code, _) = run(r#"
+            module demo;
+            trait Describe { fn value(&self) -> i32; }
+            struct User { id: i32 }
+            impl Describe for User {
+                fn value(&self) -> i32 { self.id }
+            }
+            fn read(value: &dyn Describe) -> i32 { value.value() }
+            fn main() -> i32 {
+                let user = User { id: 42 };
+                read(&user)
+            }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn compiles_mutable_dynamic_dispatch() {
+        let (code, _) = run(r#"
+            module demo;
+            trait Counter { fn bump(&mut self) -> i32; }
+            struct Value { n: i32 }
+            impl Counter for Value {
+                fn bump(&mut self) -> i32 { self.n = self.n + 1; self.n }
+            }
+            fn read(value: &mut dyn Counter) -> i32 { value.bump() }
+            fn main() -> i32 {
+                var value = Value { n: 41 };
+                read(&mut value)
+            }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn compiles_dyn_coercion_in_fields_and_returns() {
+        let (code, _) = run(r#"
+            module demo;
+            trait Describe { fn value(&self) -> i32; }
+            struct User { id: i32 }
+            impl Describe for User {
+                fn value(&self) -> i32 { self.id }
+            }
+            struct Holder { item: &dyn Describe }
+            fn as_dyn(value: &User) -> &dyn Describe { value }
+            fn main() -> i32 {
+                let user = User { id: 42 };
+                let holder = Holder { item: as_dyn(&user) };
+                holder.item.value()
+            }
+            "#);
+        assert_eq!(code, 42);
     }
 
     #[test]

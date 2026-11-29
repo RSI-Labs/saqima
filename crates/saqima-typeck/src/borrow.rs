@@ -343,6 +343,13 @@ impl<'a> Builder<'a> {
                     self.emit_value(arg);
                 }
             }
+            TypedExprKind::DynamicCall { receiver, args, .. } => {
+                self.emit_value(receiver);
+                for arg in args {
+                    self.emit_value(arg);
+                }
+            }
+            TypedExprKind::DynCoerce { expr, .. } => self.emit_value(expr),
             TypedExprKind::Binary { lhs, rhs, .. } => {
                 self.emit_value(lhs);
                 self.emit_value(rhs);

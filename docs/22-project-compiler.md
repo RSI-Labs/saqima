@@ -75,7 +75,10 @@ Cross-module calls support:
   from the receiver and arguments;
 - trait-bound dispatch: a generic function `fn f<T: Trait>(v: T)` may call
   `v.method()`; the bound is checked at the call site, and the body is
-  monomorphized to the concrete impl.
+  monomorphized to the concrete impl;
+- dynamic dispatch: an imported function taking `&dyn Trait` can be called with
+  a local type implementing an exported trait. The caller builds the vtable;
+  the callee performs the indirect call.
 - private generic/non-generic helpers called by imported generic bodies.
 
 The project compiler exports the complete function/method body closure after
@@ -194,6 +197,8 @@ These are the next steps for the package/module infrastructure, tracked in
 - struct enum payloads and nested generic struct payloads;
 - generic methods on generic receivers (`impl<T> Pair<T>`);
 - trait bounds across modules, including a generic impl (`impl<T> ...`);
+- dynamic dispatch across modules (`&dyn Trait` from an exported trait, both
+  imported and locally defined implementors);
 - private generic helper called from an imported generic method;
 - building and executing a multi-module binary (exit 42);
 - missing imports;

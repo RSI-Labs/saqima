@@ -26,6 +26,7 @@ pub enum Ty {
     Struct(String),
     Enum(String),
     Generic(String, Vec<Ty>),
+    Dyn(String),
     Ref { mutable: bool, inner: Box<Ty> },
     Ptr { mutable: bool, inner: Box<Ty> },
     Fn { params: Vec<Ty>, ret: Box<Ty> },
@@ -121,6 +122,7 @@ impl Ty {
                 name,
                 args.iter().map(Ty::display).collect::<Vec<_>>().join(", ")
             ),
+            Ty::Dyn(name) => format!("dyn {name}"),
             Ty::Ref { mutable, inner } => {
                 if *mutable {
                     format!("&mut {}", inner.display())

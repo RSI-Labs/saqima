@@ -208,7 +208,7 @@ impl Project {
                 continue;
             };
             let mut externals = Externals::default();
-            let mut diagnostics = module.export_diagnostics.clone();
+            let mut diagnostics = Vec::new();
             for dependency in self.dependencies.get(name).into_iter().flatten() {
                 let dependency_exports = exports_by_name
                     .get(dependency)
@@ -223,7 +223,6 @@ impl Project {
                     diagnostics.push(Diagnostic::error("SAQ2001", message, Span::empty(0)));
                 }
             }
-
             let checked = TypeChecker::with_externals(module.ast.clone(), externals).run();
             diagnostics.extend(checked.diagnostics);
             let interface = module
@@ -493,6 +492,9 @@ mod tests {
             pub fn describe<T: Describe>(value: T) -> i32 {
                 value.describe()
             }
+            pub fn describe_dyn(value: &dyn Describe) -> i32 {
+                value.describe()
+            }
             pub fn identity<T>(value: T) -> T { value }
             pub fn twice<T>(value: T) -> T { identity(value) }
             "#,
@@ -503,6 +505,10 @@ mod tests {
             r#"
             module app.main;
             import lib.math;
+            struct Local { id: i32 }
+            impl Describe for Local {
+                fn describe(&self) -> i32 { self.id }
+            }
             fn main() -> i32 {
                 let pair: Pair<i32> = make_pair(40, 2);
                 let base = twice(pair.first());
@@ -520,6 +526,10 @@ mod tests {
                     Outcome::Empty => 0,
                 };
                 let _ = described;
+                let dynamic_pair = describe_dyn(&pair);
+                let local = Local { id: 5 };
+                let dynamic_local = describe_dyn(&local);
+                let _ = dynamic_pair + dynamic_local;
                 counter.add(extra + echoed)
             }
             "#,

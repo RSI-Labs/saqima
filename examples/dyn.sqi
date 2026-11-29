@@ -1,0 +1,39 @@
+module example.dyn;
+
+struct Rect {
+    width: i32,
+    height: i32,
+}
+
+trait Shape {
+    fn area(&self) -> i32;
+    fn grow(&mut self) -> i32;
+}
+
+impl Shape for Rect {
+    fn area(&self) -> i32 {
+        self.width * self.height
+    }
+
+    fn grow(&mut self) -> i32 {
+        self.width = self.width + 1;
+        self.width
+    }
+}
+
+fn area_of(shape: &dyn Shape) -> i32 {
+    shape.area()
+}
+
+fn grow(shape: &mut dyn Shape) -> i32 {
+    shape.grow()
+}
+
+fn main() -> i32 {
+    let rect = Rect { width: 6, height: 7 };
+    let area = area_of(&rect);
+    var square = Rect { width: 5, height: 5 };
+    let grown = grow(&mut square);
+    let _ = grown;
+    area
+}

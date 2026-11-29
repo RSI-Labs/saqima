@@ -70,6 +70,7 @@ pub fn collect_exports(module: &Module) -> (Externals, Vec<Diagnostic>) {
             generic_methods: BTreeMap::new(),
             trait_impls: checker.trait_impls.clone(),
             trait_methods: checker.trait_methods.clone(),
+            traits: checker.traits.clone(),
             trait_impl_modules: checker.trait_impl_modules.clone(),
             effects: checker.effects.clone(),
         },
@@ -157,6 +158,7 @@ pub fn exports_from_program(program: &TypedProgram) -> Externals {
         generic_methods,
         trait_impls: program.trait_impls.clone(),
         trait_methods: program.trait_methods.clone(),
+        traits: program.traits.clone(),
         trait_impl_modules: program.trait_impl_modules.clone(),
         effects: program.effects.clone(),
     }
@@ -238,7 +240,7 @@ impl TypeChecker {
             method_defs: BTreeMap::new(),
             impl_type: None,
             effects: externals.effects.clone(),
-            traits: BTreeSet::new(),
+            traits: externals.traits.clone(),
             trait_impls: externals.trait_impls.clone(),
             trait_methods: externals.trait_methods.clone(),
             trait_impl_modules: externals.trait_impl_modules.clone(),
@@ -309,6 +311,7 @@ impl TypeChecker {
             external_method_bodies: BTreeMap::new(),
             trait_impls: self.trait_impls.clone(),
             trait_methods: self.trait_methods.clone(),
+            traits: self.traits.clone(),
             trait_impl_modules: self.trait_impl_modules.clone(),
         });
 
@@ -397,10 +400,12 @@ impl TypeChecker {
             let Item::Trait(definition) = item else {
                 continue;
             };
-            let generics = generic_names(&definition.generics);
+            let trait_generics = generic_names(&definition.generics);
             self.impl_type = Some(Ty::Param("Self".to_string()));
             let mut methods = BTreeMap::new();
             for method in &definition.methods {
+                let mut generics = trait_generics.clone();
+                generics.extend(generic_names(&method.generics));
                 let mut params = Vec::new();
                 for param in &method.params {
                     if param.is_self {
@@ -887,13 +892,32 @@ impl TypeChecker {
                 self.error("SAQ1014", "slice types are not supported yet", *span);
                 Ty::Error
             }
-            Type::Dyn { span, .. } => {
-                self.error(
-                    "SAQ1014",
-                    "dynamic trait types are not supported yet",
-                    *span,
-                );
-                Ty::Error
+            Type::Dyn { bounds, span } => {
+                if bounds.len() != 1 {
+                    self.error(
+                        "SAQ1022",
+                        "`dyn` currently supports exactly one trait bound",
+                        *span,
+                    );
+                    return Ty::Error;
+                }
+                let trait_name = bounds[0].as_string();
+                if !self.traits.contains(&trait_name) {
+                    self.error(
+                        "SAQ1019",
+                        format!("unknown trait `{trait_name}`"),
+                        bounds[0].span,
+                    );
+                    return Ty::Dyn(trait_name);
+                }
+                if let Err(reason) = self.trait_object_safety(&trait_name) {
+                    self.error(
+                        "SAQ1022",
+                        format!("trait `{trait_name}` is not object safe: {reason}"),
+                        *span,
+                    );
+                }
+                Ty::Dyn(trait_name)
             }
         }
     }
@@ -936,7 +960,7 @@ impl TypeChecker {
             let _ = local;
         }
 
-        let body = function
+        let mut body = function
             .body
             .as_ref()
             .map(|block| self.check_block(block))
@@ -948,6 +972,11 @@ impl TypeChecker {
             });
 
         let ret = signature.ret.clone();
+        if let Some(tail) = body.tail.take() {
+            let coerced = self.coerce_to(*tail, &ret);
+            body.ty = coerced.ty.clone();
+            body.tail = Some(Box::new(coerced));
+        }
         let body_ty = body.ty.clone();
         let saw_return = self
             .current
@@ -1066,7 +1095,10 @@ impl TypeChecker {
                 }
                 Stmt::Return(value, span) => {
                     let ret = self.current_ret();
-                    let value = value.as_ref().map(|expr| self.check_expr(expr, Some(&ret)));
+                    let value = value.as_ref().map(|expr| {
+                        let value = self.check_expr(expr, Some(&ret));
+                        self.coerce_to(value, &ret)
+                    });
                     if let Some(current) = &mut self.current {
                         current.saw_return = true;
                     }
@@ -1127,11 +1159,16 @@ impl TypeChecker {
             .ty
             .as_ref()
             .map(|ty| self.resolve_type(ty, &generics));
-        let init = match (&definition.init, &annotation) {
+        let mut init = match (&definition.init, &annotation) {
             (Some(expr), Some(expected)) => Some(self.check_expr(expr, Some(expected))),
             (Some(expr), None) => Some(self.check_expr(expr, None)),
             (None, _) => None,
         };
+        if let Some(expected) = &annotation {
+            if let Some(value) = init.take() {
+                init = Some(self.coerce_to(value, expected));
+            }
+        }
         let ty = match (annotation, init.as_ref().map(|expr| expr.ty.clone())) {
             (Some(annotation), Some(init_ty)) => {
                 if !compatible(&annotation, &init_ty) {
@@ -1400,7 +1437,10 @@ impl TypeChecker {
             }
             Expr::Return(value, span) => {
                 let ret = self.current_ret();
-                let value = value.as_ref().map(|expr| self.check_expr(expr, Some(&ret)));
+                let value = value.as_ref().map(|expr| {
+                    let value = self.check_expr(expr, Some(&ret));
+                    self.coerce_to(value, &ret)
+                });
                 if let Some(value) = &value {
                     if !compatible(&ret, &value.ty) {
                         self.error(
@@ -1701,6 +1741,7 @@ impl TypeChecker {
                                 {
                                     value.ty = expected_ty.clone();
                                 }
+                                value = self.coerce_to(value, &expected_ty);
                                 if !compatible(&expected_ty, &value.ty) {
                                     self.error(
                                         "SAQ1004",
@@ -1765,6 +1806,83 @@ impl TypeChecker {
 
         if let Expr::Field { base, field, .. } = callee {
             let receiver = self.check_expr(base, None);
+            if let Ty::Ref { inner, mutable } = receiver.ty.clone() {
+                if let Ty::Dyn(trait_name) = inner.as_ref() {
+                    let Some(signature) = self
+                        .trait_methods
+                        .get(trait_name)
+                        .and_then(|methods| methods.get(&field.name))
+                        .cloned()
+                    else {
+                        self.error(
+                            "SAQ1002",
+                            format!("trait `{trait_name}` has no method `{}`", field.name),
+                            span,
+                        );
+                        return TypedExpr::error(span);
+                    };
+                    let method_mutable = matches!(
+                        signature.params.first(),
+                        Some(Ty::Ref { mutable: true, .. })
+                    );
+                    if method_mutable && !mutable {
+                        self.error(
+                            "SAQ1004",
+                            format!(
+                                "method `{trait_name}::{}` requires `&mut self`, but the receiver is shared",
+                                field.name
+                            ),
+                            span,
+                        );
+                    }
+                    if args.len() + 1 != signature.params.len() {
+                        self.error(
+                            "SAQ1005",
+                            format!(
+                                "method `{trait_name}::{}` expects {} argument(s), found {}",
+                                field.name,
+                                signature.params.len().saturating_sub(1),
+                                args.len()
+                            ),
+                            span,
+                        );
+                    }
+                    let mut checked = Vec::new();
+                    for (index, arg) in args.iter().enumerate() {
+                        let expected = signature.params.get(index + 1).cloned();
+                        let mut value = self.check_expr(arg, expected.as_ref());
+                        if let Some(expected) = &expected {
+                            value = self.coerce_to(value, expected);
+                            if !compatible(expected, &value.ty) {
+                                self.error(
+                                    "SAQ1004",
+                                    format!(
+                                        "argument {} of `{trait_name}::{}` expects `{}`, found `{}`",
+                                        index + 1,
+                                        field.name,
+                                        expected.display(),
+                                        value.ty.display()
+                                    ),
+                                    value.span,
+                                );
+                            }
+                        }
+                        checked.push(value);
+                    }
+                    self.record_effects(&signature.effects, span);
+                    return TypedExpr::new(
+                        TypedExprKind::DynamicCall {
+                            trait_name: trait_name.clone(),
+                            method: field.name.clone(),
+                            receiver: Box::new(receiver),
+                            args: checked,
+                            mutable,
+                        },
+                        signature.ret,
+                        span,
+                    );
+                }
+            }
             if let Ty::Param(param_name) = receiver.ty.clone() {
                 if let Some((bound, signature)) =
                     self.trait_method_signature(&param_name, &field.name)
@@ -1830,6 +1948,7 @@ impl TypeChecker {
                             if matches!(arg.kind, TypedExprKind::Float(_)) && expected.is_float() {
                                 arg.ty = expected.clone();
                             }
+                            arg = self.coerce_to(arg, expected);
                             if !compatible(expected, &arg.ty) {
                                 self.error(
                                     "SAQ1004",
@@ -1959,6 +2078,7 @@ impl TypeChecker {
                     if matches!(arg.kind, TypedExprKind::Float(_)) && expected.is_float() {
                         arg.ty = expected.clone();
                     }
+                    arg = self.coerce_to(arg, expected);
                     if !compatible(expected, &arg.ty) {
                         self.error(
                             "SAQ1004",
@@ -2131,6 +2251,7 @@ impl TypeChecker {
                 if matches!(arg.kind, TypedExprKind::Float(_)) && expected.is_float() {
                     arg.ty = expected.clone();
                 }
+                arg = self.coerce_to(arg, expected);
                 if !compatible(expected, &arg.ty) {
                     self.error(
                         "SAQ1004",
@@ -2391,6 +2512,7 @@ impl TypeChecker {
     fn check_assign(&mut self, target: &Expr, value: &Expr, span: Span) -> TypedExpr {
         let target = self.check_expr(target, None);
         let value = self.check_expr(value, Some(&target.ty));
+        let value = self.coerce_to(value, &target.ty);
         if !self.is_mutable_place(&target) {
             self.error(
                 "SAQ1009",
@@ -2556,7 +2678,8 @@ impl TypeChecker {
                 unify_pattern(&field_info.ty, &value.ty, &mut substitution);
                 value
             } else {
-                self.check_expr(&field.value, Some(&field_ty))
+                let value = self.check_expr(&field.value, Some(&field_ty));
+                self.coerce_to(value, &field_ty)
             };
             typed_fields.push((field.name.name.clone(), value));
         }
@@ -2594,6 +2717,7 @@ impl TypeChecker {
             if matches!(value.kind, TypedExprKind::Float(_)) && field_ty.is_float() {
                 value.ty = field_ty.clone();
             }
+            *value = self.coerce_to(value.clone(), &field_ty);
             if !compatible(&field_ty, &value.ty) {
                 self.error(
                     "SAQ1004",
@@ -2932,6 +3056,102 @@ impl TypeChecker {
         None
     }
 
+    fn trait_object_safety(&self, trait_name: &str) -> Result<(), String> {
+        let methods = self
+            .trait_methods
+            .get(trait_name)
+            .cloned()
+            .unwrap_or_default();
+        for (method_name, signature) in methods {
+            if !signature.generic_params.is_empty() {
+                return Err(format!("method `{method_name}` is generic"));
+            }
+            let Some(receiver) = signature.params.first() else {
+                return Err(format!("method `{method_name}` has no receiver"));
+            };
+            if !matches!(receiver, Ty::Ref { .. }) {
+                return Err(format!("method `{method_name}` takes `self` by value"));
+            }
+            if signature.params.iter().skip(1).any(contains_self) || contains_self(&signature.ret) {
+                return Err(format!(
+                    "method `{method_name}` mentions `Self` outside the receiver"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn type_implements_dyn(&self, trait_name: &str, ty: &Ty) -> bool {
+        match ty {
+            Ty::Struct(name) | Ty::Generic(name, _) => {
+                self.trait_impls
+                    .contains(&format!("{trait_name}|{}", ty.display()))
+                    || self.trait_impls.contains(&format!("{trait_name}|{name}"))
+            }
+            _ => false,
+        }
+    }
+
+    fn coerce_to(&mut self, value: TypedExpr, expected: &Ty) -> TypedExpr {
+        if value.ty == *expected {
+            return value;
+        }
+        if let (
+            Ty::Ref {
+                mutable: expected_mut,
+                inner: expected_inner,
+            },
+            Ty::Ref {
+                mutable: value_mut,
+                inner: value_inner,
+            },
+        ) = (expected, &value.ty)
+        {
+            if let Ty::Dyn(trait_name) = expected_inner.as_ref() {
+                if !*expected_mut || *value_mut {
+                    match value_inner.as_ref() {
+                        Ty::Dyn(existing) if existing == trait_name => {
+                            return release_span(value);
+                        }
+                        concrete if matches!(concrete, Ty::Struct(_) | Ty::Generic(_, _)) => {
+                            if self.type_implements_dyn(trait_name, concrete) {
+                                let span = value.span;
+                                return TypedExpr::new(
+                                    TypedExprKind::DynCoerce {
+                                        expr: Box::new(value),
+                                        trait_name: trait_name.clone(),
+                                    },
+                                    expected.clone(),
+                                    span,
+                                );
+                            }
+                            self.error(
+                                "SAQ1018",
+                                format!(
+                                    "type `{}` does not implement trait `{}` for dynamic dispatch",
+                                    concrete.display(),
+                                    trait_name
+                                ),
+                                value.span,
+                            );
+                            let span = value.span;
+                            return TypedExpr::new(
+                                TypedExprKind::DynCoerce {
+                                    expr: Box::new(value),
+                                    trait_name: trait_name.clone(),
+                                },
+                                expected.clone(),
+                                span,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        value
+    }
+
     fn check_bounds(&mut self, concrete: &Ty, bounds: &[String], span: Span) {
         if concrete.is_error() {
             return;
@@ -3058,6 +3278,20 @@ impl TypeChecker {
     fn error(&mut self, code: &str, message: impl Into<String>, span: Span) {
         self.diagnostics
             .push(Diagnostic::error(code, message, span));
+    }
+}
+
+fn release_span(value: TypedExpr) -> TypedExpr {
+    value
+}
+
+fn contains_self(ty: &Ty) -> bool {
+    match ty {
+        Ty::Param(name) => name == "Self",
+        Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } | Ty::Array(inner, _) => contains_self(inner),
+        Ty::Fn { params, ret } => params.iter().any(contains_self) || contains_self(ret),
+        Ty::Generic(_, args) => args.iter().any(contains_self),
+        _ => false,
     }
 }
 

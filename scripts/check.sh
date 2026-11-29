@@ -31,6 +31,10 @@ echo "==> NLL borrow smoke test"
 cargo run -p saqima-cli -- build examples/borrows.sqi --optimization release \
   --output /tmp/saqima-check-borrows
 
+echo "==> dynamic trait dispatch smoke test"
+cargo run -p saqima-cli -- build examples/dyn.sqi --optimization release \
+  --output /tmp/saqima-check-dyn
+
 echo "==> multi-module project check"
 cargo run -p saqima-cli -- check examples/project
 

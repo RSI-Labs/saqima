@@ -2,6 +2,16 @@ module app.main;
 
 import lib.math;
 
+struct Local {
+    id: i32,
+}
+
+impl Describe for Local {
+    fn describe(&self) -> i32 {
+        self.id
+    }
+}
+
 fn main() -> i32 {
     let pair: Pair<i32> = make_pair(40, 2);
     let base = twice(pair.first());
@@ -19,5 +29,9 @@ fn main() -> i32 {
         Outcome::Empty => 0,
     };
     let _ = described;
+    let dynamic_pair = describe_dyn(&pair);
+    let local = Local { id: 5 };
+    let dynamic_local = describe_dyn(&local);
+    let _ = dynamic_pair + dynamic_local;
     counter.add(extra + echoed)
 }

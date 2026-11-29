@@ -38,9 +38,10 @@ The first checker implementation lives in `saqima-typeck` and covers:
 Code generation through LLVM covers the executable subset (scalars, structs,
 generic structs/enums with per-instantiation layouts, unit/scalar-payload
 enums with struct/nested generic payloads, arrays and indexing, `for`/`while`/
-`loop`, methods, generic method receivers, static traits, generics, matches,
-the `?` operator and the print/exit builtins). Dynamic trait objects and full
-async suspension are still on the roadmap.
+`loop`, methods, generic method receivers, static and dynamic trait dispatch
+(`&dyn` / `&mut dyn` with compiler-generated vtables), generics, matches, the
+`?` operator and the print/exit builtins). Full async suspension is still on
+the roadmap.
 
 ## AST design
 
@@ -276,11 +277,11 @@ and FFI trade-offs; this is an open decision.
 
 ## Not implemented yet
 
-- nested enum payloads and associated types;
+- nested enum payloads, associated types, multi-trait `dyn A + B` and trait
+  upcasting;
 - explicit lifetime parameters, higher-ranked lifetimes and two-phase borrows;
-- trait coherence, specialization and dynamic `dyn Trait` dispatch;
+- trait coherence and specialization;
 - effect handlers at runtime;
-- struct/nested enum payloads in codegen;
 - async suspension/state machines (v0 executes async functions eagerly);
 - pattern exhaustiveness diagnostics;
 - const evaluation;

@@ -199,6 +199,67 @@ assignment or move site; richer notes and fix-its are planned.
   keep a loan live slightly longer than necessary (conservative);
 - two-phase borrows, drop glue and async drop are not modeled yet.
 
+## 4b. Dynamic trait objects
+
+The checker supports `&dyn Trait` and `&mut dyn Trait`.
+
+### Object safety (`SAQ1022`)
+
+A trait is object safe when every method:
+
+- has a receiver (`&self`, `&mut self`; by-value `self` is rejected);
+- has no generic parameters;
+- does not mention `Self` in parameters or the return type.
+
+`dyn A + B` is rejected in the current version: exactly one trait bound is
+supported. Unknown traits report `SAQ1019`.
+
+### Coercion
+
+A reference to a concrete struct is coerced to a trait object when the type
+implements the trait:
+
+```text
+&User        -> &dyn Describe
+&mut User    -> &dyn Describe
+&mut User    -> &mut dyn Describe
+```
+
+Coercion is inserted at `let`, assignment, call argument, struct/enum field and
+return sites, including implicit function-tail returns. A missing impl reports
+`SAQ1018`. The coercion node carries the trait name, so codegen can build the
+vtable.
+
+### Dynamic calls
+
+Calling `value.method()` on `&dyn Trait` resolves the method through the trait
+signature. A `&mut self` method requires `&mut dyn Trait`; calling it through
+`&dyn Trait` reports `SAQ1004`. The typed HIR uses a dedicated
+`DynamicCall { trait, method, receiver, args }` node so codegen never confuses
+it with a static call.
+
+### Representation and vtable
+
+The internal representation is a two-word fat pointer:
+
+```text
+{ data: ptr, vtable: ptr }
+```
+
+A vtable is a private constant array of function pointers. Entries are sorted by
+method name, independently of declaration order, so the defining and importing
+modules agree. The array is module-private; it is an internal ABI, never a
+stable boundary ABI. Project builds use the project-wide method body closure so
+an importing module can build a vtable for a type implemented in another module.
+
+### Current limitations
+
+- single-trait objects only (`dyn A + B` is rejected);
+- no trait-object upcasting, associated types or `Self`-returning methods;
+- generic impls are not yet eligible for dynamic dispatch (bound checking still
+  uses them);
+- trait objects are not allowed as enum payload fields.
+
 ## 5. Async checking
 
 - `async fn` returns an internal future type.

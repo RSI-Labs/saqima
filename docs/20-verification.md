@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (20 crates)
-total tests: 187
+total tests: 198
 ```
 
 Coverage includes:
@@ -40,7 +40,8 @@ Coverage includes:
   definite-initialization checks;
 - structs, generic structs/enums, struct/nested generic enum payloads, arrays,
   `for`, inherent and generic methods, generic receivers, static trait dispatch,
-  trait-bound solving/dispatch, generic inference and the `?` operator;
+  trait-bound solving/dispatch, dynamic `&dyn` / `&mut dyn` dispatch, generic
+  inference and the `?` operator;
 - project-level module loading, ordering, interface hashes, external symbols,
   imported methods/generic functions/generic methods, private-helper closure
   and cross-module linking;
@@ -96,16 +97,16 @@ source hash → interface hash → action key → LLVM IR → executable → act
 $ saq check examples/project
 project: examples/project
 modules: 2
-  lib.math  a49b4941fd923308957147fa271aa9fe0c5fe528281a771e14bd09081182a30c  0 diagnostic(s)
-  app.main  53760492efdfd4ccc1658c975c4b8bef099174470063427271289575f4a1ff17  0 diagnostic(s)
+  lib.math  d148ded7eeb2d10fbc17afe7b32a8a45f30e9fc159da999ad0848412b961b9c6  0 diagnostic(s)
+  app.main  aece71bd11600982a178a00e07dc9afb91a82ac4531a2d311e2ed3ab4d3a9c32  0 diagnostic(s)
 
 $ saq build examples/project --optimization release --run
 project cache: miss
 project: examples/project
 modules: 2
-  lib.math  a49b4941...
-  app.main  53760492...
-project key: 5f6c008d...
+  lib.math  d148ded7...
+  app.main  aece71bd...
+project key: 3581d309...
 output: examples/project.out
 exit code: 42
 ```
@@ -172,6 +173,29 @@ Error[SAQ1013]: cannot immutably borrow `p.0` while it is mutably borrowed
 $ saq run examples/borrows.sqi
 exit code: 42
 ```
+
+## 4d. Dynamic trait dispatch
+
+`examples/dyn.sqi` implements a trait for a struct, calls it through
+`&dyn Shape`, and mutates through `&mut dyn Shape`:
+
+```text
+$ saq run examples/dyn.sqi
+backend: llvm (clang)
+ir hash: 5e2a7e171c612e888ad90ce9b81b1027533fa90ff06242ea0c7bcf4075e7edaf
+output: examples/dyn
+exit code: 42
+```
+
+The compiler emits a module-private vtable (`[N x ptr]`) with entries sorted by
+method name, builds the `{ ptr, ptr }` fat pointer at the coercion site, and
+lowers `value.method()` to an indirect call through vtable slot N. `&dyn`
+cannot call a `&mut self` method; `&mut dyn` can. Non-object-safe traits
+(generic method, by-value receiver, `Self` in params/return) report `SAQ1022`.
+
+Cross-module dynamic dispatch is covered by `examples/project`: the exported
+trait and an imported implementor are coerced in the app module, while the
+dynamic call lives in the library module.
 
 ## 5. Global Manager end-to-end
 
@@ -276,14 +300,15 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 35 markdown files checked
 all relative links resolve
 20 workspace crates
-~21,900 lines of Rust
+~22,600 lines of Rust
 ```
 
 ## 7. What this does not prove
 
 - explicit lifetime parameters/labels, higher-ranked lifetimes and two-phase
   borrows;
-- nested enum payloads, associated types and dynamic `dyn Trait` dispatch;
+- nested enum payloads, associated types, multi-trait objects and trait
+  upcasting;
 - real async suspension (v0 executes async functions eagerly);
 - persistent query-database reuse across processes;
 - remote worker execution;

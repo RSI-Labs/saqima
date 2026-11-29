@@ -71,6 +71,10 @@ pub fn describe<T: Describe>(value: T) -> i32 {
     value.describe()
 }
 
+pub fn describe_dyn(value: &dyn Describe) -> i32 {
+    value.describe()
+}
+
 pub fn identity<T>(value: T) -> T {
     value
 }

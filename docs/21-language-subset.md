@@ -32,7 +32,7 @@ and compile to a native executable. It is the contract behind
 | references/pointers | yes | NLL liveness | partial | inferred regions; no explicit lifetime syntax yet |
 | closures/lambdas | parsed as function types | pending | pending | |
 | slices/tuples | parsed | pending | pending | |
-| `dyn Trait` | parsed | pending | pending | |
+| `dyn Trait` | yes | object safety + coercion | yes | `&dyn` / `&mut dyn`, single trait; vtable dispatch |
 | contracts/FFI/unsafe | parsed | pending | pending | |
 
 ## Example
@@ -109,8 +109,9 @@ saq run examples/features.sqi
 
 1. Nested enum payloads, associated types, and `std.*` type checking.
 2. Explicit lifetime parameters, higher-ranked lifetimes and two-phase borrows.
-3. Dynamic trait objects and trait coherence.
-4. Struct/nested enum payloads in codegen.
+3. Multi-trait objects (`dyn A + B`), trait upcasting, trait coherence and
+   generic impls as dynamic-dispatch targets.
+4. Nested enum payloads in codegen.
 5. Real async state machines and runtime.
 6. Canonical IR serialization and a persistent query database.
 7. Formatter, linter and completion/rename in the LSP.

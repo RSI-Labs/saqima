@@ -1041,3 +1041,135 @@ fn nll_rejects_borrow_of_uninitialized_local() {
         "SAQ1021",
     );
 }
+
+#[test]
+fn checks_dynamic_trait_dispatch() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        trait Describe { fn value(&self) -> i32; }
+        struct User { id: i32 }
+        impl Describe for User {
+            fn value(&self) -> i32 { self.id }
+        }
+        fn read(value: &dyn Describe) -> i32 { value.value() }
+        fn main() -> i32 {
+            let user = User { id: 42 };
+            read(&user)
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+    assert!(program.functions["read"].body.tail.is_some());
+}
+
+#[test]
+fn rejects_dyn_without_impl() {
+    assert_error(
+        r#"
+        module demo;
+        trait Describe { fn value(&self) -> i32; }
+        struct Plain { id: i32 }
+        fn read(value: &dyn Describe) -> i32 { value.value() }
+        fn main() -> i32 {
+            let plain = Plain { id: 1 };
+            read(&plain)
+        }
+        "#,
+        "SAQ1018",
+    );
+}
+
+#[test]
+fn rejects_dyn_with_generic_method() {
+    assert_error(
+        r#"
+        module demo;
+        trait Bad { fn id<T>(&self, value: T) -> T; }
+        struct User { id: i32 }
+        fn read(value: &dyn Bad) -> i32 { 0 }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1022",
+    );
+}
+
+#[test]
+fn rejects_dyn_with_by_value_receiver() {
+    assert_error(
+        r#"
+        module demo;
+        trait Bad { fn consume(self) -> i32; }
+        fn read(value: &dyn Bad) -> i32 { 0 }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1022",
+    );
+}
+
+#[test]
+fn rejects_shared_dyn_calling_mut_method() {
+    assert_error(
+        r#"
+        module demo;
+        trait Counter { fn bump(&mut self) -> i32; }
+        struct Value { n: i32 }
+        impl Counter for Value { fn bump(&mut self) -> i32 { self.n } }
+        fn read(value: &dyn Counter) -> i32 { value.bump() }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1004",
+    );
+}
+
+#[test]
+fn checks_mutable_dyn_dispatch() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        trait Counter { fn bump(&mut self) -> i32; }
+        struct Value { n: i32 }
+        impl Counter for Value {
+            fn bump(&mut self) -> i32 { self.n = self.n + 1; self.n }
+        }
+        fn read(value: &mut dyn Counter) -> i32 { value.bump() }
+        fn main() -> i32 {
+            var value = Value { n: 0 };
+            read(&mut value)
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}
+
+#[test]
+fn rejects_dyn_with_unknown_trait() {
+    assert_error(
+        r#"
+        module demo;
+        fn read(value: &dyn Missing) -> i32 { 0 }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1019",
+    );
+}
+
+#[test]
+fn checks_dyn_coercion_in_let_and_return() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        trait Describe { fn value(&self) -> i32; }
+        struct User { id: i32 }
+        impl Describe for User { fn value(&self) -> i32 { self.id } }
+        fn as_dyn(value: &User) -> &dyn Describe { value }
+        fn main() -> i32 {
+            let user = User { id: 42 };
+            let dynamic: &dyn Describe = &user;
+            let returned = as_dyn(&user);
+            dynamic.value() + returned.value() - 42
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}

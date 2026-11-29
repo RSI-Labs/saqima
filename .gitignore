@@ -10,5 +10,6 @@
 /examples/*.ll
 /examples/*.out
 /examples/borrows
+/examples/dyn
 /examples/features
 /examples/hello
