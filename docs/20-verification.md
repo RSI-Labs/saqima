@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (24 crates)
-total tests: 369
+total tests: 374
 ```
 
 Coverage includes:
@@ -66,6 +66,8 @@ Coverage includes:
   concrete GAT projections;
 - canonical formatter with comment/doc-comment preservation and a rule-based
   linter with stable rule IDs;
+- LSP formatting and lint quick-fix code actions backed by the same formatter
+  and linter libraries;
 - async task spawn on a work-stealing pool, join/result propagation,
   cooperative cancellation, global shutdown, task async drop and thread-local
   effect handler isolation;
@@ -85,7 +87,7 @@ Coverage includes:
 - client local cache and protocol mock;
 - package manifest/lockfile/semver, registry resolution and registry HTTP service;
 - driver check/interface/codegen-unit/action-key;
-- LSP diagnostics, framing and JSON-RPC dispatch;
+- LSP diagnostics, framing, JSON-RPC dispatch, formatting and lint code actions;
 - runtime `block_on` and capabilities.
 
 ## 3. Compiler smoke test
@@ -1343,8 +1345,84 @@ formatted: /tmp/saqima-check-formatted.sqi
   model match-pattern bindings;
 - `unused-import` only checks explicit item imports and aliases; bare module
   imports are resolved by module path;
-- lint configuration is per invocation; project config files, autofix mode and
-  LSP code actions are not implemented yet.
+- lint configuration is per invocation; project config files and a standalone
+  autofix mode are not implemented, while the LSP exposes the available
+  machine-applicable fixes as code actions.
+
+## 4t. LSP formatting and lint code actions
+
+`initialize` now advertises:
+
+```json
+"documentFormattingProvider": true,
+"codeActionProvider": true
+```
+
+`didOpen` / `didChange` / `didClose` maintain an in-memory document snapshot.
+The formatting request runs the same `saqima_format::format_source` as `saqfmt`
+and returns one full-document edit:
+
+```json
+{
+  "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 5, "character": 0 } },
+  "newText": "module demo;\n\nstruct Point {\n pub x: i32,\n}\n"
+}
+```
+
+An already canonical document returns `[]`; an unknown document or parse error
+returns `null`.
+
+`textDocument/codeAction` recomputes `saqlint` diagnostics from the snapshot and
+returns `quickfix` actions for machine-applicable fixes:
+
+```json
+{
+  "title": "Fix missing-docs: public item `Point` is missing a documentation comment",
+  "kind": "quickfix",
+  "isPreferred": true,
+  "diagnostics": [{ "code": "missing-docs", "source": "saqlint", "severity": 2 }],
+  "edit": { "changes": { "file:///demo.sqi": [{ "range": ..., "newText": "/// Documents `Point`.\n" }] } }
+}
+```
+
+Publish diagnostics now merge compiler diagnostics with linter warnings
+(`source: "saqlint"`). Linter parse errors are suppressed because the compiler
+already reports the syntax error.
+
+Evidence:
+
+```text
+$ cargo test -p saqima-lsp --quiet
+running 12 tests
+............
+test result: ok. 12 passed
+```
+
+New coverage:
+
+- `formatting_returns_a_full_document_edit`
+- `formatting_returns_none_for_invalid_or_unknown_documents`
+- `code_actions_include_machine_applicable_lint_fixes`
+- `code_actions_are_empty_for_clean_or_unknown_documents`
+- `json_rpc_formats_and_offers_code_actions` (initialize capabilities, didOpen,
+  formatting, codeAction, didChange, didClose, null-after-close)
+
+The JSON-RPC test drives real `Content-Length` framed messages through
+`run_loop`, checks the formatted `newText`, finds a `missing-docs` action,
+verifies the changed document is formatted on the next request, observes a
+`missing-docs` publishDiagnostics notification, and confirms formatting after
+`didClose` returns `null`.
+
+`scripts/check.sh` adds an LSP capability smoke test: it sends `initialize` and
+`exit` over framed stdio and verifies both `documentFormattingProvider` and
+`codeActionProvider` are advertised.
+
+Limitations:
+
+- formatting is whole-document; incremental/range formatting is not implemented;
+- code actions only expose linter fixes, not compiler quick fixes;
+- completion, navigation, rename, semantic tokens and cancellation remain
+  planned.
 
 ## 5. Global Manager end-to-end
 
@@ -1449,7 +1527,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 24 workspace crates
-~37,800 lines of Rust
+~38,200 lines of Rust
 ```
 
 ## 7. What this does not prove

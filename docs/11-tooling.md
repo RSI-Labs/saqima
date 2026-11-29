@@ -59,10 +59,20 @@ never block on a full project build.
 
 ### Current v0
 
-- `LanguageServer::diagnostics(uri, source)` returns structured LSP
-  diagnostics from the same parser as the CLI.
+- `LanguageServer::diagnostics(uri, source)` returns compiler diagnostics plus
+  `saqlint` warnings (`source: "saqlint"`, rule ID in `code`).
+- `didOpen` / `didChange` / `didClose` maintain an in-memory document snapshot.
+- `textDocument/formatting` runs `saqima_format::format_source` and returns one
+  full-document `TextEdit`; invalid or unknown documents return `null`.
+- `textDocument/codeAction` recomputes lint fixes from the snapshot and returns
+  `quickfix` actions with `WorkspaceEdit`s; `missing-docs` insertions are
+  marked preferred.
 - `read_message` / `write_message` implement `Content-Length` framing.
-- Full JSON-RPC dispatch is planned.
+- `initialize` advertises `documentFormattingProvider` and
+  `codeActionProvider`.
+
+Completion, navigation, rename, semantic tokens and cancellation are still
+planned.
 
 ## Formatter (`saqfmt`)
 
@@ -187,7 +197,9 @@ status it can poll.
 | LSP diagnostics + framing | implemented |
 | JSON-RPC initialize / didOpen / didChange / shutdown | implemented |
 | hover / definition | stubbed (returns null) |
-| completion / rename / code actions | planned |
+| formatting (`textDocument/formatting`) | implemented |
+| lint quick fixes (`textDocument/codeAction`) | implemented |
+| completion / rename / semantic tokens | planned |
 | formatter (`saq fmt` / `saqfmt`) | implemented |
 | linter (`saq lint` / `saqlint`) | implemented (4 AST rules) |
 | test runner | planned |

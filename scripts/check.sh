@@ -88,6 +88,16 @@ echo "==> async state machine smoke test"
 cargo run -p saqima-cli -- build examples/async_state.sqi --optimization release \
   --output /tmp/saqima-check-async
 
+echo "==> LSP capability smoke test"
+lsp_init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+lsp_exit='{"jsonrpc":"2.0","method":"exit","params":null}'
+lsp_output=$({
+  printf 'Content-Length: %s\r\n\r\n%s' "${#lsp_init}" "$lsp_init"
+  printf 'Content-Length: %s\r\n\r\n%s' "${#lsp_exit}" "$lsp_exit"
+} | cargo run --quiet -p saqima-cli -- lsp)
+printf '%s' "$lsp_output" | grep -q documentFormattingProvider
+printf '%s' "$lsp_output" | grep -q codeActionProvider
+
 echo "==> formatter and linter smoke test"
 cargo run -p saqima-cli -- fmt examples/features.sqi > /tmp/saqima-check-formatted.sqi
 cargo run -p saqima-cli -- fmt --check /tmp/saqima-check-formatted.sqi

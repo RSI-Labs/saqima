@@ -1101,6 +1101,8 @@ version = "0.1.0"
 dependencies = [
  "saqima-common",
  "saqima-driver",
+ "saqima-format",
+ "saqima-lint",
  "serde",
  "serde_json",
  "tempfile",

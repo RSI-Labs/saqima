@@ -99,7 +99,7 @@ Implemented now:
 - `saqima-package` with manifest, lockfile and a deterministic semver resolver;
 - `saqima-registry` with a self-hostable package registry HTTP service and client;
 - `saqima-driver`, `saqima-cli` (build/run/check/lsp/abi/package resolve);
-- `saqima-runtime` (`block_on`, capabilities) and `saqima-lsp` JSON-RPC loop.
+- `saqima-runtime` (`block_on`, capabilities) and `saqima-lsp` JSON-RPC loop with formatting/code actions.
 
 Not implemented yet: a cross-package dependency graph, explicit lifetime
 syntax, aggregate continuation values, resource-aware remote scheduling,
@@ -152,7 +152,7 @@ flowchart LR
 | P2 | native codegen | partial: canonical IR v8 → IR-native LLVM → clang executable, work-stealing async runtime; debug info, ThinLTO and formal ABI lowering pending |
 | P3 | incremental compiler | partial: ActionKey, interface split, canonical IR, persistent check queries, function-granular value/body reuse, project-wide module/function dependency cache, IR-keyed codegen cache and LRU/byte quotas; cross-package graph and incremental linking pending |
 | P4 | multi-agent cache | partial: server/client, leases, roots, GC, actions, worker claim/lease/heartbeat/complete, remote source build, dashboard; resource-aware scheduling and sandboxing pending |
-| P5 | packages and tools | partial: manifest/lockfile/resolver, registry, LSP diagnostics, canonical formatter and AST linter; LSP formatting/code actions, test runner and docs generator pending |
+| P5 | packages and tools | partial: manifest/lockfile/resolver, registry, LSP diagnostics + formatting/code actions, canonical formatter and AST linter; completion/rename, test runner and docs generator pending |
 | P6 | stable ABI | design + compatibility checker; conformance matrix and cross-version artifacts pending |
 
 Detailed exit criteria are in [`docs/14-roadmap.md`](docs/14-roadmap.md).
