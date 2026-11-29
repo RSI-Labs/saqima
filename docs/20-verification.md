@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (20 crates)
-total tests: 145
+total tests: 146
 ```
 
 Coverage includes:
@@ -39,7 +39,8 @@ Coverage includes:
 - name resolution, type checking, effects, moves and block-scoped borrows;
 - structs, payload enums, arrays, `for`, inherent methods, static trait
   dispatch, generic inference and the `?` operator;
-- project-level module loading, ordering, interface hashes, external symbols
+- project-level module loading, ordering, interface hashes, external symbols,
+  imported methods/generic functions/generic methods, private-helper closure
   and cross-module linking;
 - typed HIR → LLVM IR → executable compilation and execution;
 - interface extraction and interface hashing;
@@ -93,16 +94,16 @@ source hash → interface hash → action key → LLVM IR → executable → act
 $ saq check examples/project
 project: examples/project
 modules: 2
-  lib.math  682dec837375335ca7c4dd8a76276c7f4a6d7bb6fa4c478d1b9ae7cf3bb97f8a  0 diagnostic(s)
-  app.main  eddebf405fa407629bbb9bd999cd672e1041563ab2371027365c314b73022c87  0 diagnostic(s)
+  lib.math  018725024f5b8abb671ddc7bf27a1ff477a959759105d869e03303146d987687  0 diagnostic(s)
+  app.main  6d6528b91e911d28351b2496472d6cf280abfdcee67eaccac0c012261be2fba1  0 diagnostic(s)
 
 $ saq build examples/project --optimization release --run
 project cache: miss
 project: examples/project
 modules: 2
-  lib.math  682dec83...
-  app.main  eddebf40...
-project key: 006641ff...
+  lib.math  01872502...
+  app.main  6d6528b9...
+project key: b20e9574...
 output: examples/project.out
 exit code: 42
 ```
@@ -223,7 +224,7 @@ all relative links resolve
 
 - full NLL region inference and lifetime elision;
 - struct/nested enum payloads and dynamic `dyn Trait` dispatch;
-- generic imported methods and private helper closure for imported generics;
+- generic imported methods over generic structs/enums;
 - real async suspension (v0 executes async functions eagerly);
 - persistent query-database reuse across processes;
 - remote worker execution;

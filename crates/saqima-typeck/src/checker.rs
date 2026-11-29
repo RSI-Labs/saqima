@@ -67,6 +67,7 @@ pub fn collect_exports(module: &Module) -> (Externals, Vec<Diagnostic>) {
             functions,
             methods,
             generic_functions: BTreeMap::new(),
+            generic_methods: BTreeMap::new(),
             effects: checker.effects.clone(),
         },
         checker.diagnostics,
@@ -91,31 +92,36 @@ pub fn exports_from_program(program: &TypedProgram) -> Externals {
     let mut functions = BTreeMap::new();
     let mut generic_functions = BTreeMap::new();
     for function in program.functions.values() {
-        if !function.is_public {
-            continue;
-        }
-        let signature = FnSig {
-            module: program.module.clone(),
-            name: function.name.clone(),
-            params: function
-                .params
-                .iter()
-                .map(|param| param.ty.clone())
-                .collect(),
-            ret: function.ret.clone(),
-            effects: function.effects.clone(),
-            generic_params: function.generic_params.clone(),
-            is_async: function.is_async,
-            is_public: true,
-        };
-        if function.generic_params.is_empty() {
-            functions.insert(function.name.clone(), signature);
-        } else {
+        if !function.generic_params.is_empty() && function.is_public {
             generic_functions.insert(function.name.clone(), function.clone());
         }
+        if !function.is_public || !function.generic_params.is_empty() {
+            continue;
+        }
+        functions.insert(
+            function.name.clone(),
+            FnSig {
+                module: program.module.clone(),
+                name: function.name.clone(),
+                params: function
+                    .params
+                    .iter()
+                    .map(|param| param.ty.clone())
+                    .collect(),
+                ret: function.ret.clone(),
+                effects: function.effects.clone(),
+                generic_params: Vec::new(),
+                is_async: function.is_async,
+                is_public: true,
+            },
+        );
     }
     let mut methods = BTreeMap::new();
+    let mut generic_methods = BTreeMap::new();
     for function in program.methods.values() {
+        if !function.generic_params.is_empty() && function.is_public {
+            generic_methods.insert(function.name.clone(), function.clone());
+        }
         if !function.is_public {
             continue;
         }
@@ -143,6 +149,7 @@ pub fn exports_from_program(program: &TypedProgram) -> Externals {
         functions,
         methods,
         generic_functions,
+        generic_methods,
         effects: program.effects.clone(),
     }
 }
@@ -186,6 +193,9 @@ impl TypeChecker {
         let module_name = module.name.as_dotted_string();
         let mut functions = externals.functions.clone();
         for (name, function) in &externals.generic_functions {
+            if !function.is_public {
+                continue;
+            }
             functions.insert(
                 name.clone(),
                 FnSig {
@@ -276,6 +286,9 @@ impl TypeChecker {
             externals: self.externals.functions.clone(),
             external_methods: self.external_methods.clone(),
             external_generic_functions: self.externals.generic_functions.clone(),
+            external_generic_methods: self.externals.generic_methods.clone(),
+            external_function_bodies: BTreeMap::new(),
+            external_method_bodies: BTreeMap::new(),
         });
 
         if let Some(program) = &program {
@@ -1475,10 +1488,12 @@ impl TypeChecker {
             let signature = if let Some((_, signature)) = self.method_defs.get(&key) {
                 signature.clone()
             } else if let Some(signature) = self.external_methods.get(&key).cloned() {
-                if !signature.generic_params.is_empty() {
+                if !signature.generic_params.is_empty()
+                    && !self.externals.generic_methods.contains_key(&key)
+                {
                     self.error(
                         "SAQ1014",
-                        "generic imported methods are not supported yet",
+                        "imported generic method has no exported body",
                         span,
                     );
                 }
@@ -1492,6 +1507,11 @@ impl TypeChecker {
                 return TypedExpr::error(span);
             };
             let self_ty = signature.params.first().cloned().unwrap_or(Ty::Error);
+            let is_generic = !signature.generic_params.is_empty();
+            let mut substitution = BTreeMap::new();
+            if is_generic {
+                unify_pattern(&self_ty, &receiver.ty, &mut substitution);
+            }
             let receiver = match (&self_ty, &receiver.ty) {
                 (Ty::Ref { mutable, .. }, Ty::Struct(_)) => {
                     let op = if *mutable { UnOp::RefMut } else { UnOp::Ref };
@@ -1531,10 +1551,20 @@ impl TypeChecker {
             }
             let mut final_args = vec![receiver];
             for (index, arg) in args.iter().enumerate() {
-                let expected = signature.params.get(index + 1);
-                let mut arg = self.check_expr(arg, expected);
-                if let Some(expected) = expected {
+                let expected = signature.params.get(index + 1).cloned();
+                let mut arg =
+                    self.check_expr(arg, if is_generic { None } else { expected.as_ref() });
+                if is_generic {
+                    if let Some(expected) = &expected {
+                        unify_pattern(expected, &arg.ty, &mut substitution);
+                    }
+                }
+                let expected = expected.map(|ty| substitute(&ty, &substitution));
+                if let Some(expected) = &expected {
                     if matches!(arg.kind, TypedExprKind::Int(_)) && expected.is_integer() {
+                        arg.ty = expected.clone();
+                    }
+                    if matches!(arg.kind, TypedExprKind::Float(_)) && expected.is_float() {
                         arg.ty = expected.clone();
                     }
                     if !compatible(expected, &arg.ty) {
@@ -1552,15 +1582,32 @@ impl TypeChecker {
                 }
                 final_args.push(arg);
             }
+            if is_generic {
+                for param in &signature.generic_params {
+                    if !substitution.contains_key(param) {
+                        self.error(
+                            "SAQ1004",
+                            format!("cannot infer type parameter `{param}` for `{key}`"),
+                            span,
+                        );
+                    }
+                }
+            }
+            let type_args = signature
+                .generic_params
+                .iter()
+                .map(|param| substitution.get(param).cloned().unwrap_or(Ty::Error))
+                .collect();
+            let ret = substitute(&signature.ret, &substitution);
             self.record_effects(&signature.effects, span);
             return TypedExpr::new(
                 TypedExprKind::Call {
                     module: signature.module.clone(),
                     function: key,
                     args: final_args,
-                    type_args: Vec::new(),
+                    type_args,
                 },
-                signature.ret,
+                ret,
                 span,
             );
         }

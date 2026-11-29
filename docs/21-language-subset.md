@@ -13,7 +13,7 @@ and compile to a native executable. It is the contract behind
 | `enum` + unit variants | yes | yes | yes | |
 | `enum` + scalar payloads | yes | yes | yes | one or more scalar/pointer fields; `{i32, [N x i64]}` layout |
 | `fn` / `pub fn` | yes | yes | yes | free functions |
-| `impl` inherent methods | yes | yes | yes | `self`, `&self`, `&mut self`; public methods importable |
+| `impl` inherent methods | yes | yes | yes | `self`, `&self`, `&mut self`; public and generic methods importable |
 | `impl Trait for Type` | yes | static dispatch | yes | methods are statically dispatched by receiver type |
 | `trait` declarations | yes | collected, not checked for coherence | n/a | dynamic dispatch pending |
 | generics | yes | inference + monomorphization | yes | scalar/struct/array type arguments; imported generic bodies; no bounds solving |
@@ -94,7 +94,7 @@ saq run examples/features.sqi
 
 ## Known gaps
 
-1. Generic imported methods, private-helper closure for imported generics, and `std.*` type checking.
+1. Generic imported methods over generic structs/enums, and `std.*` type checking.
 2. Full NLL borrow checking and lifetime elision.
 3. Dynamic trait objects and trait coherence.
 4. Struct/nested enum payloads in codegen.

@@ -102,6 +102,13 @@ pub struct TypedProgram {
     /// Typed bodies of imported generic functions. They are monomorphized into
     /// the importing module when a call site provides concrete type arguments.
     pub external_generic_functions: BTreeMap<String, TypedFunction>,
+    /// Typed bodies of imported generic methods.
+    pub external_generic_methods: BTreeMap<String, TypedFunction>,
+    /// Complete external function bodies available to codegen. Project builds
+    /// populate this with the closure of every module's functions.
+    pub external_function_bodies: BTreeMap<String, TypedFunction>,
+    /// Complete external method bodies available to codegen.
+    pub external_method_bodies: BTreeMap<String, TypedFunction>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -111,6 +118,7 @@ pub struct Externals {
     pub functions: BTreeMap<String, FnSig>,
     pub methods: BTreeMap<String, FnSig>,
     pub generic_functions: BTreeMap<String, TypedFunction>,
+    pub generic_methods: BTreeMap<String, TypedFunction>,
     pub effects: BTreeSet<String>,
 }
 
@@ -121,6 +129,7 @@ impl Externals {
             && self.functions.is_empty()
             && self.methods.is_empty()
             && self.generic_functions.is_empty()
+            && self.generic_methods.is_empty()
             && self.effects.is_empty()
     }
 
@@ -160,6 +169,15 @@ impl Externals {
                 .is_some()
             {
                 return Err(format!("duplicate imported generic function `{name}`"));
+            }
+        }
+        for (name, function) in &other.generic_methods {
+            if self
+                .generic_methods
+                .insert(name.clone(), function.clone())
+                .is_some()
+            {
+                return Err(format!("duplicate imported generic method `{name}`"));
             }
         }
         for effect in &other.effects {

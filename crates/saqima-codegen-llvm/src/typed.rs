@@ -182,12 +182,25 @@ impl<'a> Emitter<'a> {
         self.out
             .push_str("declare i32 @printf(ptr, ...)\ndeclare void @exit(i32)\n\n");
 
-        for signature in self
-            .program
-            .externals
-            .values()
-            .chain(self.program.external_methods.values())
-        {
+        let external_signatures: Vec<saqima_typeck::FnSig> =
+            if !self.program.external_function_bodies.is_empty()
+                || !self.program.external_method_bodies.is_empty()
+            {
+                self.program
+                    .external_function_bodies
+                    .values()
+                    .chain(self.program.external_method_bodies.values())
+                    .map(signature_from_typed)
+                    .collect()
+            } else {
+                self.program
+                    .externals
+                    .values()
+                    .chain(self.program.external_methods.values())
+                    .cloned()
+                    .collect()
+            };
+        for signature in &external_signatures {
             if !signature.generic_params.is_empty() {
                 continue;
             }
@@ -1914,6 +1927,24 @@ fn resolve_program(
             function.clone(),
         );
     }
+    for function in program.external_generic_methods.values() {
+        definitions.insert(
+            (function.module.clone(), function.name.clone()),
+            function.clone(),
+        );
+    }
+    for function in program.external_function_bodies.values() {
+        definitions.insert(
+            (function.module.clone(), function.name.clone()),
+            function.clone(),
+        );
+    }
+    for function in program.external_method_bodies.values() {
+        definitions.insert(
+            (function.module.clone(), function.name.clone()),
+            function.clone(),
+        );
+    }
 
     let seeds: Vec<TypedFunction> = definitions
         .iter()
@@ -2066,6 +2097,23 @@ fn rewrite_expr(expr: &mut TypedExpr, resolver: &mut FunctionResolver) -> Result
         | TypedExprKind::Error => {}
     }
     Ok(())
+}
+
+fn signature_from_typed(function: &TypedFunction) -> saqima_typeck::FnSig {
+    saqima_typeck::FnSig {
+        module: function.module.clone(),
+        name: function.name.clone(),
+        params: function
+            .params
+            .iter()
+            .map(|param| param.ty.clone())
+            .collect(),
+        ret: function.ret.clone(),
+        effects: function.effects.clone(),
+        generic_params: function.generic_params.clone(),
+        is_async: function.is_async,
+        is_public: function.is_public,
+    }
 }
 
 fn substitute_function(
@@ -2624,6 +2672,22 @@ mod tests {
         let (code, stdout) = run("module demo; fn main() -> i32 { panic(\"boom\"); 42 }");
         assert_eq!(code, 1);
         assert!(stdout.contains("boom"));
+    }
+
+    #[test]
+    fn compiles_generic_methods() {
+        let (code, _) = run(r#"
+            module demo;
+            struct Holder { value: i32 }
+            impl Holder {
+                fn echo<T>(&self, value: T) -> T { value }
+            }
+            fn main() -> i32 {
+                let holder = Holder { value: 0 };
+                holder.echo(42)
+            }
+            "#);
+        assert_eq!(code, 42);
     }
 
     #[test]

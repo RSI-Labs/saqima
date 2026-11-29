@@ -250,6 +250,44 @@ impl Project {
             });
         }
 
+        // Codegen closure: every module gets the bodies of every other module.
+        // This lets an imported generic body call private generic helpers and
+        // lets the importer emit the declarations it needs for non-generic
+        // helpers, without exposing those names to type checking.
+        let mut all_functions = BTreeMap::new();
+        let mut all_methods = BTreeMap::new();
+        for module in &modules {
+            if let Some(program) = &module.program {
+                for function in program.functions.values() {
+                    all_functions.insert(
+                        format!("{}::{}", function.module, function.name),
+                        function.clone(),
+                    );
+                }
+                for function in program.methods.values() {
+                    all_methods.insert(
+                        format!("{}::{}", function.module, function.name),
+                        function.clone(),
+                    );
+                }
+            }
+        }
+        for module in &mut modules {
+            if let Some(program) = &mut module.program {
+                let local_prefix = format!("{}::", program.module);
+                program.external_function_bodies = all_functions
+                    .iter()
+                    .filter(|(key, _)| !key.starts_with(&local_prefix))
+                    .map(|(key, function)| (key.clone(), function.clone()))
+                    .collect();
+                program.external_method_bodies = all_methods
+                    .iter()
+                    .filter(|(key, _)| !key.starts_with(&local_prefix))
+                    .map(|(key, function)| (key.clone(), function.clone()))
+                    .collect();
+            }
+        }
+
         ProjectCheck {
             modules,
             diagnostics: globals,
@@ -420,10 +458,14 @@ mod tests {
             r#"
             module lib.math;
             pub struct Counter { pub value: i32 }
+            fn private_identity<T>(value: T) -> T { value }
             impl Counter {
                 pub fn add(&mut self, delta: i32) -> i32 {
                     self.value = self.value + delta;
                     self.value
+                }
+                pub fn echo<T>(&self, value: T) -> T {
+                    private_identity(value)
                 }
             }
             pub fn make(value: i32) -> Counter {
@@ -442,7 +484,8 @@ mod tests {
             fn main() -> i32 {
                 let base = twice(40);
                 let mut counter = make(base);
-                counter.add(2)
+                let echoed = counter.echo(0);
+                counter.add(echoed + 2)
             }
             "#,
         )
@@ -477,6 +520,11 @@ mod tests {
         assert!(app.external_methods.contains_key("Counter::add"));
         assert!(app.external_generic_functions.contains_key("identity"));
         assert!(app.external_generic_functions.contains_key("twice"));
+        assert!(app.external_generic_methods.contains_key("Counter::echo"));
+        assert!(app
+            .external_function_bodies
+            .values()
+            .any(|function| function.name == "private_identity"));
     }
 
     #[test]

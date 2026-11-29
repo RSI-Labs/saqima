@@ -54,6 +54,8 @@ feeds the build cache.
 - public free-function signatures, including their defining module;
 - public methods (`Type::method`) with receiver signatures;
 - public generic function bodies for cross-module monomorphization;
+- public generic method bodies;
+- the complete function/method body closure of the project for codegen;
 - effect names.
 
 A module receives the union of its **direct** dependencies' exports. An import
@@ -66,12 +68,15 @@ Cross-module calls support:
 - public non-generic methods on imported structs, including `&self` and
   `&mut self` receivers;
 - public generic functions, whose typed bodies are monomorphized into the
-  importing module.
+  importing module;
+- public generic methods, inferred from the receiver and arguments;
+- private generic/non-generic helpers called by imported generic bodies.
 
-Generic **methods** are still rejected. A generic imported function must be
-self-contained: if its body calls a private helper of its defining module, that
-helper is not available to the importing module and the link will fail. This is
-a deliberate v0 limitation until the complete function graph is exported.
+The project compiler exports the complete function/method body closure after
+type checking. A monomorphized imported body can therefore call private generic
+helpers (which are specialized locally) and private non-generic helpers (which
+are declared and linked from the defining module). Type checking still only
+exposes public names; the body closure is a codegen-only channel.
 
 External struct/enum layouts are included in the importing module's LLVM type
 definitions. External non-generic functions and methods are emitted as LLVM
@@ -120,9 +125,10 @@ All errors carry the module/path context; the CLI exits non-zero.
 
 1. Imports are flattened by module path, not by an explicit item list.
 2. `std.*` imports are not type-checked against a stdlib.
-3. Generic imported methods are not available.
-4. Generic imported functions must have self-contained bodies (or call public
-   functions whose bodies are also exported).
+3. Generic structs/enums are not implemented; generic methods are limited to
+   type parameters that can be inferred from concrete arguments/receivers.
+4. The body closure is project-wide; a standalone module with hand-written
+   externals would need the same closure provided explicitly.
 5. There is no separate package/interface artifact on disk yet; the project
    compiler keeps interfaces in memory and feeds the build cache key.
 6. Project builds are local; the Global Manager shared-cache path is currently
@@ -139,6 +145,8 @@ These are the next steps for the package/module infrastructure, tracked in
 - cross-module struct and function use;
 - imported `&mut self` methods;
 - imported generic functions, including a generic calling another generic;
+- imported generic methods;
+- private generic helper called from an imported generic method;
 - building and executing a multi-module binary (exit 42);
 - missing imports;
 - dependency cycles;
