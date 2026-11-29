@@ -409,12 +409,10 @@ impl Value {
 }
 
 struct AsyncCtx {
-    state_ty: String,
-    task: String,
     state_field: String,
     result_ptr: Option<String>,
     done_tag: usize,
-    child_base: usize,
+    child_ptrs: Vec<String>,
     poll_labels: Vec<String>,
     resume_labels: Vec<String>,
     pending_labels: Vec<String>,
@@ -1059,6 +1057,15 @@ entry:
             let _ = llvm_ty;
             self.locals.insert(local.id, (pointer, local.ty.clone()));
         }
+        let mut child_ptrs = Vec::with_capacity(sites);
+        for index in 0..sites {
+            let pointer = self.new_temp();
+            let field = child_base + index;
+            self.out.push_str(&format!(
+                "  {pointer} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {field}\n"
+            ));
+            child_ptrs.push(pointer);
+        }
         let result_ptr = if matches!(function.ret, Ty::Unit | Ty::Never) {
             None
         } else {
@@ -1089,12 +1096,10 @@ entry:
         }
 
         let mut ctx = AsyncCtx {
-            state_ty: state_ty.to_string(),
-            task: "%task".to_string(),
             state_field,
             result_ptr,
             done_tag,
-            child_base,
+            child_ptrs,
             poll_labels,
             resume_labels,
             pending_labels,
@@ -1244,12 +1249,7 @@ entry:
                 let poll = ctx.poll_labels[site - 1].clone();
                 let resume = ctx.resume_labels[site - 1].clone();
                 let pending = ctx.pending_labels[site - 1].clone();
-                let child_base = ctx.child_base + site - 1;
-                let child_slot = self.new_temp();
-                self.out.push_str(&format!(
-                    "  {child_slot} = getelementptr inbounds {}, ptr {}, i32 0, i32 {child_base}\n",
-                    ctx.state_ty, ctx.task
-                ));
+                let child_slot = ctx.child_ptrs[site - 1].clone();
                 let values = args
                     .iter()
                     .map(|arg| self.gen_expr(arg))
@@ -5766,6 +5766,49 @@ mod tests {
             result.status.code().unwrap_or(-1),
             String::from_utf8_lossy(&result.stdout).to_string(),
         )
+    }
+
+    #[test]
+    fn debug_async_state_machine_compiles_at_o0() {
+        let source = r#"
+            module demo;
+            async fn step(value: i32) -> i32 {
+                await yield_now();
+                value + 1
+            }
+            async fn pipeline() -> i32 {
+                let first = await step(40);
+                let second = await step(first);
+                second
+            }
+            fn main() -> i32 {
+                pipeline()
+            }
+            "#;
+        let program = typed(source);
+        let mut map = crate::DebugMap {
+            file: "async.sqi".to_string(),
+            functions: std::collections::BTreeMap::new(),
+        };
+        for (name, line) in [("step", 2), ("pipeline", 6), ("main", 11)] {
+            map.functions.insert(
+                name.to_string(),
+                crate::DebugFunction {
+                    name: name.to_string(),
+                    line,
+                },
+            );
+        }
+        let debug_options = CodegenOptions {
+            debug_info: true,
+            debug_map: Some(map),
+            ..options()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("async-debug");
+        compile_to_executable(&program, &debug_options, &output).unwrap();
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
     }
 
     #[test]

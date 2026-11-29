@@ -103,7 +103,7 @@ Status values:
 | Part XVII | diagnostics/LSP/agent interface | docs/03, 11, crates/saqima-lsp | diagnostics, JSON-RPC, formatting, lint quick fixes, document-local definition/completion/rename, hover/signature help and semantic tokens done; workspace index/cancellation pending |
 | Part XVIII | runtime/platform | docs/10, crates/saqima-runtime | block_on done |
 | Part XIX | versioning | docs/05, crates/saqima-common | constants done |
-| Part XX | testing/conformance | docs/13 | 440 tests; full conformance suites planned |
+| Part XX | testing/conformance | docs/13 | 441 tests; full conformance suites planned |
 | Part XXI | example program | examples/hello.sqi | subset done |
 | Part XXII | roadmap | docs/14 | done |
 | Part XXIII | decisions/deferred | docs/16 | done |

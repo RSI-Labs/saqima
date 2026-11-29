@@ -272,8 +272,10 @@ Current debug information:
 - every local/parameter has `DILocalVariable` and `#dbg_declare`;
 - primitive/pointer/array/struct/enum/dyn/task/type-parameter DI types;
 - source file names are the paths passed to the compiler (not remapped);
-- async tasks appear as ordinary `Task` values; there are no Saqima-aware
-  pretty printers for await state/cancellation yet;
+- async functions compile, but their generated `create`/`poll`/`result` helpers
+  do not yet have `DISubprogram` metadata, so source breakpoints inside async
+  bodies are unsupported; there are no Saqima-aware pretty printers for await
+  state/cancellation yet;
 - WinDbg/PDB and split DWARF are not implemented.
 
 ## Agent interface

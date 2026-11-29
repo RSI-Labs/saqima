@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (27 crates)
-total tests: 440
+total tests: 441
 ```
 
 Coverage includes:
@@ -2220,6 +2220,7 @@ test result: ok. 1 passed
 New coverage:
 
 - `debug_info_emits_dwarf_metadata_and_locations`
+- `debug_async_state_machine_compiles_at_o0`
 - `builds_debug_executable_and_runs_lldb_breakpoint`
 - `rejects_missing_and_invalid_inputs`
 - `lldb_args_include_breakpoint_run_and_quit`
@@ -2232,9 +2233,11 @@ checks `Breakpoint 1`, `hello.sqi:10` and DWARF `DW_TAG_subprogram` /
 
 Limitations: source locations are function-granular (`line` and `line + 1`),
 not per statement; struct member/array element DI metadata is shallow; source
-paths are not remapped; Windows PDB, split DWARF and Saqima-aware async/await
-pretty printers are not implemented; the final static link still reads module
-objects/bundles.
+paths are not remapped; async state machine helpers (`create`/`poll`/`result`)
+are compiled but currently lack their own `DISubprogram`, so async body
+breakpoints are unsupported; Windows PDB, split DWARF and Saqima-aware
+async/await pretty printers are not implemented; the final static link still
+reads module objects/bundles.
 
 ## 5. Global Manager end-to-end
 
