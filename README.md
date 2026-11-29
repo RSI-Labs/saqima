@@ -37,7 +37,7 @@ Rust workspace that proves the architecture end to end:
 - package manifest, lockfile, deterministic semver resolver and cross-package dependency graph with interface/source invalidation;
 - `saq` CLI, including `build`, `run`, `check`, `fmt`, `lint`, `lsp`, `abi` and `package resolve`;
 - NLL borrow checking with liveness, alias classes and storage lifetimes;
-- static trait bounds, multi-trait `&dyn A + B` dispatch, supertrait upcasting, associated-type/GAT projections and `dyn Trait<Item = ...>` bindings;
+- static trait bounds, multi-trait `&dyn A + B` dispatch, supertrait upcasting, associated-type/GAT projections, `dyn Trait<Item = ...>` bindings and generic impl dynamic-dispatch targets;
 - thread-local runtime effect handlers, one-shot and stackful cross-function/module multi-shot (`resume`);
 - async functions as resumable state machines with `spawn`/`await`/`cancel`, a work-stealing executor, global shutdown, task async drop, join/result propagation and cooperative cancellation;
 - canonical `saqfmt` formatting with comment/doc-comment preservation, a stable-rule-ID `saqlint` linter, a parallel `saq test` runner with hermetic result caching and `saqdoc` public-interface docs (JSON/HTML);

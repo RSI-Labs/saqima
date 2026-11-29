@@ -125,12 +125,11 @@ saq run examples/features.sqi
 
 1. Nested enum payloads and `std.*` type checking.
 2. Explicit lifetime parameters, higher-ranked lifetimes and two-phase borrows.
-3. Generic associated types in trait objects, trait
-   coherence and generic impls as dynamic-dispatch targets.
+3. Generic associated types in trait objects and trait coherence.
 4. Nested enum payloads in codegen.
 5. Structured-concurrency scopes, `Send` checking and user-defined async destructors; answer-type polymorphism, escaping continuations and aggregate continuation values.
-6. A cross-package dependency graph, incremental linking and a fully independent canonical IR type system.
-7. Formatter, linter and completion/rename in the LSP.
-8. Remote workers and richer registry operations.
+6. Incremental linking and a fully independent canonical IR type system.
+7. Debugger, semantic tokens and hover/signature help in the LSP.
+8. Package signing, vendoring and a persistent package cache.
 
 The roadmap in [`14-roadmap.md`](14-roadmap.md) tracks these.

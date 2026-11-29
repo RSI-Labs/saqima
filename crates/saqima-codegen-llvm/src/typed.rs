@@ -2993,21 +2993,58 @@ entry:
                 .unwrap_or_else(|| self.program.module.clone());
             for method in methods {
                 let method_key = format!("{type_name}::{method}");
-                let symbol = if self.program.methods.contains_key(&method_key) {
-                    symbol(&self.program.module, &method_key)
-                } else if let Some(function) = self
+                let definition = self
                     .program
-                    .external_method_bodies
-                    .values()
-                    .find(|function| function.module == module && function.name == method_key)
-                {
-                    symbol(&function.module, &function.name)
+                    .methods
+                    .get(&method_key)
+                    .or_else(|| {
+                        self.program
+                            .external_method_bodies
+                            .values()
+                            .find(|function| function.module == module && function.name == method_key)
+                    })
+                    .ok_or_else(|| {
+                        CodegenError::Unsupported(format!(
+                            "dynamic dispatch for `{}` is missing implementation method `{method_key}` in module `{module}`",
+                            concrete.display()
+                        ))
+                    })?;
+                let symbol_name = if definition.generic_params.is_empty() {
+                    method_key.clone()
                 } else {
-                    return Err(CodegenError::Unsupported(format!(
-                        "dynamic dispatch for `{}` is missing implementation method `{method_key}` in module `{module}`",
-                        concrete.display()
-                    )));
+                    let type_args = generic_type_args(concrete).ok_or_else(|| {
+                        CodegenError::Unsupported(format!(
+                            "generic impl method `{module}::{method_key}` needs concrete type arguments for `{}`",
+                            concrete.display()
+                        ))
+                    })?;
+                    if definition.generic_params.len() != type_args.len() {
+                        return Err(CodegenError::Unsupported(format!(
+                            "generic impl method `{module}::{method_key}` expects {} type argument(s), found {} for `{}`",
+                            definition.generic_params.len(),
+                            type_args.len(),
+                            concrete.display()
+                        )));
+                    }
+                    if module == self.program.module {
+                        specialized_name(&method_key, &type_args)
+                    } else {
+                        format!(
+                            "imported_{}_{}__{}",
+                            sanitize(&module),
+                            sanitize(&method_key),
+                            type_args.iter().map(ty_tag).collect::<Vec<_>>().join("_")
+                        )
+                    }
                 };
+                // Specialized external methods are emitted in this module even
+                // though their definition module is the dependency.
+                let symbol_module = if definition.generic_params.is_empty() {
+                    module.clone()
+                } else {
+                    self.program.module.clone()
+                };
+                let symbol = symbol(&symbol_module, &symbol_name);
                 entries.push(format!("ptr @{symbol}"));
             }
         }
@@ -3761,6 +3798,8 @@ struct FunctionResolver {
     queue: Vec<IrFunction>,
     local_module: String,
     trait_impl_modules: BTreeMap<String, String>,
+    trait_supertraits: BTreeMap<String, BTreeSet<String>>,
+    trait_methods: BTreeMap<String, BTreeMap<String, saqima_typeck::FnSig>>,
     trait_assoc_types: BTreeMap<String, Vec<String>>,
     assoc_impls: BTreeMap<String, AssocImpl>,
 }
@@ -3891,6 +3930,8 @@ fn resolve_program(program: &IrProgram) -> Result<BTreeMap<String, IrFunction>, 
         queue: seeds,
         local_module: program.module.clone(),
         trait_impl_modules: program.trait_impl_modules.clone(),
+        trait_supertraits: program.trait_supertraits.clone(),
+        trait_methods: program.trait_methods.clone(),
         trait_assoc_types: program.trait_assoc_types.clone(),
         assoc_impls: program.assoc_impls.clone(),
     };
@@ -3900,6 +3941,74 @@ fn resolve_program(program: &IrProgram) -> Result<BTreeMap<String, IrFunction>, 
         resolver.resolved.insert(function.name.clone(), function);
     }
     Ok(resolver.resolved)
+}
+
+fn specialize_dyn_coerce(
+    resolver: &mut FunctionResolver,
+    target_ty: &Ty,
+    value_ty: &Ty,
+) -> Result<(), CodegenError> {
+    let Ty::Ref { inner, .. } = target_ty else {
+        return Ok(());
+    };
+    let Ty::Dyn { traits, .. } = inner.as_ref() else {
+        return Ok(());
+    };
+    let concrete = match value_ty {
+        Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => inner.as_ref(),
+        other => other,
+    };
+    let Some(type_name) = concrete_type_name(concrete) else {
+        return Ok(());
+    };
+    let type_args = generic_type_args(concrete);
+    let mut expanded = BTreeSet::new();
+    for trait_name in traits {
+        if let Some(closure) = resolver.trait_supertraits.get(trait_name) {
+            expanded.extend(closure.iter().cloned());
+        } else {
+            expanded.insert(trait_name.clone());
+        }
+    }
+    for trait_name in expanded {
+        let Some(methods) = resolver.trait_methods.get(&trait_name).cloned() else {
+            continue;
+        };
+        let exact = format!("{trait_name}|{}", concrete.display());
+        let head = format!("{trait_name}|{type_name}");
+        let module = resolver
+            .trait_impl_modules
+            .get(&exact)
+            .or_else(|| resolver.trait_impl_modules.get(&head))
+            .cloned()
+            .unwrap_or_else(|| resolver.local_module.clone());
+        for method in methods.keys() {
+            let method_key = format!("{type_name}::{method}");
+            let Some(definition) = resolver
+                .definitions
+                .get(&(module.clone(), method_key.clone()))
+                .cloned()
+            else {
+                continue;
+            };
+            if definition.generic_params.is_empty() {
+                continue;
+            }
+            let Some(type_args) = &type_args else {
+                continue;
+            };
+            if definition.generic_params.len() != type_args.len() {
+                return Err(CodegenError::Unsupported(format!(
+                    "generic impl method `{module}::{method_key}` expects {} type argument(s), found {} for `{}`",
+                    definition.generic_params.len(),
+                    type_args.len(),
+                    concrete.display()
+                )));
+            }
+            resolver.specialize(&module, &method_key, type_args)?;
+        }
+    }
+    Ok(())
 }
 
 fn rewrite_block(block: &mut IrBlock, resolver: &mut FunctionResolver) -> Result<(), CodegenError> {
@@ -4009,7 +4118,10 @@ fn rewrite_expr(expr: &mut IrExpr, resolver: &mut FunctionResolver) -> Result<()
                 rewrite_expr(arg, resolver)?;
             }
         }
-        IrExprKind::DynCoerce { expr, .. } => rewrite_expr(expr, resolver)?,
+        IrExprKind::DynCoerce { expr: inner, .. } => {
+            rewrite_expr(inner, resolver)?;
+            specialize_dyn_coerce(resolver, &expr.ty, &inner.ty)?;
+        }
         IrExprKind::EffectCall { args, .. } => {
             for arg in args {
                 rewrite_expr(arg, resolver)?;
@@ -5712,6 +5824,58 @@ mod tests {
             fn main() -> i32 {
                 let user = User { id: 42 };
                 read(&user)
+            }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn compiles_multiple_generic_impl_instantiations_as_dyn() {
+        let (code, _) = run(r#"
+            module demo;
+            trait Show {
+                type Item;
+                fn get(&self) -> Self::Item;
+            }
+            struct Wrapper<T> { value: T }
+            impl<T> Show for Wrapper<T> {
+                type Item = T;
+                fn get(&self) -> Self::Item { self.value }
+            }
+            fn read_i(value: &dyn Show<Item = i32>) -> i32 { value.get() }
+            fn read_bool(value: &dyn Show<Item = bool>) -> bool { value.get() }
+            fn main() -> i32 {
+                let number = Wrapper { value: 40 };
+                let flag = Wrapper { value: true };
+                let extra = match read_bool(&flag) {
+                    true => 2,
+                    false => 0,
+                };
+                read_i(&number) + extra
+            }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn compiles_generic_impl_as_dyn_target() {
+        let (code, _) = run(r#"
+            module demo;
+            trait Show {
+                type Item;
+                fn get(&self) -> Self::Item;
+            }
+            struct Wrapper<T> { value: T }
+            impl<T> Show for Wrapper<T> {
+                type Item = T;
+                fn get(&self) -> Self::Item { self.value }
+            }
+            fn show_it(value: &dyn Show<Item = i32>) -> i32 {
+                value.get()
+            }
+            fn main() -> i32 {
+                let wrapped = Wrapper { value: 42 };
+                show_it(&wrapped)
             }
             "#);
         assert_eq!(code, 42);

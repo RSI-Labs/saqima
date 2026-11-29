@@ -374,11 +374,31 @@ A derived trait may refer to a supertrait association as `Self::Out`; the
 expanded closure resolves the declaring trait. Trait objects support
 non-generic bindings; GATs cannot be used through `dyn`.
 
+### Generic impls as dynamic-dispatch targets
+
+A generic impl such as:
+
+```rust
+impl<T> Show for Wrapper<T> {
+    type Item = T;
+    fn get(&self) -> Self::Item { self.value }
+}
+```
+
+participates in `&dyn Show<Item = i32>` dispatch. During codegen the vtable
+builder derives the receiver type arguments (`Wrapper<i32>` -> `[i32]`), asks
+the function resolver to specialize `Wrapper::get` for those arguments, and
+stores the specialized symbol in the vtable. A different receiver instantiation
+(`Wrapper<bool>`) gets a different vtable and specialized method. The
+specialization is generated in the importing module when the impl lives in a
+dependency, so cross-module vtables link correctly.
+
 ### Current limitations
 
 - generic associated types cannot be used in trait objects;
-- generic impls are not yet eligible for dynamic dispatch (bound checking and
-  static monomorphization still use them);
+- generic impl methods are monomorphized for each concrete receiver type when
+  building a vtable; method generics beyond the impl/receiver parameters are
+  still rejected by object safety;
 - trait objects are not allowed as enum payload fields.
 
 ## 4c. Runtime effect handlers
@@ -847,5 +867,5 @@ executor_shutdown()  explicit shutdown, returns dropped states
   answers, escaping continuations and a stable cross-version protocol are pending.
 - Borrow checking: implemented as NLL liveness, move/maybe-moved and
   storage-lifetime analysis; explicit lifetime syntax is pending.
-- Query database: persistent SQLite check memoization, per-function dependency hashing with skipped body checks, function-granular canonical value reuse, IR-keyed codegen caching and LRU/byte quotas; project-wide module/function dependency cache (P3); cross-package graph pending.
-- Type system: static/dynamic traits, supertrait upcasting, associated types, GAT projection and `dyn Trait<Item = ...>` bindings are implemented; generic-impl dyn targets and GAT trait objects are pending.
+- Query database: persistent SQLite check memoization, per-function dependency hashing with skipped body checks, function-granular canonical value reuse, IR-keyed codegen caching and LRU/byte quotas; project-wide module/function dependency cache (P3); cross-package graph invalidation implemented; persistent package cache pending.
+- Type system: static/dynamic traits, supertrait upcasting, associated types, GAT projection, `dyn Trait<Item = ...>` bindings and generic impl dynamic-dispatch targets are implemented; GAT trait objects are pending.

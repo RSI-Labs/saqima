@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (26 crates)
-total tests: 408
+total tests: 413
 ```
 
 Coverage includes:
@@ -76,6 +76,8 @@ Coverage includes:
   index;
 - cross-package dependency graph with interface/source invalidation and
   lockfile baseline comparison;
+- generic impl dynamic-dispatch targets with per-instantiation vtable
+  specialization;
 - async task spawn on a work-stealing pool, join/result propagation,
   cooperative cancellation, global shutdown, task async drop and thread-local
   effect handler isolation;
@@ -1793,6 +1795,70 @@ source trees; path/git dependency source hashing and workspace aggregation are
 not implemented; the graph is not persisted as a package query cache; package
 builds/linking are not yet driven by the graph.
 
+## 4y. Generic impls as dynamic-dispatch targets
+
+A generic impl can now implement a trait object requirement:
+
+```rust
+trait Show {
+    type Item;
+    fn get(&self) -> Self::Item;
+}
+
+struct Wrapper<T> { value: T }
+impl<T> Show for Wrapper<T> {
+    type Item = T;
+    fn get(&self) -> Self::Item { self.value }
+}
+
+fn show_it(value: &dyn Show<Item = i32>) -> i32 {
+    value.get()
+}
+```
+
+The type checker accepts the coercion and the code generator performs vtable
+specialization:
+
+- receiver type arguments are extracted from `Wrapper<i32>` -> `[i32]`;
+- the generic impl method `Wrapper::get` is monomorphized for `[i32]`;
+- the specialized function is emitted in the importing module when needed;
+- the vtable stores the specialized symbol, not the generic body;
+- `Wrapper<bool>` produces a separate vtable and specialized method.
+
+Evidence:
+
+```text
+$ cargo test -p saqima-typeck --quiet generic_impl_as_dynamic
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet generic_impl
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-driver --quiet cross_module_generic_impl_dyn
+running 1 test
+.
+test result: ok. 1 passed
+```
+
+The codegen tests run to 42:
+`compiles_generic_impl_as_dyn_target` (associated type `T -> i32`) and
+`compiles_multiple_generic_impl_instantiations_as_dyn` (`Wrapper<i32>` plus
+`Wrapper<bool>`). `builds_and_runs_cross_module_generic_impl_dyn_target` puts
+the trait and generic impl in `lib.generic`, imports them from `app.main`, and
+links the specialized vtable method across modules.
+
+Negative coverage:
+`rejects_generic_type_without_a_dyn_impl` reports `SAQ1018`.
+
+Limitations: methods with generic parameters beyond the impl/receiver
+parameters remain non-object-safe; GATs still cannot appear in trait objects;
+generic impls are still monomorphized per concrete receiver rather than through
+a runtime dictionary.
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -1896,15 +1962,15 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 26 workspace crates
-~41,600 lines of Rust
+~41,900 lines of Rust
 ```
 
 ## 7. What this does not prove
 
 - explicit lifetime parameters/labels, higher-ranked lifetimes and two-phase
   borrows;
-- generic associated types in trait objects, generic impls as dyn targets and
-  supertrait upcasting beyond the declared closure;
+- generic associated types in trait objects and supertrait upcasting beyond the
+declared closure;
 - answer-type polymorphism, continuations that escape their handle, nested
   multi-shot fibers for different effects, and a stable cross-version
   continuation protocol;

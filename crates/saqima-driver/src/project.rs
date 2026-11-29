@@ -1595,6 +1595,48 @@ mod tests {
     }
 
     #[test]
+    fn builds_and_runs_cross_module_generic_impl_dyn_target() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            r#"
+            module lib.generic;
+            pub trait Show {
+                type Item;
+                fn get(&self) -> Self::Item;
+            }
+            pub struct Wrapper<T> { pub value: T }
+            impl<T> Show for Wrapper<T> {
+                type Item = T;
+                fn get(&self) -> Self::Item { self.value }
+            }
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import lib.generic;
+            fn show_it(value: &dyn Show<Item = i32>) -> i32 {
+                value.get()
+            }
+            fn main() -> i32 {
+                let wrapped = Wrapper { value: 42 };
+                show_it(&wrapped)
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
     fn builds_and_runs_cross_module_dyn_associated_binding() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(

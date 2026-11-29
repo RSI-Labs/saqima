@@ -2126,3 +2126,47 @@ fn checks_dyn_associated_type_binding_in_method_parameters() {
     assert_eq!(program.functions["use_it"].body.ty, Ty::I32);
     assert_eq!(program.functions["main"].body.ty, Ty::I32);
 }
+
+#[test]
+fn checks_generic_impl_as_dynamic_dispatch_target() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        trait Show {
+            type Item;
+            fn get(&self) -> Self::Item;
+        }
+        struct Wrapper<T> { value: T }
+        impl<T> Show for Wrapper<T> {
+            type Item = T;
+            fn get(&self) -> Self::Item { self.value }
+        }
+        fn show_it(value: &dyn Show<Item = i32>) -> i32 {
+            value.get()
+        }
+        fn main() -> i32 {
+            let wrapped = Wrapper { value: 42 };
+            show_it(&wrapped)
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+    assert!(program.trait_impls.contains("Show|Wrapper"));
+}
+
+#[test]
+fn rejects_generic_type_without_a_dyn_impl() {
+    assert_error(
+        r#"
+        module demo;
+        trait Show { fn get(&self) -> i32; }
+        struct NoImpl<T> { value: T }
+        fn show_it(value: &dyn Show) -> i32 { value.get() }
+        fn main() -> i32 {
+            let value = NoImpl { value: 1 };
+            show_it(&value)
+        }
+        "#,
+        "SAQ1018",
+    );
+}
