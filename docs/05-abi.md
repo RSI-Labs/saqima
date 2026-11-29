@@ -361,5 +361,6 @@ pairs, and run the result. Source-level compilation is not enough.
 3. **Trait object layout.** Freeze it or require explicit vtables.
 4. **Unwinding.** v1 uses abort at the stable boundary or catches into status.
 5. **LTO.** Cross-module LTO is not compatible with a frozen boundary; it is an
-   internal, same-fingerprint optimization.
+   internal, same-fingerprint optimization. `--thin-lto` implements the internal
+   bitcode/summary path; it must not be used across a stable boundary.
 6. **Windows.** SEH and calling conventions need a separate target ABI chapter.
