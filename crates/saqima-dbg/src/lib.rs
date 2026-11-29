@@ -11,6 +11,8 @@ use saqima_codegen_llvm::{compile_ir_text_to_executable, CodegenOptions, OptLeve
 use saqima_driver::{debug_map_from_program, Compiler, Project};
 use thiserror::Error;
 
+pub const LLDB_SCRIPT: &str = include_str!("../lldb/saqima.py");
+
 #[derive(Debug, Error)]
 pub enum DbgError {
     #[error("I/O error at {path}: {source}")]
@@ -50,6 +52,7 @@ pub struct DebugSession {
     pub run: bool,
     pub batch: bool,
     pub program_args: Vec<String>,
+    pub lldb_commands: Vec<String>,
 }
 
 impl DebugSession {
@@ -78,6 +81,7 @@ impl DebugSession {
             run: false,
             batch: false,
             program_args: Vec::new(),
+            lldb_commands: Vec::new(),
         })
     }
 
@@ -106,6 +110,16 @@ impl DebugSession {
         self
     }
 
+    pub fn with_lldb_command(mut self, command: impl Into<String>) -> Self {
+        self.lldb_commands.push(command.into());
+        self
+    }
+
+    pub fn with_lldb_options(mut self, commands: &[String]) -> Self {
+        self.lldb_commands.extend(commands.iter().cloned());
+        self
+    }
+
     /// LLDB command-line arguments for this session.
     pub fn lldb_args(&self) -> Vec<String> {
         let mut args = Vec::new();
@@ -119,6 +133,10 @@ impl DebugSession {
         if self.run || self.breakpoint.is_some() {
             args.push("-o".to_string());
             args.push("run".to_string());
+        }
+        for command in &self.lldb_commands {
+            args.push("-o".to_string());
+            args.push(command.clone());
         }
         if self.batch {
             if self.breakpoint.is_some() {
@@ -148,12 +166,40 @@ impl DebugSession {
                 "lldb".to_string()
             }
         });
+        let (script, script_dir) = write_lldb_script()?;
+        let mut args = vec![
+            "-o".to_string(),
+            format!("command script import \"{}\"", script.display()),
+        ];
+        args.extend(self.lldb_args());
         let status = Command::new(&debugger)
-            .args(self.lldb_args())
+            .args(&args)
             .status()
-            .map_err(|error| DbgError::Debugger(format!("{debugger}: {error}")))?;
-        Ok(status)
+            .map_err(|error| DbgError::Debugger(format!("{debugger}: {error}")));
+        let _ = std::fs::remove_dir_all(script_dir);
+        status
     }
+}
+
+fn write_lldb_script() -> Result<(PathBuf, PathBuf), DbgError> {
+    let directory = std::env::temp_dir().join(format!(
+        "saqima-lldb-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&directory).map_err(|source| DbgError::Io {
+        path: directory.clone(),
+        source,
+    })?;
+    let path = directory.join("saqima.py");
+    std::fs::write(&path, LLDB_SCRIPT).map_err(|source| DbgError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    Ok((path, directory))
 }
 
 fn default_output(source: &Path) -> PathBuf {
@@ -315,11 +361,20 @@ mod tests {
             run: true,
             batch: true,
             program_args: vec!["arg".to_string()],
+            lldb_commands: vec!["next".to_string(), "saqima-state task".to_string()],
         };
         let args = session.lldb_args();
         assert!(args.contains(&"--batch".to_string()));
         assert!(args.iter().any(|arg| arg.contains("saq_demo_main")));
         assert!(args.contains(&"run".to_string()));
         assert!(args.contains(&"quit".to_string()));
+        assert!(args.contains(&"next".to_string()));
+        assert!(args.contains(&"saqima-state task".to_string()));
+    }
+    #[test]
+    fn lldb_script_declares_async_state_helpers() {
+        assert!(LLDB_SCRIPT.contains("saqima-state"));
+        assert!(LLDB_SCRIPT.contains("type summary add"));
+        assert!(LLDB_SCRIPT.contains("Saqima async state="));
     }
 }

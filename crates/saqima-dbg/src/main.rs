@@ -13,6 +13,7 @@ fn main() -> ExitCode {
     let mut output: Option<PathBuf> = None;
     let mut root = PathBuf::from(".saqima/cache");
     let mut program_args = Vec::new();
+    let mut lldb_commands = Vec::new();
     let mut arguments = std::env::args().skip(1).peekable();
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -39,12 +40,19 @@ fn main() -> ExitCode {
                 };
                 root = PathBuf::from(value);
             }
+            "--lldb-command" => {
+                let Some(value) = arguments.next() else {
+                    eprintln!("saqdbg: --lldb-command requires a command");
+                    return ExitCode::FAILURE;
+                };
+                lldb_commands.push(value);
+            }
             "--" => {
                 program_args.extend(arguments.by_ref());
                 break;
             }
             "-h" | "--help" => {
-                println!("usage: saqdbg [--break FN] [--run] [--batch] [--output PATH] [--root DIR] <file-or-project> [-- args]");
+                println!("usage: saqdbg [--break FN] [--run] [--batch] [--output PATH] [--root DIR] [--lldb-command CMD]... <file-or-project> [-- args]");
                 return ExitCode::SUCCESS;
             }
             other if other.starts_with('-') => {
@@ -61,7 +69,7 @@ fn main() -> ExitCode {
         }
     }
     let Some(source) = source else {
-        eprintln!("usage: saqdbg [--break FN] [--run] [--batch] [--output PATH] [--root DIR] <file-or-project> [-- args]");
+        eprintln!("usage: saqdbg [--break FN] [--run] [--batch] [--output PATH] [--root DIR] [--lldb-command CMD]... <file-or-project> [-- args]");
         return ExitCode::FAILURE;
     };
     let session = match DebugSession::build(&source, &DebugBuildOptions { output, root }) {
@@ -69,7 +77,8 @@ fn main() -> ExitCode {
             .with_breakpoint_opt(breakpoint)
             .with_run(run)
             .with_batch(batch)
-            .with_program_args(program_args),
+            .with_program_args(program_args)
+            .with_lldb_options(&lldb_commands),
         Err(error) => {
             eprintln!("saqdbg: {error}");
             return ExitCode::FAILURE;

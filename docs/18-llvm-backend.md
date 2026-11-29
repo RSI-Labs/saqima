@@ -403,7 +403,7 @@ The IR-native tests live in `crates/saqima-codegen-llvm/src/typed.rs`.
 | P2b | LLVM hello world | `add` emits a valid object — done |
 | P2c | control flow and aggregates | if/match/loops/structs work — done |
 | P2d | calls and linking | two modules link and run — done |
-| P2e | debug info | breakpoints and locals work — pending |
+| P2e | debug info | breakpoints, locals, async helper source mapping and `saqima-state` pretty printer — done |
 | P2f | determinism | double-build byte equality — pending |
 
 ## Risks

@@ -225,6 +225,9 @@ enum Command {
         output: Option<PathBuf>,
         #[arg(long, default_value = ".saqima/cache")]
         root: PathBuf,
+        /// Extra LLDB command, executed after `run` (repeatable).
+        #[arg(long = "lldb-command")]
+        lldb_commands: Vec<String>,
         #[arg(last = true)]
         args: Vec<String>,
     },
@@ -637,8 +640,18 @@ async fn main() -> Result<()> {
             batch,
             output,
             root,
+            lldb_commands,
             args,
-        } => run_dbg(&path, breakpoint, run, batch, output, &root, &args),
+        } => run_dbg(
+            &path,
+            breakpoint,
+            run,
+            batch,
+            output,
+            &root,
+            &lldb_commands,
+            &args,
+        ),
         Command::Doc {
             path,
             html,
@@ -2641,6 +2654,7 @@ fn run_lint(path: &std::path::Path, json: bool, deny: bool, allow: &[String]) ->
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_dbg(
     path: &std::path::Path,
     breakpoint: Option<String>,
@@ -2648,6 +2662,7 @@ fn run_dbg(
     batch: bool,
     output: Option<PathBuf>,
     root: &std::path::Path,
+    lldb_commands: &[String],
     args: &[String],
 ) -> Result<()> {
     let session = DebugSession::build(
@@ -2661,7 +2676,8 @@ fn run_dbg(
     .with_breakpoint_opt(breakpoint)
     .with_run(run)
     .with_batch(batch)
-    .with_program_args(args.to_vec());
+    .with_program_args(args.to_vec())
+    .with_lldb_options(lldb_commands);
     println!("debug executable: {}", session.executable.display());
     if let Some(dsym) = &session.dsym {
         println!("dSYM: {}", dsym.display());
@@ -3205,6 +3221,7 @@ mod tests {
             Some(output.clone()),
             &directory.path().join("cache"),
             &[],
+            &[],
         )
         .unwrap();
         assert!(output.is_file());
@@ -3251,6 +3268,32 @@ mod tests {
         .is_err());
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dbg_cli_runs_async_state_pretty_printer() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("async-debug.sqi");
+        std::fs::write(
+            &source,
+            "module demo;\nasync fn step(value: i32) -> i32 {\n    await yield_now();\n    value + 1\n}\nasync fn pipeline() -> i32 {\n    await step(40)\n}\nfn main() -> i32 { pipeline() }\n",
+        )
+        .unwrap();
+        let output = directory.path().join("async-debug-bin");
+        run_dbg(
+            &source,
+            Some("saq_demo_pipeline_poll".to_string()),
+            true,
+            true,
+            Some(output.clone()),
+            &directory.path().join("cache"),
+            &["next".to_string(), "saqima-state task".to_string()],
+            &[],
+        )
+        .unwrap();
+        assert!(output.is_file());
+        assert!(directory.path().join("async-debug-bin.dSYM").is_dir());
+    }
+
     #[test]
     fn dbg_cli_rejects_invalid_source() {
         let directory = tempfile::tempdir().unwrap();
@@ -3263,6 +3306,7 @@ mod tests {
             true,
             Some(directory.path().join("bad-bin")),
             &directory.path().join("cache"),
+            &[],
             &[],
         )
         .is_err());

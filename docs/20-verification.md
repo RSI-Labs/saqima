@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 534
+total tests: 536
 ```
 
 Coverage includes:
@@ -2195,6 +2195,35 @@ Breakpoint 1: where = dbg-hello`saq_example_hello_add + 12 at hello.sqi:11
 (int) $0 = 42
 ```
 
+### Async state machines
+
+Async functions now emit `DISubprogram` metadata for generated
+`create`/`poll`/`destroy`/`result` helpers, plus an `async.<symbol>` state type
+and a `task` local. A source breakpoint resolves to the async body:
+
+```text
+$ saq dbg examples/async_state.sqi --batch \
+    --break saq_example_async_state_pipeline_poll --run \
+    --lldb-command next --lldb-command "saqima-state task" \
+    --output /tmp/async-saqdbg --root /tmp/async-saqdbg-root
+Breakpoint 1: where = async-saqdbg`saq_example_async_state_pipeline_poll
+                at async_state.sqi:8
+...
+-> 9    let first = await step(40);
+(lldb) saqima-state task
+Saqima async state=0 flags=0 result=0 children=[0x0, 0x0]
+```
+
+LLDB also installs a summary for the generated state type:
+
+```text
+(lldb) frame variable
+(async.saq_example_async_state_pipeline *) task = 0x... saqima.async_summary
+```
+
+The helper script is imported automatically by `saqdbg`/`saq dbg` and registers
+`saqima-state` plus the `async.*` type summary.
+
 ### Multi-module project
 
 `saq build <dir> --optimization debug` derives one debug map per module. The
@@ -2237,9 +2266,9 @@ Evidence:
 
 ```text
 $ cargo test -p saqima-dbg --quiet
-running 3 tests
-...
-test result: ok. 3 passed
+running 4 tests
+....
+test result: ok. 4 passed
 
 $ cargo test -p saqima-codegen-llvm --quiet debug_info
 running 1 test
@@ -2257,18 +2286,21 @@ New coverage:
 - `dbg_cli_builds_dsym_and_stops_at_a_breakpoint`
 - `dbg_cli_rejects_invalid_source`
 - `debug_link_cache_copies_dsym_to_each_output`
+- `lldb_script_declares_async_state_helpers`
+- `dbg_cli_runs_async_state_pretty_printer`
 
 `scripts/check.sh` adds a debug smoke test that builds through `saq dbg`,
 checks `Breakpoint 1`, `hello.sqi:10` and DWARF `DW_TAG_subprogram` /
 `DW_TAG_variable` entries in the dSYM.
 
 Limitations: source locations are function-granular (`line` and `line + 1`),
-not per statement; struct member/array element DI metadata is shallow; source
-paths are not remapped; async state machine helpers (`create`/`poll`/`result`)
-are compiled but currently lack their own `DISubprogram`, so async body
-breakpoints are unsupported; Windows PDB, split DWARF and Saqima-aware
-async/await pretty printers are not implemented; the final static link still
-reads module objects/bundles.
+not per statement/await; struct member/array element DI metadata is shallow;
+source paths are not remapped; async helper prologues map to the function line,
+so stepping from a helper breakpoint may require `next` before locals are
+visible; the `saqima-state` command shows state/flags/result/child pointers but
+not a decoded cancellation token or await source location; Windows PDB and
+split DWARF are not implemented; the final static link still reads module
+objects/bundles.
 
 ## 4ad. ThinLTO
 
@@ -3464,7 +3496,7 @@ running 1 test
 test result: ok. 1 passed
 
 $ cargo test --workspace --quiet
-tests=534
+tests=536
 ```
 
 Coverage:
@@ -3584,7 +3616,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 27 workspace crates
-~53,700 lines of Rust
+~54,000 lines of Rust
 ```
 
 ## 7. What this does not prove

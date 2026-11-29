@@ -263,8 +263,9 @@ also emits `<exe>.dSYM`.
 
 ```text
 saqdbg [--break FN] [--run] [--batch] [--output PATH] [--root DIR]
-       <file-or-project> [-- program args]
+       [--lldb-command CMD]... <file-or-project> [-- program args]
 saq dbg <file-or-project> [--break FN] [--run] [--batch] [--output PATH]
+        [--lldb-command CMD]...
 ```
 
 Examples:
@@ -273,6 +274,9 @@ Examples:
 saqdbg --batch --break saq_example_hello_add --run examples/hello.sqi
 saq dbg examples/hello.sqi --batch --break saq_example_hello_add \
   --run --output /tmp/hello.debug
+saq dbg examples/async_state.sqi --batch \
+  --break saq_example_async_state_pipeline_poll --run \
+  --lldb-command next --lldb-command "saqima-state task"
 ```
 
 The wrapper:
@@ -280,6 +284,10 @@ The wrapper:
 - sets `SAQ_DEBUGGER` or uses `/usr/bin/lldb` on macOS / `lldb` elsewhere;
 - issues `breakpoint set -n <symbol>`, `run`, `bt` and `frame variable` in
   batch mode;
+- imports the Saqima LLDB helper script, which registers `saqima-state` and an
+  `async.*` type summary;
+- runs repeatable `--lldb-command` actions after `run` (for example `next` and
+  `saqima-state task`);
 - forwards program arguments after `--`;
 - reports missing sources, check errors and debugger failures as non-zero exits.
 
@@ -289,10 +297,13 @@ Current debug information:
 - every local/parameter has `DILocalVariable` and `#dbg_declare`;
 - primitive/pointer/array/struct/enum/dyn/task/type-parameter DI types;
 - source file names are the paths passed to the compiler (not remapped);
-- async functions compile, but their generated `create`/`poll`/`result` helpers
-  do not yet have `DISubprogram` metadata, so source breakpoints inside async
-  bodies are unsupported; there are no Saqima-aware pretty printers for await
-  state/cancellation yet;
+- async functions generate `create`/`poll`/`destroy`/`result` helpers with
+  `DISubprogram` metadata and source locations; `poll` also exposes its
+  `task` parameter and a generated `async.<symbol>` state type;
+- `saqima-state task` prints the async state tag, initialization flags, result
+  and child task pointers; LLDB also installs an `async.*` type summary;
+- source mapping remains function-granular: async helper bodies map to
+  `line`/`line + 1`, not per-statement/await locations;
 - WinDbg/PDB and split DWARF are not implemented.
 
 ## Agent interface

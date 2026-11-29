@@ -1013,8 +1013,27 @@ entry:
             .map(|(index, param)| Ok(format!("{} %arg{index}", self.llvm_ty(&param.ty)?)))
             .collect::<Result<Vec<_>, CodegenError>>()?
             .join(", ");
-        self.out
-            .push_str(&format!("define ptr @{base}_create({params}) {{\nentry:\n"));
+        let debug = self.debug_helper_metadata(
+            function,
+            "create",
+            &function
+                .params
+                .iter()
+                .map(|param| param.ty.clone())
+                .collect::<Vec<_>>(),
+            &Ty::Ptr {
+                mutable: true,
+                inner: Box::new(Ty::Unit),
+            },
+        )?;
+        let dbg = debug
+            .as_ref()
+            .map(|(subprogram, _, _)| format!(" !dbg !{subprogram}"))
+            .unwrap_or_default();
+        let start = self.out.len();
+        self.out.push_str(&format!(
+            "define ptr @{base}_create({params}){dbg} {{\nentry:\n"
+        ));
         self.out.push_str(&format!(
             "  %sizeptr = getelementptr {state_ty}, ptr null, i32 1\n  %size = ptrtoint ptr %sizeptr to i64\n  %task = call ptr @malloc(i64 %size)\n"
         ));
@@ -1051,6 +1070,9 @@ entry:
             ));
         }
         self.out.push_str("  ret ptr %task\n}\n\n");
+        if let Some((_, entry, body)) = debug {
+            self.attach_debug_to_calls(start, start, Some(entry), Some(body));
+        }
         Ok(())
     }
 
@@ -1062,12 +1084,30 @@ entry:
     ) -> Result<(), CodegenError> {
         let (drop_bits, result_bit) = self.async_drop_layout(function);
         let flags_index = self.async_flags_index(function);
+        let debug = self.debug_helper_metadata(
+            function,
+            "destroy",
+            &[Ty::Ptr {
+                mutable: true,
+                inner: Box::new(Ty::Unit),
+            }],
+            &Ty::Unit,
+        )?;
+        let dbg = debug
+            .as_ref()
+            .map(|(subprogram, _, _)| format!(" !dbg !{subprogram}"))
+            .unwrap_or_default();
+        let start = self.out.len();
         self.out.push_str(&format!(
-            "define void @{base}_destroy(ptr %task) {{\nentry:\n"
+            "define void @{base}_destroy(ptr %task){dbg} {{\nentry:\n"
         ));
+        self.emit_async_task_debug(base, function, debug.as_ref())?;
         if drop_bits.is_empty() && result_bit.is_none() {
             self.out
                 .push_str("  call void @free(ptr %task)\n  ret void\n}\n\n");
+            if let Some((_, entry, body)) = debug {
+                self.attach_debug_to_calls(start, start, Some(entry), Some(body));
+            }
             return Ok(());
         }
         let flags = self.new_temp();
@@ -1217,8 +1257,26 @@ entry:
         let ret = self.llvm_ty(&function.ret)?;
         let index = 1 + function.locals.len();
         let (_, result_bit) = self.async_drop_layout(function);
+        let debug = self.debug_helper_metadata(
+            function,
+            "result",
+            &[Ty::Ptr {
+                mutable: true,
+                inner: Box::new(Ty::Unit),
+            }],
+            &function.ret,
+        )?;
+        let dbg = debug
+            .as_ref()
+            .map(|(subprogram, _, _)| format!(" !dbg !{subprogram}"))
+            .unwrap_or_default();
+        let start = self.out.len();
         self.out.push_str(&format!(
-            "define {ret} @{base}_result(ptr %task) {{\nentry:\n  %resultp = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {index}\n  %value = load {ret}, ptr %resultp\n"
+            "define {ret} @{base}_result(ptr %task){dbg} {{\nentry:\n"
+        ));
+        self.emit_async_task_debug(base, function, debug.as_ref())?;
+        self.out.push_str(&format!(
+            "  %resultp = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {index}\n  %value = load {ret}, ptr %resultp\n"
         ));
         if let Some(bit) = result_bit {
             let flags_index = self.async_flags_index(function);
@@ -1229,6 +1287,9 @@ entry:
             self.async_set_flag(&flags, bit, false);
         }
         self.out.push_str(&format!("  ret {ret} %value\n}}\n\n"));
+        if let Some((_, entry, body)) = debug {
+            self.attach_debug_to_calls(start, start, Some(entry), Some(body));
+        }
         Ok(())
     }
 
@@ -1252,8 +1313,25 @@ entry:
             pending_labels.push(self.new_label());
         }
 
-        self.out
-            .push_str(&format!("define i32 @{base}_poll(ptr %task) {{\nentry:\n"));
+        let debug = self.debug_helper_metadata(
+            function,
+            "poll",
+            &[Ty::Ptr {
+                mutable: true,
+                inner: Box::new(Ty::Unit),
+            }],
+            &Ty::I32,
+        )?;
+        let dbg = debug
+            .as_ref()
+            .map(|(subprogram, _, _)| format!(" !dbg !{subprogram}"))
+            .unwrap_or_default();
+        let start = self.out.len();
+        self.out.push_str(&format!(
+            "define i32 @{base}_poll(ptr %task){dbg} {{\nentry:\n"
+        ));
+        self.emit_async_task_debug(base, function, debug.as_ref())?;
+        let body_start = self.out.len();
         let state_field = self.new_temp();
         self.out.push_str(&format!(
             "  {state_field} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 0\n  %state = load i32, ptr {state_field}\n"
@@ -1333,6 +1411,9 @@ entry:
             self.finish_async_poll(&ctx);
         }
         self.out.push_str("done:\n  ret i32 1\n}\n\n");
+        if let Some((_, entry, body)) = debug {
+            self.attach_debug_to_calls(start, body_start, Some(entry), Some(body));
+        }
         Ok(())
     }
 
@@ -1752,6 +1833,140 @@ entry:
         Ok(Some((subprogram, location, body_location)))
     }
 
+    fn debug_helper_metadata(
+        &mut self,
+        function: &IrFunction,
+        suffix: &str,
+        params: &[Ty],
+        ret: &Ty,
+    ) -> Result<Option<(usize, usize, usize)>, CodegenError> {
+        if self.debug_file.is_none() {
+            return Ok(None);
+        }
+        let Some(debug_function) = self
+            .options
+            .debug_map
+            .as_ref()
+            .and_then(|map| map.functions.get(&function.name).cloned())
+        else {
+            return Ok(None);
+        };
+        let file = self.debug_file.expect("debug header");
+        let mut types = Vec::new();
+        if *ret == Ty::Unit {
+            types.push("null".to_string());
+        } else {
+            types.push(format!("!{}", self.debug_type_metadata(ret)?));
+        }
+        for param in params {
+            types.push(format!("!{}", self.debug_type_metadata(param)?));
+        }
+        let tuple = self.new_metadata(format!("!{{{}}}", types.join(", ")));
+        let subroutine = self.new_metadata(format!("!DISubroutineType(types: !{tuple})"));
+        let symbol = format!(
+            "{}_{}",
+            symbol(&self.program.module, &function.name),
+            suffix
+        );
+        let line = debug_function.line;
+        let subprogram = self.new_metadata(format!(
+            "distinct !DISubprogram(name: \"{}::{suffix}\", linkageName: \"{}\", scope: !{file}, file: !{file}, line: {line}, type: !{subroutine}, scopeLine: {line}, spFlags: DISPFlagDefinition, unit: !{})",
+            escape_debug_string(&function.name),
+            escape_debug_string(&symbol),
+            self.debug_cu.unwrap_or(0),
+        ));
+        let location = self.new_metadata(format!(
+            "!DILocation(line: {line}, column: 0, scope: !{subprogram})"
+        ));
+        let body_location = self.new_metadata(format!(
+            "!DILocation(line: {}, column: 0, scope: !{subprogram})",
+            line.saturating_add(1)
+        ));
+        Ok(Some((subprogram, location, body_location)))
+    }
+
+    fn debug_async_state_type(
+        &mut self,
+        function: &IrFunction,
+        base: &str,
+    ) -> Result<usize, CodegenError> {
+        let key = format!("async:{base}");
+        if let Some(id) = self.debug_types.get(&key) {
+            return Ok(*id);
+        }
+        let file = self.debug_file.unwrap_or(0);
+        let mut fields: Vec<(String, Ty)> = vec![("state".to_string(), Ty::I32)];
+        for local in &function.locals {
+            fields.push((local.name.clone(), local.ty.clone()));
+        }
+        if !matches!(function.ret, Ty::Unit | Ty::Never) {
+            fields.push(("result".to_string(), function.ret.clone()));
+        }
+        fields.push(("flags".to_string(), Ty::I32));
+        for index in 0..count_async_awaits(&function.body) {
+            fields.push((
+                format!("child{index}"),
+                Ty::Ptr {
+                    mutable: true,
+                    inner: Box::new(Ty::Unit),
+                },
+            ));
+        }
+
+        let mut offset = 0usize;
+        let mut max_align = 1usize;
+        let mut members = Vec::new();
+        for (name, ty) in fields {
+            let (size, align) = type_size_align(self.program, &ty)?;
+            offset = align_up(offset, align);
+            let base_type = self.debug_type_metadata(&ty)?;
+            let member = self.new_metadata(format!(
+                "!DIDerivedType(tag: DW_TAG_member, name: \"{}\", scope: !{file}, file: !{file}, baseType: !{base_type}, size: {}, offset: {}, flags: DIFlagPublic)",
+                escape_debug_string(&name),
+                size * 8,
+                offset * 8
+            ));
+            members.push(format!("!{member}"));
+            offset += size;
+            max_align = max_align.max(align);
+        }
+        let size = align_up(offset, max_align);
+        let id = self.new_metadata(format!(
+            "!DICompositeType(tag: DW_TAG_structure_type, name: \"async.{}\", scope: !{file}, file: !{file}, size: {}, align: {}, flags: DIFlagPublic, elements: !{{{}}})",
+            escape_debug_string(base),
+            size * 8,
+            max_align * 8,
+            members.join(", ")
+        ));
+        self.debug_types.insert(key, id);
+        Ok(id)
+    }
+
+    fn emit_async_task_debug(
+        &mut self,
+        base: &str,
+        function: &IrFunction,
+        debug: Option<&(usize, usize, usize)>,
+    ) -> Result<(), CodegenError> {
+        let Some((subprogram, location, _)) = debug else {
+            return Ok(());
+        };
+        let state_type = self.debug_async_state_type(function, base)?;
+        let file = self.debug_file.unwrap_or(0);
+        let pointer = self.new_metadata(format!(
+            "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: !{state_type}, size: 64)"
+        ));
+        let line = self.debug_function_line(function);
+        let variable = self.new_metadata(format!(
+            "!DILocalVariable(name: \"task\", scope: !{subprogram}, file: !{file}, line: {line}, type: !{pointer})"
+        ));
+        let slot = self.new_temp();
+        self.out.push_str(&format!(
+            "  {slot} = alloca ptr\n  store ptr %task, ptr {slot}\n  #dbg_declare(ptr {slot}, !{variable}, !DIExpression(), !{location})\n"
+        ));
+        Ok(())
+    }
+
     fn debug_type_metadata(&mut self, ty: &Ty) -> Result<usize, CodegenError> {
         let key = ty.display();
         if let Some(id) = self.debug_types.get(&key) {
@@ -1938,11 +2153,14 @@ entry:
             } else {
                 entry.or(body)
             };
-            let trimmed = line.trim_start();
+            let trimmed = line.trim();
             let instruction = line.starts_with("  ")
                 && !trimmed.starts_with('#')
                 && !trimmed.starts_with('}')
                 && !trimmed.starts_with(';')
+                && !trimmed.starts_with("i32 ")
+                && !trimmed.ends_with('[')
+                && !trimmed.starts_with(']')
                 && !trimmed.is_empty();
             if let (Some(location), true) = (location, instruction) {
                 if !line.contains("!dbg") {
@@ -6256,6 +6474,11 @@ mod tests {
             debug_map: Some(map),
             ..options()
         };
+        let ir = emit_llvm_ir(&program, &debug_options).unwrap();
+        assert!(ir.contains("DISubprogram(name: \"pipeline::poll\""));
+        assert!(ir.contains("DISubprogram(name: \"pipeline::create\""));
+        assert!(ir.contains("DICompositeType(tag: DW_TAG_structure_type, name: \"async."));
+        assert!(ir.contains("#dbg_declare(ptr %"));
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("async-debug");
         compile_to_executable(&program, &debug_options, &output).unwrap();

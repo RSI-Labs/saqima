@@ -227,6 +227,17 @@ if cargo run --quiet -p saqima-cli -- check /tmp/saqima-check-orphan \
 fi
 grep -q "SAQ1032" /tmp/saqima-check-orphan.log
 
+echo "==> async debug state and LLDB pretty-printer smoke test"
+rm -rf /tmp/saqima-check-async-debug /tmp/saqima-check-async-debug.dSYM
+cargo run --quiet -p saqima-cli -- dbg examples/async_state.sqi --batch \
+  --break saq_example_async_state_pipeline_poll --run \
+  --lldb-command next --lldb-command "saqima-state task" \
+  --output /tmp/saqima-check-async-debug \
+  --root /tmp/saqima-check-async-debug-root \
+  > /tmp/saqima-check-async-debug.log 2>&1
+grep -q "Saqima async state=" /tmp/saqima-check-async-debug.log
+grep -q "async.saq_example_async_state_pipeline" /tmp/saqima-check-async-debug.log
+
 echo "==> debug info and LLDB smoke test"
 if command -v dwarfdump >/dev/null 2>&1 && command -v lldb >/dev/null 2>&1; then
   rm -rf /tmp/saqima-check-debug /tmp/saqima-check-debug.dSYM
