@@ -120,7 +120,7 @@ saq run examples/features.sqi
    generic impls as dynamic-dispatch targets.
 4. Nested enum payloads in codegen.
 5. Async cancellation, task spawn, threaded executor and async drop; multi-shot algebraic effects.
-6. Function-granular query reuse and direct backend consumption of canonical IR.
+6. Function-level check skipping, function-environment hashing and direct backend consumption of canonical IR.
 7. Formatter, linter and completion/rename in the LSP.
 8. HTTP registry and remote workers.
 

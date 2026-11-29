@@ -15,6 +15,7 @@ pub mod project;
 pub use project::{Project, ProjectCheck, ProjectError, ProjectModule, ProjectModuleCheck};
 pub use saqima_query::QueryStats;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,7 +31,7 @@ use saqima_common::{
     RUNTIME_ABI_VERSION,
 };
 use saqima_interface::{InterfaceItem, ModuleInterface};
-use saqima_ir::CanonicalModule;
+use saqima_ir::{CanonicalFunction, CanonicalModule};
 use saqima_parser::parse_module;
 use saqima_query::{QueryDatabase, QueryError, QueryKey};
 use saqima_typeck::TypedProgram;
@@ -85,6 +86,33 @@ impl CheckOutput {
     pub fn ir_hash(&self) -> Option<ContentHash> {
         self.ir.as_ref().map(CanonicalModule::content_hash)
     }
+}
+
+/// Result of indexing a checked module into function-granular query rows.
+///
+/// `reused` functions were fetched from the database and their canonical hash
+/// verified. `invalidated` functions had no reusable row and were written.
+/// `removed` names existed in the previous module index but not in this one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunctionReuse {
+    pub ir_hash: Option<ContentHash>,
+    pub module_reused: bool,
+    pub reused: BTreeSet<String>,
+    pub invalidated: BTreeSet<String>,
+    pub removed: BTreeSet<String>,
+    pub stored_bytes: u64,
+}
+
+impl FunctionReuse {
+    pub fn total(&self) -> usize {
+        self.reused.len() + self.invalidated.len()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FunctionIndex {
+    ir_hash: ContentHash,
+    functions: BTreeMap<String, ContentHash>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,11 +277,145 @@ impl Compiler {
     }
 
     /// Per-function identities from the canonical IR.
-    pub fn function_hashes(
+    pub fn function_hashes(&self, output: &CheckOutput) -> Option<BTreeMap<String, ContentHash>> {
+        output.ir.as_ref().map(|ir| ir.function_hashes())
+    }
+
+    /// Split a checked module into content-addressed function rows and report
+    /// which canonical function values were reused.
+    ///
+    /// Function values are immutable: the query key contains the function
+    /// content hash, so reverting a function or sharing it between module
+    /// versions reuses the existing row. The module index is a mutable pointer
+    /// used only to detect removals and an unchanged module.
+    ///
+    /// This is value-level reuse. The type checker still checks the whole
+    /// module; see docs/24 for why skipping function bodies needs a separate
+    /// dependency analysis.
+    pub fn index_functions(
         &self,
         output: &CheckOutput,
-    ) -> Option<std::collections::BTreeMap<String, ContentHash>> {
-        output.ir.as_ref().map(|ir| ir.function_hashes())
+    ) -> Result<Option<FunctionReuse>, DriverError> {
+        let Some(query) = &self.query else {
+            return Ok(None);
+        };
+        let Some(ir) = &output.ir else {
+            return Ok(None);
+        };
+        let Some(mut database) = query.lock().ok() else {
+            return Ok(None);
+        };
+        let hashes = ir.function_hashes();
+        let index_key = QueryKey::new(
+            "function-index",
+            output.module.clone(),
+            ContentHash::ZERO,
+            self.fingerprint.as_string(),
+        );
+        let previous: Option<FunctionIndex> = database
+            .get(&index_key)?
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        let module_reused = previous
+            .as_ref()
+            .is_some_and(|index| Some(index.ir_hash) == output.ir_hash());
+
+        let mut report = FunctionReuse {
+            ir_hash: output.ir_hash(),
+            module_reused,
+            ..FunctionReuse::default()
+        };
+        if let Some(previous) = &previous {
+            report.removed = previous
+                .functions
+                .keys()
+                .filter(|name| !hashes.contains_key(*name))
+                .cloned()
+                .collect();
+        }
+
+        for (name, hash) in &hashes {
+            let key = QueryKey::new(
+                "function",
+                format!("{}#{name}", output.module),
+                *hash,
+                self.fingerprint.as_string(),
+            );
+            let reusable = database
+                .get(&key)?
+                .and_then(|bytes| serde_json::from_slice::<CanonicalFunction>(&bytes).ok())
+                .is_some_and(|function| function.hash() == *hash);
+            if reusable {
+                report.reused.insert(name.clone());
+                continue;
+            }
+            let function = ir
+                .functions
+                .get(name)
+                .expect("function hash map must match the module");
+            let bytes = serde_json::to_vec(function)?;
+            database.put(&key, &bytes)?;
+            report.invalidated.insert(name.clone());
+            report.stored_bytes += bytes.len() as u64;
+        }
+
+        let index = FunctionIndex {
+            ir_hash: output.ir_hash().unwrap_or(ContentHash::ZERO),
+            functions: hashes,
+        };
+        database.put(&index_key, &serde_json::to_vec(&index)?)?;
+        Ok(Some(report))
+    }
+
+    /// Fetch one canonical function from the persistent function cache. The
+    /// decoded value is hash-checked against the current function, so a stale
+    /// or tampered row is treated as a miss.
+    pub fn cached_function(
+        &self,
+        output: &CheckOutput,
+        name: &str,
+    ) -> Result<Option<CanonicalFunction>, DriverError> {
+        let Some(query) = &self.query else {
+            return Ok(None);
+        };
+        let Some(ir) = &output.ir else {
+            return Ok(None);
+        };
+        let Some(function) = ir.functions.get(name) else {
+            return Ok(None);
+        };
+        let hash = function.hash();
+        let key = QueryKey::new(
+            "function",
+            format!("{}#{name}", output.module),
+            hash,
+            self.fingerprint.as_string(),
+        );
+        let Some(mut database) = query.lock().ok() else {
+            return Ok(None);
+        };
+        let Some(bytes) = database.get(&key)? else {
+            return Ok(None);
+        };
+        let Ok(cached) = serde_json::from_slice::<CanonicalFunction>(&bytes) else {
+            return Ok(None);
+        };
+        if cached.hash() == hash {
+            Ok(Some(cached))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Check a source and index its canonical functions. Returns the reuse
+    /// report when a query database is configured and checking succeeded.
+    pub fn check_incremental(
+        &self,
+        source: &str,
+        fallback_module: &str,
+    ) -> (CheckOutput, Option<FunctionReuse>) {
+        let output = self.check_source(source, fallback_module);
+        let reuse = self.index_functions(&output).ok().flatten();
+        (output, reuse)
     }
 
     pub fn check_path(&self, path: impl AsRef<Path>) -> Result<CheckOutput, DriverError> {
@@ -607,6 +769,119 @@ mod tests {
         assert_eq!(reopened.query_misses(), 1);
         assert_ne!(first.ir_hash(), changed.ir_hash());
         assert_eq!(reopened.query_stats().unwrap().entries, 2);
+    }
+
+    #[test]
+    fn function_cache_invalidates_only_the_changed_function() {
+        let compiler = Compiler::open_query_database_in_memory().unwrap();
+        let first_source = r#"
+            module demo.reuse;
+            fn stable(a: i32) -> i32 { a + 1 }
+            fn changing(a: i32) -> i32 { a * 2 }
+            fn removed(a: i32) -> i32 { a - 1 }
+            fn main() -> i32 { stable(1) }
+        "#;
+        let (first, report) = compiler.check_incremental(first_source, "fallback");
+        let report = report.expect("function report");
+        assert_eq!(
+            report.invalidated,
+            BTreeSet::from([
+                "stable".to_string(),
+                "changing".to_string(),
+                "removed".to_string(),
+                "main".to_string(),
+            ])
+        );
+        assert!(report.reused.is_empty());
+        assert!(report.removed.is_empty());
+
+        let cached = compiler
+            .cached_function(&first, "stable")
+            .unwrap()
+            .expect("cached stable");
+        assert_eq!(cached, first.ir.as_ref().unwrap().functions["stable"]);
+
+        let edited_source = first_source.replace("a * 2", "a * 3");
+        let (edited, report) = compiler.check_incremental(&edited_source, "fallback");
+        let report = report.expect("function report");
+        assert_eq!(
+            report.reused,
+            BTreeSet::from([
+                "stable".to_string(),
+                "removed".to_string(),
+                "main".to_string()
+            ])
+        );
+        assert_eq!(report.invalidated, BTreeSet::from(["changing".to_string()]));
+        assert!(report.removed.is_empty());
+        assert!(!report.module_reused);
+        assert_ne!(first.ir_hash(), edited.ir_hash());
+        assert_eq!(
+            compiler
+                .cached_function(&edited, "stable")
+                .unwrap()
+                .unwrap(),
+            edited.ir.as_ref().unwrap().functions["stable"]
+        );
+
+        let removed_source = edited_source.replace("fn removed(a: i32) -> i32 { a - 1 }", "");
+        let (_, report) = compiler.check_incremental(&removed_source, "fallback");
+        let report = report.expect("function report");
+        assert_eq!(report.removed, BTreeSet::from(["removed".to_string()]));
+        assert_eq!(
+            report.reused,
+            BTreeSet::from([
+                "stable".to_string(),
+                "changing".to_string(),
+                "main".to_string()
+            ])
+        );
+        assert!(report.invalidated.is_empty());
+    }
+
+    #[test]
+    fn function_cache_reuses_everything_for_an_unchanged_module() {
+        let compiler = Compiler::open_query_database_in_memory().unwrap();
+        let source = "module demo.reuse; fn a() -> i32 { 1 } fn b() -> i32 { 2 }";
+        let (_, first) = compiler.check_incremental(source, "fallback");
+        assert_eq!(first.unwrap().invalidated.len(), 2);
+        let (_, second) = compiler.check_incremental(source, "fallback");
+        let second = second.expect("function report");
+        assert!(second.module_reused);
+        assert!(second.invalidated.is_empty());
+        assert_eq!(
+            second.reused,
+            BTreeSet::from(["a".to_string(), "b".to_string()])
+        );
+        assert_eq!(second.stored_bytes, 0);
+    }
+
+    #[test]
+    fn function_cache_reuses_a_reverted_body() {
+        let compiler = Compiler::open_query_database_in_memory().unwrap();
+        let first = "module demo.reuse; fn f(a: i32) -> i32 { a + 1 }";
+        let second = "module demo.reuse; fn f(a: i32) -> i32 { a + 2 }";
+        compiler.check_incremental(first, "fallback");
+        let (_, edited) = compiler.check_incremental(second, "fallback");
+        assert_eq!(
+            edited.unwrap().invalidated,
+            BTreeSet::from(["f".to_string()])
+        );
+        let (_, reverted) = compiler.check_incremental(first, "fallback");
+        let reverted = reverted.expect("function report");
+        assert!(reverted.invalidated.is_empty());
+        assert_eq!(reverted.reused, BTreeSet::from(["f".to_string()]));
+        assert!(!reverted.module_reused);
+    }
+
+    #[test]
+    fn function_cache_requires_a_database() {
+        let compiler = Compiler::new();
+        let (_, report) =
+            compiler.check_incremental("module demo.reuse; fn f() -> i32 { 1 }", "fallback");
+        assert!(report.is_none());
+        let output = compiler.check_source("module demo.reuse; fn f() -> i32 { 1 }", "fallback");
+        assert!(compiler.cached_function(&output, "f").unwrap().is_none());
     }
 
     #[test]

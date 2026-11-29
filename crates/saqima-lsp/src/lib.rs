@@ -9,7 +9,7 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 
 use saqima_common::Diagnostic;
-use saqima_driver::{Compiler, DriverError};
+use saqima_driver::{Compiler, DriverError, FunctionReuse};
 use serde_json::{json, Value};
 
 #[derive(Debug, Default, Clone)]
@@ -51,6 +51,21 @@ impl LanguageServer {
 
     pub fn check(&self, uri: &str, source: &str) -> saqima_driver::CheckOutput {
         self.compiler.check_source(source, uri)
+    }
+
+    /// Diagnostics plus the function-granular reuse report for this edit.
+    ///
+    /// The report is `None` when the server has no query database or checking
+    /// failed. It lets an editor refresh only the functions whose canonical IR
+    /// changed instead of treating the whole module as new.
+    pub fn diagnostics_incremental(
+        &self,
+        uri: &str,
+        source: &str,
+    ) -> (Vec<Value>, Option<FunctionReuse>) {
+        let (output, reuse) = self.compiler.check_incremental(source, uri);
+        let diagnostics = output.diagnostics.iter().map(diagnostic_to_lsp).collect();
+        (diagnostics, reuse)
     }
 }
 
@@ -360,5 +375,42 @@ mod query_tests {
         assert!(changed.is_empty());
         assert_eq!(server.query_misses(), 2);
         assert_eq!(server.query_stats().unwrap().entries, 2);
+    }
+}
+
+#[cfg(test)]
+mod function_reuse_tests {
+    use super::*;
+
+    #[test]
+    fn language_server_reports_only_the_changed_function() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lsp-functions.db");
+        let server = LanguageServer::with_query_database(&path).unwrap();
+        let uri = "file:///reuse.sqi";
+        let first = r#"
+            module demo.reuse;
+            fn stable(a: i32) -> i32 { a + 1 }
+            fn changing(a: i32) -> i32 { a * 2 }
+            fn main() -> i32 { stable(1) }
+        "#;
+        let (diagnostics, report) = server.diagnostics_incremental(uri, first);
+        assert!(diagnostics.is_empty());
+        let report = report.expect("function report");
+        assert_eq!(report.invalidated.len(), 3);
+        assert!(report.reused.is_empty());
+
+        let edited = first.replace("a * 2", "a * 3");
+        let (diagnostics, report) = server.diagnostics_incremental(uri, &edited);
+        assert!(diagnostics.is_empty());
+        let report = report.expect("function report");
+        assert_eq!(
+            report.reused,
+            std::collections::BTreeSet::from(["stable".to_string(), "main".to_string(),])
+        );
+        assert_eq!(
+            report.invalidated,
+            std::collections::BTreeSet::from(["changing".to_string(),])
+        );
     }
 }

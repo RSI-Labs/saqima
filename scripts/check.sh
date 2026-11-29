@@ -67,6 +67,13 @@ echo "==> query eviction smoke test"
 cargo run -p saqima-cli -- query evict --db /tmp/saqima-check-query.db --max-entries 1
 cargo run -p saqima-cli -- query stats --db /tmp/saqima-check-query.db
 
+echo "==> function query reuse smoke test"
+rm -f /tmp/saqima-check-functions.db /tmp/saqima-check-functions.db-shm /tmp/saqima-check-functions.db-wal
+cargo run -p saqima-cli -- check examples/hello.sqi \
+  --query-db /tmp/saqima-check-functions.db --functions
+cargo run -p saqima-cli -- check examples/hello.sqi \
+  --query-db /tmp/saqima-check-functions.db --functions
+
 echo "==> multi-module project check"
 cargo run -p saqima-cli -- check examples/project
 

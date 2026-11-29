@@ -99,7 +99,7 @@ Implemented now:
 - `saqima-driver`, `saqima-cli` (build/run/check/lsp/abi/package resolve);
 - `saqima-runtime` (`block_on`, capabilities) and `saqima-lsp` JSON-RPC loop.
 
-Not implemented yet: function-granular query reuse, an LLVM backend that consumes
+Not implemented yet: function-level check skipping, an LLVM backend that consumes
 canonical IR directly, explicit lifetime syntax, multi-shot effects, remote
 worker execution, formatter, linter and cross-compiler-version ABI conformance.
 
@@ -148,7 +148,7 @@ flowchart LR
 | P0 | walking skeleton | done |
 | P1 | language core | partial: name/type/effect checking, NLL borrow/storage lifetimes, static and dynamic traits, runtime effect handlers, generics, async state machines; explicit lifetimes and multi-shot effects pending |
 | P2 | native codegen | partial: typed HIR → LLVM IR → clang executable, canonical IR; IR-native backend, debug info and formal ABI lowering pending |
-| P3 | incremental compiler | partial: ActionKey, interface split, canonical IR, persistent check queries, IR-keyed codegen cache and LRU/byte quotas; function-granular reuse pending |
+| P3 | incremental compiler | partial: ActionKey, interface split, canonical IR, persistent check queries, function-granular canonical value reuse, IR-keyed codegen cache and LRU/byte quotas; function-level check skipping pending |
 | P4 | multi-agent cache | partial: server/client, leases, roots, GC, actions, workers, dashboard; remote execution pending |
 | P5 | packages and tools | partial: manifest/lockfile/resolver, registry, LSP diagnostics; formatter, linter and completion/rename pending |
 | P6 | stable ABI | design + compatibility checker; conformance matrix and cross-version artifacts pending |
@@ -175,6 +175,6 @@ The script runs formatting, clippy with `-D warnings`, the full workspace test
 suite, and the compiler/package/action-key smoke tests. The expected tail is
 `OK`.
 
-The next engineering step is function-granular query reuse and an IR-native
-backend, which turn the current whole-module checker and IR-keyed codegen cache
-into a fine-grained incremental compiler.
+The next engineering step is function-environment hashing (to skip unchanged
+bodies) and an IR-native backend, which turn the current whole-module checker
+and function/IR-keyed caches into a fine-grained incremental compiler.

@@ -83,8 +83,10 @@ main 14fb5bdf0e6b9861a427278e2ab2cf0c16d471420051339d03f97698c225fb9c
 ```
 
 Unchanged functions keep the same hash when another function changes, which is
-the identity needed for function-granular cache reuse. The query database does
-not yet reuse function bodies; see [`24-query-database.md`](24-query-database.md).
+the identity used by the function-granular query layer. Each function is stored
+under its own content hash, so reverting a function or editing a sibling reuses
+the existing canonical value. See
+[`24-query-database.md`](24-query-database.md).
 
 ## Integration
 
@@ -112,8 +114,9 @@ not yet reuse function bodies; see [`24-query-database.md`](24-query-database.md
 - The LLVM backend still consumes typed HIR directly. Migrating the backend to
   consume `CanonicalModule` is the next step; the artifact and hash are stable
   in the meantime.
-- Function hashes support diffing and future function-level caching, but no
-  function body is reused across a module edit yet.
+- Canonical function values are reused across module edits, but type checking
+  is still whole-module. Skipping a function body requires a separate
+  environment/dependency analysis and is not implemented.
 - The IR is not yet an SSA/low-level IR: it is a canonical typed tree with
   textual bodies. MIR lowering and dataflow artifacts are future work.
 - JSON is the current encoding. A compact binary encoding can replace it

@@ -40,6 +40,9 @@ enum Command {
         json: bool,
         #[arg(long)]
         query_db: Option<PathBuf>,
+        /// Report function-granular cache reuse (requires --query-db).
+        #[arg(long)]
+        functions: bool,
     },
     /// Print the versioned canonical IR for a source file.
     Ir {
@@ -265,7 +268,8 @@ async fn main() -> Result<()> {
             path,
             json,
             query_db,
-        } => run_check(&path, json, query_db.as_deref()),
+            functions,
+        } => run_check(&path, json, query_db.as_deref(), functions),
         Command::Ir {
             path,
             json,
@@ -365,10 +369,18 @@ async fn main() -> Result<()> {
     }
 }
 
-fn run_check(path: &PathBuf, json: bool, query_db: Option<&std::path::Path>) -> Result<()> {
+fn run_check(
+    path: &PathBuf,
+    json: bool,
+    query_db: Option<&std::path::Path>,
+    functions: bool,
+) -> Result<()> {
     if path.is_dir() {
         if query_db.is_some() {
             anyhow::bail!("--query-db is currently supported for single-file checks");
+        }
+        if functions {
+            anyhow::bail!("--functions is currently supported for single-file checks");
         }
         return run_project_check(path, json);
     }
@@ -377,6 +389,11 @@ fn run_check(path: &PathBuf, json: bool, query_db: Option<&std::path::Path>) -> 
         None => Compiler::new(),
     };
     let output = compiler.check_path(path)?;
+    let reuse = if functions {
+        compiler.index_functions(&output)?
+    } else {
+        None
+    };
 
     let ok = output.is_ok();
     if json {
@@ -388,6 +405,7 @@ fn run_check(path: &PathBuf, json: bool, query_db: Option<&std::path::Path>) -> 
             "ir_hash": &output.ir_hash(),
             "interface": &output.interface,
             "abi": &output.abi,
+            "function_reuse": &reuse,
             "diagnostics": &output.diagnostics,
         });
         println!("{}", serde_json::to_string_pretty(&value)?);
@@ -408,6 +426,29 @@ fn run_check(path: &PathBuf, json: bool, query_db: Option<&std::path::Path>) -> 
                 compiler.query_misses(),
                 stats.entries
             );
+        }
+        if functions {
+            match &reuse {
+                Some(report) => {
+                    println!(
+                        "function cache: reused={} invalidated={} removed={} bytes={}",
+                        report.reused.len(),
+                        report.invalidated.len(),
+                        report.removed.len(),
+                        report.stored_bytes
+                    );
+                    for name in &report.reused {
+                        println!("  reused {name}");
+                    }
+                    for name in &report.invalidated {
+                        println!("  invalidated {name}");
+                    }
+                    for name in &report.removed {
+                        println!("  removed {name}");
+                    }
+                }
+                None => println!("function cache: disabled (no query database)"),
+            }
         }
         if output.diagnostics.is_empty() {
             println!("diagnostics: none");

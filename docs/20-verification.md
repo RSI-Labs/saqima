@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (22 crates)
-total tests: 236
+total tests: 241
 ```
 
 Coverage includes:
@@ -48,6 +48,7 @@ Coverage includes:
   and cross-module linking;
 - canonical IR serialization/hashing, per-function IR hashes and a persistent
   query database shared by the driver and language server;
+- function-granular canonical value reuse with single-function invalidation;
 - IR-keyed codegen memoization and LRU/byte-budget query eviction;
 - typed HIR → LLVM IR → executable compilation and execution;
 - interface extraction and interface hashing;
@@ -303,6 +304,41 @@ add b2fcc8cf915014aa5ecbbb593c625d126a899b20479045495d19f564e9a20fc9
 main 14fb5bdf0e6b9861a427278e2ab2cf0c16d471420051339d03f97698c225fb9c
 ```
 
+Function rows make invalidation visible. Checking an unchanged module reuses all
+functions; editing one body invalidates only that function:
+
+```text
+$ saq check /tmp/reuse.sqi --query-db /tmp/fn.db --functions
+function cache: reused=0 invalidated=3 removed=0 bytes=709
+  invalidated changing
+  invalidated main
+  invalidated stable
+
+$ saq check /tmp/reuse.sqi --query-db /tmp/fn.db --functions
+function cache: reused=3 invalidated=0 removed=0 bytes=0
+  reused changing
+  reused main
+  reused stable
+
+# edit only `changing`: a * 2 -> a * 3
+$ saq check /tmp/reuse.sqi --query-db /tmp/fn.db --functions
+function cache: reused=2 invalidated=1 removed=0 bytes=256
+  reused main
+  reused stable
+  invalidated changing
+
+$ saq query stats --db /tmp/fn.db
+queries: entries=7 bytes=8587 hits=8
+  check: entries=2 bytes=7302 hits=1
+  function: entries=4 bytes=965 hits=5
+  function-index: entries=1 bytes=320 hits=2
+```
+
+`Compiler::cached_function` retrieves and hash-verifies a reused body.
+`LanguageServer::diagnostics_incremental` returns the same report. This is
+canonical-value reuse; the checker still analyzes the module (see
+[`24-query-database.md`](24-query-database.md)).
+
 The driver tests additionally drop and reopen the database to prove
 cross-process persistence, check that a whitespace-only edit still hits
 codegen, verify option changes miss, and tamper with a row to prove corrupt
@@ -411,7 +447,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 22 workspace crates
-~26,000 lines of Rust
+~26,400 lines of Rust
 ```
 
 ## 7. What this does not prove
@@ -422,8 +458,10 @@ all relative links resolve
   upcasting;
 - multi-shot algebraic effects/continuations and a thread-safe handler stack;
 - async cancellation, task spawn, async drop and a threaded executor;
-- function-granular query reuse and a backend that consumes `CanonicalModule`
-  directly (codegen is IR-keyed, but still emits from typed HIR);
+- skipping type checking for unchanged function bodies (canonical values are
+  reused, but the checker still runs per module);
+- a backend that consumes `CanonicalModule` directly (codegen is IR-keyed, but
+  still emits from typed HIR);
 - remote worker execution;
 - cross-compiler-version ABI conformance.
 

@@ -391,4 +391,4 @@ frame = { effect_id: i32, context: ptr, vtable: ptr }
   runtime `handle` dispatch; multi-shot algebraic effects are pending.
 - Borrow checking: implemented as NLL liveness, move/maybe-moved and
   storage-lifetime analysis; explicit lifetime syntax is pending.
-- Query database: persistent SQLite check memoization plus IR-keyed codegen caching and LRU/byte quotas (P3); function-granular reuse pending.
+- Query database: persistent SQLite check memoization, function-granular canonical value reuse, IR-keyed codegen caching and LRU/byte quotas (P3); function-level check skipping pending.
