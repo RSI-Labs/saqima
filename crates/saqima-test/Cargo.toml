@@ -1,0 +1,26 @@
+[package]
+name = "saqima-test"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "saqima_test"
+path = "src/lib.rs"
+
+[[bin]]
+name = "saqtest"
+path = "src/main.rs"
+
+[dependencies]
+saqima-ast = { path = "../saqima-ast" }
+saqima-build = { path = "../saqima-build" }
+saqima-codegen-llvm = { path = "../saqima-codegen-llvm" }
+saqima-common = { path = "../saqima-common" }
+saqima-driver = { path = "../saqima-driver" }
+saqima-parser = { path = "../saqima-parser" }
+saqima-typeck = { path = "../saqima-typeck" }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true

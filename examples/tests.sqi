@@ -1,0 +1,15 @@
+module example.tests;
+
+#[test]
+fn arithmetic() {
+    assert_eq_i32(2 + 2, 4);
+}
+
+#[test]
+fn returns_zero() -> i32 {
+    0
+}
+
+fn main() -> i32 {
+    0
+}

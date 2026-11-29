@@ -59,6 +59,10 @@ pub struct CodegenOptions {
     pub effect_runtime: bool,
     /// Emit the async task/thread-runtime definitions (one module per executable).
     pub task_runtime: bool,
+    /// Function called by the generated C `main` wrapper. `None` uses
+    /// `main`, which is the normal executable path. The test runner points this
+    /// at a `#[test]` function.
+    pub entry_function: Option<String>,
 }
 
 impl Default for CodegenOptions {
@@ -72,6 +76,7 @@ impl Default for CodegenOptions {
             emit_debug_symbols: true,
             effect_runtime: true,
             task_runtime: true,
+            entry_function: None,
         }
     }
 }

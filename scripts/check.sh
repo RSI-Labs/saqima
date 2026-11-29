@@ -88,6 +88,13 @@ echo "==> async state machine smoke test"
 cargo run -p saqima-cli -- build examples/async_state.sqi --optimization release \
   --output /tmp/saqima-check-async
 
+echo "==> test runner smoke test"
+rm -rf /tmp/saqima-check-test-cache
+cargo run --quiet -p saqima-cli -- test examples/tests.sqi \
+  --cache-root /tmp/saqima-check-test-cache
+cargo run --quiet -p saqima-cli -- test examples/tests.sqi \
+  --cache-root /tmp/saqima-check-test-cache
+
 echo "==> LSP capability smoke test"
 lsp_init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
 lsp_exit='{"jsonrpc":"2.0","method":"exit","params":null}'

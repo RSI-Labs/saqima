@@ -26,6 +26,7 @@ use saqima_lint::{line_column, lint_source_with, LintOptions};
 use saqima_package::{resolve_manifest, Manifest, RegistryIndex};
 use saqima_query::QueryDatabase;
 use saqima_server::ServerConfig;
+use saqima_test::{discover_tests, run_path, TestOptions};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -112,6 +113,25 @@ enum Command {
         /// Rewrite files in place.
         #[arg(long)]
         write: bool,
+    },
+    /// Discover and run `#[test]` functions.
+    Test {
+        path: PathBuf,
+        #[arg(long)]
+        filter: Option<String>,
+        /// Worker count; 0 uses the host's available parallelism.
+        #[arg(long, default_value_t = 0)]
+        jobs: usize,
+        #[arg(long)]
+        no_cache: bool,
+        #[arg(long, default_value = ".saqima/test-cache")]
+        cache_root: PathBuf,
+        #[arg(long, default_value = "debug")]
+        optimization: String,
+        #[arg(long)]
+        list: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// Run the rule-based linter.
     Lint {
@@ -376,6 +396,25 @@ async fn main() -> Result<()> {
             deny,
             allow,
         } => run_lint(&path, json, deny, &allow),
+        Command::Test {
+            path,
+            filter,
+            jobs,
+            no_cache,
+            cache_root,
+            optimization,
+            list,
+            json,
+        } => {
+            let options = test_options(
+                filter.as_deref(),
+                jobs,
+                no_cache,
+                &cache_root,
+                &optimization,
+            )?;
+            run_test(&path, &options, list, json)
+        }
         Command::Cache { command, root } => run_cache(command, &root),
         Command::Query { command, db } => run_query(command, &db),
         Command::Server {
@@ -1551,6 +1590,106 @@ fn run_lint(path: &std::path::Path, json: bool, deny: bool, allow: &[String]) ->
     Ok(())
 }
 
+fn test_options(
+    filter: Option<&str>,
+    jobs: usize,
+    no_cache: bool,
+    cache_root: &std::path::Path,
+    optimization: &str,
+) -> Result<TestOptions> {
+    let opt_level = parse_opt_level(optimization)?;
+    Ok(TestOptions {
+        filter: filter.map(str::to_string),
+        jobs,
+        cache_root: (!no_cache).then(|| cache_root.to_path_buf()),
+        opt_level,
+        debug_info: matches!(opt_level, OptLevel::O0),
+    })
+}
+
+fn run_test(path: &std::path::Path, options: &TestOptions, list: bool, json: bool) -> Result<()> {
+    let files = source_files(path)?;
+    if list {
+        for file in &files {
+            let source = std::fs::read_to_string(file)
+                .with_context(|| format!("reading {}", file.display()))?;
+            let tests = discover_tests(&source)
+                .map_err(|error| anyhow::anyhow!("{}: {error}", file.display()))?;
+            for test in tests {
+                println!("{}: test", test.qualified);
+            }
+        }
+        return Ok(());
+    }
+
+    let mut files_output = Vec::new();
+    let mut total_passed = 0usize;
+    let mut total_failed = 0usize;
+    let mut total_cached = 0usize;
+    let mut failed = false;
+    for file in &files {
+        let report = match run_path(file, options) {
+            Ok(report) => report,
+            Err(error) => {
+                eprintln!("{}: {error}", file.display());
+                failed = true;
+                continue;
+            }
+        };
+        total_passed += report.passed;
+        total_failed += report.failed;
+        total_cached += report.cached;
+        if !report.is_ok() {
+            failed = true;
+        }
+        if json {
+            files_output.push(serde_json::json!({
+                "file": file.display().to_string(),
+                "outcomes": &report.outcomes,
+                "passed": report.passed,
+                "failed": report.failed,
+                "cached": report.cached,
+            }));
+        } else {
+            if files.len() > 1 {
+                println!("{}:", file.display());
+            }
+            for outcome in &report.outcomes {
+                let status = if outcome.passed { "ok" } else { "FAILED" };
+                let cached = if outcome.cached { " (cached)" } else { "" };
+                println!("test {} ... {status}{cached}", outcome.qualified);
+                if let Some(error) = &outcome.error {
+                    println!("  {error}");
+                }
+            }
+            println!(
+                "test result: {}. {} passed; {} failed; {} cached",
+                if report.is_ok() { "ok" } else { "FAILED" },
+                report.passed,
+                report.failed,
+                report.cached
+            );
+        }
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "files": files_output,
+                "passed": total_passed,
+                "failed": total_failed,
+                "cached": total_cached,
+            }))?
+        );
+    } else if files.len() > 1 {
+        println!("total: {total_passed} passed; {total_failed} failed; {total_cached} cached");
+    }
+    if failed {
+        anyhow::bail!("test run failed");
+    }
+    Ok(())
+}
+
 fn run_action_key(path: &PathBuf, action: ActionArg, optimization: &str) -> Result<()> {
     let compiler = Compiler::new();
     let output = compiler.check_path(path)?;
@@ -1576,6 +1715,46 @@ fn init_tracing() {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn test_cli_runs_caches_and_reports_failures() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tests.sqi");
+        std::fs::write(
+            &path,
+            "module demo.tests;\n#[test]\nfn pass() { assert_eq_i32(2 + 2, 4); }\n",
+        )
+        .unwrap();
+        let cache = directory.path().join("test-cache");
+        let options = test_options(None, 2, false, &cache, "debug").unwrap();
+        assert!(run_test(&path, &options, false, false).is_ok());
+        assert!(run_test(&path, &options, false, false).is_ok());
+        assert!(cache.is_dir());
+
+        std::fs::write(
+            &path,
+            "module demo.tests;\n#[test]\nfn fail() { assert(false); }\n",
+        )
+        .unwrap();
+        let options = test_options(None, 2, true, &cache, "debug").unwrap();
+        assert!(run_test(&path, &options, false, false).is_err());
+    }
+
+    #[test]
+    fn test_cli_lists_and_filters() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tests.sqi");
+        std::fs::write(
+            &path,
+            "module demo.tests;\n#[test]\nfn one() {}\n#[test]\nfn two() {}\n",
+        )
+        .unwrap();
+        let cache = directory.path().join("c");
+        let options = test_options(None, 2, true, &cache, "debug").unwrap();
+        assert!(run_test(&path, &options, true, false).is_ok());
+        let options = test_options(Some("two"), 1, true, &cache, "debug").unwrap();
+        assert!(run_test(&path, &options, false, false).is_ok());
+    }
 
     #[test]
     fn fmt_cli_checks_and_rewrites() {

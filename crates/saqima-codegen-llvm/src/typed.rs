@@ -1313,13 +1313,19 @@ entry:
     }
 
     fn emit_main_wrapper(&mut self) -> Result<(), CodegenError> {
-        let Some(main) = self.resolved.get("main").cloned() else {
+        let entry = self
+            .options
+            .entry_function
+            .as_deref()
+            .unwrap_or("main")
+            .to_string();
+        let Some(main) = self.resolved.get(&entry).cloned() else {
             return Ok(());
         };
         if !main.params.is_empty() || !main.generic_params.is_empty() {
             return Ok(());
         }
-        let symbol = symbol(&self.program.module, "main");
+        let symbol = symbol(&self.program.module, &entry);
         if main.is_async {
             let poll_label = self.new_label();
             let ready_label = self.new_label();

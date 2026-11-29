@@ -961,6 +961,7 @@ dependencies = [
  "saqima-query",
  "saqima-registry",
  "saqima-server",
+ "saqima-test",
  "serde_json",
  "tempfile",
  "tokio",
@@ -1191,6 +1192,23 @@ name = "saqima-std"
 version = "0.1.0"
 dependencies = [
  "saqima-runtime",
+]
+
+[[package]]
+name = "saqima-test"
+version = "0.1.0"
+dependencies = [
+ "saqima-ast",
+ "saqima-build",
+ "saqima-codegen-llvm",
+ "saqima-common",
+ "saqima-driver",
+ "saqima-parser",
+ "saqima-typeck",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

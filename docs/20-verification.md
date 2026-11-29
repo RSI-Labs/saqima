@@ -28,8 +28,8 @@ The script runs:
 ## 2. Test totals
 
 ```text
-test result: ok ... (24 crates)
-total tests: 374
+test result: ok ... (25 crates)
+total tests: 384
 ```
 
 Coverage includes:
@@ -68,6 +68,8 @@ Coverage includes:
   linter with stable rule IDs;
 - LSP formatting and lint quick-fix code actions backed by the same formatter
   and linter libraries;
+- `#[test]` discovery, parallel build/run, filtering and hermetic result
+  caching through `saq test`/`saqtest`;
 - async task spawn on a work-stealing pool, join/result propagation,
   cooperative cancellation, global shutdown, task async drop and thread-local
   effect handler isolation;
@@ -1424,6 +1426,108 @@ Limitations:
 - completion, navigation, rename, semantic tokens and cancellation remain
   planned.
 
+## 4u. Test runner
+
+`saq test` discovers zero-argument `#[test]` functions and compiles each one as
+the generated C `main` entry point:
+
+```rust
+module example.tests;
+
+#[test]
+fn arithmetic() {
+    assert_eq_i32(2 + 2, 4);
+}
+
+#[test]
+fn returns_zero() -> i32 {
+    0
+}
+```
+
+```text
+$ saq test examples/tests.sqi --cache-root /tmp/saqima-test-cache
+test example.tests::arithmetic ... ok
+test example.tests::returns_zero ... ok
+test result: ok. 2 passed; 0 failed; 0 cached
+exit=0
+```
+
+Tests are built and run on a worker pool. `--filter`, `--list`, `--jobs` and
+`--json` are supported:
+
+```text
+$ saq test examples/tests.sqi --list
+example.tests::arithmetic: test
+example.tests::returns_zero: test
+
+$ saq test examples/tests.sqi --filter returns \
+      --cache-root /tmp/saqima-test-cache
+test example.tests::returns_zero ... ok (cached)
+test result: ok. 1 passed; 0 failed; 1 cached
+```
+
+Hermetic tests are synchronous with no effects. Their pass/fail result is stored
+in an `ActionCache` keyed by source hash, module, test name, compiler
+fingerprint and optimization. A second run reuses it:
+
+```text
+$ saq test examples/tests.sqi --cache-root /tmp/saqima-test-cache
+test example.tests::arithmetic ... ok (cached)
+test example.tests::returns_zero ... ok (cached)
+test result: ok. 2 passed; 0 failed; 2 cached
+```
+
+Async and effectful tests always execute and never cache. A failing test exits
+non-zero:
+
+```text
+$ saq test /tmp/fail-test.sqi
+test demo.fail::fails ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 cached
+Error: test run failed
+exit=1
+```
+
+The standalone binary exposes the same core:
+
+```text
+$ saqtest examples/tests.sqi --filter arithmetic --json
+```
+
+`saq test` handles a file or a directory of `.sqi` files. Each file is checked
+and tested independently; project imports are not yet resolved as one project.
+
+Evidence:
+
+```text
+$ cargo test -p saqima-test --quiet
+running 8 tests
+........
+test result: ok. 8 passed
+```
+
+New coverage:
+
+- `discovers_only_test_functions`
+- `runs_tests_and_caches_hermetic_results`
+- `reports_failing_tests`
+- `filter_selects_tests`
+- `rejects_invalid_test_signatures`
+- `rejects_unsupported_return_types`
+- `async_tests_run_but_are_not_cached`
+- `check_errors_abort_before_running`
+- `test_cli_runs_caches_and_reports_failures`
+- `test_cli_lists_and_filters`
+
+`scripts/check.sh` adds:
+
+```text
+==> test runner smoke test
+test result: ok. 2 passed; 0 failed; 0 cached
+test result: ok. 2 passed; 0 failed; 2 cached
+```
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -1526,8 +1630,8 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 ```text
 37 markdown files checked
 all relative links resolve
-24 workspace crates
-~38,200 lines of Rust
+25 workspace crates
+~39,100 lines of Rust
 ```
 
 ## 7. What this does not prove

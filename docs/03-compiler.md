@@ -150,6 +150,7 @@ the changed interface; even then, B's own `InterfaceHash` may remain unchanged.
 | `saqima-interface` | `.smi` model + interface hash | done |
 | `saqima-format` | canonical formatter + `saqfmt` binary | done (AST + comment trivia) |
 | `saqima-lint` | AST linter + `saqlint` binary | done (4 rules + parse errors) |
+| `saqima-test` | `#[test]` discovery, parallel build/run, hermetic cache, `saqtest` | done |
 | `saqima-abi` | ABI descriptors + compatibility | done |
 | `saqima-driver` | check/interface/ABI/action-key driver, project module/function incremental cache | done |
 | `saqima-build` | action keys, actions, queue | done |

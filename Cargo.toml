@@ -11,6 +11,7 @@ members = [
     "crates/saqima-interface",
     "crates/saqima-format",
     "crates/saqima-lint",
+    "crates/saqima-test",
     "crates/saqima-abi",
     "crates/saqima-cas",
     "crates/saqima-build",

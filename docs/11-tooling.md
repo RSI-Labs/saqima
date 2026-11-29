@@ -131,13 +131,54 @@ adds file/line/column. `--allow` accepts a rule ID repeatedly. A project-level
 configuration file is not implemented yet, so rule selection is currently per
 invocation.
 
-## Test runner
+## Test runner (`saqtest`)
 
-- Tests are ordinary functions annotated `#[test]`.
-- `saq test` builds test actions and runs them in parallel.
-- Test results are cached only when the test is hermetic (no network, fixed
-  environment, deterministic). Flaky tests are never result-cached.
-- Failures show source spans and a minimal reproduction command.
+Tests are zero-argument top-level functions annotated with `#[test]`:
+
+```rust
+#[test]
+fn arithmetic() {
+    assert_eq_i32(2 + 2, 4);
+}
+
+#[test]
+fn returns_zero() -> i32 { 0 }
+```
+
+```text
+saq test <file-or-directory> [--filter TEXT] [--jobs N]
+                              [--cache-root DIR] [--no-cache]
+                              [--optimization debug|release] [--list] [--json]
+saqtest <file.sqi> [--filter TEXT] [--jobs N] [--list] [--json]
+```
+
+Semantics:
+
+- the test function is compiled as the generated C `main` entry point;
+- a unit test passes when it returns normally, and an `i32` test passes when it
+  returns 0; failed `assert`/`panic` exits non-zero;
+- test functions must take no parameters, have no generics, and return `()` or
+  `i32`; async tests are supported through the executor wrapper;
+- tests are discovered in source order and executed on a worker pool
+  (`--jobs`; `0` uses the host parallelism);
+- `--filter` is a substring match on `module::function`;
+- `--list` prints `module::function: test` without building;
+- failures are reported with the test's stdout/stderr and exit status.
+
+Hermetic caching:
+
+- a test is considered hermetic when it is synchronous and the checked function
+  has no effects;
+- hermetic pass/fail results are stored in an `ActionCache` keyed by source
+  hash, module, test name, compiler fingerprint and optimization level;
+- if the source, compiler or target changes, the key changes;
+- async and effectful tests always run and are never result-cached;
+- compile/check errors are not cached.
+
+Limitations: the runner is file-oriented (project modules with imports are not
+resolved as a project yet), there is no test harness process isolation beyond
+one child process per test, no `#[should_panic]`, no `#[ignore]`, and no
+per-test timeout.
 
 ## Documentation
 
@@ -202,7 +243,7 @@ status it can poll.
 | completion / rename / semantic tokens | planned |
 | formatter (`saq fmt` / `saqfmt`) | implemented |
 | linter (`saq lint` / `saqlint`) | implemented (4 AST rules) |
-| test runner | planned |
+| test runner (`saq test` / `saqtest`) | implemented |
 | docs | planned |
 | debugger | planned |
 | agent HTTP API | partial (build/artifacts via Global Manager) |
