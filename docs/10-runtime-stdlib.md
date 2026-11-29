@@ -150,17 +150,33 @@ The LLVM backend lowers every `async fn` to a resumable state machine:
 - `await yield_now()` suspends once;
 - `destroy` frees the state object;
 - a synchronous caller uses an inline create/poll/result/destroy bridge;
-- `spawn(work(...))` creates a `Task<T>` handle backed by a pthread that polls
-  the state machine in a loop;
-- `await task` joins the thread, calls the generated result function and
-  destroys the handle;
-- `cancel(task)` sets a cooperative cancel flag, joins, destroys the state and
-  frees the handle.
+- `spawn(work(...))` creates an opaque `Task<T>` handle and enqueues it on a
+  work-stealing pool;
+- each worker has a local deque, steals from other workers and falls back to a
+  global queue for tasks spawned outside a worker;
+- `await task` waits for completion, calls the generated result function and
+  destroys the task state;
+- `cancel(task)` sets the cooperative cancel flag, waits for the task to stop,
+  destroys the state and frees the handle;
+- a pending task is requeued after each poll, so other tasks can run and be
+  stolen by idle workers.
 
-The v0 executor is one OS thread per task (no work-stealing pool). The effect
-handler stack is `thread_local`, so each task has isolated handlers. A task may
-use effects if it installs its own `handle` scope; spawn rejects functions with
+At process exit the main wrapper calls `saq_executor_shutdown`: it stops new
+work, cancels live tasks, joins all workers and runs each remaining state
+destructor. This is the task-level async-drop path. The effect handler stack is
+`thread_local`, so each worker/task has isolated handlers. A task may use
+effects if it installs its own `handle` scope; spawn rejects functions with
 unhandled exported effects.
+
+The pool size can be overridden with `SAQ_WORKERS` (minimum two, maximum 16).
+Runtime-only observability builtins used by tests:
+
+```text
+executor_workers()   -> i32   worker-pool size
+executor_pending()   -> i32   unfinished task count
+executor_dropped()   -> i32   task state destructors run
+executor_shutdown()  -> i32   stop/cancel/join; returns dropped states
+```
 
 ## Implementation status
 
@@ -173,14 +189,16 @@ unhandled exported effects.
 | multi-shot algebraic effects | stackful fiber snapshot/restore, cross-function/module, scalar values |
 | async state machines / poll / suspension | implemented |
 | inline blocking executor bridge | implemented |
-| `spawn` task handles + pthread executor | implemented |
+| `spawn` task handles + work-stealing executor | implemented |
 | task join / result propagation | implemented |
 | cooperative cancellation + safe destroy | implemented |
 | effects inside tasks | allowed when handled inside the task |
-| work-stealing pool / global executor shutdown | planned |
-| async cancellation / task spawn | planned |
-| multi-thread executor | planned |
+| work-stealing pool / global executor shutdown | implemented |
+| async cancellation / task spawn | implemented (cooperative at poll boundaries) |
+| multi-thread executor | implemented (work-stealing pool) |
 | reactor/timer | planned |
+| task-level async drop | implemented (cancel/shutdown destroys state) |
+| user-defined async destructors | planned |
 | stdlib modules | facade only |
 | panic strategy | planned |
 | allocator interface | planned |

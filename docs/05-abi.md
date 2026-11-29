@@ -200,6 +200,11 @@ An async artifact declares its runtime capability, for example
 capability is not provided. This prevents the Rust ecosystem's "two runtimes,
 incompatible wakers" failure mode.
 
+The internal v0 executor is a work-stealing pool: local deques, stealing from
+other workers, a global queue for tasks spawned outside a worker, and a global
+shutdown. The task handle is opaque; moving a task between worker threads does
+not change the async ABI.
+
 ## Effect ABI
 
 Effects are capabilities plus handlers.
@@ -314,7 +319,9 @@ pairs, and run the result. Source-level compilation is not enough.
 
 ## Open issues
 
-1. **Async drop.** No async destructor in v1; explicit `close()` is required.
+1. **Async drop.** Cancelled/completed task state machines are destroyed by the
+   runtime, including outstanding tasks at executor shutdown. User-defined
+   `async fn drop` destructors and async drop glue are not part of v1.
 2. **Cross-version metadata.** The interface format must be stable before
    cross-version type checking is possible.
 3. **Trait object layout.** Freeze it or require explicit vtables.

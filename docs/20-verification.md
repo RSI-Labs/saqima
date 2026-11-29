@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (22 crates)
-total tests: 311
+total tests: 317
 ```
 
 Coverage includes:
@@ -59,8 +59,9 @@ Coverage includes:
 - per-module project IR/object caches and cached-object linking;
 - remote worker registration/lease, action claim/heartbeat/complete, source
   action execution and remote artifact fetch;
-- async task spawn on a pthread executor, task handles, join/result propagation,
-  cooperative cancellation and thread-local effect handler isolation;
+- async task spawn on a work-stealing pool, join/result propagation,
+  cooperative cancellation, global shutdown, task async drop and thread-local
+  effect handler isolation;
 - stackful multi-shot continuations with immutable fiber snapshots, `resume`,
   function/module-crossing effect operations and captured locals;
 - IR-keyed codegen memoization and LRU/byte-budget query eviction;
@@ -472,17 +473,14 @@ output: examples/tasks
 exit code: 42
 ```
 
-`spawn(work(args))` creates a `Task<T>` handle:
-
-```text
-{ pthread_t, state, poll, result, destroy, cancel, joined }
-```
-
-A pthread polls the state machine until ready or cancelled. `await task` joins,
-calls the generated result function, and destroys the handle. `cancel(task)`
-sets the cooperative cancel flag, joins the worker, destroys the state and
-frees the handle. `Task<T>` is not `Copy`; awaiting/cancelling consumes it, so a
-second use is a borrow error (`SAQ1013`).
+`spawn(work(args))` creates an opaque `Task<T>` handle and enqueues it on a
+work-stealing pool. Workers keep local deques, steal from each other, and fall
+back to a global queue for tasks spawned outside a worker. A pending poll
+requeues the task. `await task` waits for completion, calls the generated result
+function, and destroys the handle. `cancel(task)` sets the cooperative cancel
+flag, waits for the task to stop, destroys the state and frees the handle.
+`Task<T>` is not `Copy`; awaiting/cancelling consumes it, so a second use is a
+borrow error (`SAQ1013`).
 
 Tests cover:
 
@@ -513,8 +511,9 @@ The task handlers return 2 and 3, the main handler returns 1, and the sum is 6.
 `spawn` still rejects a function with unhandled declared effects (`SAQ1027`) so
 a task cannot accidentally depend on a parent thread's handler.
 
-There is no work-stealing pool, global executor shutdown, async drop or
-structured-concurrency scope.
+The executor supports global shutdown and task-level async drop; structured
+concurrency scopes, `Send` checking and user-defined async destructors are
+still pending.
 
 ## 4k. Stackful multi-shot continuations
 
@@ -825,6 +824,74 @@ Not implemented yet: resource-aware placement/priorities, worker sandboxing,
 inbound callbacks/push notifications, worker authentication, and multi-worker
 per-host quotas.
 
+## 4o. Work-stealing executor, shutdown and async drop
+
+The task runtime moved from one pthread per task to
+`crates/saqima-codegen-llvm/runtime/tasks.c`:
+
+- per-worker local deques with work stealing;
+- a global queue for tasks spawned outside a worker;
+- condition-variable join/result propagation;
+- pending tasks requeue after each poll;
+- cooperative cancellation;
+- `saq_executor_shutdown` cancels live tasks, joins workers and runs remaining
+  state destructors.
+
+Runtime observability builtins used by the tests:
+
+```text
+executor_workers()   -> i32
+executor_pending()   -> i32
+executor_dropped()   -> i32
+executor_shutdown()  -> i32
+```
+
+Evidence from `cargo test -p saqima-codegen-llvm`:
+
+```text
+$ cargo test -p saqima-codegen-llvm --quiet work_stealing
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet cancel_runs_task_async_drop
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet executor_shutdown
+running 3 tests
+...
+test result: ok. 3 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet spawn_after_executor
+running 1 test
+.
+test result: ok. 1 passed
+```
+
+Test programs and expected results:
+
+| Program | Expected |
+|---|---|
+| `executor_workers()` | at least 2 workers |
+| four spawned `await yield_now()` tasks | sum 14, pending 0, dropped 4 |
+| `cancel(spawn(work()))` then `executor_dropped()` | 1 |
+| `spawn(work())` then `executor_shutdown()` | 1 dropped state |
+| spawn after explicit shutdown | process exit 108 |
+| shutdown called inside a worker task | process exit 109 |
+
+`examples/tasks.sqi` and `examples/tasks_effects.sqi` still pass through the
+pool:
+
+```text
+$ saq run examples/tasks.sqi
+exit code: 42
+
+$ saq run examples/tasks_effects.sqi
+exit code: 6
+```
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -940,8 +1007,8 @@ all relative links resolve
 - answer-type polymorphism, continuations that escape their handle, nested
   multi-shot fibers for different effects, and a stable cross-version
   continuation protocol;
-- work-stealing pools, global executor shutdown, async drop, structured
-  concurrency scopes and resuming a fiber on another thread/task;
+- structured-concurrency scopes, `Send` checking, user-defined async
+  destructors, panic propagation and resuming a fiber on another thread/task;
 - a cross-package/registry-level dependency graph and incremental linking (the
   project check and per-module codegen caches are incremental; the final link
   is a full relink);

@@ -197,7 +197,7 @@ assignment or move site; richer notes and fix-its are planned.
   projected through aggregates;
 - kill points for holder loans are computed in node order; exotic CFG joins may
   keep a loan live slightly longer than necessary (conservative);
-- two-phase borrows, drop glue and async drop are not modeled yet.
+- two-phase borrows, user-defined drop glue and user-defined async destructors are not modeled yet.
 
 ## 4b. Dynamic trait objects
 
@@ -684,9 +684,9 @@ async fn main() -> i32 {
 - `spawn` requires a direct call to an **async function** (`SAQ1027`).
 - It returns `Task<T>`. `Task<T>` is not `Copy`; awaiting or cancelling moves
   the handle, so a second use reports `SAQ1013`.
-- `await task` joins the worker thread and yields `T`.
-- `cancel(task)` requests cancellation, joins the worker, and destroys the
-  state (`SAQ1027` if the operand is not a task).
+- `await task` waits for executor completion and yields `T`.
+- `cancel(task)` requests cancellation, waits for the task to stop, and
+  destroys the state (`SAQ1027` if the operand is not a task).
 - Spawned tasks may use effects only when the async function handles them
   inside the task. Each thread has a thread-local handler stack, so a handler
   installed by the parent is not inherited. `spawn` rejects a function whose
@@ -696,31 +696,47 @@ async fn main() -> i32 {
 
 ### Runtime and executor
 
-Each task handle has:
+Task handles are opaque pointers into `crates/saqima-codegen-llvm/runtime/tasks.c`.
+The executor is a work-stealing pool:
+
+- each worker has a local deque; idle workers steal from other workers;
+- tasks spawned outside a worker enter a global queue;
+- a pending poll requeues the task, so a long-running task does not monopolize a
+  worker;
+- `await`/join waits on the task condition variable;
+- `cancel` sets a cooperative flag and waits for the poll loop to stop.
+
+At process exit the main wrapper calls `saq_executor_shutdown`:
+
+1. stop accepting work;
+2. cancel every live task;
+3. join all workers;
+4. run each remaining state destructor once.
+
+This is task-level async drop. `saq_task_destroy` is idempotent with shutdown:
+whichever path runs first marks the state destroyed; the other skips the
+destructor. A task cancelled or awaited by user code is destroyed immediately;
+an outstanding task is destroyed by shutdown.
+
+Tests can observe the runtime through builtins:
 
 ```text
-{ pthread_t, state: ptr, poll: ptr, result: ptr, destroy: ptr, cancel: i32, joined: i32 }
+executor_workers()   pool size
+executor_pending()   unfinished tasks
+executor_dropped()   state destructors run
+executor_shutdown()  explicit shutdown, returns dropped states
 ```
-
-- `saq_task_spawn` allocates the handle and creates a pthread whose entry
-  function repeatedly calls `poll(state)` until ready or cancelled.
-- `saq_task_join` joins the thread and returns the state pointer.
-- `saq_task_result_fn` returns the generated `result` function; the await site
-  performs the typed call.
-- `saq_task_destroy` sets the cancel flag, joins if needed, runs `destroy(state)`
-  and frees the handle. This is the cancellation-safe shutdown path.
-- `pthread_create`, `pthread_join` and `sched_yield` are used directly; the
-  runtime definitions are emitted once per executable.
 
 ### Limitations
 
-- no work-stealing pool, task-local storage or global executor shutdown;
-- `crash`/panic inside a task is not propagated as a typed error yet;
-- effects in tasks must be handled inside the task; parent handlers are not
-  captured;
-- no async drop, `Send` checking, spawn of methods/async blocks or structured
-  concurrency scopes;
-- cancellation is cooperative at poll boundaries.
+- no task-local storage or structured-concurrency scope;
+- no `Send`/`Sync` checking of spawned values; tasks may capture references;
+- a panic inside a task is not propagated as a typed error;
+- user-defined async destructors are not modeled; only compiler-generated task
+  state destruction runs on cancel/shutdown;
+- cancellation is cooperative at poll boundaries;
+- a worker blocking on another task relies on the pool having at least two
+  workers; `SAQ_WORKERS` is clamped to a minimum of two.
 
 ## 6. Incrementality
 

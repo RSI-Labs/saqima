@@ -148,8 +148,8 @@ flowchart LR
 | Phase | Deliverable | Status |
 |---|---|---|
 | P0 | walking skeleton | done |
-| P1 | language core | partial: name/type/effect checking, NLL lifetimes, static/dynamic traits (`dyn A + B`, upcasting), associated types, thread-local runtime effects, generics, async state machines and pthread tasks; explicit lifetimes, dyn associated-type bindings, work-stealing pools, async drop, aggregate continuation values and answer-type polymorphism pending |
-| P2 | native codegen | partial: canonical IR v5 → IR-native LLVM → clang executable, async task runtime; debug info, ThinLTO and formal ABI lowering pending |
+| P1 | language core | partial: name/type/effect checking, NLL lifetimes, static/dynamic traits (`dyn A + B`, upcasting), associated types, thread-local runtime effects, generics, async state machines and work-stealing tasks; explicit lifetimes, dyn associated-type bindings, aggregate continuation values and answer-type polymorphism pending |
+| P2 | native codegen | partial: canonical IR v5 → IR-native LLVM → clang executable, work-stealing async runtime; debug info, ThinLTO and formal ABI lowering pending |
 | P3 | incremental compiler | partial: ActionKey, interface split, canonical IR, persistent check queries, function-granular value/body reuse, project-wide module/function dependency cache, IR-keyed codegen cache and LRU/byte quotas; cross-package graph and incremental linking pending |
 | P4 | multi-agent cache | partial: server/client, leases, roots, GC, actions, worker claim/lease/heartbeat/complete, remote source build, dashboard; resource-aware scheduling and sandboxing pending |
 | P5 | packages and tools | partial: manifest/lockfile/resolver, registry, LSP diagnostics; formatter, linter and completion/rename pending |

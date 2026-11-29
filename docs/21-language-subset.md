@@ -28,7 +28,7 @@ and compile to a native executable. It is the contract behind
 | casts | yes | numeric | yes | int/float conversions |
 | print/exit builtins | yes | yes | yes | `print_i32`, `println_i32`, `print_str`, `println_str`, `print_bool`, `print_f64`, `exit` |
 | assertion builtins | yes | yes | yes | `assert`, `assert_eq_i32`, `panic` |
-| `async fn` / `await` | yes | yes | state machine + pthread tasks | `spawn`/`await`/`cancel`, handles, join, result propagation |
+| `async fn` / `await` | yes | yes | state machine + work-stealing pool | `spawn`/`await`/`cancel`, join, shutdown, async task drop |
 | references/pointers | yes | NLL liveness | partial | inferred regions; no explicit lifetime syntax yet |
 | closures/lambdas | parsed as function types | pending | pending | |
 | slices/tuples | parsed | pending | pending | |
@@ -124,7 +124,7 @@ saq run examples/features.sqi
 3. Trait-object associated-type bindings (`dyn Trait<Item = ...>`), trait
    coherence and generic impls as dynamic-dispatch targets.
 4. Nested enum payloads in codegen.
-5. Work-stealing pools, global executor shutdown, async drop; answer-type polymorphism, escaping continuations and aggregate continuation values.
+5. Structured-concurrency scopes, `Send` checking and user-defined async destructors; answer-type polymorphism, escaping continuations and aggregate continuation values.
 6. A cross-package dependency graph, incremental linking and a fully independent canonical IR type system.
 7. Formatter, linter and completion/rename in the LSP.
 8. Remote workers and richer registry operations.

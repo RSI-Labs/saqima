@@ -5111,6 +5111,9 @@ fn builtin_signature(name: &str) -> Option<FnSig> {
         "print_str" | "println_str" => (vec![Ty::String], Ty::Unit),
         "assert" => (vec![Ty::Bool], Ty::Unit),
         "yield_now" => (Vec::new(), Ty::Unit),
+        "executor_workers" | "executor_pending" | "executor_dropped" | "executor_shutdown" => {
+            (Vec::new(), Ty::I32)
+        }
         "assert_eq_i32" => (vec![Ty::I32, Ty::I32], Ty::Unit),
         "panic" => (vec![Ty::String], Ty::Never),
         "exit" => (vec![Ty::I32], Ty::Never),

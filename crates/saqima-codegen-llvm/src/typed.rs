@@ -26,12 +26,23 @@ use crate::{CodegenError, CodegenOptions, OptLevel};
 /// Stackful multi-shot continuation runtime, compiled by clang next to the
 /// emitted LLVM IR. It is an internal runtime, not a stable ABI.
 const MULTISHOT_RUNTIME: &str = include_str!("../runtime/multishot.c");
+const TASKS_RUNTIME: &str = include_str!("../runtime/tasks.c");
 
-fn write_multishot_runtime(output: &Path) -> Result<std::path::PathBuf, CodegenError> {
-    let path = output.with_extension("multishot.c");
-    std::fs::write(&path, MULTISHOT_RUNTIME)
-        .map_err(|error| CodegenError::Io(error.to_string()))?;
+fn write_runtime(
+    output: &Path,
+    extension: &str,
+    source: &str,
+) -> Result<std::path::PathBuf, CodegenError> {
+    let path = output.with_extension(extension);
+    std::fs::write(&path, source).map_err(|error| CodegenError::Io(error.to_string()))?;
     Ok(path)
+}
+
+fn write_runtimes(output: &Path) -> Result<(std::path::PathBuf, std::path::PathBuf), CodegenError> {
+    Ok((
+        write_runtime(output, "multishot.c", MULTISHOT_RUNTIME)?,
+        write_runtime(output, "tasks.c", TASKS_RUNTIME)?,
+    ))
 }
 
 /// Emit textual LLVM IR from the canonical structured IR.
@@ -76,17 +87,19 @@ pub fn compile_ir_text_to_executable(
 ) -> Result<(), CodegenError> {
     let ir_path = output.with_extension("ll");
     std::fs::write(&ir_path, ir).map_err(|error| CodegenError::Io(error.to_string()))?;
-    let runtime_path = write_multishot_runtime(output)?;
+    let (multishot_path, tasks_path) = write_runtimes(output)?;
     let output_result = Command::new(clang_binary())
         .arg("-x")
         .arg("ir")
         .arg(&ir_path)
         .arg("-x")
         .arg("c")
-        .arg(&runtime_path)
+        .arg(&multishot_path)
+        .arg(&tasks_path)
         .arg("-o")
         .arg(output)
         .arg(opt_flag(options.opt_level))
+        .arg("-pthread")
         .arg("-Wno-override-module")
         .output()
         .map_err(|error| CodegenError::Io(error.to_string()))?;
@@ -114,12 +127,17 @@ pub fn link_llvm_ir(
     for file in ir_files {
         command.arg(file);
     }
-    let runtime_path = write_multishot_runtime(output)?;
-    command.arg("-x").arg("c").arg(&runtime_path);
+    let (multishot_path, tasks_path) = write_runtimes(output)?;
+    command
+        .arg("-x")
+        .arg("c")
+        .arg(&multishot_path)
+        .arg(&tasks_path);
     command
         .arg("-o")
         .arg(output)
         .arg(opt_flag(options.opt_level))
+        .arg("-pthread")
         .arg("-Wno-override-module");
     let output = command
         .output()
@@ -146,7 +164,7 @@ pub fn link_object_files(
     if object_files.is_empty() {
         return Err(CodegenError::Unsupported("no object inputs".into()));
     }
-    let runtime_path = write_multishot_runtime(output)?;
+    let (multishot_path, tasks_path) = write_runtimes(output)?;
     let mut command = Command::new(clang_binary());
     for object in object_files {
         command.arg(object);
@@ -154,10 +172,12 @@ pub fn link_object_files(
     command
         .arg("-x")
         .arg("c")
-        .arg(&runtime_path)
+        .arg(&multishot_path)
+        .arg(&tasks_path)
         .arg("-o")
         .arg(output)
         .arg(opt_flag(options.opt_level))
+        .arg("-pthread")
         .arg("-Wno-override-module");
     let result = command
         .output()
@@ -515,123 +535,16 @@ entry:
     }
 
     fn emit_task_runtime(&mut self) {
-        if !self.options.task_runtime {
-            self.out.push_str(
-                "declare ptr @saq_task_spawn(ptr, ptr, ptr, ptr)\n\
-                 declare ptr @saq_task_join(ptr)\n\
-                 declare ptr @saq_task_result_fn(ptr)\n\
-                 declare void @saq_task_destroy(ptr)\n\n",
-            );
-            return;
-        }
-        let thread_ty = if self.options.target.contains("linux") {
-            "i64"
-        } else {
-            "ptr"
-        };
-        self.out.push_str(&format!(
-            r#"%saq.task = type {{ {thread_ty}, ptr, ptr, ptr, ptr, i32, i32 }}
-
-declare i32 @pthread_create(ptr, ptr, ptr, ptr)
-declare i32 @pthread_join({thread_ty}, ptr)
-declare i32 @sched_yield()
-
-define ptr @saq_task_spawn(ptr %state, ptr %poll, ptr %result, ptr %destroy) {{
-entry:
-  %sizep = getelementptr %saq.task, ptr null, i32 1
-  %size = ptrtoint ptr %sizep to i64
-  %handle = call ptr @malloc(i64 %size)
-  %threadp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 0
-  %statep = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 1
-  store ptr %state, ptr %statep
-  %pollp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 2
-  store ptr %poll, ptr %pollp
-  %resultp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 3
-  store ptr %result, ptr %resultp
-  %destroyp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 4
-  store ptr %destroy, ptr %destroyp
-  %cancelp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 5
-  store i32 0, ptr %cancelp
-  %joinedp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 6
-  store i32 0, ptr %joinedp
-  %rc = call i32 @pthread_create(ptr %threadp, ptr null, ptr @saq_task_entry, ptr %handle)
-  %failed = icmp ne i32 %rc, 0
-  br i1 %failed, label %fail, label %ok
-fail:
-  call void @exit(i32 102)
-  unreachable
-ok:
-  ret ptr %handle
-}}
-
-define ptr @saq_task_entry(ptr %handle) {{
-entry:
-  %statep = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 1
-  %state = load ptr, ptr %statep
-  %pollp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 2
-  %poll = load ptr, ptr %pollp
-  %cancelp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 5
-  br label %loop
-loop:
-  %cancel = load i32, ptr %cancelp
-  %cancelled = icmp ne i32 %cancel, 0
-  br i1 %cancelled, label %done, label %poll_bb
-poll_bb:
-  %status = call i32 %poll(ptr %state)
-  %ready = icmp eq i32 %status, 1
-  br i1 %ready, label %done, label %wait
-wait:
-  %yield = call i32 @sched_yield()
-  br label %loop
-done:
-  ret ptr null
-}}
-
-define ptr @saq_task_join(ptr %handle) {{
-entry:
-  %threadp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 0
-  %thread = load {thread_ty}, ptr %threadp
-  %rc = call i32 @pthread_join({thread_ty} %thread, ptr null)
-  %joinedp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 6
-  store i32 1, ptr %joinedp
-  %statep = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 1
-  %state = load ptr, ptr %statep
-  ret ptr %state
-}}
-
-define ptr @saq_task_result_fn(ptr %handle) {{
-entry:
-  %resultp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 3
-  %result = load ptr, ptr %resultp
-  ret ptr %result
-}}
-
-define void @saq_task_destroy(ptr %handle) {{
-entry:
-  %cancelp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 5
-  store i32 1, ptr %cancelp
-  %joinedp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 6
-  %joined = load i32, ptr %joinedp
-  %not_joined = icmp eq i32 %joined, 0
-  br i1 %not_joined, label %join_bb, label %cleanup
-join_bb:
-  %threadp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 0
-  %thread = load {thread_ty}, ptr %threadp
-  %rc = call i32 @pthread_join({thread_ty} %thread, ptr null)
-  store i32 1, ptr %joinedp
-  br label %cleanup
-cleanup:
-  %statep = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 1
-  %state = load ptr, ptr %statep
-  %destroyp = getelementptr inbounds %saq.task, ptr %handle, i32 0, i32 4
-  %destroy = load ptr, ptr %destroyp
-  call void %destroy(ptr %state)
-  call void @free(ptr %handle)
-  ret void
-}}
-
-"#,
-        ));
+        self.out.push_str(
+            "declare ptr @saq_task_spawn(ptr, ptr, ptr, ptr)\n\
+             declare ptr @saq_task_join(ptr)\n\
+             declare ptr @saq_task_result_fn(ptr)\n\
+             declare void @saq_task_destroy(ptr)\n\
+             declare i32 @saq_executor_workers()\n\
+             declare i32 @saq_executor_pending()\n\
+             declare i32 @saq_executor_dropped()\n\
+             declare i32 @saq_executor_shutdown()\n\n",
+        );
     }
 
     fn collect_instantiations(&mut self) -> Result<(), CodegenError> {
@@ -1411,17 +1324,17 @@ cleanup:
                         "  %saq_main_value = call i32 @{symbol}_result(ptr %saq_main_task)\n"
                     ));
                     self.out.push_str(&format!(
-                        "  call void @{symbol}_destroy(ptr %saq_main_task)\n  ret i32 %saq_main_value\n}}\n\n"
+                        "  call void @{symbol}_destroy(ptr %saq_main_task)\n  call i32 @saq_executor_shutdown()\n  ret i32 %saq_main_value\n}}\n\n"
                     ));
                 }
                 Ty::Unit => {
                     self.out.push_str(&format!(
-                        "  call void @{symbol}_destroy(ptr %saq_main_task)\n  ret i32 0\n}}\n\n"
+                        "  call void @{symbol}_destroy(ptr %saq_main_task)\n  call i32 @saq_executor_shutdown()\n  ret i32 0\n}}\n\n"
                     ));
                 }
                 _ => {
                     self.out.push_str(&format!(
-                        "  call void @{symbol}_destroy(ptr %saq_main_task)\n  ret i32 0\n}}\n\n"
+                        "  call void @{symbol}_destroy(ptr %saq_main_task)\n  call i32 @saq_executor_shutdown()\n  ret i32 0\n}}\n\n"
                     ));
                 }
             }
@@ -1433,12 +1346,15 @@ cleanup:
                 self.out.push_str("define i32 @main() {\n");
                 self.out
                     .push_str(&format!("  %saq_main_result = call i32 @{symbol}()\n"));
-                self.out.push_str("  ret i32 %saq_main_result\n}\n\n");
+                self.out.push_str(
+                    "  call i32 @saq_executor_shutdown()\n  ret i32 %saq_main_result\n}\n\n",
+                );
             }
             Ty::Unit => {
                 self.out.push_str("define i32 @main() {\n");
                 self.out.push_str(&format!("  call void @{symbol}()\n"));
-                self.out.push_str("  ret i32 0\n}\n\n");
+                self.out
+                    .push_str("  call i32 @saq_executor_shutdown()\n  ret i32 0\n}\n\n");
             }
             _ => {}
         }
@@ -2906,6 +2822,15 @@ cleanup:
                 Ok(Value::unit())
             }
             "yield_now" => Ok(Value::unit()),
+            "executor_workers" | "executor_pending" | "executor_dropped" | "executor_shutdown" => {
+                let value = self.new_temp();
+                self.out
+                    .push_str(&format!("  {value} = call i32 @saq_{name}()\n"));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::I32,
+                })
+            }
             "assert" => {
                 let value = values
                     .first()
@@ -6127,6 +6052,99 @@ mod tests {
             }
             "#);
         assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn work_stealing_executor_starts_multiple_workers() {
+        let (code, _) = run("module demo; fn main() -> i32 { executor_workers() }");
+        assert!(code >= 2, "expected a worker pool, got {code}");
+    }
+
+    #[test]
+    fn work_stealing_executor_runs_and_drops_many_tasks() {
+        let (code, _) = run(r#"
+            module demo;
+            async fn work(value: i32) -> i32 {
+                await yield_now();
+                value + 1
+            }
+            async fn main() -> i32 {
+                let a = spawn(work(1));
+                let b = spawn(work(2));
+                let c = spawn(work(3));
+                let d = spawn(work(4));
+                let sum = (await a) + (await b) + (await c) + (await d);
+                let pending = executor_pending();
+                let dropped = executor_dropped();
+                assert_eq_i32(pending, 0);
+                assert_eq_i32(dropped, 4);
+                sum
+            }
+            "#);
+        assert_eq!(code, 14);
+    }
+
+    #[test]
+    fn cancel_runs_task_async_drop() {
+        let (code, _) = run(r#"
+            module demo;
+            async fn work() -> i32 {
+                await yield_now();
+                1
+            }
+            fn main() -> i32 {
+                let task = spawn(work());
+                cancel(task);
+                executor_dropped()
+            }
+            "#);
+        assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn executor_shutdown_drops_outstanding_task_state() {
+        let (code, _) = run(r#"
+            module demo;
+            async fn work() -> i32 {
+                await yield_now();
+                1
+            }
+            fn main() -> i32 {
+                let _task = spawn(work());
+                executor_shutdown()
+            }
+            "#);
+        assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn spawn_after_executor_shutdown_is_rejected() {
+        let (code, _) = run(r#"
+            module demo;
+            async fn work() -> i32 { 1 }
+            fn main() -> i32 {
+                let task = spawn(work());
+                let _ = task;
+                let _ = executor_shutdown();
+                let second = spawn(work());
+                let _ = second;
+                0
+            }
+            "#);
+        assert_eq!(code, 108);
+    }
+
+    #[test]
+    fn executor_shutdown_from_a_worker_is_rejected() {
+        let (code, _) = run(r#"
+            module demo;
+            async fn work() -> i32 { executor_shutdown() }
+            async fn main() -> i32 {
+                let task = spawn(work());
+                await task
+            }
+            "#);
+        assert_eq!(code, 109);
     }
 
     #[test]
