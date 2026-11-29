@@ -1516,7 +1516,7 @@ fn rejects_cancelling_a_non_task() {
 }
 
 #[test]
-fn rejects_spawning_an_effectful_task() {
+fn rejects_spawning_a_task_with_unhandled_effects() {
     assert_error(
         r#"
         module demo;
@@ -1547,4 +1547,26 @@ fn await_moves_a_task_handle() {
         "#,
         "SAQ1013",
     );
+}
+
+#[test]
+fn allows_spawning_a_task_that_handles_its_effects() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        effect Network { fn get() -> i32; }
+        struct Mock { value: i32 }
+        impl Network for Mock { fn get(&self) -> i32 { self.value } }
+        async fn work() -> i32 {
+            handle Network with Mock { value: 42 } {
+                Network.get()
+            }
+        }
+        async fn main() -> i32 {
+            let task = spawn(work());
+            await task
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].ret, Ty::I32);
 }

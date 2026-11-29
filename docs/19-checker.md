@@ -391,7 +391,8 @@ frame = { effect_id: i32, context: ptr, vtable: ptr }
 
 - handlers are single-shot capability handlers: no continuation capture,
   resume or multi-shot algebraic effects;
-- the handler stack is process-global and single-threaded in v0;
+- the handler stack is thread-local; handlers are not inherited by spawned
+  tasks;
 - nested handlers cannot be removed early, and `return` cannot cross a handler;
 - effect IDs are hashed, not registry-assigned; a stable registry is part of
   the ABI roadmap.
@@ -507,9 +508,10 @@ async fn main() -> i32 {
 - `await task` joins the worker thread and yields `T`.
 - `cancel(task)` requests cancellation, joins the worker, and destroys the
   state (`SAQ1027` if the operand is not a task).
-- Spawned tasks cannot use effects yet. The effect handler stack is
-  process-global, so `spawn` of an effectful async function is rejected until
-  the stack is thread-local.
+- Spawned tasks may use effects only when the async function handles them
+  inside the task. Each thread has a thread-local handler stack, so a handler
+  installed by the parent is not inherited. `spawn` rejects a function whose
+  declared effects are unhandled (`SAQ1027`).
 - Spawning an async method or an async block is not supported; only a direct
   free-function call is accepted.
 
@@ -535,7 +537,8 @@ Each task handle has:
 
 - no work-stealing pool, task-local storage or global executor shutdown;
 - `crash`/panic inside a task is not propagated as a typed error yet;
-- effects inside tasks are rejected until the handler stack is thread-local;
+- effects in tasks must be handled inside the task; parent handlers are not
+  captured;
 - no async drop, `Send` checking, spawn of methods/async blocks or structured
   concurrency scopes;
 - cancellation is cooperative at poll boundaries.

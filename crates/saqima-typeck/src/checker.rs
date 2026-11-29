@@ -3099,7 +3099,7 @@ impl TypeChecker {
                 if !signature.effects.is_empty() {
                     self.error(
                         "SAQ1027",
-                        "spawned tasks cannot use effects until the handler stack is thread-local",
+                        "spawned tasks must handle their effects inside the task",
                         args[0].span(),
                     );
                 }

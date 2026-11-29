@@ -1,0 +1,32 @@
+module example.tasks_effects;
+
+effect Network {
+    fn get() -> i32;
+}
+
+struct Mock {
+    value: i32,
+}
+
+impl Network for Mock {
+    fn get(&self) -> i32 {
+        self.value
+    }
+}
+
+async fn work(value: i32) -> i32 {
+    handle Network with Mock { value } {
+        Network.get()
+    }
+}
+
+async fn main() -> i32 {
+    let first = spawn(work(2));
+    let second = spawn(work(3));
+    let a = await first;
+    let b = await second;
+    let main_value = handle Network with Mock { value: 1 } {
+        Network.get()
+    };
+    a + b + main_value
+}

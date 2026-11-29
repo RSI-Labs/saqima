@@ -216,6 +216,12 @@ EffectContext
 - The ABI defines lookup, invocation, error propagation, cancellation, handler
   lifetime, reentrancy and thread-safety.
 - Public function effect signatures are part of `InterfaceHash`.
+- The v0 handler stack is **thread-local**: each OS thread/task starts with an
+  empty stack. Handlers installed by a parent thread are not inherited.
+- A spawned task must install the handlers it needs inside the task; `spawn`
+  rejects functions whose declared effects are unhandled.
+- Handler frames are scoped and popped by `handle`; cancellation joins the
+  worker before destroying its state.
 - v1 supports one-shot handlers. Multi-shot continuations need a separate
   versioned runtime protocol.
 

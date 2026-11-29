@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (22 crates)
-total tests: 275
+total tests: 278
 ```
 
 Coverage includes:
@@ -54,8 +54,8 @@ Coverage includes:
 - function-granular canonical value reuse with single-function invalidation;
 - per-function dependency hashing that skips unchanged body checks, re-checks
   callers on signature changes, and relocates reused spans;
-- async task spawn on a pthread executor, task handles, join/result propagation
-  and cooperative cancellation;
+- async task spawn on a pthread executor, task handles, join/result propagation,
+  cooperative cancellation and thread-local effect handler isolation;
 - IR-keyed codegen memoization and LRU/byte-budget query eviction;
 - typed HIR → LLVM IR → executable compilation and execution;
 - interface extraction and interface hashing;
@@ -222,9 +222,10 @@ output: examples/effects
 exit code: 42
 ```
 
-The runtime uses a process-global handler stack (`{ effect_id, context,
-vtable }`). `handle` pushes/pops, effect operations look up the innermost
-matching effect, and vtable slots are sorted by operation name. A program that
+The runtime uses a thread-local handler stack (`{ effect_id, context, vtable }`).
+`handle` pushes/pops, effect operations look up the innermost matching effect on
+the current thread, and vtable slots are sorted by operation name. Spawned task
+threads start with an empty stack, so handlers are isolated per task. A program that
 calls an effect without installing a handler traps:
 
 ```text
@@ -479,16 +480,34 @@ second use is a borrow error (`SAQ1013`).
 Tests cover:
 
 - `checks_async_task_spawn_and_join`
+- `allows_spawning_a_task_that_handles_its_effects`
+- `compiles_effectful_spawned_task`
+- `isolates_effect_handlers_per_task_thread`
 - `compiles_spawned_tasks_with_threaded_executor`
 - `cancels_a_spawned_task_safely`
 - `rejects_spawning_a_sync_function`
 - `rejects_cancelling_a_non_task`
-- `rejects_spawning_an_effectful_task`
+- `rejects_spawning_a_task_with_unhandled_effects`
 - `await_moves_a_task_handle`
 
-Spawned tasks with effects are rejected until the handler stack is
-thread-local. There is no work-stealing pool, global executor shutdown, async
-drop or structured-concurrency scope.
+The effect handler stack is LLVM `thread_local`. Each task thread starts with
+an empty stack; handlers installed in the parent are not inherited. A task may
+use effects if it installs its own `handle` scope. `examples/tasks_effects.sqi`
+spawns two effectful tasks while the main thread has a different handler:
+
+```text
+$ saq run examples/tasks_effects.sqi
+ir hash: 79a17ab6f597e25f1684713503548423a2c961fc997ac0c4ea2bfa98356c6c26
+output: examples/tasks_effects
+exit code: 6
+```
+
+The task handlers return 2 and 3, the main handler returns 1, and the sum is 6.
+`spawn` still rejects a function with unhandled declared effects (`SAQ1027`) so
+a task cannot accidentally depend on a parent thread's handler.
+
+There is no work-stealing pool, global executor shutdown, async drop or
+structured-concurrency scope.
 
 ## 5. Global Manager end-to-end
 
@@ -593,7 +612,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 22 workspace crates
-~29,700 lines of Rust
+~30,000 lines of Rust
 ```
 
 ## 7. What this does not prove
@@ -604,7 +623,7 @@ all relative links resolve
   supertrait upcasting beyond an explicitly listed trait subset;
 - multi-shot algebraic effects/continuations and a thread-safe handler stack;
 - work-stealing pools, global executor shutdown, async drop, structured
-  concurrency scopes and effects inside spawned tasks;
+  concurrency scopes and multi-shot effects across tasks;
 - a project-wide function dependency graph (dependencies within a module are
   per function, but the outer `check` query and cross-module propagation are
   module-level);

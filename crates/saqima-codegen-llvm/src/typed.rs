@@ -336,8 +336,8 @@ impl<'a> Emitter<'a> {
         self.out.push_str(
             r#"%saq_effect_frame = type { i32, ptr, ptr }
 
-@saq_effect_stack = internal global [64 x %saq_effect_frame] zeroinitializer
-@saq_effect_depth = internal global i32 0
+@saq_effect_stack = internal thread_local global [64 x %saq_effect_frame] zeroinitializer
+@saq_effect_depth = internal thread_local global i32 0
 
 define void @saq_effect_push(i32 %id, ptr %ctx, ptr %vtable) {
 entry:
@@ -5406,6 +5406,52 @@ mod tests {
             }
             "#);
         assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn compiles_effectful_spawned_task() {
+        let (code, _) = run(r#"
+            module demo;
+            effect Network { fn get() -> i32; }
+            struct Mock { value: i32 }
+            impl Network for Mock { fn get(&self) -> i32 { self.value } }
+            async fn work() -> i32 {
+                handle Network with Mock { value: 42 } {
+                    Network.get()
+                }
+            }
+            async fn main() -> i32 {
+                let task = spawn(work());
+                await task
+            }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn isolates_effect_handlers_per_task_thread() {
+        let (code, _) = run(r#"
+            module demo;
+            effect Network { fn get() -> i32; }
+            struct Mock { value: i32 }
+            impl Network for Mock { fn get(&self) -> i32 { self.value } }
+            async fn work(value: i32) -> i32 {
+                handle Network with Mock { value } {
+                    Network.get()
+                }
+            }
+            async fn main() -> i32 {
+                let first = spawn(work(2));
+                let second = spawn(work(3));
+                let a = await first;
+                let b = await second;
+                let main_value = handle Network with Mock { value: 1 } {
+                    Network.get()
+                };
+                a + b + main_value
+            }
+            "#);
+        assert_eq!(code, 6);
     }
 
     #[test]

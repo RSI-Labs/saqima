@@ -157,8 +157,10 @@ The LLVM backend lowers every `async fn` to a resumable state machine:
 - `cancel(task)` sets a cooperative cancel flag, joins, destroys the state and
   frees the handle.
 
-The v0 executor is one OS thread per task (no work-stealing pool). Effects in
-tasks are rejected until the effect handler stack becomes thread-local.
+The v0 executor is one OS thread per task (no work-stealing pool). The effect
+handler stack is `thread_local`, so each task has isolated handlers. A task may
+use effects if it installs its own `handle` scope; spawn rejects functions with
+unhandled exported effects.
 
 ## Implementation status
 
@@ -167,14 +169,14 @@ tasks are rejected until the effect handler stack becomes thread-local.
 | `block_on` thread executor | implemented |
 | capability set | implemented |
 | effect context | implemented |
-| runtime effect handler stack / vtable dispatch | implemented (single-threaded, single-shot) |
+| runtime effect handler stack / vtable dispatch | implemented (thread-local, single-shot) |
 | multi-shot algebraic effects | planned |
 | async state machines / poll / suspension | implemented |
 | inline blocking executor bridge | implemented |
 | `spawn` task handles + pthread executor | implemented |
 | task join / result propagation | implemented |
 | cooperative cancellation + safe destroy | implemented |
-| effects inside tasks | rejected until handler stack is thread-local |
+| effects inside tasks | allowed when handled inside the task |
 | work-stealing pool / global executor shutdown | planned |
 | async cancellation / task spawn | planned |
 | multi-thread executor | planned |
