@@ -908,6 +908,7 @@ version = "0.1.0"
 dependencies = [
  "saqima-common",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 

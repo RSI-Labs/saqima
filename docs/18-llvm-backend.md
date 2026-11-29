@@ -432,5 +432,6 @@ The IR-native tests live in `crates/saqima-codegen-llvm/src/typed.rs`.
   implemented and tested;
 - frontend → interface → ActionKey → canonical IR → LLVM IR → executable: wired
   through `saq build`, project builds and the codegen query cache;
-- A fully independent IR type system and cross-version ABI lowering: pending.
-  DWARF/dSYM debug info, `saqdbg` and optional ThinLTO are implemented.
+- A fully independent IR type system and the full cross-version conformance
+  matrix: pending. DWARF/dSYM debug info, `saqdbg`, optional ThinLTO, and
+  stable-boundary old/current artifact linking are implemented.

@@ -156,6 +156,18 @@ enum Command {
         path: PathBuf,
         #[arg(long)]
         check: bool,
+        /// Write the versioned ABI descriptor as JSON.
+        #[arg(long)]
+        manifest_output: Option<PathBuf>,
+    },
+    /// Check a versioned ABI descriptor against the current host.
+    AbiCheck {
+        manifest: PathBuf,
+        /// Dependencies available on the host; repeatable.
+        #[arg(long = "available-dependency")]
+        available_dependencies: Vec<String>,
+        #[arg(long)]
+        json: bool,
     },
     /// Print the content hash of a file.
     Hash { path: PathBuf },
@@ -589,7 +601,16 @@ async fn main() -> Result<()> {
             &args,
         ),
         Command::Interface { path } => run_interface(&path),
-        Command::Abi { path, check } => run_abi(&path, check),
+        Command::Abi {
+            path,
+            check,
+            manifest_output,
+        } => run_abi(&path, check, manifest_output.as_deref()),
+        Command::AbiCheck {
+            manifest,
+            available_dependencies,
+            json,
+        } => run_abi_check(&manifest, &available_dependencies, json),
         Command::Hash { path } => run_hash(&path),
         Command::Fmt { path, check, write } => run_fmt(&path, check, write),
         Command::Dbg {
@@ -1467,34 +1488,102 @@ fn run_interface(path: &PathBuf) -> Result<()> {
     Ok(())
 }
 
-fn run_abi(path: &PathBuf, check: bool) -> Result<()> {
+fn run_abi(path: &PathBuf, check: bool, manifest_output: Option<&std::path::Path>) -> Result<()> {
     let compiler = Compiler::new();
     let output = compiler.check_path(path)?;
     let abi = output
         .abi
         .ok_or_else(|| anyhow::anyhow!("source did not produce an ABI descriptor"))?;
-    println!("{}", serde_json::to_string_pretty(&abi)?);
-    if check {
-        let host = abi.target.clone();
-        let result = saqima_abi::check_compatibility(
-            &abi,
-            &host,
-            saqima_common::MODULE_ABI_VERSION,
-            saqima_common::INTERFACE_FORMAT_VERSION,
-            &saqima_abi::default_runtime_capabilities(),
-            &abi.dependencies,
-        );
-        match result {
-            Ok(()) => println!("compatibility: ok"),
-            Err(errors) => {
-                for error in &errors {
-                    eprintln!("incompatible: {error}");
-                }
-                std::process::exit(1);
+    let encoded = serde_json::to_string_pretty(&abi)?;
+    println!("{encoded}");
+    if let Some(output) = manifest_output {
+        if let Some(parent) = output.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
             }
         }
+        std::fs::write(output, format!("{encoded}\n"))
+            .with_context(|| format!("writing {}", output.display()))?;
+        println!("artifact manifest: {}", output.display());
+    }
+    if check {
+        let mut host = saqima_abi::AbiHost::current();
+        // A source check already has its direct dependencies available.
+        host.available_dependencies = abi.dependencies.clone();
+        let report = saqima_abi::check_artifact_compatibility(&abi, &host);
+        report_compatibility(&report, false)?;
     }
     Ok(())
+}
+
+fn run_abi_check(
+    manifest: &std::path::Path,
+    available_dependencies: &[String],
+    json: bool,
+) -> Result<()> {
+    let text = std::fs::read_to_string(manifest)
+        .with_context(|| format!("reading {}", manifest.display()))?;
+    let artifact: saqima_abi::ModuleAbiDescriptor = serde_json::from_str(&text)
+        .map_err(|error| anyhow::anyhow!("invalid ABI manifest: {error}"))?;
+    let mut host = saqima_abi::AbiHost::current();
+    host.available_dependencies = available_dependencies.to_vec();
+    let report = saqima_abi::check_artifact_compatibility(&artifact, &host);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "artifact: {} compiler={} abi={}.{} interface={}.{} artifact_format={} edition={}",
+            artifact.module,
+            artifact.compiler_version,
+            artifact.abi_version,
+            artifact.abi_minor,
+            artifact.interface_format_version,
+            artifact.interface_format_minor,
+            artifact.artifact_format_version,
+            artifact.language_edition
+        );
+        println!(
+            "host: compiler={} abi={}.{} interface={}.{}",
+            host.compiler_fingerprint,
+            host.module_abi_version,
+            host.module_abi_minor,
+            host.interface_format_version,
+            host.interface_format_minor
+        );
+        report_compatibility(&report, true)?;
+    }
+    if !report.compatible {
+        anyhow::bail!("ABI artifact is incompatible with the host");
+    }
+    Ok(())
+}
+
+fn report_compatibility(
+    report: &saqima_abi::CompatibilityReport,
+    print_checks: bool,
+) -> Result<()> {
+    if print_checks {
+        for check in &report.checks {
+            println!(
+                "  {}: {} ({})",
+                check.rule,
+                if check.passed { "ok" } else { "FAILED" },
+                check.detail
+            );
+        }
+    }
+    if report.compatible {
+        println!(
+            "compatibility: ok (cross-compiler: {})",
+            report.cross_compiler
+        );
+        Ok(())
+    } else {
+        for error in &report.errors {
+            eprintln!("incompatible: {error}");
+        }
+        anyhow::bail!("ABI compatibility check failed");
+    }
 }
 
 fn run_hash(path: &PathBuf) -> Result<()> {
@@ -2725,6 +2814,22 @@ mod tests {
             cache_dir: directory.path().join("package-cache"),
         })
         .is_err());
+    }
+
+    #[test]
+    fn abi_check_cli_accepts_stable_cross_compiler_and_rejects_major_mismatch() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut artifact = saqima_abi::ModuleAbiDescriptor::v0("demo.cross");
+        artifact.compiler_version = "0.0.9".to_string();
+        artifact.compiler_fingerprint = format!("saqc 0.0.9 ({})", artifact.target.triple);
+        let path = directory.path().join("abi.json");
+        std::fs::write(&path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
+        run_abi_check(&path, &[], false).unwrap();
+
+        artifact.abi_version += 1;
+        let bad = directory.path().join("abi-bad.json");
+        std::fs::write(&bad, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
+        assert!(run_abi_check(&bad, &[], false).is_err());
     }
 
     #[test]

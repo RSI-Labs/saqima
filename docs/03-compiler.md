@@ -155,7 +155,7 @@ the changed interface; even then, B's own `InterfaceHash` may remain unchanged.
 | `saqima-dbg` | debug builds, dSYM + LLDB, `saqdbg` | done |
 | `saqima-package` | manifest/lockfile resolver, cross-package graph, Ed25519 signing, persistent cache, vendoring | done |
 | `saqima-worker` | worker sandbox: isolated dirs/env, CPU/memory limits, log retention | done |
-| `saqima-abi` | ABI descriptors + compatibility | done |
+| `saqima-abi` | versioned ABI descriptors, minor-range admission, cross-compiler stable-boundary checks | done (fixtures + link/run) |
 | `saqima-driver` | check/interface/ABI/action-key driver, project module/function incremental cache | done |
 | `saqima-build` | action keys, actions, queue | done |
 | `saqima-codegen-llvm` | typed HIR → LLVM IR → clang executable; deterministic stub | done for the executable subset |

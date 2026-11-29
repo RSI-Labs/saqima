@@ -4,7 +4,10 @@
 //! generator. It defines the vocabulary that the compiler will emit into
 //! artifact metadata and that the loader/coordinator will validate.
 
-use saqima_common::{INTERFACE_FORMAT_VERSION, MODULE_ABI_VERSION, RUNTIME_ABI_VERSION};
+use saqima_common::{
+    ARTIFACT_FORMAT_VERSION, INTERFACE_FORMAT_VERSION, LANGUAGE_EDITION, MODULE_ABI_VERSION,
+    RUNTIME_ABI_VERSION,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -149,7 +152,17 @@ impl TargetInfo {
 pub struct ModuleAbiDescriptor {
     pub module: String,
     pub abi_version: u32,
+    #[serde(default)]
+    pub abi_minor: u32,
     pub interface_format_version: u32,
+    #[serde(default)]
+    pub interface_format_minor: u32,
+    #[serde(default = "default_artifact_format")]
+    pub artifact_format_version: u32,
+    #[serde(default = "default_language_edition")]
+    pub language_edition: String,
+    #[serde(default = "default_compiler_version")]
+    pub compiler_version: String,
     pub runtime_abi_requirements: Vec<String>,
     pub target: TargetInfo,
     pub compiler_fingerprint: String,
@@ -159,12 +172,29 @@ pub struct ModuleAbiDescriptor {
     pub effect_interfaces: Vec<String>,
 }
 
+fn default_language_edition() -> String {
+    LANGUAGE_EDITION.to_string()
+}
+
+fn default_compiler_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+fn default_artifact_format() -> u32 {
+    ARTIFACT_FORMAT_VERSION
+}
+
 impl ModuleAbiDescriptor {
     pub fn v0(module: impl Into<String>) -> Self {
         Self {
             module: module.into(),
             abi_version: MODULE_ABI_VERSION,
+            abi_minor: 0,
             interface_format_version: INTERFACE_FORMAT_VERSION,
+            interface_format_minor: 0,
+            artifact_format_version: ARTIFACT_FORMAT_VERSION,
+            language_edition: LANGUAGE_EDITION.to_string(),
+            compiler_version: env!("CARGO_PKG_VERSION").to_string(),
             runtime_abi_requirements: vec!["runtime-abi-v1".to_string()],
             target: TargetInfo::host(),
             compiler_fingerprint: "saqc-0.1.0".to_string(),
@@ -176,14 +206,115 @@ impl ModuleAbiDescriptor {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+/// Resource limits and version ranges of the loading host/toolchain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbiHost {
+    pub module_abi_version: u32,
+    pub module_abi_minor: u32,
+    pub interface_format_version: u32,
+    pub interface_format_minor: u32,
+    pub artifact_format_version: u32,
+    pub language_editions: Vec<String>,
+    pub target: TargetInfo,
+    pub runtime_capabilities: Vec<String>,
+    pub available_dependencies: Vec<String>,
+    pub compiler_fingerprint: String,
+    pub compiler_version: String,
+}
+
+impl AbiHost {
+    pub fn current() -> Self {
+        let target = TargetInfo::host();
+        Self {
+            module_abi_version: MODULE_ABI_VERSION,
+            module_abi_minor: 0,
+            interface_format_version: INTERFACE_FORMAT_VERSION,
+            interface_format_minor: 0,
+            artifact_format_version: ARTIFACT_FORMAT_VERSION,
+            language_editions: vec![LANGUAGE_EDITION.to_string()],
+            runtime_capabilities: default_runtime_capabilities(),
+            available_dependencies: Vec::new(),
+            compiler_fingerprint: format!("saqc {} ({})", env!("CARGO_PKG_VERSION"), target.triple),
+            compiler_version: env!("CARGO_PKG_VERSION").to_string(),
+            target,
+        }
+    }
+}
+
+/// One named conformance rule and its result, suitable for CLI/JSON output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompatibilityCheck {
+    pub rule: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
+/// Complete cross-version admission result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompatibilityReport {
+    pub compatible: bool,
+    pub cross_compiler: bool,
+    pub artifact_compiler: String,
+    pub host_compiler: String,
+    pub checks: Vec<CompatibilityCheck>,
+    pub errors: Vec<CompatibilityError>,
+}
+
+impl CompatibilityReport {
+    fn new(artifact: &ModuleAbiDescriptor, host: &AbiHost) -> Self {
+        Self {
+            compatible: true,
+            cross_compiler: artifact.compiler_fingerprint != host.compiler_fingerprint,
+            artifact_compiler: artifact.compiler_fingerprint.clone(),
+            host_compiler: host.compiler_fingerprint.clone(),
+            checks: Vec::new(),
+            errors: Vec::new(),
+        }
+    }
+
+    fn check(&mut self, rule: impl Into<String>, passed: bool, detail: impl Into<String>) {
+        self.checks.push(CompatibilityCheck {
+            rule: rule.into(),
+            passed,
+            detail: detail.into(),
+        });
+        if !passed {
+            self.compatible = false;
+        }
+    }
+
+    fn fail(&mut self, error: CompatibilityError) {
+        self.compatible = false;
+        self.errors.push(error);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum CompatibilityError {
     #[error("module ABI version {artifact} is incompatible with host ABI version {host}")]
     AbiVersion { artifact: u32, host: u32 },
+    #[error("module ABI minor {artifact} is newer than host ABI minor {host}")]
+    AbiMinor { artifact: u32, host: u32 },
     #[error("interface format version {artifact} is incompatible with host format version {host}")]
     InterfaceFormat { artifact: u32, host: u32 },
+    #[error("interface format minor {artifact} is newer than host format minor {host}")]
+    InterfaceFormatMinor { artifact: u32, host: u32 },
+    #[error("artifact format version {artifact} is newer than host format version {host}")]
+    ArtifactFormat { artifact: u32, host: u32 },
+    #[error("language edition `{artifact}` is not supported by the host (supported: {host:?})")]
+    LanguageEdition { artifact: String, host: Vec<String> },
     #[error("target triple mismatch: artifact {artifact}, host {host}")]
     TargetTriple { artifact: String, host: String },
+    #[error("endianness mismatch: artifact {artifact:?}, host {host:?}")]
+    Endianness {
+        artifact: Endianness,
+        host: Endianness,
+    },
+    #[error("pointer width mismatch: artifact {artifact:?}, host {host:?}")]
+    PointerWidth {
+        artifact: PointerWidth,
+        host: PointerWidth,
+    },
     #[error("CPU feature mismatch: artifact {artifact:?}, host {host:?}")]
     CpuFeatures {
         artifact: Vec<String>,
@@ -195,6 +326,301 @@ pub enum CompatibilityError {
     MissingDependency(String),
     #[error("artifact exports an async operation `{0}` without a stable poll/cancel/destroy ABI")]
     InvalidAsyncOperation(String),
+    #[error(
+        "artifact was built by a different compiler (`{artifact}` vs host `{host}`) and exports internal-ABI symbol `{symbol}`"
+    )]
+    InternalAbi {
+        artifact: String,
+        host: String,
+        symbol: String,
+    },
+}
+
+/// Check a descriptor against a host with explicit major/minor version ranges.
+///
+/// Cross-compiler sharing is allowed only on the frozen boundary: an artifact
+/// with a different compiler fingerprint must not export `SaqimaInternal`
+/// functions. ABI and interface minor upgrades are backward compatible; a
+/// newer minor than the host understands is rejected.
+pub fn check_artifact_compatibility(
+    artifact: &ModuleAbiDescriptor,
+    host: &AbiHost,
+) -> CompatibilityReport {
+    let mut report = CompatibilityReport::new(artifact, host);
+
+    let abi_major_ok = artifact.abi_version == host.module_abi_version;
+    report.check(
+        "module-abi-major",
+        abi_major_ok,
+        format!(
+            "artifact {}, host {}",
+            artifact.abi_version, host.module_abi_version
+        ),
+    );
+    if !abi_major_ok {
+        report.fail(CompatibilityError::AbiVersion {
+            artifact: artifact.abi_version,
+            host: host.module_abi_version,
+        });
+    } else {
+        let minor_ok = artifact.abi_minor <= host.module_abi_minor;
+        report.check(
+            "module-abi-minor",
+            minor_ok,
+            format!(
+                "artifact {}.{}, host {}.{}",
+                artifact.abi_version,
+                artifact.abi_minor,
+                host.module_abi_version,
+                host.module_abi_minor
+            ),
+        );
+        if !minor_ok {
+            report.fail(CompatibilityError::AbiMinor {
+                artifact: artifact.abi_minor,
+                host: host.module_abi_minor,
+            });
+        }
+    }
+
+    let interface_major_ok = artifact.interface_format_version == host.interface_format_version;
+    report.check(
+        "interface-format-major",
+        interface_major_ok,
+        format!(
+            "artifact {}, host {}",
+            artifact.interface_format_version, host.interface_format_version
+        ),
+    );
+    if !interface_major_ok {
+        report.fail(CompatibilityError::InterfaceFormat {
+            artifact: artifact.interface_format_version,
+            host: host.interface_format_version,
+        });
+    } else {
+        let minor_ok = artifact.interface_format_minor <= host.interface_format_minor;
+        report.check(
+            "interface-format-minor",
+            minor_ok,
+            format!(
+                "artifact {}.{}, host {}.{}",
+                artifact.interface_format_version,
+                artifact.interface_format_minor,
+                host.interface_format_version,
+                host.interface_format_minor
+            ),
+        );
+        if !minor_ok {
+            report.fail(CompatibilityError::InterfaceFormatMinor {
+                artifact: artifact.interface_format_minor,
+                host: host.interface_format_minor,
+            });
+        }
+    }
+
+    let artifact_format_ok = artifact.artifact_format_version <= host.artifact_format_version;
+    report.check(
+        "artifact-format",
+        artifact_format_ok,
+        format!(
+            "artifact {}, host {}",
+            artifact.artifact_format_version, host.artifact_format_version
+        ),
+    );
+    if !artifact_format_ok {
+        report.fail(CompatibilityError::ArtifactFormat {
+            artifact: artifact.artifact_format_version,
+            host: host.artifact_format_version,
+        });
+    }
+
+    let edition_ok = host
+        .language_editions
+        .iter()
+        .any(|edition| edition == &artifact.language_edition);
+    report.check(
+        "language-edition",
+        edition_ok,
+        format!("artifact `{}`", artifact.language_edition),
+    );
+    if !edition_ok {
+        report.fail(CompatibilityError::LanguageEdition {
+            artifact: artifact.language_edition.clone(),
+            host: host.language_editions.clone(),
+        });
+    }
+
+    let triple_ok = artifact.target.triple == host.target.triple;
+    report.check(
+        "target-triple",
+        triple_ok,
+        format!(
+            "artifact `{}`, host `{}`",
+            artifact.target.triple, host.target.triple
+        ),
+    );
+    if !triple_ok {
+        report.fail(CompatibilityError::TargetTriple {
+            artifact: artifact.target.triple.clone(),
+            host: host.target.triple.clone(),
+        });
+    }
+
+    let endian_ok = artifact.target.endianness == host.target.endianness;
+    report.check(
+        "target-endianness",
+        endian_ok,
+        format!(
+            "artifact {:?}, host {:?}",
+            artifact.target.endianness, host.target.endianness
+        ),
+    );
+    if !endian_ok {
+        report.fail(CompatibilityError::Endianness {
+            artifact: artifact.target.endianness,
+            host: host.target.endianness,
+        });
+    }
+
+    let pointer_ok = artifact.target.pointer_width == host.target.pointer_width;
+    report.check(
+        "pointer-width",
+        pointer_ok,
+        format!(
+            "artifact {:?}, host {:?}",
+            artifact.target.pointer_width, host.target.pointer_width
+        ),
+    );
+    if !pointer_ok {
+        report.fail(CompatibilityError::PointerWidth {
+            artifact: artifact.target.pointer_width,
+            host: host.target.pointer_width,
+        });
+    }
+
+    let missing_features: Vec<_> = artifact
+        .target
+        .cpu_features
+        .iter()
+        .filter(|feature| !host.target.cpu_features.contains(feature))
+        .cloned()
+        .collect();
+    report.check(
+        "cpu-features",
+        missing_features.is_empty(),
+        if missing_features.is_empty() {
+            "all artifact features are available".to_string()
+        } else {
+            format!("missing {missing_features:?}")
+        },
+    );
+    if !missing_features.is_empty() {
+        report.fail(CompatibilityError::CpuFeatures {
+            artifact: artifact.target.cpu_features.clone(),
+            host: host.target.cpu_features.clone(),
+        });
+    }
+
+    let mut missing_runtime = Vec::new();
+    for requirement in &artifact.runtime_abi_requirements {
+        if !host.runtime_capabilities.contains(requirement) {
+            missing_runtime.push(requirement.clone());
+        }
+    }
+    for operation in &artifact.async_operations {
+        if !host
+            .runtime_capabilities
+            .contains(&operation.runtime_requirement)
+        {
+            missing_runtime.push(operation.runtime_requirement.clone());
+        }
+    }
+    report.check(
+        "runtime-capabilities",
+        missing_runtime.is_empty(),
+        if missing_runtime.is_empty() {
+            "all runtime capabilities are available".to_string()
+        } else {
+            format!("missing {missing_runtime:?}")
+        },
+    );
+    for requirement in missing_runtime {
+        report.fail(CompatibilityError::MissingRuntime(requirement));
+    }
+
+    let missing_dependencies: Vec<_> = artifact
+        .dependencies
+        .iter()
+        .filter(|dependency| !host.available_dependencies.contains(dependency))
+        .cloned()
+        .collect();
+    report.check(
+        "dependencies",
+        missing_dependencies.is_empty(),
+        if missing_dependencies.is_empty() {
+            "all dependencies are available".to_string()
+        } else {
+            format!("missing {missing_dependencies:?}")
+        },
+    );
+    for dependency in missing_dependencies {
+        report.fail(CompatibilityError::MissingDependency(dependency));
+    }
+
+    let mut invalid_async = Vec::new();
+    for operation in &artifact.async_operations {
+        if operation.poll_symbol.is_empty()
+            || operation.cancel_symbol.is_empty()
+            || operation.destroy_symbol.is_empty()
+        {
+            invalid_async.push(operation.operation.clone());
+        }
+    }
+    report.check(
+        "async-handle-abi",
+        invalid_async.is_empty(),
+        if invalid_async.is_empty() {
+            "poll/cancel/destroy symbols are complete".to_string()
+        } else {
+            format!("incomplete operations {invalid_async:?}")
+        },
+    );
+    for operation in invalid_async {
+        report.fail(CompatibilityError::InvalidAsyncOperation(operation));
+    }
+
+    let internal_exports = if report.cross_compiler {
+        artifact
+            .exports
+            .iter()
+            .filter(|export| export.convention == CallingConvention::SaqimaInternal)
+            .map(|export| export.symbol.clone())
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    report.check(
+        "stable-boundary",
+        internal_exports.is_empty(),
+        if internal_exports.is_empty() {
+            if report.cross_compiler {
+                "cross-compiler artifact exports only stable symbols".to_string()
+            } else {
+                "same compiler fingerprint; internal symbols are allowed".to_string()
+            }
+        } else {
+            format!("internal symbols {internal_exports:?} across compilers")
+        },
+    );
+    for symbol in internal_exports {
+        report.fail(CompatibilityError::InternalAbi {
+            artifact: artifact.compiler_fingerprint.clone(),
+            host: host.compiler_fingerprint.clone(),
+            symbol,
+        });
+    }
+
+    report
 }
 
 /// Check whether an artifact can be loaded on a host.
@@ -206,68 +632,24 @@ pub fn check_compatibility(
     host_runtime_capabilities: &[String],
     available_dependencies: &[String],
 ) -> Result<(), Vec<CompatibilityError>> {
-    let mut errors = Vec::new();
-
-    if artifact.abi_version != host_abi_version {
-        errors.push(CompatibilityError::AbiVersion {
-            artifact: artifact.abi_version,
-            host: host_abi_version,
-        });
-    }
-    if artifact.interface_format_version != host_interface_format_version {
-        errors.push(CompatibilityError::InterfaceFormat {
-            artifact: artifact.interface_format_version,
-            host: host_interface_format_version,
-        });
-    }
-    if artifact.target.triple != host.triple {
-        errors.push(CompatibilityError::TargetTriple {
-            artifact: artifact.target.triple.clone(),
-            host: host.triple.clone(),
-        });
-    }
-
-    let missing_features: Vec<_> = artifact
-        .target
-        .cpu_features
-        .iter()
-        .filter(|feature| !host.cpu_features.contains(feature))
-        .cloned()
-        .collect();
-    if !missing_features.is_empty() {
-        errors.push(CompatibilityError::CpuFeatures {
-            artifact: artifact.target.cpu_features.clone(),
-            host: host.cpu_features.clone(),
-        });
-    }
-
-    for requirement in &artifact.runtime_abi_requirements {
-        if !host_runtime_capabilities.contains(requirement) {
-            errors.push(CompatibilityError::MissingRuntime(requirement.clone()));
-        }
-    }
-
-    for dependency in &artifact.dependencies {
-        if !available_dependencies.contains(dependency) {
-            errors.push(CompatibilityError::MissingDependency(dependency.clone()));
-        }
-    }
-
-    for operation in &artifact.async_operations {
-        if operation.poll_symbol.is_empty()
-            || operation.cancel_symbol.is_empty()
-            || operation.destroy_symbol.is_empty()
-        {
-            errors.push(CompatibilityError::InvalidAsyncOperation(
-                operation.operation.clone(),
-            ));
-        }
-    }
-
-    if errors.is_empty() {
+    let host = AbiHost {
+        module_abi_version: host_abi_version,
+        module_abi_minor: artifact.abi_minor,
+        interface_format_version: host_interface_format_version,
+        interface_format_minor: artifact.interface_format_minor,
+        artifact_format_version: artifact.artifact_format_version,
+        language_editions: vec![artifact.language_edition.clone()],
+        target: host.clone(),
+        runtime_capabilities: host_runtime_capabilities.to_vec(),
+        available_dependencies: available_dependencies.to_vec(),
+        compiler_fingerprint: artifact.compiler_fingerprint.clone(),
+        compiler_version: artifact.compiler_version.clone(),
+    };
+    let report = check_artifact_compatibility(artifact, &host);
+    if report.errors.is_empty() {
         Ok(())
     } else {
-        Err(errors)
+        Err(report.errors)
     }
 }
 
@@ -366,6 +748,165 @@ mod tests {
         assert!(errors
             .iter()
             .any(|error| matches!(error, CompatibilityError::AbiVersion { .. })));
+    }
+
+    fn fixture(text: &str) -> ModuleAbiDescriptor {
+        let mut descriptor: ModuleAbiDescriptor = serde_json::from_str(text).unwrap();
+        descriptor.target = TargetInfo::host();
+        descriptor
+    }
+
+    fn current_host() -> AbiHost {
+        AbiHost::current()
+    }
+
+    #[test]
+    fn cross_compiler_stable_fixture_is_accepted() {
+        let artifact = fixture(include_str!("../fixtures/v1-stable.json"));
+        let report = check_artifact_compatibility(&artifact, &current_host());
+        assert!(report.compatible, "{:?}", report.errors);
+        assert!(report.cross_compiler);
+        assert!(report.errors.is_empty());
+        assert!(report
+            .checks
+            .iter()
+            .any(|check| check.rule == "stable-boundary" && check.passed));
+    }
+
+    #[test]
+    fn cross_compiler_internal_exports_are_rejected() {
+        let artifact = fixture(include_str!("../fixtures/v1-internal.json"));
+        let report = check_artifact_compatibility(&artifact, &current_host());
+        assert!(!report.compatible);
+        assert!(report.errors.iter().any(|error| matches!(
+            error,
+            CompatibilityError::InternalAbi { symbol, .. } if symbol == "saq_demo_internal_hidden"
+        )));
+
+        let mut same_compiler = artifact;
+        same_compiler.compiler_fingerprint = current_host().compiler_fingerprint;
+        let report = check_artifact_compatibility(&same_compiler, &current_host());
+        assert!(report.compatible, "{:?}", report.errors);
+        assert!(!report.cross_compiler);
+    }
+
+    #[test]
+    fn older_minor_and_artifact_formats_are_backward_compatible() {
+        let artifact = fixture(include_str!("../fixtures/v1-stable.json"));
+        let mut host = current_host();
+        host.module_abi_minor = 1;
+        host.interface_format_version = artifact.interface_format_version;
+        host.interface_format_minor = 1;
+        host.artifact_format_version = 2;
+        let report = check_artifact_compatibility(&artifact, &host);
+        assert!(report.compatible, "{:?}", report.errors);
+        assert!(report
+            .checks
+            .iter()
+            .any(|check| check.rule == "module-abi-minor" && check.passed));
+        assert!(report
+            .checks
+            .iter()
+            .any(|check| check.rule == "artifact-format" && check.passed));
+    }
+
+    #[test]
+    fn newer_minor_and_major_versions_are_rejected() {
+        let future = fixture(include_str!("../fixtures/v1-minor1-future.json"));
+        let report = check_artifact_compatibility(&future, &current_host());
+        assert!(!report.compatible);
+        assert!(report
+            .errors
+            .iter()
+            .any(|error| matches!(error, CompatibilityError::AbiMinor { .. })));
+
+        let major = fixture(include_str!("../fixtures/v2-major.json"));
+        let report = check_artifact_compatibility(&major, &current_host());
+        assert!(!report.compatible);
+        assert!(report
+            .errors
+            .iter()
+            .any(|error| matches!(error, CompatibilityError::AbiVersion { .. })));
+    }
+
+    #[test]
+    fn artifact_language_and_layout_mismatches_are_rejected() {
+        let mut artifact = fixture(include_str!("../fixtures/v1-stable.json"));
+        artifact.language_edition = "2025".to_string();
+        let report = check_artifact_compatibility(&artifact, &current_host());
+        assert!(report
+            .errors
+            .iter()
+            .any(|error| matches!(error, CompatibilityError::LanguageEdition { .. })));
+
+        let mut artifact = fixture(include_str!("../fixtures/v1-stable.json"));
+        artifact.artifact_format_version = 99;
+        let report = check_artifact_compatibility(&artifact, &current_host());
+        assert!(report
+            .errors
+            .iter()
+            .any(|error| matches!(error, CompatibilityError::ArtifactFormat { .. })));
+
+        let mut artifact = fixture(include_str!("../fixtures/v1-stable.json"));
+        artifact.target.endianness = if artifact.target.endianness == Endianness::Little {
+            Endianness::Big
+        } else {
+            Endianness::Little
+        };
+        let report = check_artifact_compatibility(&artifact, &current_host());
+        assert!(report
+            .errors
+            .iter()
+            .any(|error| matches!(error, CompatibilityError::Endianness { .. })));
+
+        let mut artifact = fixture(include_str!("../fixtures/v1-stable.json"));
+        artifact.target.pointer_width = if artifact.target.pointer_width == PointerWidth::Bits64 {
+            PointerWidth::Bits32
+        } else {
+            PointerWidth::Bits64
+        };
+        let report = check_artifact_compatibility(&artifact, &current_host());
+        assert!(report
+            .errors
+            .iter()
+            .any(|error| matches!(error, CompatibilityError::PointerWidth { .. })));
+    }
+
+    #[test]
+    fn interface_and_artifact_versions_are_checked_independently() {
+        let mut artifact = fixture(include_str!("../fixtures/v1-stable.json"));
+        artifact.interface_format_version = 2;
+        let report = check_artifact_compatibility(&artifact, &current_host());
+        assert!(report
+            .errors
+            .iter()
+            .any(|error| matches!(error, CompatibilityError::InterfaceFormat { .. })));
+
+        let mut artifact = fixture(include_str!("../fixtures/v1-stable.json"));
+        artifact.interface_format_minor = 1;
+        let report = check_artifact_compatibility(&artifact, &current_host());
+        assert!(report
+            .errors
+            .iter()
+            .any(|error| matches!(error, CompatibilityError::InterfaceFormatMinor { .. })));
+    }
+
+    #[test]
+    fn cross_version_dependency_and_runtime_capabilities_are_required() {
+        let mut artifact = fixture(include_str!("../fixtures/v1-stable.json"));
+        artifact.dependencies.push("core.math".to_string());
+        artifact
+            .runtime_abi_requirements
+            .push("runtime-abi-v99".to_string());
+        let report = check_artifact_compatibility(&artifact, &current_host());
+        assert!(report
+            .errors
+            .iter()
+            .any(|error| matches!(error, CompatibilityError::MissingDependency(value) if value == "core.math")));
+        assert!(report.errors.iter().any(|error| matches!(
+            error,
+            CompatibilityError::MissingRuntime(value) if value == "runtime-abi-v99"
+        )));
     }
 
     #[test]

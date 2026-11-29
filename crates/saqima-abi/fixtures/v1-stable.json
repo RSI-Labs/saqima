@@ -1,0 +1,34 @@
+{
+  "module": "demo.old",
+  "abi_version": 1,
+  "abi_minor": 0,
+  "interface_format_version": 1,
+  "interface_format_minor": 0,
+  "artifact_format_version": 1,
+  "language_edition": "2026",
+  "compiler_version": "0.0.9",
+  "runtime_abi_requirements": ["runtime-abi-v1", "async"],
+  "target": {
+    "triple": "aarch64-apple-darwin",
+    "arch": "aarch64",
+    "os": "macos",
+    "cpu_features": [],
+    "endianness": "little",
+    "pointer_width": "bits64"
+  },
+  "compiler_fingerprint": "saqc 0.0.9 (aarch64-apple-darwin)",
+  "dependencies": [],
+  "exports": [
+    {
+      "symbol": "old_add",
+      "convention": "c",
+      "params": ["i32", "i32"],
+      "ret": "i32",
+      "ownership": "copy",
+      "error": "none",
+      "is_async": false
+    }
+  ],
+  "async_operations": [],
+  "effect_interfaces": []
+}

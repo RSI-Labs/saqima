@@ -17,7 +17,7 @@ Status values:
 | Draft | Requirement | Where | Status |
 |---|---|---|---|
 | goal.md L1 | design all compilers, checker, global cache DB, package manager | docs/03, 05, 07, 09, 19, 22 | working subset + full infrastructure |
-| goal.md L9–11 | stable module ABI across modules/repos/compatible compilers | docs/05, ADR-0003, ADR-0008 | changed: stable boundary subset; cross-version is P6 |
+| goal.md L9–11 | stable module ABI across modules/repos/compatible compilers | docs/05, ADR-0003, ADR-0008 | stable boundary subset; cross-version stable linking + admission implemented; cross-version type checking pending |
 | goal.md L14–16 | fine-grained incremental cache at file/function/interface/generic/action | docs/03, 06, 23, 24 | interface hash, ActionKey, canonical IR, persistent check cache, function-granular canonical value reuse, per-function dependency body-check skipping, project-wide module/function dependency cache, cross-package graph invalidation, IR-keyed codegen cache and eviction done; persistent package metadata cache/signing/vendoring done |
 | goal.md L19–21 | global build coordinator deduplicates agents | docs/07, crates/saqima-build, saqima-db | done (queue/dedup) |
 | goal.md L24–26 | reference-aware artifact storage | docs/07, crates/saqima-db | done (roots/reachability) |
@@ -75,7 +75,7 @@ Status values:
 
 | Spec part | Requirement | Where | Status |
 |---|---|---|---|
-| P1 | stable module ABI | docs/05, ADR-0003 | boundary designed; conformance P6 |
+| P1 | stable module ABI | docs/05, ADR-0003 | boundary designed and versioned; cross-version stable link/run and admission implemented, full matrix/type-checking pending |
 | P2 | explicit dependencies | docs/04 | parser done; resolver planned |
 | P3 | parallel compilation | docs/03, 06, 24 | query DB, action cache and sandboxed remote worker execution done; live-pressure parallel scheduling pending |
 | P4 | immutable interfaces | docs/05, crates/saqima-interface | done |
@@ -93,7 +93,7 @@ Status values:
 | Part VII | async/threads/tasks/processes | docs/04, 05, 10, 19 | async state machines, work-stealing pool, global shutdown, task/param/local/result async drop, user-defined async destructors and effectful tasks with thread-local handlers implemented; structured concurrency, Send checking, path-sensitive move analysis and processes pending |
 | Part VIII | control flow/patterns/defer | docs/04, crates/saqima-parser | parser done; typeck planned |
 | Part IX | modules/packages | docs/04, 09, 22 | project multi-module builds, generic structs/enums/methods and receivers, trait bounds, enum struct payloads, imported bodies, private helper closure, manifest, resolver and registry done |
-| Part X | stable ABI | docs/05 | model + compatibility checker; conformance P6 |
+| Part X | stable ABI | docs/05 | versioned descriptors, minor-range admission, cross-compiler fixtures and old-artifact link/run done; full conformance matrix and cross-version type checking pending |
 | Part XI | compiler pipeline/LLVM | docs/03, 18, 23, crates/saqima-codegen-llvm | canonical IR v9, IR-native LLVM backend, DWARF/dSYM debug info and optional ThinLTO done; formal ABI pending |
 | Part XII | global artifact system | docs/06, 07, 24 | CAS/reference graph and persistent query DB done |
 | Part XIII | standard library | docs/10, crates/saqima-std | facade |
@@ -103,7 +103,7 @@ Status values:
 | Part XVII | diagnostics/LSP/agent interface | docs/03, 11, crates/saqima-lsp | diagnostics, JSON-RPC, formatting, lint quick fixes, definition/completion/rename, hover/signature help, semantic tokens, workspace index/references and pre-dispatch cancellation done; mid-request cancellation pending |
 | Part XVIII | runtime/platform | docs/10, crates/saqima-runtime | block_on done |
 | Part XIX | versioning | docs/05, crates/saqima-common | constants done |
-| Part XX | testing/conformance | docs/13 | 511 tests; full conformance suites planned |
+| Part XX | testing/conformance | docs/13 | 520 tests; full conformance suites planned |
 | Part XXI | example program | examples/hello.sqi | subset done |
 | Part XXII | roadmap | docs/14 | done |
 | Part XXIII | decisions/deferred | docs/16 | done |
@@ -124,7 +124,7 @@ These are not omissions. They are corrections based on the architecture review.
 | remote client inbound port | outbound persistent connection | NAT/firewall reality |
 | per-client optimization level | small profile set + bitcode | storage explosion |
 | stable ABI for all code | stable boundary subset | generics/async/LTO incompatibility |
-| cross-version ABI in v1 | same-toolchain first | risk reduction |
+| cross-version ABI in v1 | same-toolchain full sharing; stable boundary cross-version admission/linking | risk reduction |
 | web UI/log/monitoring first | after core loop | scope control |
 | module name with dots and imports with dots | parser accepts both `.` and `::` | match the draft examples |
 

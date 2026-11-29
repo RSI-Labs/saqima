@@ -276,7 +276,31 @@ cargo run -p saqima-cli -- build examples/project --optimization release \
   --output /tmp/saqima-check-project
 
 echo "==> ABI smoke test"
-cargo run -p saqima-cli -- abi examples/hello.sqi --check
+cat > /tmp/saqima-check-abi.sqi <<'EOF'
+module demo.simple;
+pub fn add(a: i32, b: i32) -> i32 { a + b }
+fn main() -> i32 { add(1, 2) }
+EOF
+cargo run --quiet -p saqima-cli -- abi /tmp/saqima-check-abi.sqi --check \
+  --manifest-output /tmp/saqima-check-abi.json
+python3 - <<'PY'
+import json
+manifest = json.load(open("/tmp/saqima-check-abi.json"))
+manifest["compiler_version"] = "0.0.9"
+manifest["compiler_fingerprint"] = f"saqc 0.0.9 ({manifest['target']['triple']})"
+json.dump(manifest, open("/tmp/saqima-check-abi-old.json", "w"), indent=2)
+manifest["abi_version"] = 2
+json.dump(manifest, open("/tmp/saqima-check-abi-bad.json", "w"), indent=2)
+PY
+cargo run --quiet -p saqima-cli -- abi-check /tmp/saqima-check-abi-old.json \
+  > /tmp/saqima-check-abi-old.log 2>&1
+grep -q "compatibility: ok (cross-compiler: true)" /tmp/saqima-check-abi-old.log
+if cargo run --quiet -p saqima-cli -- abi-check /tmp/saqima-check-abi-bad.json \
+  > /tmp/saqima-check-abi-bad.log 2>&1; then
+  echo "ABI major mismatch unexpectedly passed"
+  exit 1
+fi
+grep -q "module ABI version 2 is incompatible" /tmp/saqima-check-abi-bad.log
 
 echo "==> package manifest smoke test"
 cargo run -p saqima-cli -- package check examples/saqima.toml

@@ -100,7 +100,8 @@ saq worker --server URL [--kind KIND] [--endpoint URL]
                        [--cpu-limit-secs N] [--once] [--poll-ms N]
 saq run <path> [--optimization] [--thin-lto] [--query-db <db>] [-- program args]
 saq interface <path>
-saq abi <path> [--check]
+saq abi <path> [--check] [--manifest-output <file>]
+saq abi-check <manifest.json> [--available-dependency NAME]... [--json]
 saq hash <path>
 saq fmt <path> [--check|--write]
 saq lint <path> [--json] [--deny] [--allow RULE]
@@ -200,7 +201,9 @@ saq build examples/project --optimization release --run
 saq check examples/project
 saq check examples/project --query-db /tmp/project-query.db --functions
 saq build examples/project --query-db /tmp/project-query.db
-saq abi examples/hello.sqi --check
+saq abi examples/hello.sqi --check --manifest-output /tmp/abi.json
+saq abi-check /tmp/abi.json
+saq abi-check /tmp/abi.json --available-dependency std::io
 saq check examples/hello.sqi --json
 saq check examples/hello.sqi --query-db /tmp/saqima-query.db
 saq check examples/hello.sqi --query-db /tmp/saqima-query.db --functions

@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 511
+total tests: 520
 ```
 
 Coverage includes:
@@ -99,6 +99,8 @@ Coverage includes:
   allowlists, OS limits and retained failure logs;
 - Ed25519 package signing, registry publish verification, a persistent package
   metadata cache and verified offline vendor bundles;
+- versioned cross-compiler ABI admission and a real old-artifact/current-module
+  stable-boundary link and run;
 - async task spawn on a work-stealing pool, join/result propagation,
   cooperative cancellation, global shutdown, task async drop and thread-local
   effect handler isolation;
@@ -3066,6 +3068,154 @@ keys are embedded in the signature (trust-on-first-use) rather than pinned to a
 registry account, and provenance/key revocation are not implemented. The package
 cache is metadata-only; compiled artifacts remain in the Global Manager CAS.
 
+## 4ak. Cross-compiler-version ABI conformance
+
+ABI descriptors now carry independent version ranges and a compiler version:
+
+```text
+abi_version + abi_minor
+interface_format_version + interface_format_minor
+artifact_format_version
+language_edition
+compiler_version
+compiler_fingerprint
+```
+
+`AbiHost` declares what the loader understands. Admission rules:
+
+- module ABI major must match; artifact minor must be `<=` host minor;
+- interface format major must match; artifact minor must be `<=` host minor;
+- artifact container format must not be newer than the host;
+- language edition must be supported;
+- target triple, endianness, pointer width and CPU features must match;
+- runtime capabilities and dependencies must be available;
+- async operations need complete poll/cancel/destroy symbols;
+- **different compiler fingerprints may share only stable symbols**. Any
+  `SaqimaInternal` export across compilers is rejected.
+
+The current source check remains:
+
+```text
+$ saq abi examples/hello.sqi --check
+...
+compatibility: ok (cross-compiler: false)
+
+$ saq abi examples/hello.sqi --check --manifest-output /tmp/abi.json
+...
+artifact manifest: /tmp/abi.json
+```
+
+### Versioned fixtures
+
+```text
+crates/saqima-abi/fixtures/
+  v1-stable.json          compiler 0.0.9, stable C export `old_add`
+  v1-internal.json        cross-compiler internal export
+  v1-minor1-future.json   module ABI 1.1 against host 1.0
+  v2-major.json           module ABI 2.0
+```
+
+A stored old artifact is checked against the current host:
+
+```text
+$ saq abi-check /tmp/saqima-check-abi-old.json
+artifact: demo.simple compiler=0.0.9 abi=1.0 interface=1.0
+          artifact_format=1 edition=2026
+host: compiler=saqc 0.1.0 (aarch64-apple-darwin) abi=1.0 interface=1.0
+  module-abi-major: ok (artifact 1, host 1)
+  module-abi-minor: ok (artifact 1.0, host 1.0)
+  interface-format-major: ok (artifact 1, host 1)
+  interface-format-minor: ok (artifact 1.0, host 1.0)
+  artifact-format: ok (artifact 1, host 1)
+  language-edition: ok (artifact `2026`)
+  target-triple: ok (artifact `aarch64-apple-darwin`, host ...)
+  target-endianness: ok (artifact Little, host Little)
+  pointer-width: ok (artifact Bits64, host Bits64)
+  cpu-features: ok (all artifact features are available)
+  runtime-capabilities: ok (all runtime capabilities are available)
+  dependencies: ok (all dependencies are available)
+  async-handle-abi: ok (poll/cancel/destroy symbols are complete)
+  stable-boundary: ok (cross-compiler artifact exports only stable symbols)
+compatibility: ok (cross-compiler: true)
+```
+
+A major mismatch is rejected:
+
+```text
+$ saq abi-check /tmp/saqima-check-abi-bad.json
+...
+incompatible: module ABI version 2 is incompatible with host ABI version 1
+Error: ABI compatibility check failed
+```
+
+### Real cross-version link/run
+
+`cross_compiler_stable_abi_fixture_links_and_runs`:
+
+1. checks the old `v1-stable` descriptor against `AbiHost::current()` and
+   requires `compatible == true` and `cross_compiler == true`;
+2. compiles a current source module:
+
+```saqima
+module demo.cross;
+#[ffi(C)]
+extern "C" fn old_add(a: i32, b: i32) -> i32;
+fn main() -> i32 { old_add(40, 2) }
+```
+
+3. writes an LLVM-IR artifact for the old compiler's `old_add` and links it
+   with the current module through `link_llvm_ir`;
+4. runs the executable and asserts exit code `42`;
+5. links the same current module against an artifact that defines
+   `missing_add` instead of `old_add`, and asserts the link fails.
+
+This is a real old-artifact/current-module link and run, not only a descriptor
+comparison.
+
+### Evidence
+
+```text
+$ cargo test -p saqima-abi --quiet
+running 12 tests
+............
+test result: ok. 12 passed
+
+$ cargo test -p saqima-driver --quiet cross_compiler_stable
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-cli --quiet abi_check_cli
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test --workspace --quiet
+tests=520
+```
+
+Coverage:
+
+- `cross_compiler_stable_fixture_is_accepted`
+- `older_minor_and_artifact_formats_are_backward_compatible`
+- `cross_compiler_internal_exports_are_rejected`
+- `newer_minor_and_major_versions_are_rejected`
+- `artifact_language_and_layout_mismatches_are_rejected`
+- `interface_and_artifact_versions_are_checked_independently`
+- `cross_version_dependency_and_runtime_capabilities_are_required`
+- `cross_compiler_stable_abi_fixture_links_and_runs`
+- `abi_check_cli_accepts_stable_cross_compiler_and_rejects_major_mismatch`
+
+`scripts/check.sh` emits a current manifest, rewrites its compiler version to
+`0.0.9`, checks cross-compiler acceptance, then mutates `abi_version` to 2 and
+requires rejection.
+
+Limitations: cross-version **type checking** of old `.smi` metadata, async
+handle conformance across compiler versions, effect/generic dictionary ABI
+conformance, Windows target ABI and a full multi-version conformance matrix are
+still pending. Dependency ABI hashes are represented by dependency names in the
+descriptor rather than a populated digest map.
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -3169,7 +3319,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 27 workspace crates
-~51,200 lines of Rust
+~51,950 lines of Rust
 ```
 
 ## 7. What this does not prove

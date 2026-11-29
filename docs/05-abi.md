@@ -303,14 +303,16 @@ An artifact manifest records:
 ```text
 ArtifactManifest
   language_edition
-  module_abi_version
+  module_abi_version + module_abi_minor
   runtime_abi_requirements
-  target_triple
+  target_triple / endianness / pointer_width
   cpu_features
   sdk_version
   deployment_target
-  interface_format_version
+  interface_format_version + interface_format_minor
+  artifact_format_version
   canonical_ir_version
+  compiler_version
   compiler_fingerprint
   dependency_abi_hashes
   build_input_hash
@@ -320,17 +322,63 @@ ArtifactManifest
 The loader checks compatibility before execution. It rejects mismatches; it never
 "best-effort" links them.
 
-### v1 policy
+### Version policy
 
-- Same compiler fingerprint: full sharing.
-- Different compiler fingerprint: only the frozen boundary subset is eligible.
-- ABI major mismatch: reject.
-- Target mismatch: reject.
-- Missing runtime capability: reject.
-- Missing dependency: reject.
+`AbiHost` declares the ranges the loader understands:
 
-Cross-compiler-version sharing is a P6 feature, not a v1 requirement. This is a
-deliberate reduction of risk.
+```text
+module_abi_version + module_abi_minor
+interface_format_version + interface_format_minor
+artifact_format_version
+language_editions[]
+target (triple, endianness, pointer width, CPU features)
+runtime capabilities
+available dependencies
+compiler fingerprint/version
+```
+
+`check_artifact_compatibility` applies these rules:
+
+- module ABI **major** must match;
+- artifact module ABI **minor** must be `<=` host minor (older minors are
+  accepted, future minors are rejected);
+- interface format major must match and minor must be `<=` host minor;
+- artifact container format must not be newer than the host;
+- language edition must be in the host's supported set;
+- target triple, endianness, pointer width and required CPU features must match;
+- runtime requirements (including async operation runtime requirements) and
+  dependencies must be available;
+- async operations require complete poll/cancel/destroy symbols;
+- **cross-compiler artifacts must export only stable symbols**. If the compiler
+  fingerprint differs, any `SaqimaInternal` export is rejected.
+
+Same compiler fingerprint keeps full sharing. Different fingerprints are
+eligible only for the frozen boundary. ABI major mismatch, future minor, target
+mismatch, missing runtime/dependency, internal export across compilers, and
+incomplete async handles are all rejected. The loader never "best-effort"
+links.
+
+`saq abi <source> --check [--manifest-output FILE]` emits the current descriptor
+and checks it. `saq abi-check <manifest.json> [--available-dependency NAME]...`
+checks a stored artifact against the current host and reports every rule.
+
+### Cross-version conformance suite
+
+Fixtures under `crates/saqima-abi/fixtures/` encode artifacts from an older
+compiler (`compiler_version = "0.0.9"`):
+
+| Fixture | Expected |
+|---|---|
+| `v1-stable.json` | accepted across compilers; exports `old_add` with C convention |
+| `v1-internal.json` | rejected across compilers (`InternalAbi`) |
+| `v1-minor1-future.json` | rejected (`AbiMinor`) |
+| `v2-major.json` | rejected (`AbiVersion`) |
+
+The driver suite compiles a current Saqima module that calls
+`extern "C" old_add`, links it with an LLVM-IR fixture representing the older
+compiler artifact, and runs the executable (exit 42). A second link with a
+missing stable symbol is rejected by the linker. This is a real cross-version
+boundary link/run test, not only descriptor comparison.
 
 ## Conformance
 
@@ -348,8 +396,9 @@ The ABI conformance suite must test:
 - C interop;
 - compatibility rejection for every mismatch class.
 
-Tests compile modules with multiple compiler versions, link all compatible
-pairs, and run the result. Source-level compilation is not enough.
+The suite includes versioned descriptors, cross-compiler acceptance/rejection
+for every mismatch class, and an actual old-artifact/current-module link that
+runs. Source-level compilation alone is not sufficient.
 
 ## Open issues
 
@@ -359,8 +408,9 @@ pairs, and run the result. Source-level compilation is not enough.
    the generated drop state machine runs on `cancel`, `await` cleanup and
    executor shutdown. Initialization/move flags cover owned parameters,
    locals and results. The async-drop ABI is internal (not a stable boundary).
-2. **Cross-version metadata.** The interface format must be stable before
-   cross-version type checking is possible.
+2. **Cross-version metadata.** Stable binary linking and ABI admission are
+   implemented; cross-version *type checking* still requires a frozen `.smi`
+   metadata decoder and is not complete.
 3. **Trait object layout.** Freeze it or require explicit vtables.
 4. **Unwinding.** v1 uses abort at the stable boundary or catches into status.
 5. **LTO.** Cross-module LTO is not compatible with a frozen boundary; it is an

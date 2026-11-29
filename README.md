@@ -27,7 +27,7 @@ Rust workspace that proves the architecture end to end:
   monomorphization, `if`/`while`/`loop`/`match`, casts and print/exit builtins;
 - IR-native canonical-IR lowering to LLVM IR and native executable generation through `clang`;
 - immutable `.smi` module interfaces and interface hashing;
-- stable ABI descriptors and compatibility checking;
+- stable ABI descriptors, versioned minor-range admission, cross-compiler stable-boundary checks and `saq abi-check`;
 - complete `ActionKey` construction, a local action cache and in-flight
   deduplication;
 - local content-addressed store (CAS);
@@ -38,7 +38,7 @@ Rust workspace that proves the architecture end to end:
   (`saqima-worker`) with isolated directories, environment allowlists, OS
   limits and retained failure logs;
 - package manifest, lockfile, deterministic semver resolver, cross-package dependency graph with interface/source invalidation, Ed25519 package signing/verification, a persistent package metadata cache and verified offline vendor bundles;
-- `saq` CLI, including `build`, `run`, `check`, `fmt`, `lint`, `lsp`, `abi` and `package resolve`;
+- `saq` CLI, including `build`, `run`, `check`, `fmt`, `lint`, `lsp`, `abi`, `abi-check` and `package resolve`;
 - NLL borrow checking with liveness, alias classes and storage lifetimes;
 - static trait bounds, multi-trait `&dyn A + B` dispatch, supertrait upcasting, associated-type/GAT projections, `dyn Trait<Item = ...>` bindings, generic impl dynamic-dispatch targets, trait coherence/overlap checks and the orphan rule;
 - thread-local runtime effect handlers, one-shot and stackful cross-function/module multi-shot (`resume`);

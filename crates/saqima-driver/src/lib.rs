@@ -879,6 +879,16 @@ mod tests {
         assert_eq!(abi.exports.len(), 2);
         assert_eq!(abi.async_operations.len(), 1);
         assert!(abi.effect_interfaces.contains(&"Network".to_string()));
+        assert_eq!(abi.abi_version, MODULE_ABI_VERSION);
+        assert_eq!(abi.abi_minor, 0);
+        assert_eq!(abi.interface_format_version, INTERFACE_FORMAT_VERSION);
+        assert_eq!(abi.interface_format_minor, 0);
+        assert_eq!(
+            abi.artifact_format_version,
+            saqima_common::ARTIFACT_FORMAT_VERSION
+        );
+        assert_eq!(abi.language_edition, saqima_common::LANGUAGE_EDITION);
+        assert_eq!(abi.compiler_version, env!("CARGO_PKG_VERSION"));
     }
 
     #[test]
@@ -1417,5 +1427,70 @@ mod tests {
         let output = compiler.check_path(&path).unwrap();
         assert!(output.is_ok());
         assert_eq!(output.module, "hello");
+    }
+    #[test]
+    fn cross_compiler_stable_abi_fixture_links_and_runs() {
+        use saqima_abi::{check_artifact_compatibility, AbiHost, ModuleAbiDescriptor, TargetInfo};
+        use saqima_codegen_llvm::{link_llvm_ir, OptLevel};
+
+        let source = r#"
+            module demo.cross;
+            #[ffi(C)]
+            extern "C" fn old_add(a: i32, b: i32) -> i32;
+            fn main() -> i32 {
+                old_add(40, 2)
+            }
+        "#;
+        let compiler = Compiler::new();
+        let output = compiler.check_source(source, "cross.sqi");
+        assert!(output.is_ok(), "{:?}", output.diagnostics);
+        let current = output.abi.clone().expect("current descriptor");
+        assert_eq!(current.compiler_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(current.abi_version, MODULE_ABI_VERSION);
+        assert_eq!(current.interface_format_version, INTERFACE_FORMAT_VERSION);
+
+        let mut old: ModuleAbiDescriptor =
+            serde_json::from_str(include_str!("../../saqima-abi/fixtures/v1-stable.json")).unwrap();
+        old.target = TargetInfo::host();
+        old.compiler_fingerprint = format!("saqc 0.0.9 ({})", old.target.triple);
+        let host = AbiHost::current();
+        let report = check_artifact_compatibility(&old, &host);
+        assert!(report.compatible, "{:?}", report.errors);
+        assert!(report.cross_compiler);
+        assert!(report
+            .checks
+            .iter()
+            .any(|check| check.rule == "stable-boundary" && check.passed));
+
+        let options = CodegenOptions {
+            opt_level: OptLevel::O0,
+            debug_info: false,
+            effect_runtime: false,
+            task_runtime: false,
+            ..CodegenOptions::default()
+        };
+        let ir = compiler.emit_llvm_ir(&output, &options).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let old_ir = directory.path().join("old-compiler.ll");
+        let current_ir = directory.path().join("current.ll");
+        let executable = directory.path().join("cross-version");
+        std::fs::write(
+            &old_ir,
+            "define i32 @old_add(i32 %a, i32 %b) {\nentry:\n  %sum = add i32 %a, %b\n  ret i32 %sum\n}\n",
+        )
+        .unwrap();
+        std::fs::write(&current_ir, ir).unwrap();
+        link_llvm_ir(&[old_ir.clone(), current_ir.clone()], &executable, &options).unwrap();
+        let status = std::process::Command::new(&executable).status().unwrap();
+        assert_eq!(status.code(), Some(42));
+
+        let bad_ir = directory.path().join("bad-old-compiler.ll");
+        std::fs::write(
+            &bad_ir,
+            "define i32 @missing_add(i32 %a, i32 %b) {\nentry:\n  %sum = add i32 %a, %b\n  ret i32 %sum\n}\n",
+        )
+        .unwrap();
+        let bad_executable = directory.path().join("cross-version-bad");
+        assert!(link_llvm_ir(&[bad_ir, current_ir], &bad_executable, &options).is_err());
     }
 }
