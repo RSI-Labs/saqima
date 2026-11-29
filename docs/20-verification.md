@@ -2651,7 +2651,7 @@ running 6 tests
 ......
 test result: ok. 6 passed
 
-$ cargo test -p saqima-driver --quiet cross_module_async_drop
+$ cargo test -p saqima-driver --quiet async_drop
 running 2 tests
 ..
 test result: ok. 2 passed
