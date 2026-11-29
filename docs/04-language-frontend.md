@@ -227,10 +227,28 @@ let value = task.await;
 
 ### Lowering
 
-Internally, `async fn` becomes a state machine for zero-cost polling. The state
-machine layout is **module-private**. At a stable module boundary, async is
-lowered to an opaque operation handle with `poll`, `cancel` and `destroy`
-operations (see [`05-abi.md`](05-abi.md)).
+`async fn` is lowered into a resumable state machine:
+
+```text
+async fn f(params) -> R
+  -> @f_create(params) -> ptr
+     @f_poll(ptr) -> i32       ; 0 pending, 1 ready
+     @f_destroy(ptr)
+     @f_result(ptr) -> R
+```
+
+The state object stores the state tag, all function locals (including
+parameters), the result slot and one child-task slot per await site. `poll`
+re-enters the function at the saved tag, computes local pointers into the state
+object and resumes. `await` on another async call creates and polls the child;
+`Pending` propagates outward and the parent resumes the child on the next poll.
+`await yield_now()` is a built-in one-shot suspension point. The state layout is
+**module-private**; the stable async ABI is the opaque handle protocol in
+[`05-abi.md`](05-abi.md).
+
+A synchronous call to an async function uses an inline blocking bridge
+(create → poll loop → result → destroy). This is the v0 executor; task queues
+and multi-threaded schedulers are later work.
 
 ### Cancellation
 
@@ -281,8 +299,7 @@ and FFI trade-offs; this is an open decision.
   upcasting;
 - explicit lifetime parameters, higher-ranked lifetimes and two-phase borrows;
 - trait coherence and specialization;
-- effect handlers at runtime;
-- async suspension/state machines (v0 executes async functions eagerly);
+- async cancellation, task spawn and a threaded executor;
 - pattern exhaustiveness diagnostics;
 - const evaluation;
 - macros / metaprogramming;

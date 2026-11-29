@@ -30,7 +30,7 @@ Status values:
 |---|---|---|---|
 | L38 | strong static typing, no classes, structs + methods | docs/04, crates/saqima-ast/typeck | parser/typeck/methods done for subset |
 | L40 | minimal syntax for tokenizer/parser performance | docs/04, crates/saqima-lexer/parser | done for 0.1 subset |
-| L42 | lambda, effects, ownership, IO, async, threads, processes, coroutines | docs/04, 05, 10 | effects/ownership basic; async eager; threads/processes planned |
+| L42 | lambda, effects, ownership, IO, async, threads, processes, coroutines | docs/04, 05, 10, 19 | effects and async state machines implemented; threads/processes and closures pending |
 | L44 | static compilation, per-file incremental, global cache | docs/03, 06 | static build + action cache done; per-function query DB planned |
 | L46 | LLVM optimization per file | docs/03, crates/saqima-codegen-llvm | LLVM IR + clang done for executable subset |
 | L48 | global manager, checksum-indexed cache | docs/06, 07 | ActionKey + CAS done |
@@ -90,7 +90,7 @@ Status values:
 | Part IV | functions/closures | docs/04 | parser done; semantics planned |
 | Part V | ownership/lifetimes/unsafe | docs/04, 19 | NLL borrow/storage lifetimes implemented; explicit lifetime syntax, drop glue and unsafe checking pending |
 | Part VI | effects/handlers | docs/04, 05, 19, 22 | effect checking, propagation, masking and runtime handler stack done; multi-shot algebraic effects pending |
-| Part VII | async/threads/tasks/processes | docs/04, 05, 10 | syntax + handle ABI; runtime planned |
+| Part VII | async/threads/tasks/processes | docs/04, 05, 10, 19 | async state machines and suspension implemented; task spawn, cancellation, threads and processes pending |
 | Part VIII | control flow/patterns/defer | docs/04, crates/saqima-parser | parser done; typeck planned |
 | Part IX | modules/packages | docs/04, 09, 22 | project multi-module builds, generic structs/enums/methods and receivers, trait bounds, enum struct payloads, imported bodies, private helper closure, manifest, resolver and registry done |
 | Part X | stable ABI | docs/05 | model + compatibility checker; conformance P6 |
@@ -103,7 +103,7 @@ Status values:
 | Part XVII | diagnostics/LSP/agent interface | docs/03, 11, crates/saqima-lsp | diagnostics + JSON-RPC done; navigation stubs |
 | Part XVIII | runtime/platform | docs/10, crates/saqima-runtime | block_on done |
 | Part XIX | versioning | docs/05, crates/saqima-common | constants done |
-| Part XX | testing/conformance | docs/13 | 208 tests; full conformance suites planned |
+| Part XX | testing/conformance | docs/13 | 212 tests; full conformance suites planned |
 | Part XXI | example program | examples/hello.sqi | subset done |
 | Part XXII | roadmap | docs/14 | done |
 | Part XXIII | decisions/deferred | docs/16 | done |

@@ -501,6 +501,10 @@ mod tests {
             pub fn trace() -> i32 !{Telemetry} {
                 Telemetry.record("tick")
             }
+            pub async fn compute(value: i32) -> i32 {
+                await yield_now();
+                value + 2
+            }
             pub fn identity<T>(value: T) -> T { value }
             pub fn twice<T>(value: T) -> T { identity(value) }
             "#,
@@ -544,6 +548,8 @@ mod tests {
                     trace()
                 };
                 let _ = traced;
+                let computed = compute(0);
+                let _ = computed;
                 counter.add(extra + echoed)
             }
             "#,

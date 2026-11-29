@@ -336,12 +336,18 @@ frame = { effect_id: i32, context: ptr, vtable: ptr }
 
 ## 5. Async checking
 
-- `async fn` returns an internal future type.
+- `async fn` is typed with its declared return type; codegen wraps it in a
+  state machine with `create`/`poll`/`destroy`/`result`.
 - `await` is only allowed in an async context.
-- A future must be `Send` to move across threads (unless pinned to a
-  single-thread executor).
-- Cancellation safety: a type can opt out of cancellation at an await point.
-- Async drop is rejected in v1; use an explicit `close()`.
+- A synchronous call to an async function is allowed and lowered to an inline
+  blocking bridge; this keeps `main` simple in v0.
+- `await yield_now()` is the built-in suspension primitive.
+- The state object stores locals and child-task pointers, so locals survive
+  suspension.
+- `return` inside async control flow is rejected by codegen until cleanup
+  landing pads are implemented (`Unsupported` diagnostic).
+- Cancellation, task spawn, async drop and `Send` checking are not implemented.
+- Multi-threaded executors and task queues are future work.
 
 ## 6. Incrementality
 

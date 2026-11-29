@@ -11,6 +11,7 @@
 /examples/*.out
 /examples/borrows
 /examples/dyn
+/examples/async_state
 /examples/effects
 /examples/features
 /examples/hello

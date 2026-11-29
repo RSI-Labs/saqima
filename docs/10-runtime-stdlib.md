@@ -141,11 +141,18 @@ modular so an embedded target can link only core + memory + platform.
 
 ## v0 async execution
 
-The LLVM backend currently lowers `async fn` as an eager function and `await`
-as the identity. This is enough to run async-shaped code end to end, but it does
-not suspend or schedule tasks. The typed `Await` node and the async operation
-ABI are already in place, so replacing the eager lowering with a state machine
-does not change the frontend or the module boundary.
+The LLVM backend lowers every `async fn` to a resumable state machine:
+
+- `create` allocates a state object containing the tag, locals, result and
+  child-task slots;
+- `poll` resumes the state machine and returns `0` (pending) or `1` (ready);
+- `await` on another async call polls a child task and propagates `Pending`;
+- `await yield_now()` suspends once;
+- `destroy` frees the state object;
+- a synchronous caller uses an inline create/poll/result/destroy bridge.
+
+This is a real suspension/resumption model, but the v0 executor is the inline
+bridge: no task queue, no concurrent tasks and no cancellation yet.
 
 ## Implementation status
 
@@ -156,7 +163,9 @@ does not change the frontend or the module boundary.
 | effect context | implemented |
 | runtime effect handler stack / vtable dispatch | implemented (single-threaded, single-shot) |
 | multi-shot algebraic effects | planned |
-| eager async/await lowering | implemented (no suspension) |
+| async state machines / poll / suspension | implemented |
+| inline blocking executor bridge | implemented |
+| async cancellation / task spawn | planned |
 | multi-thread executor | planned |
 | reactor/timer | planned |
 | stdlib modules | facade only |

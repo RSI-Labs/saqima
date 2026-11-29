@@ -236,7 +236,7 @@ P1–P4.
 |---|---|
 | P0 | done |
 | P1 | partial: name/type/effect checking, NLL borrow/storage lifetimes, static and dynamic traits (`&dyn`), runtime effect handlers, generic structs/enums/methods, trait bounds, enum struct payloads, project modules, imported generics; explicit lifetime syntax, associated types, multi-trait objects, trait upcasting and multi-shot effects pending |
-| P2 | partial: typed HIR → LLVM IR → clang executable; canonical IR, debug info, formal ABI lowering pending |
+| P2 | partial: typed HIR → LLVM IR → clang executable, async state machines/poll; canonical IR, debug info, formal ABI lowering pending |
 | P3 | partial: ActionKey, interface hash, local action cache; persistent query DB pending |
 | P4 | partial: leases, roots, GC, actions, workers, dashboard; remote execution pending |
 | P5 | partial: manifest/lockfile/resolver and LSP diagnostics; registry, formatter, linter pending |

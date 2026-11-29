@@ -39,6 +39,10 @@ echo "==> effect handler smoke test"
 cargo run -p saqima-cli -- build examples/effects.sqi --optimization release \
   --output /tmp/saqima-check-effects
 
+echo "==> async state machine smoke test"
+cargo run -p saqima-cli -- build examples/async_state.sqi --optimization release \
+  --output /tmp/saqima-check-async
+
 echo "==> multi-module project check"
 cargo run -p saqima-cli -- check examples/project
 

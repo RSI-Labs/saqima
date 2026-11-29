@@ -1,0 +1,16 @@
+module example.async_state;
+
+async fn step(value: i32) -> i32 {
+    await yield_now();
+    value + 1
+}
+
+async fn pipeline() -> i32 {
+    let first = await step(40);
+    let second = await step(first);
+    second
+}
+
+fn main() -> i32 {
+    pipeline()
+}

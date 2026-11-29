@@ -28,7 +28,7 @@ and compile to a native executable. It is the contract behind
 | casts | yes | numeric | yes | int/float conversions |
 | print/exit builtins | yes | yes | yes | `print_i32`, `println_i32`, `print_str`, `println_str`, `print_bool`, `print_f64`, `exit` |
 | assertion builtins | yes | yes | yes | `assert`, `assert_eq_i32`, `panic` |
-| `async fn` / `await` | yes | yes | eager | no suspension/state machine yet |
+| `async fn` / `await` | yes | yes | state machine | create/poll/destroy/result; `yield_now` suspension; sync bridge |
 | references/pointers | yes | NLL liveness | partial | inferred regions; no explicit lifetime syntax yet |
 | closures/lambdas | parsed as function types | pending | pending | |
 | slices/tuples | parsed | pending | pending | |
@@ -105,10 +105,12 @@ saq run examples/features.sqi
 ### Async
 
 - Async functions are type-checked with `await` and effects.
-- Codegen executes them eagerly: `await` is the identity on an already evaluated
-  call. There is no task scheduler or suspension.
-- The async operation ABI (`poll`/`cancel`/`destroy`) is specified in
-  [`05-abi.md`](05-abi.md) and will replace the eager lowering.
+- Codegen lowers them to resumable state machines (`create`/`poll`/`destroy`/
+  `result`). Locals and child tasks live in the heap-allocated state object.
+- `await` on another async call suspends the parent when the child is pending;
+  `await yield_now()` is a one-shot suspension point.
+- A synchronous caller blocks through an inline poll loop. No task queue,
+  cancellation or threaded executor exists yet.
 
 ## Known gaps
 
@@ -117,7 +119,7 @@ saq run examples/features.sqi
 3. Multi-trait objects (`dyn A + B`), trait upcasting, trait coherence and
    generic impls as dynamic-dispatch targets.
 4. Nested enum payloads in codegen.
-5. Real async state machines and runtime; multi-shot algebraic effects.
+5. Async cancellation, task spawn, threaded executor and async drop; multi-shot algebraic effects.
 6. Canonical IR serialization and a persistent query database.
 7. Formatter, linter and completion/rename in the LSP.
 8. HTTP registry and remote workers.

@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (20 crates)
-total tests: 208
+total tests: 212
 ```
 
 Coverage includes:
@@ -41,7 +41,8 @@ Coverage includes:
 - structs, generic structs/enums, struct/nested generic enum payloads, arrays,
   `for`, inherent and generic methods, generic receivers, static trait dispatch,
   trait-bound solving/dispatch, dynamic `&dyn` / `&mut dyn` dispatch, runtime
-  effect handlers, generic inference and the `?` operator;
+  effect handlers, async state machines/poll/suspension, generic inference and
+  the `?` operator;
 - project-level module loading, ordering, interface hashes, external symbols,
   imported methods/generic functions/generic methods, private-helper closure
   and cross-module linking;
@@ -97,16 +98,16 @@ source hash → interface hash → action key → LLVM IR → executable → act
 $ saq check examples/project
 project: examples/project
 modules: 2
-  lib.math  548bfa18b82e513c7f7df7e1bf887184dff43ad0468cc60c7b946d4535d88bbc  0 diagnostic(s)
-  app.main  600c95a185d9fc4d405f66348ddb13dcbdf9509dff6d7469b59eff5b0767b99c  0 diagnostic(s)
+  lib.math  09c7e38cde8d2ea11ef38b5099e72b44e9cd8974c5032cebe6bf55c4347e11c7  0 diagnostic(s)
+  app.main  15d52b438544bff9efb577b25d08ef1d94a7126adb0556b9607cbcea0c4788a9  0 diagnostic(s)
 
 $ saq build examples/project --optimization release --run
 project cache: miss
 project: examples/project
 modules: 2
-  lib.math  548bfa18...
-  app.main  600c95a1...
-project key: e213d179...
+  lib.math  09c7e38c...
+  app.main  15d52b43...
+project key: 9b9d3516...
 output: examples/project.out
 exit code: 42
 ```
@@ -226,6 +227,29 @@ Cross-module effects are covered by `examples/project`: the library declares
 `Telemetry` and calls it from `trace`, while the app defines
 `TelemetryHandler`, implements the effect and installs the handler.
 
+## 4f. Async state machines
+
+`examples/async_state.sqi` awaits two async steps; each step suspends once in
+`yield_now`:
+
+```text
+$ saq run examples/async_state.sqi
+backend: llvm (clang)
+ir hash: 01d65a23c71c8dbba638a885a3f1503d3720e235332bf766dac6dadb0a14acac
+output: examples/async_state
+exit code: 42
+```
+
+The generated IR contains `@saq_example_async_state_step_create`,
+`_poll`, `_destroy`, `_result` and a `ret i32 0` suspension path. The
+`emits_pollable_async_state_machine` test asserts this shape. A synchronous
+caller runs the inline create/poll/result/destroy bridge; an async caller
+propagates `Pending` and resumes the child on the next poll.
+
+Cross-module async is covered by `examples/project`: the library exports
+`pub async fn compute`, the app calls it from synchronous `main`, and the
+project links the state machine.
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -329,7 +353,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 35 markdown files checked
 all relative links resolve
 20 workspace crates
-~23,450 lines of Rust
+~24,200 lines of Rust
 ```
 
 ## 7. What this does not prove
@@ -339,7 +363,7 @@ all relative links resolve
 - nested enum payloads, associated types, multi-trait objects and trait
   upcasting;
 - multi-shot algebraic effects/continuations and a thread-safe handler stack;
-- real async suspension (v0 executes async functions eagerly);
+- async cancellation, task spawn, async drop and a threaded executor;
 - persistent query-database reuse across processes;
 - remote worker execution;
 - cross-compiler-version ABI conformance.

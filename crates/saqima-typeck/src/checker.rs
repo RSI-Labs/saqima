@@ -3713,6 +3713,7 @@ fn builtin_signature(name: &str) -> Option<FnSig> {
         "print_f64" | "println_f64" => (vec![Ty::F64], Ty::Unit),
         "print_str" | "println_str" => (vec![Ty::String], Ty::Unit),
         "assert" => (vec![Ty::Bool], Ty::Unit),
+        "yield_now" => (Vec::new(), Ty::Unit),
         "assert_eq_i32" => (vec![Ty::I32, Ty::I32], Ty::Unit),
         "panic" => (vec![Ty::String], Ty::Never),
         "exit" => (vec![Ty::I32], Ty::Never),

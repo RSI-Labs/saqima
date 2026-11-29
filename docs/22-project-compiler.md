@@ -201,6 +201,8 @@ These are the next steps for the package/module infrastructure, tracked in
   imported and locally defined implementors);
 - effects across modules: the library declares and uses an effect, the app
   defines the handler and installs it with `handle`;
+- async across modules: the library exports an async function and the app
+  calls it through the synchronous bridge;
 - private generic helper called from an imported generic method;
 - building and executing a multi-module binary (exit 42);
 - missing imports;

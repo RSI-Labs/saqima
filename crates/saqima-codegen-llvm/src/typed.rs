@@ -134,6 +134,19 @@ impl Value {
     }
 }
 
+struct AsyncCtx {
+    state_ty: String,
+    task: String,
+    state_field: String,
+    result_ptr: Option<String>,
+    done_tag: usize,
+    child_base: usize,
+    poll_labels: Vec<String>,
+    resume_labels: Vec<String>,
+    pending_labels: Vec<String>,
+    next_site: usize,
+}
+
 struct StructInstance {
     fields: Vec<saqima_typeck::FieldInfo>,
 }
@@ -199,9 +212,11 @@ impl<'a> Emitter<'a> {
         self.resolved = resolve_program(self.program)?;
         self.collect_instantiations()?;
         self.emit_generic_type_defs()?;
+        self.emit_async_type_defs()?;
 
-        self.out
-            .push_str("declare i32 @printf(ptr, ...)\ndeclare void @exit(i32)\n\n");
+        self.out.push_str(
+            "declare i32 @printf(ptr, ...)\ndeclare void @exit(i32)\ndeclare ptr @malloc(i64)\ndeclare void @free(ptr)\n\n",
+        );
 
         let external_signatures: Vec<saqima_typeck::FnSig> =
             if !self.program.external_function_bodies.is_empty()
@@ -225,7 +240,6 @@ impl<'a> Emitter<'a> {
             if !signature.generic_params.is_empty() {
                 continue;
             }
-            let ret = self.llvm_ret_ty(&signature.ret)?;
             let params = signature
                 .params
                 .iter()
@@ -233,15 +247,31 @@ impl<'a> Emitter<'a> {
                 .collect::<Result<Vec<_>, _>>()?
                 .join(", ");
             let symbol = symbol(&signature.module, &signature.name);
-            self.out
-                .push_str(&format!("declare {ret} @{symbol}({params})\n"));
+            if signature.is_async {
+                self.out.push_str(&format!(
+                    "declare ptr @{symbol}_create({params})\ndeclare i32 @{symbol}_poll(ptr)\ndeclare void @{symbol}_destroy(ptr)\n"
+                ));
+                if signature.ret != Ty::Unit {
+                    let ret = self.llvm_ty(&signature.ret)?;
+                    self.out
+                        .push_str(&format!("declare {ret} @{symbol}_result(ptr)\n"));
+                }
+            } else {
+                let ret = self.llvm_ret_ty(&signature.ret)?;
+                self.out
+                    .push_str(&format!("declare {ret} @{symbol}({params})\n"));
+            }
         }
         self.out.push('\n');
         self.emit_effect_runtime();
 
         let functions: Vec<TypedFunction> = self.resolved.values().cloned().collect();
         for function in &functions {
-            self.emit_function(function)?;
+            if function.is_async {
+                self.emit_async_function(function)?;
+            } else {
+                self.emit_function(function)?;
+            }
         }
 
         self.emit_main_wrapper()?;
@@ -524,6 +554,463 @@ entry:
         Ok(())
     }
 
+    fn async_call_info(&self, module: &str, function: &str) -> Option<Ty> {
+        if let Some(definition) = self.resolved.values().find(|candidate| {
+            candidate.module == module && candidate.name == function && candidate.is_async
+        }) {
+            return Some(definition.ret.clone());
+        }
+        if let Some(definition) = self
+            .program
+            .external_function_bodies
+            .values()
+            .find(|candidate| {
+                candidate.module == module && candidate.name == function && candidate.is_async
+            })
+        {
+            return Some(definition.ret.clone());
+        }
+        self.program
+            .externals
+            .get(function)
+            .filter(|signature| signature.module == module && signature.is_async)
+            .map(|signature| signature.ret.clone())
+    }
+
+    fn async_state_type(&self, function: &TypedFunction) -> Result<String, CodegenError> {
+        let mut fields = vec!["i32".to_string()];
+        for local in &function.locals {
+            fields.push(self.llvm_ty(&local.ty)?);
+        }
+        if !matches!(function.ret, Ty::Unit | Ty::Never) {
+            fields.push(self.llvm_ty(&function.ret)?);
+        }
+        let sites = count_async_awaits(&function.body);
+        for _ in 0..sites {
+            fields.push("ptr".to_string());
+        }
+        Ok(format!("{{ {} }}", fields.join(", ")))
+    }
+
+    fn emit_async_type_defs(&mut self) -> Result<(), CodegenError> {
+        let functions: Vec<TypedFunction> = self.resolved.values().cloned().collect();
+        for function in &functions {
+            if !function.is_async {
+                continue;
+            }
+            let base = symbol(&function.module, &function.name);
+            let state = self.async_state_type(function)?;
+            self.out
+                .push_str(&format!("%async.{base} = type {state}\n"));
+        }
+        self.out.push('\n');
+        Ok(())
+    }
+
+    fn emit_async_function(&mut self, function: &TypedFunction) -> Result<(), CodegenError> {
+        if async_has_nested_return(&function.body, true) {
+            return Err(CodegenError::Unsupported(
+                "`return` inside async control flow is not supported yet".into(),
+            ));
+        }
+        let base = symbol(&function.module, &function.name);
+        let state_ty = format!("%async.{base}");
+        self.emit_async_create(function, &base, &state_ty)?;
+        self.emit_async_destroy(&base)?;
+        if !matches!(function.ret, Ty::Unit | Ty::Never) {
+            self.emit_async_result(function, &base)?;
+        }
+        self.emit_async_poll(function, &base, &state_ty)?;
+        Ok(())
+    }
+
+    fn emit_async_create(
+        &mut self,
+        function: &TypedFunction,
+        base: &str,
+        state_ty: &str,
+    ) -> Result<(), CodegenError> {
+        let params = function
+            .params
+            .iter()
+            .enumerate()
+            .map(|(index, param)| Ok(format!("{} %arg{index}", self.llvm_ty(&param.ty)?)))
+            .collect::<Result<Vec<_>, CodegenError>>()?
+            .join(", ");
+        self.out
+            .push_str(&format!("define ptr @{base}_create({params}) {{\nentry:\n"));
+        self.out.push_str(&format!(
+            "  %sizeptr = getelementptr {state_ty}, ptr null, i32 1\n  %size = ptrtoint ptr %sizeptr to i64\n  %task = call ptr @malloc(i64 %size)\n"
+        ));
+        self.out.push_str(&format!(
+            "  %tagp = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 0\n  store i32 0, ptr %tagp\n"
+        ));
+        for (index, param) in function.params.iter().enumerate() {
+            let llvm_ty = self.llvm_ty(&param.ty)?;
+            let field = 1 + index;
+            self.out.push_str(&format!(
+                "  %param{index} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {field}\n  store {llvm_ty} %arg{index}, ptr %param{index}\n"
+            ));
+        }
+        let child_base =
+            1 + function.locals.len() + usize::from(!matches!(function.ret, Ty::Unit | Ty::Never));
+        let sites = count_async_awaits(&function.body);
+        for index in 0..sites {
+            let field = child_base + index;
+            self.out.push_str(&format!(
+                "  %child{index} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {field}\n  store ptr null, ptr %child{index}\n"
+            ));
+        }
+        self.out.push_str("  ret ptr %task\n}\n\n");
+        Ok(())
+    }
+
+    fn emit_async_destroy(&mut self, base: &str) -> Result<(), CodegenError> {
+        self.out.push_str(&format!(
+            "define void @{base}_destroy(ptr %task) {{\nentry:\n  call void @free(ptr %task)\n  ret void\n}}\n\n"
+        ));
+        Ok(())
+    }
+
+    fn emit_async_result(
+        &mut self,
+        function: &TypedFunction,
+        base: &str,
+    ) -> Result<(), CodegenError> {
+        let state_ty = format!("%async.{base}");
+        let ret = self.llvm_ty(&function.ret)?;
+        let index = 1 + function.locals.len();
+        self.out.push_str(&format!(
+            "define {ret} @{base}_result(ptr %task) {{\nentry:\n  %resultp = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {index}\n  %value = load {ret}, ptr %resultp\n  ret {ret} %value\n}}\n\n"
+        ));
+        Ok(())
+    }
+
+    fn emit_async_poll(
+        &mut self,
+        function: &TypedFunction,
+        base: &str,
+        state_ty: &str,
+    ) -> Result<(), CodegenError> {
+        let sites = count_async_awaits(&function.body);
+        let child_base =
+            1 + function.locals.len() + usize::from(!matches!(function.ret, Ty::Unit | Ty::Never));
+        let done_tag = sites + 1;
+        let mut poll_labels = Vec::new();
+        let mut resume_labels = Vec::new();
+        let mut pending_labels = Vec::new();
+        for _ in 0..sites {
+            poll_labels.push(self.new_label());
+            resume_labels.push(self.new_label());
+            pending_labels.push(self.new_label());
+        }
+
+        self.out
+            .push_str(&format!("define i32 @{base}_poll(ptr %task) {{\nentry:\n"));
+        let state_field = self.new_temp();
+        self.out.push_str(&format!(
+            "  {state_field} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 0\n  %state = load i32, ptr {state_field}\n"
+        ));
+        self.locals.clear();
+        self.break_targets.clear();
+        self.terminated = false;
+        self.current_ret = Some(function.ret.clone());
+        for local in &function.locals {
+            let llvm_ty = self.llvm_ty(&local.ty)?;
+            let pointer = self.new_temp();
+            let field = 1 + local.id.0 as usize;
+            self.out.push_str(&format!(
+                "  {pointer} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {field}\n"
+            ));
+            let _ = llvm_ty;
+            self.locals.insert(local.id, (pointer, local.ty.clone()));
+        }
+        let result_ptr = if matches!(function.ret, Ty::Unit | Ty::Never) {
+            None
+        } else {
+            let pointer = self.new_temp();
+            let index = 1 + function.locals.len();
+            self.out.push_str(&format!(
+                "  {pointer} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {index}\n"
+            ));
+            Some(pointer)
+        };
+
+        if sites == 0 {
+            self.out.push_str("  br label %start\nstart:\n");
+        } else {
+            let mut cases = String::new();
+            for site in 1..=sites {
+                let label = if is_yield_await(function, site) {
+                    &resume_labels[site - 1]
+                } else {
+                    &poll_labels[site - 1]
+                };
+                cases.push_str(&format!("    i32 {site}, label %{label}\n"));
+            }
+            cases.push_str(&format!("    i32 {done_tag}, label %done\n"));
+            self.out.push_str(&format!(
+                "  switch i32 %state, label %start [\n{cases}  ]\nstart:\n"
+            ));
+        }
+
+        let mut ctx = AsyncCtx {
+            state_ty: state_ty.to_string(),
+            task: "%task".to_string(),
+            state_field,
+            result_ptr,
+            done_tag,
+            child_base,
+            poll_labels,
+            resume_labels,
+            pending_labels,
+            next_site: 0,
+        };
+        self.emit_async_body(function, &mut ctx)?;
+        if !self.terminated {
+            self.finish_async_poll(&ctx);
+        }
+        self.out.push_str("done:\n  ret i32 1\n}\n\n");
+        Ok(())
+    }
+
+    fn finish_async_poll(&mut self, ctx: &AsyncCtx) {
+        self.out.push_str(&format!(
+            "  store i32 {}, ptr {}\n  ret i32 1\n",
+            ctx.done_tag, ctx.state_field
+        ));
+        self.terminated = true;
+    }
+
+    fn emit_async_body(
+        &mut self,
+        function: &TypedFunction,
+        ctx: &mut AsyncCtx,
+    ) -> Result<(), CodegenError> {
+        for stmt in &function.body.stmts {
+            if self.terminated {
+                break;
+            }
+            match stmt {
+                TypedStmt::Let { local, init, .. } => {
+                    if let Some(init) = init {
+                        let value = if let TypedExprKind::Await { expr } = &init.kind {
+                            self.emit_async_await(expr, ctx)?
+                        } else {
+                            Some(self.gen_expr(init)?)
+                        };
+                        if let Some(value) = value {
+                            if value.ty != Ty::Unit {
+                                if let Some((slot, ty)) = self.locals.get(local).cloned() {
+                                    let llvm_ty = self.llvm_ty(&ty)?;
+                                    self.out.push_str(&format!(
+                                        "  store {llvm_ty} {}, ptr {slot}\n",
+                                        value.operand
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                TypedStmt::Expr(expr) => {
+                    if let TypedExprKind::Await { expr } = &expr.kind {
+                        self.emit_async_await(expr, ctx)?;
+                    } else {
+                        self.gen_expr(expr)?;
+                    }
+                }
+                TypedStmt::While { cond, body, .. } => self.emit_while(cond, body)?,
+                TypedStmt::Loop { body, .. } => self.emit_loop(body)?,
+                TypedStmt::For {
+                    local, iter, body, ..
+                } => self.emit_for(*local, iter, body)?,
+                TypedStmt::Return(value, _) => {
+                    let value = match value {
+                        Some(value) => {
+                            if let TypedExprKind::Await { expr } = &value.kind {
+                                self.emit_async_await(expr, ctx)?
+                            } else {
+                                Some(self.gen_expr(value)?)
+                            }
+                        }
+                        None => None,
+                    };
+                    if let (Some(result_ptr), Some(value)) = (&ctx.result_ptr, value) {
+                        let llvm_ty = self.llvm_ty(&value.ty)?;
+                        self.out.push_str(&format!(
+                            "  store {llvm_ty} {}, ptr {result_ptr}\n",
+                            value.operand
+                        ));
+                    }
+                    self.finish_async_poll(ctx);
+                }
+                TypedStmt::Break(_) | TypedStmt::Continue(_) => {
+                    return Err(CodegenError::Unsupported(
+                        "break/continue at the top level of an async function".into(),
+                    ));
+                }
+            }
+        }
+        if self.terminated {
+            return Ok(());
+        }
+        if let Some(tail) = &function.body.tail {
+            let value = if let TypedExprKind::Await { expr } = &tail.kind {
+                self.emit_async_await(expr, ctx)?
+            } else {
+                Some(self.gen_expr(tail)?)
+            };
+            if let (Some(result_ptr), Some(value)) = (&ctx.result_ptr, value) {
+                let llvm_ty = self.llvm_ty(&value.ty)?;
+                self.out.push_str(&format!(
+                    "  store {llvm_ty} {}, ptr {result_ptr}\n",
+                    value.operand
+                ));
+            }
+            self.finish_async_poll(ctx);
+        }
+        Ok(())
+    }
+
+    fn emit_async_await(
+        &mut self,
+        inner: &TypedExpr,
+        ctx: &mut AsyncCtx,
+    ) -> Result<Option<Value>, CodegenError> {
+        if let TypedExprKind::Builtin { name, args } = &inner.kind {
+            if name == "yield_now" {
+                let site = ctx.next_site + 1;
+                ctx.next_site += 1;
+                let resume = ctx.resume_labels[site - 1].clone();
+                for arg in args {
+                    self.gen_expr(arg)?;
+                }
+                self.out.push_str(&format!(
+                    "  store i32 {site}, ptr {}\n  ret i32 0\n{resume}:\n",
+                    ctx.state_field
+                ));
+                self.terminated = false;
+                return Ok(None);
+            }
+        }
+
+        if let TypedExprKind::Call {
+            module,
+            function,
+            args,
+            ..
+        } = &inner.kind
+        {
+            if let Some(ret_ty) = self.async_call_info(module, function) {
+                let site = ctx.next_site + 1;
+                ctx.next_site += 1;
+                let poll = ctx.poll_labels[site - 1].clone();
+                let resume = ctx.resume_labels[site - 1].clone();
+                let pending = ctx.pending_labels[site - 1].clone();
+                let child_base = ctx.child_base + site - 1;
+                let child_slot = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {child_slot} = getelementptr inbounds {}, ptr {}, i32 0, i32 {child_base}\n",
+                    ctx.state_ty, ctx.task
+                ));
+                let values = args
+                    .iter()
+                    .map(|arg| self.gen_expr(arg))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let operands = values
+                    .iter()
+                    .map(|value| self.typed_operand(value))
+                    .collect::<Result<Vec<_>, _>>()?
+                    .join(", ");
+                let base = symbol(module, function);
+                let child = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {child} = call ptr @{base}_create({operands})\n  store ptr {child}, ptr {child_slot}\n  br label %{poll}\n{poll}:\n"
+                ));
+                let child_loaded = self.new_temp();
+                self.out
+                    .push_str(&format!("  {child_loaded} = load ptr, ptr {child_slot}\n"));
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @{base}_poll(ptr {child_loaded})\n"
+                ));
+                let ready = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {ready} = icmp eq i32 {status}, 1\n  br i1 {ready}, label %{resume}, label %{pending}\n{pending}:\n  store i32 {site}, ptr {}\n  ret i32 0\n{resume}:\n",
+                    ctx.state_field
+                ));
+                self.terminated = false;
+                let result = if ret_ty == Ty::Unit {
+                    None
+                } else {
+                    let r = self.new_temp();
+                    let llvm_ty = self.llvm_ty(&ret_ty)?;
+                    self.out.push_str(&format!(
+                        "  {r} = call {llvm_ty} @{base}_result(ptr {child_loaded})\n"
+                    ));
+                    Some(Value {
+                        operand: r,
+                        ty: ret_ty,
+                    })
+                };
+                self.out.push_str(&format!(
+                    "  call void @{base}_destroy(ptr {child_loaded})\n"
+                ));
+                return Ok(result);
+            }
+        }
+
+        Ok(Some(self.gen_expr(inner)?))
+    }
+
+    fn gen_block_on_async(
+        &mut self,
+        module: &str,
+        function: &str,
+        args: &[TypedExpr],
+        ret_ty: &Ty,
+    ) -> Result<Value, CodegenError> {
+        let values = args
+            .iter()
+            .map(|arg| self.gen_expr(arg))
+            .collect::<Result<Vec<_>, _>>()?;
+        let operands = values
+            .iter()
+            .map(|value| self.typed_operand(value))
+            .collect::<Result<Vec<_>, _>>()?
+            .join(", ");
+        let base = symbol(module, function);
+        let poll_label = self.new_label();
+        let ready_label = self.new_label();
+        let task = self.new_temp();
+        self.out.push_str(&format!(
+            "  {task} = call ptr @{base}_create({operands})\n  br label %{poll_label}\n{poll_label}:\n"
+        ));
+        let status = self.new_temp();
+        self.out
+            .push_str(&format!("  {status} = call i32 @{base}_poll(ptr {task})\n"));
+        let ready = self.new_temp();
+        self.out.push_str(&format!(
+            "  {ready} = icmp eq i32 {status}, 1\n  br i1 {ready}, label %{ready_label}, label %{poll_label}\n{ready_label}:\n"
+        ));
+        let result = if *ret_ty == Ty::Unit {
+            None
+        } else {
+            let r = self.new_temp();
+            let llvm_ty = self.llvm_ty(ret_ty)?;
+            self.out.push_str(&format!(
+                "  {r} = call {llvm_ty} @{base}_result(ptr {task})\n"
+            ));
+            Some(Value {
+                operand: r,
+                ty: ret_ty.clone(),
+            })
+        };
+        self.out
+            .push_str(&format!("  call void @{base}_destroy(ptr {task})\n"));
+        Ok(result.unwrap_or_else(Value::unit))
+    }
+
     fn emit_function(&mut self, function: &TypedFunction) -> Result<(), CodegenError> {
         self.locals.clear();
         self.break_targets.clear();
@@ -582,13 +1069,49 @@ entry:
     }
 
     fn emit_main_wrapper(&mut self) -> Result<(), CodegenError> {
-        let Some(main) = self.resolved.get("main") else {
+        let Some(main) = self.resolved.get("main").cloned() else {
             return Ok(());
         };
         if !main.params.is_empty() || !main.generic_params.is_empty() {
             return Ok(());
         }
         let symbol = symbol(&self.program.module, "main");
+        if main.is_async {
+            let poll_label = self.new_label();
+            let ready_label = self.new_label();
+            self.out.push_str("define i32 @main() {\n");
+            self.out.push_str(&format!(
+                "  %saq_main_task = call ptr @{symbol}_create()\n  br label %{poll_label}\n{poll_label}:\n"
+            ));
+            self.out.push_str(&format!(
+                "  %saq_main_status = call i32 @{symbol}_poll(ptr %saq_main_task)\n"
+            ));
+            self.out.push_str(&format!(
+                "  %saq_main_done = icmp eq i32 %saq_main_status, 1\n  br i1 %saq_main_done, label %{ready_label}, label %{poll_label}\n{ready_label}:\n"
+            ));
+            match &main.ret {
+                Ty::I32 => {
+                    self.out.push_str(&format!(
+                        "  %saq_main_value = call i32 @{symbol}_result(ptr %saq_main_task)\n"
+                    ));
+                    self.out.push_str(&format!(
+                        "  call void @{symbol}_destroy(ptr %saq_main_task)\n  ret i32 %saq_main_value\n}}\n\n"
+                    ));
+                }
+                Ty::Unit => {
+                    self.out.push_str(&format!(
+                        "  call void @{symbol}_destroy(ptr %saq_main_task)\n  ret i32 0\n}}\n\n"
+                    ));
+                }
+                _ => {
+                    self.out.push_str(&format!(
+                        "  call void @{symbol}_destroy(ptr %saq_main_task)\n  ret i32 0\n}}\n\n"
+                    ));
+                }
+            }
+            // The remaining wrapper body is skipped for async main.
+            return Ok(());
+        }
         match &main.ret {
             Ty::I32 => {
                 self.out.push_str("define i32 @main() {\n");
@@ -889,6 +1412,9 @@ entry:
                     return Err(CodegenError::Unsupported(
                         "generic function monomorphization in codegen".into(),
                     ));
+                }
+                if let Some(ret_ty) = self.async_call_info(module, function) {
+                    return self.gen_block_on_async(module, function, args, &ret_ty);
                 }
                 let values = args
                     .iter()
@@ -1970,6 +2496,7 @@ entry:
                 ));
                 Ok(Value::unit())
             }
+            "yield_now" => Ok(Value::unit()),
             "assert" => {
                 let value = values
                     .first()
@@ -3452,6 +3979,144 @@ fn bit_width(ty: &Ty) -> u32 {
     }
 }
 
+fn async_has_nested_return(block: &TypedBlock, top: bool) -> bool {
+    for stmt in &block.stmts {
+        match stmt {
+            TypedStmt::Return(_, _) => {
+                if !top {
+                    return true;
+                }
+            }
+            TypedStmt::Let { init, .. } => {
+                if init.as_ref().is_some_and(expr_has_return) {
+                    return true;
+                }
+            }
+            TypedStmt::Expr(expr) => {
+                if expr_has_return(expr) {
+                    return true;
+                }
+            }
+            TypedStmt::While { cond, body, .. } => {
+                if expr_has_return(cond) || async_has_nested_return(body, false) {
+                    return true;
+                }
+            }
+            TypedStmt::Loop { body, .. } => {
+                if async_has_nested_return(body, false) {
+                    return true;
+                }
+            }
+            TypedStmt::For { iter, body, .. } => {
+                if expr_has_return(iter) || async_has_nested_return(body, false) {
+                    return true;
+                }
+            }
+            TypedStmt::Break(_) | TypedStmt::Continue(_) => {}
+        }
+    }
+    block
+        .tail
+        .as_ref()
+        .is_some_and(|tail| expr_has_return(tail))
+}
+
+fn expr_has_return(expr: &TypedExpr) -> bool {
+    match &expr.kind {
+        TypedExprKind::Return(_) => true,
+        TypedExprKind::Call { args, .. }
+        | TypedExprKind::Builtin { args, .. }
+        | TypedExprKind::EffectCall { args, .. } => args.iter().any(expr_has_return),
+        TypedExprKind::DynamicCall { receiver, args, .. } => {
+            expr_has_return(receiver) || args.iter().any(expr_has_return)
+        }
+        TypedExprKind::Binary { lhs, rhs, .. } => expr_has_return(lhs) || expr_has_return(rhs),
+        TypedExprKind::Unary { expr, .. }
+        | TypedExprKind::Cast { expr }
+        | TypedExprKind::Await { expr }
+        | TypedExprKind::Try { expr }
+        | TypedExprKind::DynCoerce { expr, .. } => expr_has_return(expr),
+        TypedExprKind::Assign { target, value } => {
+            expr_has_return(target) || expr_has_return(value)
+        }
+        TypedExprKind::Field { base, .. } => expr_has_return(base),
+        TypedExprKind::Index { base, index } => expr_has_return(base) || expr_has_return(index),
+        TypedExprKind::Array(items) => items.iter().any(expr_has_return),
+        TypedExprKind::StructInit { fields, .. } => {
+            fields.iter().any(|(_, value)| expr_has_return(value))
+        }
+        TypedExprKind::EnumInit { fields, .. } => fields.iter().any(expr_has_return),
+        TypedExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            expr_has_return(cond)
+                || async_has_nested_return(then_block, false)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|expr| expr_has_return(expr))
+        }
+        TypedExprKind::Match { scrutinee, arms } => {
+            expr_has_return(scrutinee)
+                || arms.iter().any(|arm| {
+                    arm.guard.as_ref().is_some_and(expr_has_return) || expr_has_return(&arm.body)
+                })
+        }
+        TypedExprKind::Block(block) | TypedExprKind::HandleEffect { body: block, .. } => {
+            async_has_nested_return(block, false)
+        }
+        _ => false,
+    }
+}
+
+fn count_async_awaits(block: &TypedBlock) -> usize {
+    async_await_kinds(block).len()
+}
+
+fn async_await_kinds(block: &TypedBlock) -> Vec<bool> {
+    let mut kinds = Vec::new();
+    for stmt in &block.stmts {
+        match stmt {
+            TypedStmt::Let {
+                init: Some(expr), ..
+            } => {
+                if let TypedExprKind::Await { expr } = &expr.kind {
+                    kinds.push(is_yield_inner(expr));
+                }
+            }
+            TypedStmt::Expr(expr) => {
+                if let TypedExprKind::Await { expr } = &expr.kind {
+                    kinds.push(is_yield_inner(expr));
+                }
+            }
+            TypedStmt::Return(Some(expr), _) => {
+                if let TypedExprKind::Await { expr } = &expr.kind {
+                    kinds.push(is_yield_inner(expr));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        if let TypedExprKind::Await { expr } = &tail.kind {
+            kinds.push(is_yield_inner(expr));
+        }
+    }
+    kinds
+}
+
+fn is_yield_inner(expr: &TypedExpr) -> bool {
+    matches!(&expr.kind, TypedExprKind::Builtin { name, .. } if name == "yield_now")
+}
+
+fn is_yield_await(function: &TypedFunction, index: usize) -> bool {
+    async_await_kinds(&function.body)
+        .get(index.saturating_sub(1))
+        .copied()
+        .unwrap_or(false)
+}
+
 fn effect_id(name: &str) -> u32 {
     let hash = saqima_common::hash_bytes(name.as_bytes());
     u32::from_le_bytes([hash[0], hash[1], hash[2], hash[3]]) & 0x7fff_ffff
@@ -3981,6 +4646,66 @@ mod tests {
     }
 
     #[test]
+    fn compiles_async_function_without_await() {
+        let (code, _) = run(r#"
+            module demo;
+            async fn value() -> i32 { 42 }
+            fn main() -> i32 { value() }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn compiles_async_state_machine_with_suspension() {
+        let (code, _) = run(r#"
+            module demo;
+            async fn step(value: i32) -> i32 {
+                await yield_now();
+                value + 1
+            }
+            async fn outer() -> i32 {
+                let first = await step(40);
+                let second = await step(first);
+                second
+            }
+            fn main() -> i32 { outer() }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn compiles_async_main() {
+        let (code, _) = run(r#"
+            module demo;
+            async fn main() -> i32 {
+                await yield_now();
+                42
+            }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn emits_pollable_async_state_machine() {
+        let program = typed(
+            r#"
+            module demo;
+            async fn step() -> i32 {
+                await yield_now();
+                42
+            }
+            fn main() -> i32 { step() }
+            "#,
+        );
+        let ir = emit_llvm_ir(&program, &options()).unwrap();
+        assert!(ir.contains("define ptr @saq_demo_step_create()"));
+        assert!(ir.contains("define i32 @saq_demo_step_poll(ptr %task)"));
+        assert!(ir.contains("define void @saq_demo_step_destroy(ptr %task)"));
+        assert!(ir.contains("define i32 @saq_demo_step_result(ptr %task)"));
+        assert!(ir.contains("ret i32 0"));
+    }
+
+    #[test]
     fn compiles_trait_bound_dispatch() {
         let (code, _) = run(r#"
             module demo;
@@ -4025,7 +4750,7 @@ mod tests {
     }
 
     #[test]
-    fn compiles_eager_async_functions() {
+    fn compiles_async_functions_with_sync_await() {
         let (code, _) = run(r#"
             module demo;
             effect Network { fn get() -> i32; }

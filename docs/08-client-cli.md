@@ -112,7 +112,8 @@ In v0, `check` performs parsing, interface extraction, type/effect checking and
 the NLL move/borrow/storage pass (see [`19-checker.md`](19-checker.md)).
 `build` lowers typed HIR to LLVM IR and invokes `clang`; `--backend stub` keeps
 the deterministic stub path for cache experiments. Async functions are executed
-eagerly in v0; `await` is the identity at the codegen boundary. `--server`
+as resumable state machines in v0; synchronous callers use an inline poll
+bridge and async callers propagate `Pending`. `--server`
 enables shared action lookup and publication through the Global Manager.
 When `<path>` is a directory, `check`/`build`/`run` use the project compiler:
 modules are loaded, ordered, checked and linked together (see

@@ -47,5 +47,7 @@ fn main() -> i32 {
         trace()
     };
     let _ = traced;
+    let computed = compute(0);
+    let _ = computed;
     counter.add(extra + echoed)
 }
