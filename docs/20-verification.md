@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (26 crates)
-total tests: 399
+total tests: 408
 ```
 
 Coverage includes:
@@ -74,6 +74,8 @@ Coverage includes:
   content hashes;
 - LSP definition, completion and rename backed by a document-local AST symbol
   index;
+- cross-package dependency graph with interface/source invalidation and
+  lockfile baseline comparison;
 - async task spawn on a work-stealing pool, join/result propagation,
   cooperative cancellation, global shutdown, task async drop and thread-local
   effect handler isolation;
@@ -1703,6 +1705,94 @@ Limitations:
 - no hover types, signature help, semantic tokens, completion resolve or
   cancellation yet.
 
+## 4x. Cross-package dependency graph
+
+`saqima-package::PackageGraph` models the root manifest plus a lockfile:
+
+```text
+root ──> math ──> core
+  └────> network ──> core
+```
+
+Nodes carry `source_hash`, `interface_hash`, `own_hash`, `check_hash`,
+`build_hash` and direct dependency names. `check_hash` includes direct
+dependency interfaces; `build_hash` includes recursive dependency builds.
+
+Clean graph:
+
+```text
+$ saq package resolve examples/saqima.toml \
+      --registry examples/registry.toml --output /tmp/saqima-pkg.lock
+$ saq package graph examples/saqima.toml --lockfile /tmp/saqima-pkg.lock
+package graph: example 0.1.0
+nodes: 4 edges: 4 hash: e21e4280...
+  core 1.0.0 source=registry+... check=4359... build=ecea...
+  example 0.1.0 source=workspace check=6537... build=7fd5...
+  math 1.2.0 source=registry+... check=3528... build=6c58...
+  network 2.0.0 source=registry+... check=f83e... build=0bf8...
+edges:
+  example -> math
+  example -> network
+  math -> core
+  network -> core
+```
+
+Baseline comparison:
+
+```text
+$ saq package graph examples/saqima.toml --lockfile /tmp/saqima-pkg.lock \
+      --baseline /tmp/saqima-pkg.lock
+invalidation: 0 invalidated, 4 reused, 0 rechecked, ...
+exit=0
+```
+
+Changing `math`'s checksum in the new lockfile:
+
+```text
+invalidation: 2 invalidated, 2 reused, 2 rechecked,
+              1 source-changed, 1 interface-changed, 0 added, 0 removed
+  invalidated example
+  invalidated math
+Error: package graph invalidation detected
+exit=1
+```
+
+`core` and `network` are unaffected, while `math` and its dependent `example`
+are invalidated. A direct interface change at `app` also rechecks the root; a
+source-only change with an explicit unchanged interface invalidates builds but
+does not recheck dependents. These cases are covered by
+`source_change_invalidates_dependents_builds_but_not_checks`,
+`interface_change_invalidates_dependents_checks` and
+`interface_change_at_a_direct_dependency_rechecks_the_root`.
+
+Evidence:
+
+```text
+$ cargo test -p saqima-package --quiet
+running 18 tests
+..................
+test result: ok. 18 passed
+```
+
+New graph tests:
+
+- `builds_nodes_and_edges`
+- `unchanged_graph_reuses_everything`
+- `source_change_invalidates_dependents_builds_but_not_checks`
+- `interface_change_invalidates_dependents_checks`
+- `interface_change_at_a_direct_dependency_rechecks_the_root`
+- `rejects_version_mismatches`
+- `rejects_missing_and_cyclic_dependencies`
+- `reports_added_and_removed_packages`
+- `package_graph_cli_reports_clean_and_invalidated_graphs`
+
+`scripts/check.sh` adds a graph clean/baseline smoke test.
+
+Limitations: registry packages are identities from the lockfile, not fetched
+source trees; path/git dependency source hashing and workspace aggregation are
+not implemented; the graph is not persisted as a package query cache; package
+builds/linking are not yet driven by the graph.
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -1806,7 +1896,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 26 workspace crates
-~41,000 lines of Rust
+~41,600 lines of Rust
 ```
 
 ## 7. What this does not prove

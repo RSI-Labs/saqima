@@ -113,6 +113,8 @@ pub fn resolve_manifest(
             version: version.clone(),
             source: package.source.clone(),
             checksum: package.checksum.clone(),
+            source_hash: None,
+            interface_hash: None,
             dependencies,
         });
     }

@@ -101,6 +101,60 @@ Determinism requirements:
 - resolver tie-breaking is documented and stable;
 - no network access after the lockfile is complete.
 
+## Package dependency graph
+
+`saqima-package` builds a package-level graph from the root manifest and a
+lockfile:
+
+```text
+root manifest + saqima.lock
+  -> PackageGraph { nodes, edges }
+```
+
+Each node carries:
+
+```text
+name, version, source
+source_hash      package source identity
+interface_hash   public interface identity
+own_hash         BLAKE3(name, version, source, source_hash)
+check_hash       own + direct dependency interfaces
+build_hash       own + recursive dependency builds
+dependencies     direct package edges
+```
+
+Semantics:
+
+- `check_hash` changes when the package's own source/interface changes or a
+  direct dependency's *interface* changes. A dependency source change with an
+  unchanged interface does not re-check dependents.
+- `build_hash` includes recursive dependency builds, so any source change
+  invalidates the package and every dependent's build/link step.
+- Lockfiles may provide explicit `source_hash` and `interface_hash`; when
+  absent, the checksum/source string is used as the source identity and the
+  interface falls back to it.
+- missing dependencies, version mismatches, duplicate package names and cycles are rejected.
+
+CLI:
+
+```text
+saq package graph <manifest> --lockfile saqima.lock [--baseline old.lock] [--json]
+```
+
+`--baseline` compares against a previous lockfile and reports:
+
+```text
+reused, invalidated, rechecked, source_changed, interface_changed, added, removed
+```
+
+`invalidated` means the build identity changed; `rechecked` means the check
+identity changed. The command exits non-zero when a baseline reports a dirty
+graph, which makes it usable in CI.
+
+The graph is stored in memory and is independent of the compiler SQLite query
+database. It can be serialized as canonical JSON (`PackageGraph::content_hash`)
+for future persistent package caching.
+
 ## Registry
 
 The registry is an HTTP service with:
@@ -179,6 +233,7 @@ The client verifies every blob against its digest before use.
 | semver matching | implemented |
 | deterministic backtracking resolver | implemented (local or HTTP registry index) |
 | `saq package resolve` | implemented |
+| package dependency graph + invalidation | implemented (`saq package graph`) |
 | HTTP registry client/server | implemented prototype (`saq registry`) |
 | signatures/provenance | planned |
 | vendor/offline build | planned |

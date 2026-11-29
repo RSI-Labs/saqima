@@ -237,7 +237,7 @@ P1–P4.
 | P0 | done |
 | P1 | partial: name/type/effect checking, NLL lifetimes, traits (`dyn A + B`, upcasting), associated types, thread-local runtime effects, generics, async state machines and work-stealing task spawn/join/cancel/shutdown; explicit lifetimes, generic associated types in trait objects, aggregate continuation values and answer-type polymorphism pending |
 | P2 | partial: canonical IR v8 → IR-native LLVM → clang executable, async state machines and work-stealing task runtime; debug info, ThinLTO and formal ABI lowering pending |
-| P3 | partial: ActionKey, interface hash, local action cache, canonical IR, persistent check queries, function-granular value/body reuse, project-wide module/function dependency cache, IR-keyed codegen cache and LRU/byte-budget eviction; cross-package graph and incremental linking pending |
+| P3 | partial: ActionKey, interface hash, local action cache, canonical IR, persistent check queries, function-granular value/body reuse, project-wide module/function dependency cache, cross-package graph invalidation, IR-keyed codegen cache and LRU/byte-budget eviction; incremental linking and persistent package cache pending |
 | P4 | partial: leases, roots, GC, actions, worker claim/lease/heartbeat/complete, remote source build, dashboard; resource-aware scheduling and sandboxing pending |
 | P5 | partial: manifest/lockfile/resolver, registry, LSP diagnostics + formatting/code actions + definition/completion/rename, `saqfmt`, `saqlint`, `saq test` and `saqdoc`; workspace index/semantic tokens pending |
 | P6 | design + compatibility checker; conformance matrix and cross-version artifacts pending |

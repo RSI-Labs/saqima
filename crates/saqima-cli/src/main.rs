@@ -24,7 +24,7 @@ use saqima_doc::generate as generate_docs;
 use saqima_driver::{Compiler, CompilerFingerprint, Project};
 use saqima_format::format_source;
 use saqima_lint::{line_column, lint_source_with, LintOptions};
-use saqima_package::{resolve_manifest, Manifest, RegistryIndex};
+use saqima_package::{resolve_manifest, Lockfile, Manifest, PackageGraph, RegistryIndex};
 use saqima_query::QueryDatabase;
 use saqima_server::ServerConfig;
 use saqima_test::{discover_tests, run_path, TestOptions};
@@ -292,6 +292,17 @@ enum PackageCommand {
         registry: PathBuf,
         #[arg(long)]
         output: Option<PathBuf>,
+    },
+    /// Print the package dependency graph and optional incremental invalidation.
+    Graph {
+        manifest: PathBuf,
+        #[arg(long)]
+        lockfile: PathBuf,
+        /// Compare against a previous lockfile.
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1475,6 +1486,79 @@ fn run_package(command: PackageCommand) -> Result<()> {
             }
             println!("lockfile: {}", output.display());
         }
+        PackageCommand::Graph {
+            manifest,
+            lockfile,
+            baseline,
+            json,
+        } => {
+            let manifest_value = Manifest::load(&manifest)?;
+            let lockfile_text = std::fs::read_to_string(&lockfile)
+                .with_context(|| format!("reading {}", lockfile.display()))?;
+            let lock_value = Lockfile::parse(&lockfile_text)?;
+            let graph = PackageGraph::from_lockfile(&manifest_value, &lock_value)?;
+            let invalidation = if let Some(baseline) = baseline {
+                let baseline_text = std::fs::read_to_string(&baseline)
+                    .with_context(|| format!("reading {}", baseline.display()))?;
+                let baseline_value = Lockfile::parse(&baseline_text)?;
+                let baseline_graph = PackageGraph::from_lockfile(&manifest_value, &baseline_value)?;
+                Some(graph.compare(&baseline_graph))
+            } else {
+                None
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "graph": &graph,
+                        "graph_hash": graph.content_hash(),
+                        "invalidation": &invalidation,
+                    }))?
+                );
+            } else {
+                println!(
+                    "package graph: {} {}",
+                    manifest_value.package.name, manifest_value.package.version
+                );
+                println!(
+                    "nodes: {} edges: {} hash: {}",
+                    graph.nodes.len(),
+                    graph.edges().len(),
+                    graph.content_hash()
+                );
+                for node in graph.nodes.values() {
+                    println!(
+                        "  {} {} source={} check={} build={}",
+                        node.name, node.version, node.source, node.check_hash, node.build_hash
+                    );
+                }
+                println!("edges:");
+                for (dependent, dependency) in graph.edges() {
+                    println!("  {dependent} -> {dependency}");
+                }
+                if let Some(report) = &invalidation {
+                    println!(
+                        "invalidation: {} invalidated, {} reused, {} rechecked, {} source-changed, {} interface-changed, {} added, {} removed",
+                        report.invalidated.len(),
+                        report.reused.len(),
+                        report.rechecked.len(),
+                        report.source_changed.len(),
+                        report.interface_changed.len(),
+                        report.added.len(),
+                        report.removed.len()
+                    );
+                    for name in &report.invalidated {
+                        println!("  invalidated {name}");
+                    }
+                }
+            }
+            if invalidation
+                .as_ref()
+                .is_some_and(|report| !report.is_clean())
+            {
+                anyhow::bail!("package graph invalidation detected");
+            }
+        }
     }
     Ok(())
 }
@@ -1798,6 +1882,54 @@ fn init_tracing() {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn package_graph_cli_reports_clean_and_invalidated_graphs() {
+        let directory = tempfile::tempdir().unwrap();
+        let manifest = directory.path().join("saqima.toml");
+        std::fs::write(
+            &manifest,
+            "[package]\nname = \"root\"\nversion = \"0.1.0\"\n[dependencies]\napp = \"1.0\"\n",
+        )
+        .unwrap();
+        let lock = directory.path().join("saqima.lock");
+        std::fs::write(
+            &lock,
+            "version = 1\n[[package]]\nname = \"app\"\nversion = \"1.0.0\"\nsource = \"registry+test\"\nchecksum = \"app-1\"\n",
+        )
+        .unwrap();
+        assert!(run_package(PackageCommand::Graph {
+            manifest: manifest.clone(),
+            lockfile: lock.clone(),
+            baseline: Some(lock.clone()),
+            json: false,
+        })
+        .is_ok());
+
+        let changed = directory.path().join("changed.lock");
+        std::fs::write(
+            &changed,
+            "version = 1\n[[package]]\nname = \"app\"\nversion = \"1.0.0\"\nsource = \"registry+test\"\nchecksum = \"app-2\"\n",
+        )
+        .unwrap();
+        assert!(run_package(PackageCommand::Graph {
+            manifest: manifest.clone(),
+            lockfile: changed,
+            baseline: Some(lock.clone()),
+            json: false,
+        })
+        .is_err());
+
+        let missing = directory.path().join("missing.lock");
+        std::fs::write(&missing, "version = 1\n").unwrap();
+        assert!(run_package(PackageCommand::Graph {
+            manifest,
+            lockfile: missing,
+            baseline: None,
+            json: false,
+        })
+        .is_err());
+    }
 
     #[test]
     fn doc_cli_writes_json_and_html() {

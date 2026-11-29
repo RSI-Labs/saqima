@@ -1135,6 +1135,7 @@ dependencies = [
  "saqima-common",
  "semver",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
  "toml",

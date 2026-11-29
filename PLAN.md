@@ -101,9 +101,9 @@ Implemented now:
 - `saqima-driver`, `saqima-cli` (build/run/check/lsp/abi/package resolve);
 - `saqima-runtime` (`block_on`, capabilities) and `saqima-lsp` JSON-RPC loop with formatting/code actions.
 
-Not implemented yet: a cross-package dependency graph, explicit lifetime
-syntax, aggregate continuation values, resource-aware remote scheduling,
-debug info/ThinLTO and cross-compiler-version ABI conformance.
+Not implemented yet: explicit lifetime syntax, aggregate continuation values,
+resource-aware remote scheduling, debug info/ThinLTO and cross-compiler-version
+ABI conformance.
 
 ## 3. The architecture in one diagram
 
@@ -150,7 +150,7 @@ flowchart LR
 | P0 | walking skeleton | done |
 | P1 | language core | partial: name/type/effect checking, NLL lifetimes, static/dynamic traits (`dyn A + B`, upcasting), associated types, thread-local runtime effects, generics, async state machines and work-stealing tasks; explicit lifetimes, generic associated types in trait objects, aggregate continuation values and answer-type polymorphism pending |
 | P2 | native codegen | partial: canonical IR v8 → IR-native LLVM → clang executable, work-stealing async runtime; debug info, ThinLTO and formal ABI lowering pending |
-| P3 | incremental compiler | partial: ActionKey, interface split, canonical IR, persistent check queries, function-granular value/body reuse, project-wide module/function dependency cache, IR-keyed codegen cache and LRU/byte quotas; cross-package graph and incremental linking pending |
+| P3 | incremental compiler | partial: ActionKey, interface split, canonical IR, persistent check queries, function-granular value/body reuse, project-wide module/function dependency cache, cross-package graph invalidation, IR-keyed codegen cache and LRU/byte quotas; incremental linking and persistent package cache pending |
 | P4 | multi-agent cache | partial: server/client, leases, roots, GC, actions, worker claim/lease/heartbeat/complete, remote source build, dashboard; resource-aware scheduling and sandboxing pending |
 | P5 | packages and tools | partial: manifest/lockfile/resolver, registry, LSP diagnostics + formatting/code actions + definition/completion/rename, canonical formatter, AST linter, test runner and docs generator; workspace index/semantic tokens pending |
 | P6 | stable ABI | design + compatibility checker; conformance matrix and cross-version artifacts pending |
@@ -177,5 +177,5 @@ The script runs formatting, clippy with `-D warnings`, the full workspace test
 suite, and the compiler/package/action-key smoke tests. The expected tail is
 `OK`.
 
-The next engineering step is incremental linking and a cross-package dependency
-graph, which extend the project cache to the link and package layers.
+The next engineering step is incremental linking and a persistent package
+cache, which extend the project cache to the link and package layers.

@@ -172,6 +172,12 @@ echo "==> package resolve smoke test"
 cargo run -p saqima-cli -- package resolve examples/saqima.toml \
   --registry examples/registry.toml --output /tmp/saqima-check.lock
 
+echo "==> package dependency graph smoke test"
+cargo run --quiet -p saqima-cli -- package graph examples/saqima.toml \
+  --lockfile /tmp/saqima-check.lock
+cargo run --quiet -p saqima-cli -- package graph examples/saqima.toml \
+  --lockfile /tmp/saqima-check.lock --baseline /tmp/saqima-check.lock
+
 echo "==> action key smoke test"
 cargo run -p saqima-cli -- action-key examples/hello.sqi --optimization release
 

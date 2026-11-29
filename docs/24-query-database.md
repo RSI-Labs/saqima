@@ -417,6 +417,38 @@ through `LanguageServer`.
 `crates/saqima-query` additionally tests LRU order, byte budgets, no-op quotas,
 per-kind stats, kind pruning and old-schema cleanup.
 
+## Package dependency graph (separate from SQLite)
+
+The package-level graph is built by `saqima-package` from a manifest and
+lockfile; it is **not** stored in the compiler query database. This keeps package
+resolution/reproducibility independent of local compiler cache policy.
+
+```text
+PackageNode
+  name, version, source, source_hash, interface_hash
+  own_hash, check_hash, build_hash
+  dependencies
+```
+
+- `check_hash` covers own identity plus direct dependency interfaces, so a
+  dependency source change with unchanged interface does not re-check
+  dependents.
+- `build_hash` covers recursive dependency builds, so any source change
+  invalidates dependent build/link steps.
+- `PackageGraph::compare(previous)` reports `reused`, `invalidated`, `rechecked`,
+  `source_changed`, `interface_changed`, `added` and `removed`.
+- `PackageGraph::content_hash()` is BLAKE3 over canonical JSON of the graph.
+
+The CLI uses a lockfile baseline:
+
+```text
+saq package graph examples/saqima.toml --lockfile saqima.lock \
+  --baseline old.lock
+```
+
+A future persistent package cache can store graph identities in this database,
+but the v0 graph is intentionally transient.
+
 ## Security and correctness
 
 - A query value is validated against its stored BLAKE3 digest on every read.
@@ -430,8 +462,8 @@ per-kind stats, kind pruning and old-schema cleanup.
 
 - Dependency collection is conservative, and a module with any export change
   re-enters its checker even when its bodies are reused.
-- The project graph is per project; cross-package/registry dependency nodes are
-  not implemented.
+- The project graph is per project; the package graph is separate (docs/09)
+  and is not persisted in the query database.
 - Project codegen caches per-module IR/objects but still performs a full relink.
 - A body is cached only when it produced no diagnostics. A body with a
   non-fatal warning is re-checked rather than replaying cached diagnostics.

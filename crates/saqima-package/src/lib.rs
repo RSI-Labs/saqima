@@ -3,11 +3,13 @@
 //! Resolution is intentionally not implemented in the first slice. The data
 //! model is stable enough for the CLI and for the package registry protocol.
 
+mod graph;
 mod resolver;
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
+pub use graph::{PackageGraph, PackageInvalidation, PackageNode};
 pub use resolver::{resolve_manifest, RegistryIndex, RegistryPackage};
 use saqima_common::ContentHash;
 use semver::{Version, VersionReq};
@@ -185,6 +187,13 @@ pub struct LockedPackage {
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checksum: Option<String>,
+    /// Content identity of the package source, when the lockfile has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_hash: Option<ContentHash>,
+    /// Public-interface identity, when the lockfile has it. Falls back to the
+    /// source identity for source-only lockfiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_hash: Option<ContentHash>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub dependencies: BTreeMap<String, String>,
 }
@@ -325,6 +334,8 @@ mod tests {
                 version: "1.2.0".to_string(),
                 source: "registry+https://packages.saqima.dev".to_string(),
                 checksum: Some("abc123".to_string()),
+                source_hash: None,
+                interface_hash: None,
                 dependencies: BTreeMap::new(),
             }],
         };

@@ -34,7 +34,7 @@ Rust workspace that proves the architecture end to end:
 - SQLite reference graph with leases, pins, reachability and cost-aware GC;
 - Global Manager HTTP server with dashboard, Prometheus metrics, remote action/worker
   endpoints and client;
-- package manifest, lockfile and a deterministic semver resolver;
+- package manifest, lockfile, deterministic semver resolver and cross-package dependency graph with interface/source invalidation;
 - `saq` CLI, including `build`, `run`, `check`, `fmt`, `lint`, `lsp`, `abi` and `package resolve`;
 - NLL borrow checking with liveness, alias classes and storage lifetimes;
 - static trait bounds, multi-trait `&dyn A + B` dispatch, supertrait upcasting, associated-type/GAT projections and `dyn Trait<Item = ...>` bindings;

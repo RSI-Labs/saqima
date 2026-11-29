@@ -152,6 +152,7 @@ the changed interface; even then, B's own `InterfaceHash` may remain unchanged.
 | `saqima-lint` | AST linter + `saqlint` binary | done (4 rules + parse errors) |
 | `saqima-test` | `#[test]` discovery, parallel build/run, hermetic cache, `saqtest` | done |
 | `saqima-doc` | public-interface docs, JSON/HTML, `saqdoc` | done |
+| `saqima-package` | manifest/lockfile resolver + cross-package dependency graph | done |
 | `saqima-abi` | ABI descriptors + compatibility | done |
 | `saqima-driver` | check/interface/ABI/action-key driver, project module/function incremental cache | done |
 | `saqima-build` | action keys, actions, queue | done |
