@@ -81,6 +81,13 @@ pub struct CodegenOptions {
     /// even when `debug_info` is true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub debug_map: Option<DebugMap>,
+    /// Emit ThinLTO bitcode objects and link with `-flto=thin`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub thin_lto: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Default for CodegenOptions {
@@ -96,6 +103,7 @@ impl Default for CodegenOptions {
             task_runtime: true,
             entry_function: None,
             debug_map: None,
+            thin_lto: false,
         }
     }
 }

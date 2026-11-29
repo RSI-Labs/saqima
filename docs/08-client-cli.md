@@ -90,12 +90,12 @@ ship as the standalone `saqfmt`, `saqlint`, `saqtest`, `saqdoc` and `saqdbg` bin
 ```text
 saq check <path> [--json] [--query-db <db>] [--functions]
 saq ir <path> [--json] [--functions]
-saq build <path> [--optimization] [--backend llvm|stub] [--output]
+saq build <path> [--optimization] [--thin-lto] [--backend llvm|stub] [--output]
                  [--emit-ir] [--run] [--server URL] [--remote] [--root DIR]
                  [--query-db <db>]
 saq worker --server URL [--kind KIND] [--endpoint URL]
                        [--capability TAG] [--once] [--poll-ms N]
-saq run <path> [--optimization] [--query-db <db>] [-- program args]
+saq run <path> [--optimization] [--thin-lto] [--query-db <db>] [-- program args]
 saq interface <path>
 saq abi <path> [--check]
 saq hash <path>
@@ -171,6 +171,7 @@ saq doc examples/doc.sqi --output /tmp/saqima-doc.json
 saq doc examples/doc.sqi --html --output /tmp/saqima-doc.html
 saq doc examples/doc.sqi --hash
 saq dbg examples/hello.sqi --batch --break saq_example_hello_add --run
+saq build examples/project --optimization release --thin-lto
 saq build examples/hello.sqi --optimization release --run
 saq build examples/project --optimization release --run
 saq check examples/project

@@ -942,8 +942,9 @@ impl Project {
             .filter(|(name, _, _)| !changed_modules.contains(name))
             .collect();
         let mut link_inputs = Vec::new();
-        let mut link_mode = "full";
-        if previous_manifest.is_some()
+        let mut link_mode = if options.thin_lto { "thin-lto" } else { "full" };
+        if !options.thin_lto
+            && previous_manifest.is_some()
             && !changed_modules.is_empty()
             && !unchanged.is_empty()
             && unchanged.len() >= 2
@@ -1853,6 +1854,82 @@ mod tests {
         assert!(reuse.objects_compiled.contains("app"));
         assert!(reuse.objects_compiled.contains("lib"));
         assert_eq!(Command::new(&output).status().unwrap().code(), Some(1));
+    }
+
+    #[test]
+    fn builds_thin_lto_project_through_direct_ir_link() {
+        let dir = tempfile::tempdir().unwrap();
+        write_three_module_project(dir.path());
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app-thin-direct");
+        let options = CodegenOptions {
+            opt_level: OptLevel::O2,
+            thin_lto: true,
+            ..options()
+        };
+        let checked = project.build(&output, &options).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        assert_eq!(Command::new(&output).status().unwrap().code(), Some(1));
+    }
+
+    #[test]
+    fn builds_thin_lto_objects_and_relinks_changed_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        write_three_module_project(dir.path());
+        let project = Project::load(dir.path()).unwrap();
+        let check = project.check();
+        assert!(check.is_ok(), "{:?}", check.diagnostics);
+        let cache = dir.path().join("module-cache");
+        let output = dir.path().join("app-thin");
+        let options = CodegenOptions {
+            opt_level: OptLevel::O2,
+            thin_lto: true,
+            ..options()
+        };
+        let first = project
+            .build_checked_cached(&check, &output, &options, &cache)
+            .unwrap();
+        assert_eq!(first.link_mode, "thin-lto");
+        assert_eq!(first.changed_modules.len(), 3);
+        assert_eq!(Command::new(&output).status().unwrap().code(), Some(1));
+        let object_dir = cache.join("obj");
+        let objects = std::fs::read_dir(&object_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>();
+        assert_eq!(objects.len(), 3);
+        for object in &objects {
+            let file = Command::new("file")
+                .arg(object)
+                .output()
+                .expect("file command");
+            assert!(
+                String::from_utf8_lossy(&file.stdout).contains("LLVM bitcode"),
+                "{} is not ThinLTO bitcode",
+                object.display()
+            );
+        }
+
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            r#"
+            module lib;
+            fn helper() -> i32 { 2 }
+            pub fn base() -> i32 { helper() }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let check = project.check();
+        assert!(check.is_ok(), "{:?}", check.diagnostics);
+        let second = project
+            .build_checked_cached(&check, &output, &options, &cache)
+            .unwrap();
+        assert_eq!(second.link_mode, "thin-lto");
+        assert_eq!(second.changed_modules, BTreeSet::from(["lib".to_string()]));
+        assert_eq!(second.objects_compiled, BTreeSet::from(["lib".to_string()]));
+        assert_eq!(Command::new(&output).status().unwrap().code(), Some(2));
     }
 
     #[test]

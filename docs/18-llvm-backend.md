@@ -334,6 +334,36 @@ target machine is a different action.
 - Linker version/flags are not yet part of a separate key beyond
   `CodegenOptions` and the compiler version; bundles have no GC yet.
 
+### ThinLTO
+
+`--thin-lto` / `CodegenOptions.thin_lto` enables an optional internal ThinLTO
+path:
+
+- `compile_ir_text_to_object` adds `-flto=thin`; each cached object is an LLVM
+  bitcode wrapper (on macOS `file` reports `LLVM bitcode, wrapper`) containing
+  the module's ThinLTO summary.
+- Runtime C files are compiled with `-flto=thin` too, so the final link has a
+  complete bitcode graph.
+- `link_object_files` and `link_llvm_ir` add `-flto=thin`; libLTO performs
+  summary-based cross-module import/optimization and produces the native
+  executable.
+- ThinLTO objects are cached by the same object key as native objects; the
+  `thin_lto` bit is serialized into `CodegenOptions` and therefore into IR,
+  object, link and project action identities.
+- On an incremental project build, unchanged objects are reused. Any changed
+  module triggers a full ThinLTO link of all bitcode objects; the native
+  `clang -r` bundle path is deliberately skipped because merging bitcode into
+  a native relocatable object would lose the summaries. The link report uses
+  `mode=thin-lto`; an unchanged object set still reuses the cached executable
+  (`mode=reused`).
+- Stable-boundary rules are unchanged: ThinLTO is internal, requires a matching
+  compiler fingerprint, and is not part of the stable ABI.
+
+Current limits: ThinLTO requires `-O1` or higher, is unavailable for remote
+actions and the debug/O0 path, and there is no separate persisted ThinLTO index
+or distributed ThinLTO. The summaries live in the cached bitcode wrappers; the
+link step is not incremental at the native level.
+
 ## Determinism checklist
 
 - `SOURCE_DATE_EPOCH` fixed;
@@ -402,5 +432,5 @@ The IR-native tests live in `crates/saqima-codegen-llvm/src/typed.rs`.
   implemented and tested;
 - frontend → interface → ActionKey → canonical IR → LLVM IR → executable: wired
   through `saq build`, project builds and the codegen query cache;
-- ThinLTO, a fully independent IR type system and cross-version ABI lowering:
-  pending. DWARF/dSYM debug info and `saqdbg` integration are implemented.
+- A fully independent IR type system and cross-version ABI lowering: pending.
+  DWARF/dSYM debug info, `saqdbg` and optional ThinLTO are implemented.

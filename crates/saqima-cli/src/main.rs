@@ -68,6 +68,9 @@ enum Command {
         path: PathBuf,
         #[arg(long, default_value = "debug")]
         optimization: String,
+        /// Emit ThinLTO bitcode objects and link with -flto=thin.
+        #[arg(long)]
+        thin_lto: bool,
         #[arg(long, value_enum, default_value_t = BackendArg::Llvm)]
         backend: BackendArg,
         #[arg(long)]
@@ -91,6 +94,8 @@ enum Command {
         path: PathBuf,
         #[arg(long, default_value = "debug")]
         optimization: String,
+        #[arg(long)]
+        thin_lto: bool,
         #[arg(long)]
         query_db: Option<PathBuf>,
         #[arg(last = true)]
@@ -387,6 +392,7 @@ async fn main() -> Result<()> {
         Command::Build {
             path,
             optimization,
+            thin_lto,
             backend,
             output,
             emit_ir,
@@ -398,6 +404,7 @@ async fn main() -> Result<()> {
         } => run_build(
             &path,
             &optimization,
+            thin_lto,
             backend,
             output.as_deref(),
             emit_ir,
@@ -411,11 +418,13 @@ async fn main() -> Result<()> {
         Command::Run {
             path,
             optimization,
+            thin_lto,
             query_db,
             args,
         } => run_build(
             &path,
             &optimization,
+            thin_lto,
             BackendArg::Llvm,
             None,
             false,
@@ -772,9 +781,11 @@ fn run_project_check(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_project_build(
     path: &PathBuf,
     optimization: &str,
+    thin_lto: bool,
     output_path: Option<&std::path::Path>,
     run: bool,
     root: &std::path::Path,
@@ -804,6 +815,7 @@ fn run_project_build(
         opt_level,
         debug_info: matches!(opt_level, OptLevel::O0),
         target: "host".to_string(),
+        thin_lto,
         ..CodegenOptions::default()
     };
     let executable = output_path
@@ -924,6 +936,7 @@ fn project_action_key(
 fn run_build(
     path: &PathBuf,
     optimization: &str,
+    thin_lto: bool,
     backend: BackendArg,
     output_path: Option<&std::path::Path>,
     emit_ir: bool,
@@ -937,6 +950,16 @@ fn run_build(
     if remote && server.is_none() {
         anyhow::bail!("--remote requires --server");
     }
+    if thin_lto && remote {
+        anyhow::bail!("--thin-lto is not supported for remote actions yet");
+    }
+    let opt_level = parse_opt_level(optimization)?;
+    if thin_lto && matches!(opt_level, OptLevel::O0) {
+        anyhow::bail!("--thin-lto requires -O1 or higher");
+    }
+    if thin_lto && matches!(backend, BackendArg::Stub) {
+        anyhow::bail!("--thin-lto requires the LLVM backend");
+    }
     if path.is_dir() {
         if matches!(backend, BackendArg::Stub) {
             anyhow::bail!("project builds require the LLVM backend");
@@ -947,6 +970,7 @@ fn run_build(
         return run_project_build(
             path,
             optimization,
+            thin_lto,
             output_path,
             run,
             root,
@@ -978,6 +1002,7 @@ fn run_build(
         opt_level,
         debug_info: matches!(opt_level, OptLevel::O0),
         target: compiler.fingerprint.target.triple.clone(),
+        thin_lto,
         ..CodegenOptions::default()
     };
     let source = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
@@ -996,13 +1021,16 @@ fn run_build(
     let source_hash = cache.put(&source)?;
     let interface_hash = interface.interface_content_hash();
     let interface_object = cache.put(&interface.to_bytes()?)?;
-    let codegen_flags = match &options.debug_map {
+    let mut codegen_flags = match &options.debug_map {
         Some(map) => vec![format!(
             "debug-map:{}",
             ContentHash::new(hash_canonical_json(map).unwrap_or_default())
         )],
         None => Vec::new(),
     };
+    if options.thin_lto {
+        codegen_flags.push("thin-lto".to_string());
+    }
     let key = compiler
         .action_key(
             ActionKind::Codegen,
@@ -2094,6 +2122,44 @@ mod tests {
     }
 
     #[test]
+    fn thin_lto_cli_rejects_debug_and_stub_backends() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("hello.sqi");
+        std::fs::write(&source, "module demo; fn main() -> i32 { 0 }").unwrap();
+        let root = directory.path().join("cache");
+        assert!(run_build(
+            &source,
+            "debug",
+            true,
+            BackendArg::Llvm,
+            None,
+            false,
+            false,
+            None,
+            false,
+            &root,
+            None,
+            &[],
+        )
+        .is_err());
+        assert!(run_build(
+            &source,
+            "release",
+            true,
+            BackendArg::Stub,
+            None,
+            false,
+            false,
+            None,
+            false,
+            &root,
+            None,
+            &[],
+        )
+        .is_err());
+    }
+
+    #[test]
     fn dbg_cli_rejects_invalid_source() {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("bad.sqi");
@@ -2278,6 +2344,7 @@ mod tests {
             run_build(
                 &client_source,
                 "release",
+                false,
                 BackendArg::Llvm,
                 Some(&client_output),
                 false,

@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (27 crates)
-total tests: 441
+total tests: 444
 ```
 
 Coverage includes:
@@ -86,6 +86,8 @@ Coverage includes:
   relocatable bundles;
 - DWARF debug info with local variables, macOS dSYM generation and LLDB
   breakpoint/stack/variable verification through `saqdbg`;
+- optional ThinLTO bitcode objects, cached summaries and a ThinLTO-aware
+  project link path;
 - async task spawn on a work-stealing pool, join/result propagation,
   cooperative cancellation, global shutdown, task async drop and thread-local
   effect handler isolation;
@@ -2225,7 +2227,8 @@ New coverage:
 - `rejects_missing_and_invalid_inputs`
 - `lldb_args_include_breakpoint_run_and_quit`
 - `dbg_cli_builds_dsym_and_stops_at_a_breakpoint`
-- `dbg_cli_rejects_invalid_source`\n- `debug_link_cache_copies_dsym_to_each_output`
+- `dbg_cli_rejects_invalid_source`
+- `debug_link_cache_copies_dsym_to_each_output`
 
 `scripts/check.sh` adds a debug smoke test that builds through `saq dbg`,
 checks `Breakpoint 1`, `hello.sqi:10` and DWARF `DW_TAG_subprogram` /
@@ -2238,6 +2241,90 @@ are compiled but currently lack their own `DISubprogram`, so async body
 breakpoints are unsupported; Windows PDB, split DWARF and Saqima-aware
 async/await pretty printers are not implemented; the final static link still
 reads module objects/bundles.
+
+## 4ad. ThinLTO
+
+`--thin-lto` makes project and single-file codegen emit LLVM bitcode objects
+(with ThinLTO summaries) and links with `-flto=thin`:
+
+```text
+$ saq build /tmp/thin-proj --optimization release --thin-lto \\
+      --root /tmp/thin-proj-root --output /tmp/thin-proj-bin
+project link: mode=thin-lto reused=false changed=3 bundled=0 ...
+output: /tmp/thin-proj-bin
+
+$ file /tmp/thin-proj-root/project-modules/obj/*.o
+...: LLVM bitcode, wrapper
+...: LLVM bitcode, wrapper
+...: LLVM bitcode, wrapper
+
+$ /tmp/thin-proj-bin; echo $?
+42
+```
+
+The object cache key includes `CodegenOptions { thin_lto: true, ... }`. An
+unchanged second build reuses the cached executable; a private edit to `lib`
+recompiles only `lib` but performs a full ThinLTO link over the cached bitcode
+objects:
+
+```text
+$ saq build /tmp/thin-proj --optimization release --thin-lto ...
+project cache: hit (/tmp/thin-proj-root/project-build/...)
+
+# edit lib::helper 1 -> 2
+$ saq build /tmp/thin-proj --optimization release --thin-lto ...
+module codegen: ir reused=0 emitted=3 objects reused=2 compiled=1
+project link: mode=thin-lto reused=false changed=1 bundled=0 bundle_reused=false
+$ /tmp/thin-proj-bin; echo $?
+43
+```
+
+ThinLTO deliberately skips the native `clang -r` unchanged-module bundle: the
+bundle would be a native object and lose the ThinLTO summaries. The cached
+bitcode objects are linked together, so cross-module optimization still sees
+all summaries. Link keys include the object identities, `CodegenOptions` and
+compiler version.
+
+Negative cases:
+
+```text
+$ saq build examples/hello.sqi --optimization debug --thin-lto
+Error: --thin-lto requires -O1 or higher
+
+$ saq build examples/hello.sqi --optimization release --thin-lto \\
+      --remote --server http://127.0.0.1:7878
+Error: --thin-lto is not supported for remote actions yet
+```
+
+Evidence:
+
+```text
+$ cargo test -p saqima-driver --quiet builds_thin_lto
+running 2 tests
+..
+test result: ok. 2 passed
+```
+
+Coverage:
+
+- `builds_thin_lto_project_through_direct_ir_link`
+- `builds_thin_lto_objects_and_relinks_changed_modules`
+- `thin_lto_cli_rejects_debug_and_stub_backends`
+
+The test asserts bitcode objects, `mode=thin-lto`, one recompiled module after a
+private edit, and the updated executable result. `scripts/check.sh` adds:
+
+```text
+==> ThinLTO smoke test
+project link: mode=thin-lto reused=false changed=2 bundled=0 ...
+```
+
+It also asserts the built project exits 42 and that cached objects are LLVM
+bitcode.
+
+Limitations: no persisted ThinLTO index beyond the cached bitcode wrappers, no
+distributed ThinLTO, no debug/O0 ThinLTO, and the final native link is not
+incremental. ThinLTO is internal and must not cross a stable-ABI boundary.
 
 ## 5. Global Manager end-to-end
 
@@ -2342,7 +2429,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 27 workspace crates
-~44,900 lines of Rust
+~45,600 lines of Rust
 ```
 
 ## 7. What this does not prove

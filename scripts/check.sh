@@ -105,6 +105,18 @@ cargo run --quiet -p saqima-cli -- test examples/tests.sqi \
 cargo run --quiet -p saqima-cli -- test examples/tests.sqi \
   --cache-root /tmp/saqima-check-test-cache
 
+echo "==> ThinLTO smoke test"
+rm -rf /tmp/saqima-check-thin-root /tmp/saqima-check-thin-bin
+cargo run --quiet -p saqima-cli -- build examples/project \
+  --optimization release --thin-lto \
+  --root /tmp/saqima-check-thin-root --output /tmp/saqima-check-thin-bin
+set +e
+/tmp/saqima-check-thin-bin
+thin_status=$?
+set -e
+test "$thin_status" -eq 42
+file /tmp/saqima-check-thin-root/project-modules/obj/*.o | grep -q "LLVM bitcode"
+
 echo "==> debug info and LLDB smoke test"
 if command -v dwarfdump >/dev/null 2>&1 && command -v lldb >/dev/null 2>&1; then
   rm -rf /tmp/saqima-check-debug /tmp/saqima-check-debug.dSYM

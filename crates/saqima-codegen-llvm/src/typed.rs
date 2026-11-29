@@ -116,6 +116,7 @@ pub fn compile_ir_text_to_executable(
         .arg(output)
         .arg(opt_flag(options.opt_level))
         .arg(debug_flag(options))
+        .push_lto(options)
         .arg("-pthread")
         .arg("-Wno-override-module")
         .output()
@@ -156,6 +157,7 @@ pub fn link_llvm_ir(
         .arg(output)
         .arg(opt_flag(options.opt_level))
         .arg(debug_flag(options))
+        .push_lto(options)
         .arg("-pthread")
         .arg("-Wno-override-module");
     let output = command
@@ -194,6 +196,7 @@ pub fn link_relocatable_objects(
         .arg(output)
         .arg(opt_flag(options.opt_level))
         .arg(debug_flag(options))
+        .push_lto(options)
         .arg("-Wno-override-module")
         .arg("-Wno-unused-command-line-argument");
     let result = command
@@ -225,8 +228,16 @@ pub fn link_object_files(
     let debug = options.debug_info && options.emit_debug_symbols && cfg!(target_os = "macos");
     let runtime_objects = if debug {
         Some((
-            compile_runtime_object(&multishot_path, &output.with_extension("multishot.o"))?,
-            compile_runtime_object(&tasks_path, &output.with_extension("tasks.o"))?,
+            compile_runtime_object(
+                &multishot_path,
+                &output.with_extension("multishot.o"),
+                options.thin_lto,
+            )?,
+            compile_runtime_object(
+                &tasks_path,
+                &output.with_extension("tasks.o"),
+                options.thin_lto,
+            )?,
         ))
     } else {
         None
@@ -268,6 +279,7 @@ pub fn link_object_files(
         .arg(output)
         .arg(opt_flag(options.opt_level))
         .arg(debug_flag(options))
+        .push_lto(options)
         .arg("-pthread")
         .arg("-Wno-override-module");
     let result = command
@@ -291,15 +303,24 @@ pub fn link_object_files(
     result
 }
 
-fn compile_runtime_object(source: &Path, output: &Path) -> Result<PathBuf, CodegenError> {
-    let result = Command::new(clang_binary())
+fn compile_runtime_object(
+    source: &Path,
+    output: &Path,
+    thin_lto: bool,
+) -> Result<PathBuf, CodegenError> {
+    let mut command = Command::new(clang_binary());
+    command
         .arg("-c")
         .arg(source)
         .arg("-o")
         .arg(output)
         .arg("-O0")
         .arg("-g0")
-        .arg("-Wno-unused-command-line-argument")
+        .arg("-Wno-unused-command-line-argument");
+    if thin_lto {
+        command.arg("-flto=thin");
+    }
+    let result = command
         .output()
         .map_err(|error| CodegenError::Io(error.to_string()))?;
     if !result.status.success() {
@@ -339,6 +360,7 @@ pub fn compile_ir_text_to_object(
         .arg(output)
         .arg(opt_flag(options.opt_level))
         .arg(debug_flag(options))
+        .push_lto(options)
         .arg("-Wno-override-module")
         .output()
         .map_err(|error| CodegenError::Io(error.to_string()))?;
@@ -358,6 +380,19 @@ fn clang_binary() -> String {
 
 fn opt_flag(opt: OptLevel) -> String {
     format!("-O{}", opt.as_str())
+}
+
+trait LtoCommand {
+    fn push_lto(&mut self, options: &CodegenOptions) -> &mut Self;
+}
+
+impl LtoCommand for Command {
+    fn push_lto(&mut self, options: &CodegenOptions) -> &mut Self {
+        if options.thin_lto {
+            self.arg("-flto=thin");
+        }
+        self
+    }
 }
 
 fn debug_flag(options: &CodegenOptions) -> &'static str {

@@ -183,9 +183,10 @@ machines without LLVM.
    Windows. Debug info paths must be remapped to be reproducible.
 6. **Determinism.** Set `SOURCE_DATE_EPOCH`, use deterministic archives, avoid
    timestamps and absolute paths, and pass a stable random seed.
-7. **ThinLTO.** Optional and off by default at the stable boundary. When
-   enabled, cache the ThinLTO index and summaries; treat them as
-   compiler-version-specific.
+7. **ThinLTO.** Optional and off by default at the stable boundary. `--thin-lto`
+   emits bitcode objects with summaries and links with `-flto=thin`; the
+   object/link caches carry the compiler version. ThinLTO is not used across a
+   stable ABI boundary.
 
 ### Real backend and stub backend
 

@@ -177,6 +177,20 @@ graph records
 public signature or struct layout edit re-enters importers and re-checks only
 bodies that recorded the changed item.
 
+### ThinLTO project builds
+
+`Project::build_checked_cached` honors `CodegenOptions.thin_lto`. Each module
+object becomes an LLVM bitcode wrapper with a ThinLTO summary; object and IR
+cache keys include the option. When the project changes, all bitcode objects
+are passed to `link_object_files` with `-flto=thin`; the native `clang -r`
+unchanged-module bundle is skipped because it would discard summaries. An
+unchanged object identity set still restores the cached executable. The reuse
+report uses `link_mode = "thin-lto"` (or `"reused"`).
+
+`--thin-lto` requires `-O1` or higher, is rejected for remote actions, and is
+not combined with debug/O0 builds. There is no persisted ThinLTO index beyond
+the cached bitcode wrapper and no distributed ThinLTO.
+
 ## Error handling
 
 | Error | Example |
@@ -209,7 +223,8 @@ All errors carry the module/path context; the CLI exits non-zero.
    bundles and the final executable. An unchanged project reuses the executable;
    a changed subset relinks the changed objects plus a cached unchanged bundle.
    The module cache has no GC yet (delete `<root>/project-modules` to reclaim
-   it), and the final static link still reads the bundle.
+   it), and the final static link still reads the bundle. ThinLTO relinks all
+   bitcode objects on any change; it does not use the native bundle path.
 7. Project builds are local; the Global Manager shared-cache path is currently
    used by single-file builds.
 

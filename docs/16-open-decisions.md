@@ -79,6 +79,10 @@ single largest scope reduction and should be protected.
 inside a build graph with an identical compiler fingerprint. Cache the ThinLTO
 index with the same key rules as other compiler-version-specific artifacts.
 
+**Implemented:** `--thin-lto` emits cached bitcode wrappers containing the
+summaries and links with `-flto=thin`. The option is part of codegen/object/link
+identities and is rejected for debug/O0 and remote actions.
+
 ## 6. Coordinator API scope
 
 **Options:**

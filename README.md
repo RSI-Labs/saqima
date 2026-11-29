@@ -40,7 +40,7 @@ Rust workspace that proves the architecture end to end:
 - static trait bounds, multi-trait `&dyn A + B` dispatch, supertrait upcasting, associated-type/GAT projections, `dyn Trait<Item = ...>` bindings and generic impl dynamic-dispatch targets;
 - thread-local runtime effect handlers, one-shot and stackful cross-function/module multi-shot (`resume`);
 - async functions as resumable state machines with `spawn`/`await`/`cancel`, a work-stealing executor, global shutdown, task async drop, join/result propagation and cooperative cancellation;
-- canonical `saqfmt` formatting with comment/doc-comment preservation, a stable-rule-ID `saqlint` linter, a parallel `saq test` runner with hermetic result caching, `saqdoc` public-interface docs (JSON/HTML) and `saqdbg` DWARF/dSYM LLDB debugging;
+- canonical `saqfmt` formatting with comment/doc-comment preservation, a stable-rule-ID `saqlint` linter, a parallel `saq test` runner with hermetic result caching, `saqdoc` public-interface docs (JSON/HTML), `saqdbg` DWARF/dSYM LLDB debugging and optional ThinLTO project builds;
 - versioned canonical IR, per-function hashes and a persistent SQLite query database with per-function dependency body-check skipping, function-granular reuse, project-wide module/function dependency caches, IR-keyed codegen caching and LRU quotas;
 - project-level multi-module loading, ordering, interface hashes and linking, with executable reuse and cached unchanged-module relocatable bundles;
 - runtime `block_on` and capability vocabulary;
