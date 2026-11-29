@@ -92,7 +92,7 @@ Status values:
 | Part VI | effects/handlers | docs/04, 05 | syntax; checker/handlers planned |
 | Part VII | async/threads/tasks/processes | docs/04, 05, 10 | syntax + handle ABI; runtime planned |
 | Part VIII | control flow/patterns/defer | docs/04, crates/saqima-parser | parser done; typeck planned |
-| Part IX | modules/packages | docs/04, 09, 22 | project multi-module builds, generic structs/enums/methods and receivers, imported generic methods/bodies, private helper closure, manifest, resolver and registry done |
+| Part IX | modules/packages | docs/04, 09, 22 | project multi-module builds, generic structs/enums/methods and receivers, trait bounds, enum struct payloads, imported bodies, private helper closure, manifest, resolver and registry done |
 | Part X | stable ABI | docs/05 | model + compatibility checker; conformance P6 |
 | Part XI | compiler pipeline/LLVM | docs/03, crates/saqima-codegen-llvm | frontend/typeck/LLVM subset done; canonical IR/query DB planned |
 | Part XII | global artifact system | docs/06, 07 | done (v0) |
@@ -103,7 +103,7 @@ Status values:
 | Part XVII | diagnostics/LSP/agent interface | docs/03, 11, crates/saqima-lsp | diagnostics + JSON-RPC done; navigation stubs |
 | Part XVIII | runtime/platform | docs/10, crates/saqima-runtime | block_on done |
 | Part XIX | versioning | docs/05, crates/saqima-common | constants done |
-| Part XX | testing/conformance | docs/13 | 150 tests; full conformance suites planned |
+| Part XX | testing/conformance | docs/13 | 162 tests; full conformance suites planned |
 | Part XXI | example program | examples/hello.sqi | subset done |
 | Part XXII | roadmap | docs/14 | done |
 | Part XXIII | decisions/deferred | docs/16 | done |

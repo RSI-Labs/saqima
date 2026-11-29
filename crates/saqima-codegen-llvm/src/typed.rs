@@ -139,7 +139,8 @@ struct StructInstance {
 }
 
 struct EnumInstance {
-    variants: Vec<saqima_typeck::VariantInfo>,
+    name: String,
+    args: Vec<Ty>,
 }
 
 struct Emitter<'a> {
@@ -323,7 +324,10 @@ impl<'a> Emitter<'a> {
                                 queue.push(field.clone());
                             }
                         }
-                        entry.insert(EnumInstance { variants });
+                        entry.insert(EnumInstance {
+                            name: name.clone(),
+                            args: args.clone(),
+                        });
                     }
                 } else {
                     return Err(CodegenError::Unsupported(format!(
@@ -357,26 +361,11 @@ impl<'a> Emitter<'a> {
                 .push_str(&format!("%struct.{key} = type {{ {fields} }}\n"));
         }
         for (key, instance) in &self.enum_instances {
-            let slots = instance
-                .variants
-                .iter()
-                .map(|variant| variant.fields.len())
-                .max()
-                .unwrap_or(0)
-                .max(1);
-            for variant in &instance.variants {
-                for field in &variant.fields {
-                    if !is_payload_slot(field) {
-                        return Err(CodegenError::Unsupported(format!(
-                            "generic enum payload type `{}` is not supported",
-                            field.display()
-                        )));
-                    }
-                }
-            }
+            let (payload_size, _, _) =
+                enum_payload_layout(self.program, &instance.name, &instance.args)?;
             self.out.push_str(&format!(
-                "%enum.{key} = type {{ i32, [{} x i64] }}\n",
-                slots
+                "%enum.{key} = type {{ i32, [4 x i8], [{} x i8] }}\n",
+                payload_size.max(1)
             ));
         }
         self.out.push('\n');
@@ -404,27 +393,11 @@ impl<'a> Emitter<'a> {
             if !info.generic_params.is_empty() {
                 continue;
             }
-            let slots = info
-                .variants
-                .iter()
-                .map(|variant| variant.fields.len())
-                .max()
-                .unwrap_or(0)
-                .max(1);
-            for variant in &info.variants {
-                for field in &variant.fields {
-                    if !is_payload_slot(field) {
-                        return Err(CodegenError::Unsupported(format!(
-                            "enum `{name}` has a payload field of type `{}`; only scalar/pointer payloads are supported",
-                            field.display()
-                        )));
-                    }
-                }
-            }
+            let (payload_size, _, _) = enum_payload_layout(self.program, name, &[])?;
             self.out.push_str(&format!(
-                "%enum.{} = type {{ i32, [{} x i64] }}\n",
+                "%enum.{} = type {{ i32, [4 x i8], [{} x i8] }}\n",
                 sanitize(name),
-                slots
+                payload_size.max(1)
             ));
         }
         self.out.push('\n');
@@ -943,7 +916,7 @@ impl<'a> Emitter<'a> {
             }
             TypedExprKind::EnumInit {
                 enum_name,
-                type_args: _,
+                type_args,
                 variant,
                 fields,
             } => {
@@ -957,6 +930,15 @@ impl<'a> Emitter<'a> {
                     .iter()
                     .position(|candidate| candidate.name == *variant)
                     .ok_or_else(|| CodegenError::Unsupported("unknown variant".into()))?;
+                let args: Vec<Ty> = match &expr.ty {
+                    Ty::Generic(_, args) => args.clone(),
+                    _ => type_args.clone(),
+                };
+                let (_, _, layouts) = enum_payload_layout(self.program, enum_name, &args)?;
+                let offsets = layouts
+                    .get(index)
+                    .cloned()
+                    .ok_or_else(|| CodegenError::Unsupported("unknown variant".into()))?;
                 let enum_ty = self.llvm_ty(&expr.ty)?;
                 let slot = self.new_temp();
                 self.out.push_str(&format!("  {slot} = alloca {enum_ty}\n"));
@@ -966,15 +948,24 @@ impl<'a> Emitter<'a> {
                 ));
                 self.out
                     .push_str(&format!("  store i32 {index}, ptr {tag_ptr}\n"));
+                let payload_ptr = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {payload_ptr} = getelementptr inbounds {enum_ty}, ptr {slot}, i32 0, i32 2\n"
+                ));
                 for (field_index, field) in fields.iter().enumerate() {
                     let value = self.gen_expr(field)?;
-                    let payload = self.encode_i64(&value)?;
-                    let payload_ptr = self.new_temp();
+                    let (_, offset) = offsets.get(field_index).cloned().ok_or_else(|| {
+                        CodegenError::Unsupported("missing enum payload field".into())
+                    })?;
+                    let field_ty = self.llvm_ty(&value.ty)?;
+                    let field_ptr = self.new_temp();
                     self.out.push_str(&format!(
-                        "  {payload_ptr} = getelementptr inbounds {enum_ty}, ptr {slot}, i32 0, i32 1, i32 {field_index}\n"
+                        "  {field_ptr} = getelementptr inbounds i8, ptr {payload_ptr}, i64 {offset}\n"
                     ));
-                    self.out
-                        .push_str(&format!("  store i64 {payload}, ptr {payload_ptr}\n"));
+                    self.out.push_str(&format!(
+                        "  store {field_ty} {}, ptr {field_ptr}, align 1\n",
+                        value.operand
+                    ));
                 }
                 let temp = self.new_temp();
                 self.out
@@ -1174,9 +1165,12 @@ impl<'a> Emitter<'a> {
                     ));
                 }
             }
-            if let TypedPattern::EnumVariant { fields, .. } = &arm.pattern {
+            if let TypedPattern::EnumVariant {
+                variant, fields, ..
+            } = &arm.pattern
+            {
                 if let Some((slot, enum_ty)) = &enum_slot {
-                    self.bind_enum_payloads(slot, enum_ty, fields)?;
+                    self.bind_enum_payloads(slot, &scrutinee_value.ty, enum_ty, variant, fields)?;
                 }
             }
             let value = self.gen_expr(&arm.body)?;
@@ -1212,7 +1206,7 @@ impl<'a> Emitter<'a> {
 
     fn gen_try(&mut self, inner: &TypedExpr, result_ty: &Ty) -> Result<Value, CodegenError> {
         let value = self.gen_expr(inner)?;
-        let Ty::Enum(enum_name) = &value.ty else {
+        let Some((enum_name, enum_args)) = enum_parts(&value.ty) else {
             return Err(CodegenError::Unsupported(
                 "`?` on a non-enum expression".into(),
             ));
@@ -1220,20 +1214,23 @@ impl<'a> Emitter<'a> {
         let info = self
             .program
             .enums
-            .get(enum_name)
+            .get(&enum_name)
             .ok_or_else(|| CodegenError::Unsupported("unknown enum".into()))?;
-        let ok_index = info
-            .variants
+        let variants = if info.generic_params.is_empty() {
+            info.variants.clone()
+        } else {
+            instantiate_enum_variants(info, &enum_args)?
+        };
+        let ok_index = variants
             .iter()
             .position(|variant| variant.name == "Ok")
             .ok_or_else(|| CodegenError::Unsupported("`?` requires an `Ok` variant".into()))?;
-        let ok_ty = info
-            .variants
+        let ok_ty = variants
             .get(ok_index)
             .and_then(|variant| variant.fields.first())
             .cloned()
             .unwrap_or(Ty::Unit);
-        if info.variant("Err").is_none() {
+        if variants.iter().all(|variant| variant.name != "Err") {
             return Err(CodegenError::Unsupported(
                 "`?` requires an `Err` variant".into(),
             ));
@@ -1284,14 +1281,25 @@ impl<'a> Emitter<'a> {
         self.out.push_str(&format!("{ok_label}:\n"));
         self.terminated = false;
         if let Some((result_slot, result_llvm_ty)) = &result_slot {
+            let (_, _, layouts) = enum_payload_layout(self.program, &enum_name, &enum_args)?;
+            let offset = layouts
+                .get(ok_index)
+                .and_then(|layout| layout.first())
+                .map(|(_, offset)| *offset)
+                .unwrap_or(0);
+            let payload_base = self.new_temp();
+            self.out.push_str(&format!(
+                "  {payload_base} = getelementptr inbounds {enum_ty}, ptr {slot}, i32 0, i32 2\n"
+            ));
             let payload_ptr = self.new_temp();
             self.out.push_str(&format!(
-                "  {payload_ptr} = getelementptr inbounds {enum_ty}, ptr {slot}, i32 0, i32 1, i32 0\n"
+                "  {payload_ptr} = getelementptr inbounds i8, ptr {payload_base}, i64 {offset}\n"
             ));
-            let bits = self.new_temp();
-            self.out
-                .push_str(&format!("  {bits} = load i64, ptr {payload_ptr}\n"));
-            let converted = self.decode_i64(&bits, &ok_ty)?;
+            let ok_llvm_ty = self.llvm_ty(&ok_ty)?;
+            let converted = self.new_temp();
+            self.out.push_str(&format!(
+                "  {converted} = load {ok_llvm_ty}, ptr {payload_ptr}, align 1\n"
+            ));
             self.out.push_str(&format!(
                 "  store {result_llvm_ty} {converted}, ptr {result_slot}\n"
             ));
@@ -1399,25 +1407,55 @@ impl<'a> Emitter<'a> {
     fn bind_enum_payloads(
         &mut self,
         enum_slot: &str,
+        scrutinee_ty: &Ty,
         enum_ty: &str,
+        variant: &str,
         fields: &[TypedPattern],
     ) -> Result<(), CodegenError> {
-        for (index, pattern) in fields.iter().enumerate() {
+        let Some((enum_name, enum_args)) = enum_parts(scrutinee_ty) else {
+            return Err(CodegenError::Unsupported(
+                "enum payload binding on a non-enum".into(),
+            ));
+        };
+        let info = self
+            .program
+            .enums
+            .get(&enum_name)
+            .ok_or_else(|| CodegenError::Unsupported("unknown enum".into()))?;
+        let index = info
+            .variants
+            .iter()
+            .position(|candidate| candidate.name == variant)
+            .ok_or_else(|| CodegenError::Unsupported("unknown variant".into()))?;
+        let (_, _, layouts) = enum_payload_layout(self.program, &enum_name, &enum_args)?;
+        let offsets = layouts
+            .get(index)
+            .cloned()
+            .ok_or_else(|| CodegenError::Unsupported("unknown variant".into()))?;
+        let payload_base = self.new_temp();
+        self.out.push_str(&format!(
+            "  {payload_base} = getelementptr inbounds {enum_ty}, ptr {enum_slot}, i32 0, i32 2\n"
+        ));
+        for (field_index, pattern) in fields.iter().enumerate() {
             match pattern {
                 TypedPattern::Wildcard => {}
                 TypedPattern::Binding(local) => {
                     let Some((local_slot, local_ty)) = self.locals.get(local).cloned() else {
                         continue;
                     };
+                    let offset = offsets
+                        .get(field_index)
+                        .map(|(_, offset)| *offset)
+                        .unwrap_or(0);
                     let payload_ptr = self.new_temp();
                     self.out.push_str(&format!(
-                        "  {payload_ptr} = getelementptr inbounds {enum_ty}, ptr {enum_slot}, i32 0, i32 1, i32 {index}\n"
+                        "  {payload_ptr} = getelementptr inbounds i8, ptr {payload_base}, i64 {offset}\n"
                     ));
-                    let bits = self.new_temp();
-                    self.out
-                        .push_str(&format!("  {bits} = load i64, ptr {payload_ptr}\n"));
-                    let value = self.decode_i64(&bits, &local_ty)?;
                     let local_llvm_ty = self.llvm_ty(&local_ty)?;
+                    let value = self.new_temp();
+                    self.out.push_str(&format!(
+                        "  {value} = load {local_llvm_ty}, ptr {payload_ptr}, align 1\n"
+                    ));
                     self.out.push_str(&format!(
                         "  store {local_llvm_ty} {value}, ptr {local_slot}\n"
                     ));
@@ -1478,55 +1516,6 @@ impl<'a> Emitter<'a> {
                     "  {temp} = ptrtoint ptr {} to i64\n",
                     value.operand
                 ));
-                Ok(temp)
-            }
-            other => Err(CodegenError::Unsupported(format!(
-                "enum payload of type `{}`",
-                other.display()
-            ))),
-        }
-    }
-
-    fn decode_i64(&mut self, bits: &str, ty: &Ty) -> Result<String, CodegenError> {
-        let temp = self.new_temp();
-        match ty {
-            Ty::I64 | Ty::U64 | Ty::Usize | Ty::Isize => Ok(bits.to_string()),
-            Ty::I8 | Ty::U8 => {
-                self.out
-                    .push_str(&format!("  {temp} = trunc i64 {bits} to i8\n"));
-                Ok(temp)
-            }
-            Ty::I16 | Ty::U16 => {
-                self.out
-                    .push_str(&format!("  {temp} = trunc i64 {bits} to i16\n"));
-                Ok(temp)
-            }
-            Ty::I32 | Ty::U32 | Ty::Char => {
-                self.out
-                    .push_str(&format!("  {temp} = trunc i64 {bits} to i32\n"));
-                Ok(temp)
-            }
-            Ty::Bool => {
-                self.out
-                    .push_str(&format!("  {temp} = trunc i64 {bits} to i1\n"));
-                Ok(temp)
-            }
-            Ty::F64 => {
-                self.out
-                    .push_str(&format!("  {temp} = bitcast i64 {bits} to double\n"));
-                Ok(temp)
-            }
-            Ty::F32 => {
-                let narrowed = self.new_temp();
-                self.out
-                    .push_str(&format!("  {narrowed} = trunc i64 {bits} to i32\n"));
-                self.out
-                    .push_str(&format!("  {temp} = bitcast i32 {narrowed} to float\n"));
-                Ok(temp)
-            }
-            Ty::String | Ty::Str | Ty::Ref { .. } | Ty::Ptr { .. } | Ty::Fn { .. } => {
-                self.out
-                    .push_str(&format!("  {temp} = inttoptr i64 {bits} to ptr\n"));
                 Ok(temp)
             }
             other => Err(CodegenError::Unsupported(format!(
@@ -2029,6 +2018,7 @@ struct FunctionResolver {
     resolved: BTreeMap<String, TypedFunction>,
     queue: Vec<TypedFunction>,
     local_module: String,
+    trait_impl_modules: BTreeMap<String, String>,
 }
 
 impl FunctionResolver {
@@ -2137,6 +2127,7 @@ fn resolve_program(
         resolved: BTreeMap::new(),
         queue: seeds,
         local_module: program.module.clone(),
+        trait_impl_modules: program.trait_impl_modules.clone(),
     };
 
     while let Some(mut function) = resolver.queue.pop() {
@@ -2189,8 +2180,54 @@ fn rewrite_expr(expr: &mut TypedExpr, resolver: &mut FunctionResolver) -> Result
             args,
             type_args,
         } => {
-            for arg in args {
+            for arg in &mut *args {
                 rewrite_expr(arg, resolver)?;
+            }
+            if module.is_empty() && function.matches("::").count() == 2 {
+                let parts: Vec<&str> = function.split("::").collect();
+                if parts.len() == 3 {
+                    let trait_name = parts[1];
+                    let method = parts[2];
+                    if let Some(receiver) = args.first() {
+                        if let Some(head) = concrete_type_name(&receiver.ty) {
+                            let exact = format!("{trait_name}|{}", receiver.ty.display());
+                            let head_key = format!("{trait_name}|{head}");
+                            let definition_module = resolver
+                                .trait_impl_modules
+                                .get(&exact)
+                                .cloned()
+                                .or_else(|| resolver.trait_impl_modules.get(&head_key).cloned())
+                                .unwrap_or_else(|| resolver.local_module.clone());
+                            *module = definition_module.clone();
+                            *function = format!("{head}::{method}");
+                            let method_key = function.clone();
+                            let method_is_generic = resolver
+                                .definitions
+                                .get(&(definition_module.clone(), method_key.clone()))
+                                .map(|definition| !definition.generic_params.is_empty())
+                                .unwrap_or(false);
+                            if method_is_generic {
+                                let receiver_args = generic_type_args(&receiver.ty);
+                                if let Some(receiver_args) = receiver_args {
+                                    let definition_param_count = resolver
+                                        .definitions
+                                        .get(&(definition_module.clone(), method_key.clone()))
+                                        .map(|definition| definition.generic_params.len())
+                                        .unwrap_or(0);
+                                    if definition_param_count == receiver_args.len() {
+                                        let specialized = resolver.specialize(
+                                            &definition_module,
+                                            &method_key,
+                                            &receiver_args,
+                                        )?;
+                                        *function = specialized;
+                                        *module = resolver.local_module.clone();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             if !type_args.is_empty() {
                 let specialized = resolver.specialize(module, function, type_args)?;
@@ -2276,6 +2313,150 @@ fn rewrite_expr(expr: &mut TypedExpr, resolver: &mut FunctionResolver) -> Result
         | TypedExprKind::Error => {}
     }
     Ok(())
+}
+
+fn generic_type_args(ty: &Ty) -> Option<Vec<Ty>> {
+    match ty {
+        Ty::Generic(_, args) => Some(args.clone()),
+        Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => generic_type_args(inner),
+        _ => None,
+    }
+}
+
+fn concrete_type_name(ty: &Ty) -> Option<String> {
+    match ty {
+        Ty::Struct(name) | Ty::Enum(name) | Ty::Generic(name, _) => Some(name.clone()),
+        Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => concrete_type_name(inner),
+        _ => None,
+    }
+}
+
+fn enum_parts(ty: &Ty) -> Option<(String, Vec<Ty>)> {
+    match ty {
+        Ty::Enum(name) => Some((name.clone(), Vec::new())),
+        Ty::Generic(name, args) => Some((name.clone(), args.clone())),
+        _ => None,
+    }
+}
+
+fn align_up(value: usize, align: usize) -> usize {
+    if align <= 1 {
+        value
+    } else {
+        value.div_ceil(align) * align
+    }
+}
+
+fn type_size_align(program: &TypedProgram, ty: &Ty) -> Result<(usize, usize), CodegenError> {
+    Ok(match ty {
+        Ty::Unit | Ty::Bool | Ty::I8 | Ty::U8 => (1, 1),
+        Ty::I16 | Ty::U16 => (2, 2),
+        Ty::I32 | Ty::U32 | Ty::F32 | Ty::Char => (4, 4),
+        Ty::I64 | Ty::U64 | Ty::Usize | Ty::Isize | Ty::F64 => (8, 8),
+        Ty::String | Ty::Str | Ty::Ref { .. } | Ty::Ptr { .. } | Ty::Fn { .. } => (8, 8),
+        Ty::Array(element, len) => {
+            let (size, align) = type_size_align(program, element)?;
+            (align_up(size, align) * len, align)
+        }
+        Ty::Struct(name) => {
+            let (size, align, _) = struct_layout(program, name, &[])?;
+            (size, align)
+        }
+        Ty::Generic(name, args) => {
+            if program.structs.contains_key(name) {
+                let (size, align, _) = struct_layout(program, name, args)?;
+                (size, align)
+            } else {
+                return Err(CodegenError::Unsupported(format!(
+                    "nested enum payload `{name}` is not supported yet"
+                )));
+            }
+        }
+        Ty::Enum(_) => {
+            return Err(CodegenError::Unsupported(
+                "nested enum payloads are not supported yet".into(),
+            ));
+        }
+        Ty::I128 | Ty::U128 => {
+            return Err(CodegenError::Unsupported(
+                "128-bit enum payloads are not supported yet".into(),
+            ));
+        }
+        Ty::Param(name) => {
+            return Err(CodegenError::Unsupported(format!(
+                "unresolved type parameter `{name}` in enum payload"
+            )));
+        }
+        Ty::Never | Ty::Error => {
+            return Err(CodegenError::Unsupported(
+                "invalid enum payload type".into(),
+            ));
+        }
+    })
+}
+
+fn struct_layout(
+    program: &TypedProgram,
+    name: &str,
+    args: &[Ty],
+) -> Result<(usize, usize, Vec<usize>), CodegenError> {
+    let info = program
+        .structs
+        .get(name)
+        .ok_or_else(|| CodegenError::Unsupported(format!("unknown struct `{name}`")))?;
+    let fields = if info.generic_params.is_empty() {
+        info.fields.clone()
+    } else {
+        instantiate_struct_fields(info, args)?
+    };
+    let mut offset = 0usize;
+    let mut align = 1usize;
+    let mut offsets = Vec::new();
+    for field in &fields {
+        let (size, field_align) = type_size_align(program, &field.ty)?;
+        offset = align_up(offset, field_align);
+        offsets.push(offset);
+        offset += size;
+        align = align.max(field_align);
+    }
+    Ok((align_up(offset, align), align, offsets))
+}
+
+type EnumPayloadLayout = (usize, usize, Vec<Vec<(Ty, usize)>>);
+
+fn enum_payload_layout(
+    program: &TypedProgram,
+    name: &str,
+    args: &[Ty],
+) -> Result<EnumPayloadLayout, CodegenError> {
+    let info = program
+        .enums
+        .get(name)
+        .ok_or_else(|| CodegenError::Unsupported(format!("unknown enum `{name}`")))?;
+    let variants = if info.generic_params.is_empty() {
+        info.variants.clone()
+    } else {
+        instantiate_enum_variants(info, args)?
+    };
+    let mut max_size = 0usize;
+    let mut max_align = 1usize;
+    let mut layouts = Vec::new();
+    for variant in &variants {
+        let mut offset = 0usize;
+        let mut align = 1usize;
+        let mut offsets = Vec::new();
+        for field in &variant.fields {
+            let (size, field_align) = type_size_align(program, field)?;
+            offset = align_up(offset, field_align);
+            offsets.push((field.clone(), offset));
+            offset += size;
+            align = align.max(field_align);
+        }
+        max_size = max_size.max(offset);
+        max_align = max_align.max(align);
+        layouts.push(offsets);
+    }
+    Ok((max_size, max_align, layouts))
 }
 
 fn contains_type_param(ty: &Ty) -> bool {
@@ -2489,6 +2670,7 @@ fn signature_from_typed(function: &TypedFunction) -> saqima_typeck::FnSig {
         ret: function.ret.clone(),
         effects: function.effects.clone(),
         generic_params: function.generic_params.clone(),
+        generic_bounds: function.generic_bounds.clone(),
         is_async: function.is_async,
         is_public: function.is_public,
     }
@@ -2739,31 +2921,6 @@ fn inner_ty(ty: &Ty) -> &Ty {
         Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => inner,
         _ => ty,
     }
-}
-
-fn is_payload_slot(ty: &Ty) -> bool {
-    matches!(
-        ty,
-        Ty::Bool
-            | Ty::I8
-            | Ty::I16
-            | Ty::I32
-            | Ty::I64
-            | Ty::U8
-            | Ty::U16
-            | Ty::U32
-            | Ty::U64
-            | Ty::Usize
-            | Ty::Isize
-            | Ty::F32
-            | Ty::F64
-            | Ty::Char
-            | Ty::String
-            | Ty::Str
-            | Ty::Ref { .. }
-            | Ty::Ptr { .. }
-            | Ty::Fn { .. }
-    )
 }
 
 fn is_signed(ty: &Ty) -> bool {
@@ -3125,6 +3282,88 @@ mod tests {
                 let holder = Holder { value: 0 };
                 holder.echo(42)
             }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn compiles_struct_enum_payloads() {
+        let (code, _) = run(r#"
+            module demo;
+            struct Point { x: i32, y: i32 }
+            enum Shape { Empty, Point(Point), Labeled(Point, i32) }
+            fn main() -> i32 {
+                let shape = Shape::Point(Point { x: 40, y: 2 });
+                match shape {
+                    Shape::Point(point) => point.x + point.y,
+                    Shape::Labeled(point, extra) => point.x + extra,
+                    Shape::Empty => 0,
+                }
+            }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn compiles_nested_generic_enum_payloads() {
+        let (code, _) = run(r#"
+            module demo;
+            struct Pair<T> { first: T, second: T }
+            enum Wrapper { Empty, Some(Pair<i32>) }
+            fn main() -> i32 {
+                let value: Wrapper = Wrapper::Some(Pair<i32> { first: 40, second: 2 });
+                match value {
+                    Wrapper::Some(pair) => pair.first + pair.second,
+                    Wrapper::Empty => 0,
+                }
+            }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn compiles_generic_enum_with_struct_payload() {
+        let (code, _) = run(r#"
+            module demo;
+            struct Point { x: i32, y: i32 }
+            enum Maybe<T> { None, Some(T) }
+            fn main() -> i32 {
+                let value: Maybe<Point> = Maybe::Some(Point { x: 40, y: 2 });
+                match value {
+                    Maybe::Some(point) => point.x + point.y,
+                    Maybe::None => 0,
+                }
+            }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn compiles_trait_bound_dispatch() {
+        let (code, _) = run(r#"
+            module demo;
+            trait Display { fn show(&self) -> i32; }
+            struct User { id: i32 }
+            impl Display for User {
+                fn show(&self) -> i32 { self.id }
+            }
+            fn show_it<T: Display>(value: T) -> i32 { value.show() }
+            fn main() -> i32 { show_it(User { id: 42 }) }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn compiles_bounds_with_generic_impls() {
+        let (code, _) = run(r#"
+            module demo;
+            trait Show { fn value(&self) -> i32; }
+            struct Pair<T> { a: T, b: T }
+            impl<T> Show for Pair<T> {
+                fn value(&self) -> i32 { 42 }
+            }
+            fn show<T: Show>(value: T) -> i32 { value.value() }
+            fn main() -> i32 { show(Pair { a: 1, b: 2 }) }
             "#);
         assert_eq!(code, 42);
     }

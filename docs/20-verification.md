@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (20 crates)
-total tests: 150
+total tests: 162
 ```
 
 Coverage includes:
@@ -37,9 +37,9 @@ Coverage includes:
 - lexer tokens, comments, strings, lifetimes, operators;
 - parser items, expressions, generics, patterns, loops, error spans;
 - name resolution, type checking, effects, moves and block-scoped borrows;
-- structs, generic structs/enums, payload enums, arrays, `for`, inherent and
-  generic methods, generic receivers, static trait dispatch, generic inference
-  and the `?` operator;
+- structs, generic structs/enums, struct/nested generic enum payloads, arrays,
+  `for`, inherent and generic methods, generic receivers, static trait dispatch,
+  trait-bound solving/dispatch, generic inference and the `?` operator;
 - project-level module loading, ordering, interface hashes, external symbols,
   imported methods/generic functions/generic methods, private-helper closure
   and cross-module linking;
@@ -95,25 +95,27 @@ source hash → interface hash → action key → LLVM IR → executable → act
 $ saq check examples/project
 project: examples/project
 modules: 2
-  lib.math  0258856f79c5059517a99d7e4191297f64ff2f0962e3cf559cb0aa6d919f9977  0 diagnostic(s)
-  app.main  cd2602c5f94a62ea01b1ce32aa0f74ff56601d1ed85afa25ab7029a1693b8ef9  0 diagnostic(s)
+  lib.math  a49b4941fd923308957147fa271aa9fe0c5fe528281a771e14bd09081182a30c  0 diagnostic(s)
+  app.main  53760492efdfd4ccc1658c975c4b8bef099174470063427271289575f4a1ff17  0 diagnostic(s)
 
 $ saq build examples/project --optimization release --run
 project cache: miss
 project: examples/project
 modules: 2
-  lib.math  0258856f...
-  app.main  cd2602c5...
-project key: df10827c...
+  lib.math  a49b4941...
+  app.main  53760492...
+project key: 5f6c008d...
 output: examples/project.out
 exit code: 42
 ```
 
-The dependency module exports generic structs/enums, a public `&mut self`
-method, a generic method on a generic receiver, and generic functions; the main
-module imports them, instantiates `Pair<i32>` / `Choice<i32>` layouts, matches
-the enum, calls the methods across the LLVM declaration boundary, monomorphizes
-the generic bodies locally, and links to one executable. See
+The dependency module exports generic structs/enums, a trait with a generic
+bound, a struct-payload enum, a public `&mut self` method, a generic method on a
+generic receiver, and generic functions; the main module imports them,
+instantiates `Pair<i32>` / `Choice<i32>` / `Outcome` layouts, matches
+struct-payload and generic enum variants, dispatches a trait-bound call to the
+concrete impl, monomorphizes the generic bodies locally, and links to one
+executable. See
 [`22-project-compiler.md`](22-project-compiler.md).
 
 ## 5. Global Manager end-to-end
@@ -219,14 +221,13 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 35 markdown files checked
 all relative links resolve
 20 workspace crates
-~20,000 lines of Rust
+~20,400 lines of Rust
 ```
 
 ## 7. What this does not prove
 
 - full NLL region inference and lifetime elision;
-- struct/nested enum payloads and dynamic `dyn Trait` dispatch;
-- struct/nested generic enum payloads and trait-bound solving;
+- nested enum payloads, associated types and dynamic `dyn Trait` dispatch;
 - real async suspension (v0 executes async functions eagerly);
 - persistent query-database reuse across processes;
 - remote worker execution;

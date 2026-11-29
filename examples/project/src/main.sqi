@@ -12,5 +12,12 @@ fn main() -> i32 {
         Choice::Some(value) => value,
         Choice::None => 0,
     };
+    let outcome = make_outcome(Pair<i32> { first: 40, second: 2 });
+    let described = match outcome {
+        Outcome::Pair(inner) => describe(inner),
+        Outcome::Labeled(inner, bonus) => inner.first + bonus,
+        Outcome::Empty => 0,
+    };
+    let _ = described;
     counter.add(extra + echoed)
 }

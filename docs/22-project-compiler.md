@@ -73,6 +73,9 @@ Cross-module calls support:
   importing module;
 - public generic methods on generic receivers (`impl<T> Pair<T>`), inferred
   from the receiver and arguments;
+- trait-bound dispatch: a generic function `fn f<T: Trait>(v: T)` may call
+  `v.method()`; the bound is checked at the call site, and the body is
+  monomorphized to the concrete impl.
 - private generic/non-generic helpers called by imported generic bodies.
 
 The project compiler exports the complete function/method body closure after
@@ -85,6 +88,40 @@ External struct/enum layouts are included in the importing module's LLVM type
 definitions. External non-generic functions and methods are emitted as LLVM
 declarations; imported generic specializations are emitted in the importing
 module under an `imported_<module>_<function>__<types>` symbol.
+
+### Trait bounds
+
+Bounds are collected from `T: Trait + Trait2` and `where` clauses, stored in
+`StructInfo`/`EnumInfo`/`FnSig`, and propagated through signatures. At a call
+site:
+
+1. type arguments are inferred from arguments and receivers;
+2. every concrete type argument is checked against the declared bounds;
+3. a type parameter argument is checked against the caller's own bounds;
+4. trait impls registered in the module and its direct dependencies are visible.
+
+`SAQ1018` reports a missing implementation. A generic impl such as
+`impl<T> Display for Wrapper<T>` covers concrete instantiations for bound
+checking; the method body is still monomorphized per call site.
+
+Trait method calls on a type parameter (`value.method()` where `T: Trait`) are
+resolved through the trait method signature. Codegen rewrites the call to the
+concrete impl after monomorphization.
+
+### Enum payload layout
+
+An enum is laid out as:
+
+```text
+{ i32 tag, [4 x i8] padding, [payload_bytes x i8] }
+```
+
+The payload base is 8-byte aligned. Each variant has a computed field layout:
+every field is aligned to its natural alignment and the variant size is the
+maximum payload size. Struct payloads, nested generic struct payloads and
+multi-field variants are stored with typed `store`/`load` at the computed
+byte offsets. This replaces the earlier `[N x i64]` restriction; nested enum
+payloads and 128-bit fields are rejected explicitly.
 
 ### Code generation and linking
 
@@ -128,10 +165,11 @@ All errors carry the module/path context; the CLI exits non-zero.
 
 1. Imports are flattened by module path, not by an explicit item list.
 2. `std.*` imports are not type-checked against a stdlib.
-3. Generic enum payloads must be scalar/pointer types; struct or nested generic
-   payloads are not lowered yet.
+3. Enum payloads use a byte buffer: struct payloads and nested generic struct
+   payloads are supported; nested enum payloads and 128-bit fields are rejected.
 4. Generic type arguments must be inferable from annotations, constructor
-   arguments or receivers; there is no higher-kinded or trait-bound solving.
+   arguments or receivers. Trait bounds are checked and propagate through
+   generic signatures, but there is no higher-kinded type or associated types.
 5. The body closure is project-wide; a standalone module with hand-written
    externals would need the same closure provided explicitly.
 6. There is no separate package/interface artifact on disk yet; the project
@@ -153,7 +191,9 @@ These are the next steps for the package/module infrastructure, tracked in
 - imported generic methods;
 - generic structs with per-instantiation layouts;
 - generic enums with payload matching;
+- struct enum payloads and nested generic struct payloads;
 - generic methods on generic receivers (`impl<T> Pair<T>`);
+- trait bounds across modules, including a generic impl (`impl<T> ...`);
 - private generic helper called from an imported generic method;
 - building and executing a multi-module binary (exit 42);
 - missing imports;

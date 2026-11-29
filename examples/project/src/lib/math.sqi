@@ -14,6 +14,22 @@ pub enum Choice<T> {
     Some(T),
 }
 
+pub enum Outcome {
+    Empty,
+    Pair(Pair<i32>),
+    Labeled(Pair<i32>, i32),
+}
+
+pub trait Describe {
+    fn describe(&self) -> i32;
+}
+
+impl Describe for Pair<i32> {
+    fn describe(&self) -> i32 {
+        self.first + self.second
+    }
+}
+
 fn private_identity<T>(value: T) -> T {
     value
 }
@@ -45,6 +61,14 @@ pub fn make_pair<T>(first: T, second: T) -> Pair<T> {
 
 pub fn choose<T>(value: T) -> Choice<T> {
     Choice::Some(value)
+}
+
+pub fn make_outcome(pair: Pair<i32>) -> Outcome {
+    Outcome::Pair(pair)
+}
+
+pub fn describe<T: Describe>(value: T) -> i32 {
+    value.describe()
 }
 
 pub fn identity<T>(value: T) -> T {

@@ -11,12 +11,12 @@ and compile to a native executable. It is the contract behind
 | `module`, `import` | yes | project mode cross-module | n/a | multi-module builds supported; std imports pending |
 | `struct` + fields | yes | yes | yes | named fields; generic `Pair<T>`; tuple structs parse |
 | `enum` + unit variants | yes | yes | yes | generic `Choice<T>` supported |
-| `enum` + scalar payloads | yes | yes | yes | generic payloads limited to scalar/pointer fields; `{i32, [N x i64]}` layout |
+| `enum` + payloads | yes | yes | yes | struct, nested generic struct and multi-field payloads; byte-buffer layout with computed offsets |
 | `fn` / `pub fn` | yes | yes | yes | free functions |
 | `impl` inherent methods | yes | yes | yes | `self`, `&self`, `&mut self`; public/generic methods and generic receivers importable |
 | `impl Trait for Type` | yes | static dispatch | yes | methods are statically dispatched by receiver type |
 | `trait` declarations | yes | collected, not checked for coherence | n/a | dynamic dispatch pending |
-| generics | yes | inference + monomorphization | yes | generic structs/enums/functions/methods; imported bodies; no bounds solving |
+| generics | yes | inference + monomorphization + trait bounds | yes | generic structs/enums/functions/methods; imported bodies; bounds checked and propagated |
 | `effect` + `!{...}` | yes | declared/inferred, public enforcement | metadata only | runtime handlers pending |
 | `let` / `var` | yes | yes | yes | local inference |
 | `if` / `else` | yes | yes | yes | |
@@ -71,12 +71,17 @@ saq run examples/features.sqi
 
 ### Generics
 
-- Generic functions are monomorphized per concrete call.
-- Type parameters are inferred from argument types; explicit type arguments in
-  call position are supported by the parser.
-- Generic structs/enums are supported with monomorphized layouts; generic enum
-  payloads are limited to scalar/pointer fields, and trait-bound solving is not
-  implemented.
+- Generic functions, structs, enums and methods are monomorphized per concrete
+  call.
+- Type parameters are inferred from argument/field types and receivers; explicit
+  type arguments in call position are supported by the parser.
+- Generic enum payloads use a byte buffer with per-variant field offsets;
+  struct and nested generic struct payloads work.
+- Trait bounds (`T: Trait`, `where T: Trait`) are checked at call sites and
+  propagated through generic signatures. Generic impls cover concrete
+  instantiations for bound checking.
+- Trait-bound method dispatch (`value.method()` inside `fn f<T: Trait>`) is
+  monomorphized to the concrete impl.
 
 ### Effects
 
@@ -96,7 +101,7 @@ saq run examples/features.sqi
 
 ## Known gaps
 
-1. Struct/nested generic enum payloads, trait-bound solving, and `std.*` type checking.
+1. Nested enum payloads, associated types, and `std.*` type checking.
 2. Full NLL borrow checking and lifetime elision.
 3. Dynamic trait objects and trait coherence.
 4. Struct/nested enum payloads in codegen.

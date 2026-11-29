@@ -68,6 +68,9 @@ pub fn collect_exports(module: &Module) -> (Externals, Vec<Diagnostic>) {
             methods,
             generic_functions: BTreeMap::new(),
             generic_methods: BTreeMap::new(),
+            trait_impls: checker.trait_impls.clone(),
+            trait_methods: checker.trait_methods.clone(),
+            trait_impl_modules: checker.trait_impl_modules.clone(),
             effects: checker.effects.clone(),
         },
         checker.diagnostics,
@@ -111,6 +114,7 @@ pub fn exports_from_program(program: &TypedProgram) -> Externals {
                 ret: function.ret.clone(),
                 effects: function.effects.clone(),
                 generic_params: Vec::new(),
+                generic_bounds: function.generic_bounds.clone(),
                 is_async: function.is_async,
                 is_public: true,
             },
@@ -138,6 +142,7 @@ pub fn exports_from_program(program: &TypedProgram) -> Externals {
                 ret: function.ret.clone(),
                 effects: function.effects.clone(),
                 generic_params: function.generic_params.clone(),
+                generic_bounds: function.generic_bounds.clone(),
                 is_async: function.is_async,
                 is_public: true,
             },
@@ -150,6 +155,9 @@ pub fn exports_from_program(program: &TypedProgram) -> Externals {
         methods,
         generic_functions,
         generic_methods,
+        trait_impls: program.trait_impls.clone(),
+        trait_methods: program.trait_methods.clone(),
+        trait_impl_modules: program.trait_impl_modules.clone(),
         effects: program.effects.clone(),
     }
 }
@@ -162,6 +170,7 @@ struct CurrentFn {
     is_public: bool,
     is_async: bool,
     generic_params: Vec<String>,
+    generic_bounds: BTreeMap<String, Vec<String>>,
     saw_return: bool,
 }
 
@@ -175,6 +184,10 @@ pub struct TypeChecker {
     method_defs: BTreeMap<String, (FnDef, FnSig)>,
     impl_type: Option<Ty>,
     effects: BTreeSet<String>,
+    traits: BTreeSet<String>,
+    trait_impls: BTreeSet<String>,
+    trait_methods: BTreeMap<String, BTreeMap<String, FnSig>>,
+    trait_impl_modules: BTreeMap<String, String>,
     diagnostics: Vec<Diagnostic>,
     current: Option<CurrentFn>,
     scopes: Vec<BTreeMap<String, LocalId>>,
@@ -209,6 +222,7 @@ impl TypeChecker {
                     ret: function.ret.clone(),
                     effects: function.effects.clone(),
                     generic_params: function.generic_params.clone(),
+                    generic_bounds: function.generic_bounds.clone(),
                     is_async: function.is_async,
                     is_public: true,
                 },
@@ -224,6 +238,10 @@ impl TypeChecker {
             method_defs: BTreeMap::new(),
             impl_type: None,
             effects: externals.effects.clone(),
+            traits: BTreeSet::new(),
+            trait_impls: externals.trait_impls.clone(),
+            trait_methods: externals.trait_methods.clone(),
+            trait_impl_modules: externals.trait_impl_modules.clone(),
             diagnostics: Vec::new(),
             current: None,
             scopes: Vec::new(),
@@ -289,6 +307,9 @@ impl TypeChecker {
             external_generic_methods: self.externals.generic_methods.clone(),
             external_function_bodies: BTreeMap::new(),
             external_method_bodies: BTreeMap::new(),
+            trait_impls: self.trait_impls.clone(),
+            trait_methods: self.trait_methods.clone(),
+            trait_impl_modules: self.trait_impl_modules.clone(),
         });
 
         if let Some(program) = &program {
@@ -324,6 +345,7 @@ impl TypeChecker {
                         name: definition.name.name.clone(),
                         fields: Vec::new(),
                         generic_params: generics,
+                        generic_bounds: generic_bounds(&definition.generics),
                         is_public: definition.vis == Visibility::Public,
                     };
                     if self
@@ -344,6 +366,7 @@ impl TypeChecker {
                         name: definition.name.name.clone(),
                         variants: Vec::new(),
                         generic_params: generics,
+                        generic_bounds: generic_bounds(&definition.generics),
                         is_public: definition.vis == Visibility::Public,
                     };
                     if self
@@ -358,11 +381,69 @@ impl TypeChecker {
                         );
                     }
                 }
+                Item::Trait(definition) => {
+                    self.traits.insert(definition.name.name.clone());
+                }
                 Item::Effect(definition) => {
                     self.effects.insert(definition.name.name.clone());
                 }
                 _ => {}
             }
+        }
+
+        // Collect trait method signatures. `Self` is represented as a type
+        // parameter so a bound call can substitute the concrete receiver.
+        for item in &items {
+            let Item::Trait(definition) = item else {
+                continue;
+            };
+            let generics = generic_names(&definition.generics);
+            self.impl_type = Some(Ty::Param("Self".to_string()));
+            let mut methods = BTreeMap::new();
+            for method in &definition.methods {
+                let mut params = Vec::new();
+                for param in &method.params {
+                    if param.is_self {
+                        let ty = match &param.ty {
+                            Type::Ref { mutable, .. } => Ty::Ref {
+                                mutable: *mutable,
+                                inner: Box::new(Ty::Param("Self".to_string())),
+                            },
+                            Type::Infer(_) => Ty::Param("Self".to_string()),
+                            other => self.resolve_type(other, &generics),
+                        };
+                        params.push(ty);
+                    } else {
+                        params.push(self.resolve_type(&param.ty, &generics));
+                    }
+                }
+                let ret = method
+                    .ret
+                    .as_ref()
+                    .map(|ty| self.resolve_type(ty, &generics))
+                    .unwrap_or(Ty::Unit);
+                let mut effects = BTreeSet::new();
+                for effect in &method.effects {
+                    effects.insert(effect.as_string());
+                }
+                methods.insert(
+                    method.name.name.clone(),
+                    FnSig {
+                        module: self.module_name.clone(),
+                        name: format!("{}::{}", definition.name.name, method.name.name),
+                        params,
+                        ret,
+                        effects,
+                        generic_params: generics.clone(),
+                        generic_bounds: generic_bounds(&definition.generics),
+                        is_async: method.is_async,
+                        is_public: true,
+                    },
+                );
+            }
+            self.impl_type = None;
+            self.trait_methods
+                .insert(definition.name.name.clone(), methods);
         }
 
         // Fill struct fields and enum variants now that names exist.
@@ -478,6 +559,7 @@ impl TypeChecker {
                 params: param_tys,
                 ret,
                 effects,
+                generic_bounds: generic_bounds(&function.generics),
                 generic_params: generics,
                 is_async: function.is_async,
                 is_public: function.vis == Visibility::Public,
@@ -532,6 +614,28 @@ impl TypeChecker {
                 );
                 continue;
             }
+            if let Some(trait_path) = &block.trait_path {
+                let trait_name = trait_path.as_string();
+                if !self.traits.contains(&trait_name) {
+                    self.error(
+                        "SAQ1019",
+                        format!("unknown trait `{trait_name}`"),
+                        trait_path.span,
+                    );
+                }
+                let exact = format!("{}|{}", trait_name, type_key(&self_type));
+                self.trait_impls.insert(exact.clone());
+                self.trait_impl_modules
+                    .insert(exact, self.module_name.clone());
+                if let Ty::Generic(name, _) = &self_type {
+                    // A generic impl also covers every concrete instantiation
+                    // of its head type for the purpose of bound checking.
+                    let head = format!("{trait_name}|{name}");
+                    self.trait_impls.insert(head.clone());
+                    self.trait_impl_modules
+                        .insert(head, self.module_name.clone());
+                }
+            }
 
             self.impl_type = Some(self_type.clone());
             for item in &block.items {
@@ -570,12 +674,15 @@ impl TypeChecker {
                     }
                     effects.insert(name);
                 }
+                let mut bounds = generic_bounds(&block.generics);
+                bounds.extend(generic_bounds(&function.generics));
                 let signature = FnSig {
                     module: self.module_name.clone(),
                     name: key.clone(),
                     params,
                     ret,
                     effects,
+                    generic_bounds: bounds,
                     generic_params: generics,
                     is_async: function.is_async,
                     is_public: function.vis == Visibility::Public,
@@ -810,6 +917,7 @@ impl TypeChecker {
             is_public: signature.is_public,
             is_async: signature.is_async,
             generic_params: generics.clone(),
+            generic_bounds: signature.generic_bounds.clone(),
             saw_return: false,
         });
         self.scopes = vec![BTreeMap::new()];
@@ -894,6 +1002,7 @@ impl TypeChecker {
                 .collect(),
             ret,
             effects,
+            generic_bounds: signature.generic_bounds.clone(),
             generic_params: generics,
             is_async: signature.is_async,
             is_public: signature.is_public,
@@ -1628,6 +1737,11 @@ impl TypeChecker {
                                     );
                                 }
                             }
+                            for (param, bounds) in &info.generic_bounds {
+                                if let Some(concrete) = substitution.get(param) {
+                                    self.check_bounds(concrete, bounds, span);
+                                }
+                            }
                         }
                         let ty = if info.generic_params.is_empty() {
                             Ty::Enum(enum_name.clone())
@@ -1651,6 +1765,100 @@ impl TypeChecker {
 
         if let Expr::Field { base, field, .. } = callee {
             let receiver = self.check_expr(base, None);
+            if let Ty::Param(param_name) = receiver.ty.clone() {
+                if let Some((bound, signature)) =
+                    self.trait_method_signature(&param_name, &field.name)
+                {
+                    let mut substitution = BTreeMap::new();
+                    substitution.insert("Self".to_string(), receiver.ty.clone());
+                    let self_ty = signature.params.first().cloned().unwrap_or(Ty::Error);
+                    let expected_receiver = substitute(&self_ty, &substitution);
+                    let receiver = match (&expected_receiver, &receiver.ty) {
+                        (Ty::Ref { mutable, .. }, Ty::Param(_)) => {
+                            let op = if *mutable { UnOp::RefMut } else { UnOp::Ref };
+                            let receiver_span = receiver.span;
+                            let receiver_ty = Ty::Ref {
+                                mutable: *mutable,
+                                inner: Box::new(receiver.ty.clone()),
+                            };
+                            TypedExpr::new(
+                                TypedExprKind::Unary {
+                                    op,
+                                    expr: Box::new(receiver),
+                                },
+                                receiver_ty,
+                                receiver_span,
+                            )
+                        }
+                        _ => receiver,
+                    };
+                    if !compatible(&expected_receiver, &receiver.ty) {
+                        self.error(
+                            "SAQ1004",
+                            format!(
+                                "method `{param_name}::{}` expects receiver `{}`, found `{}`",
+                                field.name,
+                                expected_receiver.display(),
+                                receiver.ty.display()
+                            ),
+                            span,
+                        );
+                    }
+                    if args.len() + 1 != signature.params.len() {
+                        self.error(
+                            "SAQ1005",
+                            format!(
+                                "method `{param_name}::{}` expects {} argument(s), found {}",
+                                field.name,
+                                signature.params.len().saturating_sub(1),
+                                args.len()
+                            ),
+                            span,
+                        );
+                    }
+                    let mut final_args = vec![receiver];
+                    for (index, arg) in args.iter().enumerate() {
+                        let expected = signature
+                            .params
+                            .get(index + 1)
+                            .map(|ty| substitute(ty, &substitution));
+                        let mut arg = self.check_expr(arg, expected.as_ref());
+                        if let Some(expected) = &expected {
+                            if matches!(arg.kind, TypedExprKind::Int(_)) && expected.is_integer() {
+                                arg.ty = expected.clone();
+                            }
+                            if matches!(arg.kind, TypedExprKind::Float(_)) && expected.is_float() {
+                                arg.ty = expected.clone();
+                            }
+                            if !compatible(expected, &arg.ty) {
+                                self.error(
+                                    "SAQ1004",
+                                    format!(
+                                        "argument {} of `{param_name}::{}` expects `{}`, found `{}`",
+                                        index + 1,
+                                        field.name,
+                                        expected.display(),
+                                        arg.ty.display()
+                                    ),
+                                    arg.span,
+                                );
+                            }
+                        }
+                        final_args.push(arg);
+                    }
+                    self.record_effects(&signature.effects, span);
+                    return TypedExpr::new(
+                        TypedExprKind::Call {
+                            module: String::new(),
+                            function: format!("{}::{}::{}", param_name, bound, field.name),
+                            args: final_args,
+                            type_args: Vec::new(),
+                        },
+                        substitute(&signature.ret, &substitution),
+                        span,
+                    );
+                }
+            }
             let Some(struct_name) = struct_name_of(&receiver.ty) else {
                 self.error(
                     "SAQ1007",
@@ -1774,6 +1982,11 @@ impl TypeChecker {
                             format!("cannot infer type parameter `{param}` for `{key}`"),
                             span,
                         );
+                    }
+                }
+                for (param, bounds) in &signature.generic_bounds {
+                    if let Some(concrete) = substitution.get(param) {
+                        self.check_bounds(concrete, bounds, span);
                     }
                 }
             }
@@ -1934,6 +2147,11 @@ impl TypeChecker {
             final_args.push(arg);
         }
 
+        for (param, bounds) in &signature.generic_bounds {
+            if let Some(concrete) = substitution.get(param) {
+                self.check_bounds(concrete, bounds, span);
+            }
+        }
         let type_args: Vec<Ty> = signature
             .generic_params
             .iter()
@@ -2265,11 +2483,12 @@ impl TypeChecker {
             return TypedExpr::error(span);
         };
         let generics = self.current_generics();
-        let mut type_args: Vec<Ty> = path
+        let explicit: Vec<Ty> = path
             .args
             .iter()
             .map(|arg| self.resolve_type(arg, &generics))
             .collect();
+        let mut type_args = explicit.clone();
         if info.generic_params.is_empty() {
             if !type_args.is_empty() {
                 self.error(
@@ -2279,38 +2498,41 @@ impl TypeChecker {
                 );
                 type_args.clear();
             }
-        } else {
-            if type_args.is_empty() {
-                if let Some(Ty::Generic(expected_name, expected_args)) = expected {
-                    if expected_name == &name {
-                        type_args = expected_args.clone();
-                    }
+        } else if type_args.is_empty() {
+            if let Some(Ty::Generic(expected_name, expected_args)) = expected {
+                if expected_name == &name {
+                    type_args = expected_args.clone();
                 }
-            }
-            if type_args.len() != info.generic_params.len() {
-                self.error(
-                    "SAQ1004",
-                    format!(
-                        "struct `{name}` expects {} type argument(s), found {}",
-                        info.generic_params.len(),
-                        type_args.len()
-                    ),
-                    span,
-                );
-                while type_args.len() < info.generic_params.len() {
-                    type_args.push(Ty::Error);
-                }
-                type_args.truncate(info.generic_params.len());
             }
         }
-        let substitution: BTreeMap<String, Ty> = info
+        if !info.generic_params.is_empty()
+            && !type_args.is_empty()
+            && type_args.len() != info.generic_params.len()
+        {
+            self.error(
+                "SAQ1004",
+                format!(
+                    "struct `{name}` expects {} type argument(s), found {}",
+                    info.generic_params.len(),
+                    type_args.len()
+                ),
+                span,
+            );
+            type_args.truncate(info.generic_params.len());
+            while type_args.len() < info.generic_params.len() {
+                type_args.push(Ty::Error);
+            }
+        }
+
+        let mut substitution: BTreeMap<String, Ty> = info
             .generic_params
             .iter()
             .cloned()
             .zip(type_args.iter().cloned())
             .collect();
+        let infer = !info.generic_params.is_empty() && type_args.is_empty();
 
-        let mut typed_fields = Vec::new();
+        let mut typed_fields: Vec<(String, TypedExpr)> = Vec::new();
         let mut seen = HashSet::new();
         for field in fields {
             if !seen.insert(field.name.name.clone()) {
@@ -2329,20 +2551,61 @@ impl TypeChecker {
                 continue;
             };
             let field_ty = substitute(&field_info.ty, &substitution);
-            let value = self.check_expr(&field.value, Some(&field_ty));
+            let value = if infer {
+                let value = self.check_expr(&field.value, None);
+                unify_pattern(&field_info.ty, &value.ty, &mut substitution);
+                value
+            } else {
+                self.check_expr(&field.value, Some(&field_ty))
+            };
+            typed_fields.push((field.name.name.clone(), value));
+        }
+
+        if infer {
+            for param in &info.generic_params {
+                match substitution.get(param) {
+                    Some(ty) => type_args.push(ty.clone()),
+                    None => {
+                        self.error(
+                            "SAQ1004",
+                            format!("cannot infer type parameter `{param}` for `{name}`"),
+                            span,
+                        );
+                        type_args.push(Ty::Error);
+                    }
+                }
+            }
+            substitution = info
+                .generic_params
+                .iter()
+                .cloned()
+                .zip(type_args.iter().cloned())
+                .collect();
+        }
+
+        for (field_name, value) in &mut typed_fields {
+            let Some(field_info) = info.field(field_name) else {
+                continue;
+            };
+            let field_ty = substitute(&field_info.ty, &substitution);
+            if matches!(value.kind, TypedExprKind::Int(_)) && field_ty.is_integer() {
+                value.ty = field_ty.clone();
+            }
+            if matches!(value.kind, TypedExprKind::Float(_)) && field_ty.is_float() {
+                value.ty = field_ty.clone();
+            }
             if !compatible(&field_ty, &value.ty) {
                 self.error(
                     "SAQ1004",
                     format!(
                         "field `{}` expects `{}`, found `{}`",
-                        field.name.name,
+                        field_name,
                         field_ty.display(),
                         value.ty.display()
                     ),
-                    field.span,
+                    value.span,
                 );
             }
-            typed_fields.push((field.name.name.clone(), value));
         }
         for field in &info.fields {
             if !seen.contains(&field.name) {
@@ -2351,6 +2614,11 @@ impl TypeChecker {
                     format!("missing field `{}` in `{name}` initializer", field.name),
                     span,
                 );
+            }
+        }
+        for (param, bounds) in &info.generic_bounds {
+            if let Some(concrete) = substitution.get(param) {
+                self.check_bounds(concrete, bounds, span);
             }
         }
         let ty = if info.generic_params.is_empty() {
@@ -2646,6 +2914,68 @@ impl TypeChecker {
             .unwrap_or_default()
     }
 
+    fn trait_method_signature(&self, param: &str, method: &str) -> Option<(String, FnSig)> {
+        let bounds = self
+            .current
+            .as_ref()
+            .and_then(|current| current.generic_bounds.get(param))?
+            .clone();
+        for bound in bounds {
+            if let Some(signature) = self
+                .trait_methods
+                .get(&bound)
+                .and_then(|methods| methods.get(method))
+            {
+                return Some((bound, signature.clone()));
+            }
+        }
+        None
+    }
+
+    fn check_bounds(&mut self, concrete: &Ty, bounds: &[String], span: Span) {
+        if concrete.is_error() {
+            return;
+        }
+        for bound in bounds {
+            if let Ty::Param(name) = concrete {
+                let satisfied = self
+                    .current
+                    .as_ref()
+                    .and_then(|current| current.generic_bounds.get(name))
+                    .map(|available| available.iter().any(|candidate| candidate == bound))
+                    .unwrap_or(false);
+                if !satisfied {
+                    self.error(
+                        "SAQ1018",
+                        format!("type parameter `{name}` does not satisfy trait bound `{bound}`"),
+                        span,
+                    );
+                }
+            } else {
+                let exact = format!("{bound}|{}", type_key(concrete));
+                let head = match concrete {
+                    Ty::Generic(name, _) => Some(format!("{bound}|{name}")),
+                    _ => None,
+                };
+                let satisfied = self.trait_impls.contains(&exact)
+                    || head
+                        .as_ref()
+                        .map(|key| self.trait_impls.contains(key))
+                        .unwrap_or(false);
+                if !satisfied {
+                    self.error(
+                        "SAQ1018",
+                        format!(
+                            "type `{}` does not implement trait `{bound}`",
+                            concrete.display()
+                        ),
+                        span,
+                    );
+                }
+            }
+        }
+    }
+
     fn record_effects(&mut self, effects: &BTreeSet<String>, span: Span) {
         let mut missing = Vec::new();
         if let Some(current) = &mut self.current {
@@ -2733,6 +3063,23 @@ impl TypeChecker {
 
 fn generic_names(params: &[GenericParam]) -> Vec<String> {
     params.iter().map(|param| param.name.name.clone()).collect()
+}
+
+fn generic_bounds(params: &[GenericParam]) -> BTreeMap<String, Vec<String>> {
+    params
+        .iter()
+        .filter(|param| !param.bounds.is_empty())
+        .map(|param| {
+            (
+                param.name.name.clone(),
+                param.bounds.iter().map(|bound| bound.as_string()).collect(),
+            )
+        })
+        .collect()
+}
+
+fn type_key(ty: &Ty) -> String {
+    ty.display()
 }
 
 fn struct_name_of(ty: &Ty) -> Option<String> {
@@ -2865,6 +3212,7 @@ fn builtin_signature(name: &str) -> Option<FnSig> {
         ret,
         effects: BTreeSet::new(),
         generic_params: Vec::new(),
+        generic_bounds: BTreeMap::new(),
         is_async: false,
         is_public: true,
     })

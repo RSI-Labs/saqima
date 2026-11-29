@@ -235,7 +235,7 @@ P1–P4.
 | Phase | Status |
 |---|---|
 | P0 | done |
-| P1 | partial: name/type/effect/ownership checking, static traits, generic structs/enums/methods, project modules, imported generic methods/bodies and private helper closure; full NLL, generic enum struct payloads and trait-bound solving pending |
+| P1 | partial: name/type/effect/ownership checking, static traits, generic structs/enums/methods, trait bounds, enum struct payloads, project modules, imported generic methods/bodies and private helper closure; full NLL, associated types and dynamic dispatch pending |
 | P2 | partial: typed HIR → LLVM IR → clang executable; canonical IR, debug info, formal ABI lowering pending |
 | P3 | partial: ActionKey, interface hash, local action cache; persistent query DB pending |
 | P4 | partial: leases, roots, GC, actions, workers, dashboard; remote execution pending |

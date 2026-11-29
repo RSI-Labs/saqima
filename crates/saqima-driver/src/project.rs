@@ -460,6 +460,11 @@ mod tests {
             pub struct Counter { pub value: i32 }
             pub struct Pair<T> { pub first: T, pub second: T }
             pub enum Choice<T> { None, Some(T) }
+            pub enum Outcome { Empty, Pair(Pair<i32>), Labeled(Pair<i32>, i32) }
+            pub trait Describe { fn describe(&self) -> i32; }
+            impl Describe for Pair<i32> {
+                fn describe(&self) -> i32 { self.first + self.second }
+            }
             fn private_identity<T>(value: T) -> T { value }
             impl Counter {
                 pub fn add(&mut self, delta: i32) -> i32 {
@@ -482,6 +487,12 @@ mod tests {
             pub fn choose<T>(value: T) -> Choice<T> {
                 Choice::Some(value)
             }
+            pub fn make_outcome(pair: Pair<i32>) -> Outcome {
+                Outcome::Pair(pair)
+            }
+            pub fn describe<T: Describe>(value: T) -> i32 {
+                value.describe()
+            }
             pub fn identity<T>(value: T) -> T { value }
             pub fn twice<T>(value: T) -> T { identity(value) }
             "#,
@@ -502,6 +513,13 @@ mod tests {
                     Choice::Some(value) => value,
                     Choice::None => 0,
                 };
+                let outcome = make_outcome(Pair<i32> { first: 40, second: 2 });
+                let described = match outcome {
+                    Outcome::Pair(inner) => describe(inner),
+                    Outcome::Labeled(inner, bonus) => inner.first + bonus,
+                    Outcome::Empty => 0,
+                };
+                let _ = described;
                 counter.add(extra + echoed)
             }
             "#,

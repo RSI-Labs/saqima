@@ -498,3 +498,128 @@ fn rejects_try_in_a_non_result_function() {
 fn rejects_missing_return() {
     assert_error("module demo; fn f() -> i32 { let x = 1; }", "SAQ1011");
 }
+
+#[test]
+fn checks_trait_bounds_for_concrete_types() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        trait Display { fn show(&self) -> i32; }
+        struct User { id: i32 }
+        impl Display for User {
+            fn show(&self) -> i32 { self.id }
+        }
+        fn show_it<T: Display>(value: T) -> i32 { value.show() }
+        fn main() -> i32 {
+            let user = User { id: 42 };
+            show_it(user)
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}
+
+#[test]
+fn rejects_missing_trait_impl() {
+    assert_error(
+        r#"
+        module demo;
+        trait Display { fn show(&self) -> i32; }
+        struct Plain { id: i32 }
+        fn show_it<T: Display>(value: T) -> i32 { value.show() }
+        fn main() -> i32 {
+            let plain = Plain { id: 1 };
+            show_it(plain)
+        }
+        "#,
+        "SAQ1018",
+    );
+}
+
+#[test]
+fn propagates_bounds_through_generic_functions() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        trait Display { fn show(&self) -> i32; }
+        struct User { id: i32 }
+        impl Display for User {
+            fn show(&self) -> i32 { self.id }
+        }
+        fn show_it<T: Display>(value: T) -> i32 { value.show() }
+        fn relay<T: Display>(value: T) -> i32 { show_it(value) }
+        fn main() -> i32 { relay(User { id: 42 }) }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}
+
+#[test]
+fn rejects_bounds_that_are_not_available_in_the_caller() {
+    assert_error(
+        r#"
+        module demo;
+        trait Display { fn show(&self) -> i32; }
+        fn show_it<T: Display>(value: T) -> i32 { value.show() }
+        fn relay<T>(value: T) -> i32 { show_it(value) }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1018",
+    );
+}
+
+#[test]
+fn checks_bounds_on_generic_structs() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        trait Display { fn show(&self) -> i32; }
+        struct User { id: i32 }
+        impl Display for User {
+            fn show(&self) -> i32 { self.id }
+        }
+        struct Wrapper<T: Display> { value: T }
+        fn main() -> i32 {
+            let wrapper: Wrapper<User> = Wrapper { value: User { id: 42 } };
+            wrapper.value.show()
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}
+
+#[test]
+fn rejects_generic_structs_with_unsatisfied_bounds() {
+    assert_error(
+        r#"
+        module demo;
+        trait Display { fn show(&self) -> i32; }
+        struct Plain { id: i32 }
+        struct Wrapper<T: Display> { value: T }
+        fn main() -> i32 {
+            let wrapper: Wrapper<Plain> = Wrapper { value: Plain { id: 1 } };
+            0
+        }
+        "#,
+        "SAQ1018",
+    );
+}
+
+#[test]
+fn generic_impls_cover_concrete_instantiations() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        trait Display { fn show(&self) -> i32; }
+        struct Wrapper<T> { value: T }
+        impl<T> Display for Wrapper<T> {
+            fn show(&self) -> i32 { 7 }
+        }
+        fn show_it<T: Display>(value: T) -> i32 { value.show() }
+        fn main() -> i32 {
+            show_it(Wrapper { value: 1 })
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}

@@ -30,17 +30,17 @@ The first checker implementation lives in `saqima-typeck` and covers:
 - local type inference and numeric literal defaults;
 - struct initialization, field access and mutation;
 - inherent methods and static trait-impl methods, including generic receivers;
-- generic functions with inference and monomorphization;
+- generic functions with inference, monomorphization and trait-bound solving;
 - effect propagation with public-signature enforcement;
 - move checking and a conservative, block-scoped borrow checker;
 - `if`, `while`, `loop`, `match`, `break`, `continue` and `return`.
 
 Code generation through LLVM covers the executable subset (scalars, structs,
 generic structs/enums with per-instantiation layouts, unit/scalar-payload
-enums, arrays and indexing, `for`/`while`/`loop`, methods, generic method
-receivers, static traits, generics, matches, the `?` operator and the
-print/exit builtins). Dynamic trait objects, full async suspension and
-struct/nested enum payloads are still on the roadmap.
+enums with struct/nested generic payloads, arrays and indexing, `for`/`while`/
+`loop`, methods, generic method receivers, static traits, generics, matches,
+the `?` operator and the print/exit builtins). Dynamic trait objects and full
+async suspension are still on the roadmap.
 
 ## AST design
 
@@ -276,7 +276,7 @@ and FFI trade-offs; this is an open decision.
 
 ## Not implemented yet
 
-- struct/nested generic enum payloads and trait-bound solving;
+- nested enum payloads and associated types;
 - full NLL region inference and lifetime elision;
 - trait coherence, specialization and dynamic `dyn Trait` dispatch;
 - effect handlers at runtime;

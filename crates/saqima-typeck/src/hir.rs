@@ -35,6 +35,7 @@ pub struct StructInfo {
     pub name: String,
     pub fields: Vec<FieldInfo>,
     pub generic_params: Vec<String>,
+    pub generic_bounds: BTreeMap<String, Vec<String>>,
     pub is_public: bool,
 }
 
@@ -55,6 +56,7 @@ pub struct EnumInfo {
     pub name: String,
     pub variants: Vec<VariantInfo>,
     pub generic_params: Vec<String>,
+    pub generic_bounds: BTreeMap<String, Vec<String>>,
     pub is_public: bool,
 }
 
@@ -78,6 +80,7 @@ pub struct TypedFunction {
     pub ret: Ty,
     pub effects: BTreeSet<String>,
     pub generic_params: Vec<String>,
+    pub generic_bounds: BTreeMap<String, Vec<String>>,
     pub is_async: bool,
     pub is_public: bool,
     pub locals: Vec<LocalInfo>,
@@ -109,6 +112,12 @@ pub struct TypedProgram {
     pub external_function_bodies: BTreeMap<String, TypedFunction>,
     /// Complete external method bodies available to codegen.
     pub external_method_bodies: BTreeMap<String, TypedFunction>,
+    /// Local trait implementation keys (`Trait|SelfType`).
+    pub trait_impls: BTreeSet<String>,
+    /// Trait method signatures, keyed by trait then method.
+    pub trait_methods: BTreeMap<String, BTreeMap<String, FnSig>>,
+    /// Defining module for each trait implementation key.
+    pub trait_impl_modules: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -119,6 +128,9 @@ pub struct Externals {
     pub methods: BTreeMap<String, FnSig>,
     pub generic_functions: BTreeMap<String, TypedFunction>,
     pub generic_methods: BTreeMap<String, TypedFunction>,
+    pub trait_impls: BTreeSet<String>,
+    pub trait_methods: BTreeMap<String, BTreeMap<String, FnSig>>,
+    pub trait_impl_modules: BTreeMap<String, String>,
     pub effects: BTreeSet<String>,
 }
 
@@ -130,6 +142,9 @@ impl Externals {
             && self.methods.is_empty()
             && self.generic_functions.is_empty()
             && self.generic_methods.is_empty()
+            && self.trait_impls.is_empty()
+            && self.trait_methods.is_empty()
+            && self.trait_impl_modules.is_empty()
             && self.effects.is_empty()
     }
 
@@ -182,6 +197,18 @@ impl Externals {
         }
         for effect in &other.effects {
             self.effects.insert(effect.clone());
+        }
+        for implementation in &other.trait_impls {
+            self.trait_impls.insert(implementation.clone());
+        }
+        for (trait_name, methods) in &other.trait_methods {
+            let entry = self.trait_methods.entry(trait_name.clone()).or_default();
+            for (name, signature) in methods {
+                entry.insert(name.clone(), signature.clone());
+            }
+        }
+        for (key, module) in &other.trait_impl_modules {
+            self.trait_impl_modules.insert(key.clone(), module.clone());
         }
         Ok(())
     }
@@ -392,6 +419,7 @@ pub struct FnSig {
     pub ret: Ty,
     pub effects: BTreeSet<String>,
     pub generic_params: Vec<String>,
+    pub generic_bounds: BTreeMap<String, Vec<String>>,
     pub is_async: bool,
     pub is_public: bool,
 }
