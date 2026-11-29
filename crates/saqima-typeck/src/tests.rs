@@ -1296,3 +1296,170 @@ fn rejects_return_inside_handle_body() {
         "SAQ1024",
     );
 }
+
+#[test]
+fn checks_multi_trait_dynamic_dispatch() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        trait Left { fn left(&self) -> i32; }
+        trait Right { fn right(&self) -> i32; }
+        struct Pair { a: i32, b: i32 }
+        impl Left for Pair { fn left(&self) -> i32 { self.a } }
+        impl Right for Pair { fn right(&self) -> i32 { self.b } }
+        fn sum(value: &dyn Left + Right) -> i32 {
+            value.left() + value.right()
+        }
+        fn main() -> i32 {
+            let pair = Pair { a: 40, b: 2 };
+            sum(&pair)
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}
+
+#[test]
+fn checks_trait_object_upcast() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        trait Left { fn left(&self) -> i32; }
+        trait Right { fn right(&self) -> i32; }
+        struct Pair { a: i32, b: i32 }
+        impl Left for Pair { fn left(&self) -> i32 { self.a } }
+        impl Right for Pair { fn right(&self) -> i32 { self.b } }
+        fn read(value: &dyn Left) -> i32 { value.left() }
+        fn both(value: &dyn Left + Right) -> i32 {
+            let up: &dyn Left = value;
+            read(up) + value.right()
+        }
+        fn main() -> i32 {
+            let pair = Pair { a: 40, b: 2 };
+            both(&pair)
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}
+
+#[test]
+fn rejects_missing_impl_for_one_trait_bound() {
+    assert_error(
+        r#"
+        module demo;
+        trait Left { fn left(&self) -> i32; }
+        trait Right { fn right(&self) -> i32; }
+        struct Pair { a: i32 }
+        impl Left for Pair { fn left(&self) -> i32 { self.a } }
+        fn f(value: &dyn Left + Right) -> i32 { value.left() }
+        fn main() -> i32 {
+            let pair = Pair { a: 1 };
+            f(&pair)
+        }
+        "#,
+        "SAQ1018",
+    );
+}
+
+#[test]
+fn rejects_adding_a_trait_in_an_upcast() {
+    assert_error(
+        r#"
+        module demo;
+        trait Left { fn left(&self) -> i32; }
+        trait Right { fn right(&self) -> i32; }
+        fn f(value: &dyn Left) -> i32 {
+            let up: &dyn Left + Right = value;
+            up.left()
+        }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1025",
+    );
+}
+
+#[test]
+fn rejects_ambiguous_multi_trait_method() {
+    assert_error(
+        r#"
+        module demo;
+        trait Left { fn get(&self) -> i32; }
+        trait Right { fn get(&self) -> i32; }
+        fn f(value: &dyn Left + Right) -> i32 { value.get() }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1025",
+    );
+}
+
+#[test]
+fn checks_associated_type_projection() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        trait Container {
+            type Item;
+            fn get(&self) -> Self::Item;
+        }
+        struct IntBox { value: i32 }
+        impl Container for IntBox {
+            type Item = i32;
+            fn get(&self) -> Self::Item { self.value }
+        }
+        fn unwrap<T: Container>(value: T) -> T::Item {
+            value.get()
+        }
+        fn main() -> i32 {
+            unwrap(IntBox { value: 42 })
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}
+
+#[test]
+fn rejects_missing_associated_type_in_impl() {
+    assert_error(
+        r#"
+        module demo;
+        trait Container { type Item; fn get(&self) -> i32; }
+        struct IntBox { value: i32 }
+        impl Container for IntBox {
+            fn get(&self) -> i32 { self.value }
+        }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1026",
+    );
+}
+
+#[test]
+fn rejects_unknown_associated_type_in_impl() {
+    assert_error(
+        r#"
+        module demo;
+        trait Container { type Item; fn get(&self) -> i32; }
+        struct IntBox { value: i32 }
+        impl Container for IntBox {
+            type Other = i32;
+            fn get(&self) -> i32 { self.value }
+        }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1026",
+    );
+}
+
+#[test]
+fn rejects_generic_projection_without_a_bound() {
+    assert_error(
+        r#"
+        module demo;
+        trait Container { type Item; }
+        fn unwrap<T>(value: T) -> T::Item { value }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1026",
+    );
+}

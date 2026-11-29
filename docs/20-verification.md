@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (22 crates)
-total tests: 254
+total tests: 268
 ```
 
 Coverage includes:
@@ -40,13 +40,13 @@ Coverage includes:
   definite-initialization checks;
 - structs, generic structs/enums, struct/nested generic enum payloads, arrays,
   `for`, inherent and generic methods, generic receivers, static trait dispatch,
-  trait-bound solving/dispatch, dynamic `&dyn` / `&mut dyn` dispatch, runtime
-  effect handlers, async state machines/poll/suspension, generic inference and
-  the `?` operator;
+  trait-bound solving/dispatch, multi-trait `&dyn A + B` dispatch and subset
+  upcasting, associated-type projections, runtime effect handlers, async state
+  machines/poll/suspension, generic inference and the `?` operator;
 - project-level module loading, ordering, interface hashes, external symbols,
   imported methods/generic functions/generic methods, private-helper closure
   and cross-module linking;
-- canonical IR v2 serialization/hashing with a structured, span-free
+- canonical IR v3 serialization/hashing with a structured, span-free
   `IrProgram`, per-function IR hashes and a persistent query database shared by
   the driver and language server;
 - IR-native LLVM lowering: the backend consumes `CanonicalModule.program`,
@@ -264,21 +264,21 @@ project links the state machine.
 `saq ir examples/hello.sqi` prints the versioned canonical IR:
 
 ```text
-saqima-ir v2
+saqima-ir v3
 module example.hello
 ...
-ir hash: b5bbbbe49de769583de930915bdc7aa72c781eda4ec30fd5725c1b045cf4a121
+ir hash: ed56a11ddbed2307562f3f95350992410ecd0f2bcef52e8bf1307b84dfd6e966
 ```
 
 The persistent query database memoizes checks across processes:
 
 ```text
 $ saq check examples/hello.sqi --query-db /tmp/saq-query.db
-canonical ir: v2 b5bbbbe4...
+canonical ir: v3 ed56a11d...
 query cache: hits=0 misses=1 entries=3
 
 $ saq check examples/hello.sqi --query-db /tmp/saq-query.db
-canonical ir: v2 b5bbbbe4...
+canonical ir: v3 ed56a11d...
 query cache: hits=1 misses=0 entries=3
 
 $ saq check /tmp/changed.sqi --query-db /tmp/saq-query.db
@@ -296,14 +296,14 @@ $ saq build examples/hello.sqi --root /tmp/root-b --query-db /tmp/q.db
 codegen cache: hit (hits=1 misses=0)
 
 $ saq query stats --db /tmp/q.db
-queries: entries=4 bytes=11658 hits=2
-  check: entries=1 bytes=5702 hits=1
+queries: entries=4 bytes=11738 hits=2
+  check: entries=1 bytes=5782 hits=1
   codegen: entries=1 bytes=4504 hits=1
   function-body: entries=2 bytes=1452 hits=0
 
 $ saq query evict --db /tmp/q.db --max-entries 2
 evicted: 2
-remaining: entries=2 bytes=10206
+remaining: entries=2 bytes=10286
 
 $ saq ir examples/hello.sqi --functions
 add b2fcc8cf915014aa5ecbbb593c625d126a899b20479045495d19f564e9a20fc9
@@ -341,8 +341,8 @@ function bodies: skipped=2 checked=1
   invalidated changing
 
 $ saq query stats --db /tmp/fn.db
-queries: entries=11 bytes=14064 hits=10
-  check: entries=2 bytes=10480 hits=1
+queries: entries=11 bytes=14224 hits=10
+  check: entries=2 bytes=10640 hits=1
   function: entries=4 bytes=967 hits=5
   function-body: entries=4 bytes=2297 hits=2
   function-index: entries=1 bytes=320 hits=2
@@ -360,8 +360,8 @@ function bodies: skipped=1 checked=2
   checked typecheck: base, caller
 
 $ saq query stats --db /tmp/deps.db
-queries: entries=12 bytes=13914 hits=4
-  check: entries=2 bytes=10180 hits=0
+queries: entries=12 bytes=14074 hits=4
+  check: entries=2 bytes=10340 hits=0
   function: entries=5 bytes=1193 hits=1
   function-body: entries=4 bytes=2220 hits=2
   function-index: entries=1 bytes=321 hits=1
@@ -391,13 +391,13 @@ module to `CanonicalModule` and emit from `program`. The legacy
 
 ```text
 $ saq ir examples/hello.sqi
-saqima-ir v2
+saqima-ir v3
 module example.hello
 ...
-ir hash: b5bbbbe49de769583de930915bdc7aa72c781eda4ec30fd5725c1b045cf4a121
+ir hash: ed56a11ddbed2307562f3f95350992410ecd0f2bcef52e8bf1307b84dfd6e966
 
 $ saq build examples/hello.sqi --optimization release --query-db /tmp/q.db
-canonical ir: v2 b5bbbbe4...
+canonical ir: v3 ed56a11d...
 codegen cache: miss (hits=0 misses=1)
 backend: llvm (clang)
 ```
@@ -417,6 +417,38 @@ IR-native tests cover:
 
 `examples/project` builds both modules through the IR-native emitter and exits
 42.
+
+## 4i. Multi-trait objects, upcasting and associated types
+
+`examples/dyn_multi.sqi` implements two traits for one struct, calls both
+through `&dyn Left + Right`, and upcasts to `&dyn Left`:
+
+```text
+$ saq run examples/dyn_multi.sqi
+ir hash: 7fb625f43be7db0ff882bb446bb87a7279131e06bba36849f2d7b66c76a9b02d
+output: examples/dyn_multi
+exit code: 42
+```
+
+Vtables have a searchable header (`trait_count`, `(trait_id, method_base)`
+pairs, then method pointers). Upcasting keeps the data and vtable pointers; a
+call scans the header for its trait. Ambiguous methods report `SAQ1025`.
+
+`examples/associated.sqi` declares `type Item`, binds it in an impl, and resolves
+`Self::Item` / `T::Item` through generic monomorphization:
+
+```text
+$ saq run examples/associated.sqi
+ir hash: edaeffb269c8ee1f33657e74b2e14cf02a2599e7e52717bb4fdef7d69ce59e4d
+output: examples/associated
+exit code: 42
+```
+
+Tests also cover missing/unknown associated types (`SAQ1026`), a generic impl
+`impl<T> Container for Wrapper<T>`, missing impls for one multi-trait bound
+(`SAQ1018`), adding a trait during upcast (`SAQ1025`) and ambiguous methods.
+Trait objects with associated-type bindings (`dyn Trait<Item = ...>`) and GATs
+are not implemented.
 
 ## 5. Global Manager end-to-end
 
@@ -521,15 +553,15 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 22 workspace crates
-~28,300 lines of Rust
+~29,200 lines of Rust
 ```
 
 ## 7. What this does not prove
 
 - explicit lifetime parameters/labels, higher-ranked lifetimes and two-phase
   borrows;
-- nested enum payloads, associated types, multi-trait objects and trait
-  upcasting;
+- associated-type bindings on trait objects (`dyn Trait<Item = ...>`), GATs and
+  supertrait upcasting beyond an explicitly listed trait subset;
 - multi-shot algebraic effects/continuations and a thread-safe handler stack;
 - async cancellation, task spawn, async drop and a threaded executor;
 - a project-wide function dependency graph (dependencies within a module are

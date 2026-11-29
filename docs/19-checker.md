@@ -201,7 +201,9 @@ assignment or move site; richer notes and fix-its are planned.
 
 ## 4b. Dynamic trait objects
 
-The checker supports `&dyn Trait` and `&mut dyn Trait`.
+The checker supports `&dyn Trait`, `&mut dyn Trait` and multi-trait objects
+`&dyn A + B`. Bound order is canonical: traits are stored in a `BTreeSet`
+sorted by name.
 
 ### Object safety (`SAQ1022`)
 
@@ -211,32 +213,45 @@ A trait is object safe when every method:
 - has no generic parameters;
 - does not mention `Self` in parameters or the return type.
 
-`dyn A + B` is rejected in the current version: exactly one trait bound is
-supported. Unknown traits report `SAQ1019`.
+Traits with associated types are rejected as trait objects for now
+(`dyn Trait<Item = ...>` is not parsed). Unknown traits report `SAQ1019`.
 
-### Coercion
+### Coercion and upcasting
 
 A reference to a concrete struct is coerced to a trait object when the type
-implements the trait:
+implements every listed trait:
 
 ```text
-&User        -> &dyn Describe
-&mut User    -> &dyn Describe
-&mut User    -> &mut dyn Describe
+&User        -> &dyn A + B
+&mut User    -> &dyn A + B
+&mut User    -> &mut dyn A + B
 ```
 
-Coercion is inserted at `let`, assignment, call argument, struct/enum field and
-return sites, including implicit function-tail returns. A missing impl reports
-`SAQ1018`. The coercion node carries the trait name, so codegen can build the
-vtable.
+A trait object may be upcast to any subset of its traits:
+
+```text
+&dyn A + B   -> &dyn A
+&dyn A + B   -> &dyn B
+&mut A + B   -> &mut dyn A
+```
+
+Adding a trait is rejected with `SAQ1025`. Coercion is inserted at `let`,
+assignment, call argument, struct/enum field and return sites, including
+implicit function-tail returns. A missing impl reports `SAQ1018`.
 
 ### Dynamic calls
 
-Calling `value.method()` on `&dyn Trait` resolves the method through the trait
-signature. A `&mut self` method requires `&mut dyn Trait`; calling it through
-`&dyn Trait` reports `SAQ1004`. The typed HIR uses a dedicated
-`DynamicCall { trait, method, receiver, args }` node so codegen never confuses
-it with a static call.
+Calling `value.method()` on `&dyn A + B` searches the listed trait method
+tables. If exactly one trait provides the method, the call records that trait.
+If several do, the call is ambiguous and reports `SAQ1025`. A `&mut self`
+method requires `&mut dyn ...`; a shared receiver reports `SAQ1004`.
+
+The typed HIR uses:
+
+```text
+DynamicCall { trait_name, method, receiver, args, mutable }
+DynCoerce { expr, traits }
+```
 
 ### Representation and vtable
 
@@ -246,18 +261,65 @@ The internal representation is a two-word fat pointer:
 { data: ptr, vtable: ptr }
 ```
 
-A vtable is a private constant array of function pointers. Entries are sorted by
-method name, independently of declaration order, so the defining and importing
-modules agree. The array is module-private; it is an internal ABI, never a
-stable boundary ABI. Project builds use the project-wide method body closure so
-an importing module can build a vtable for a type implemented in another module.
+A vtable is a private constant array with a searchable header:
+
+```text
+[ trait_count,
+  (trait_id, method_base), ...,
+  method_ptr, ... ]
+```
+
+- `trait_id` is a deterministic 31-bit hash of the trait name.
+- Method pointers are grouped by trait (sorted by trait name) and sorted by
+  method name inside each group.
+- A dynamic call extracts the vtable, scans the header for the selected
+  `trait_id`, then loads `base + method_index`.
+- Upcasting keeps the same data pointer and vtable pointer; the target type only
+  restricts which traits are visible statically. No runtime allocation or
+  composite rebuild is needed.
+- A malformed vtable traps with exit 101.
+
+The vtable is module-private and is an internal ABI, never a stable boundary
+ABI. Project builds use the project-wide method body closure so an importing
+module can build a vtable for a type implemented in another module.
+
+### Associated types
+
+A trait may declare associated types:
+
+```rust
+trait Container {
+    type Item;
+    fn get(&self) -> Self::Item;
+}
+```
+
+An impl must define every associated type; missing or unknown names report
+`SAQ1026`. The checker stores:
+
+```text
+trait_assoc_types: Trait -> [Item, ...]
+assoc_impls:       "Trait|SelfType" -> { pattern, { Item: Ty } }
+```
+
+`Self::Item` in a trait signature becomes the synthetic type parameter
+`Self::Item`. At an impl, `Self` is substituted with the concrete/generic self
+type and the projection is resolved from `assoc_impls`. In a generic function
+`T::Item` remains a synthetic parameter until monomorphization; call sites add
+the concrete binding (for example `T -> IntBox`, `T::Item -> i32`) and codegen
+resolves generic impls such as `impl<T> Container for Wrapper<T>`.
+
+Associated types are supported for static dispatch and generic bounds. Trait
+objects with associated types are rejected until `dyn Trait<Item = ...>`
+syntax and per-object bindings exist. GATs are not supported.
 
 ### Current limitations
 
-- single-trait objects only (`dyn A + B` is rejected);
-- no trait-object upcasting, associated types or `Self`-returning methods;
-- generic impls are not yet eligible for dynamic dispatch (bound checking still
-  uses them);
+- no `dyn Trait<Item = ...>` / associated-type bindings on trait objects;
+- no generic associated types (GATs) and no supertrait upcasting beyond an
+  explicitly listed trait subset;
+- generic impls are not yet eligible for dynamic dispatch (bound checking and
+  static monomorphization still use them);
 - trait objects are not allowed as enum payload fields.
 
 ## 4c. Runtime effect handlers

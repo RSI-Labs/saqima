@@ -32,7 +32,7 @@ and compile to a native executable. It is the contract behind
 | references/pointers | yes | NLL liveness | partial | inferred regions; no explicit lifetime syntax yet |
 | closures/lambdas | parsed as function types | pending | pending | |
 | slices/tuples | parsed | pending | pending | |
-| `dyn Trait` | yes | object safety + coercion | yes | `&dyn` / `&mut dyn`, single trait; vtable dispatch |
+| `dyn Trait` | yes | object safety, multi-trait coercion/upcast | yes | `&dyn A + B`, subset upcasting, header vtables |
 | contracts/FFI/unsafe | parsed | pending | pending | |
 
 ## Example
@@ -86,6 +86,10 @@ saq run examples/features.sqi
 - Trait bounds (`T: Trait`, `where T: Trait`) are checked at call sites and
   propagated through generic signatures. Generic impls cover concrete
   instantiations for bound checking.
+- `dyn A + B` supports multiple traits, subset upcasting and runtime vtable
+  header lookup. Ambiguous methods are rejected.
+- Traits may declare associated types; impls must bind them, and `T::Item` /
+  `Self::Item` projections are resolved through impls and monomorphization.
 - Trait-bound method dispatch (`value.method()` inside `fn f<T: Trait>`) is
   monomorphized to the concrete impl.
 
@@ -114,14 +118,14 @@ saq run examples/features.sqi
 
 ## Known gaps
 
-1. Nested enum payloads, associated types, and `std.*` type checking.
+1. Nested enum payloads and `std.*` type checking.
 2. Explicit lifetime parameters, higher-ranked lifetimes and two-phase borrows.
-3. Multi-trait objects (`dyn A + B`), trait upcasting, trait coherence and
-   generic impls as dynamic-dispatch targets.
+3. Trait-object associated-type bindings (`dyn Trait<Item = ...>`), trait
+   coherence and generic impls as dynamic-dispatch targets.
 4. Nested enum payloads in codegen.
 5. Async cancellation, task spawn, threaded executor and async drop; multi-shot algebraic effects.
-6. A project-wide function dependency graph and direct backend consumption of canonical IR.
+6. A project-wide function dependency graph and a fully independent canonical IR type system.
 7. Formatter, linter and completion/rename in the LSP.
-8. HTTP registry and remote workers.
+8. Remote workers and richer registry operations.
 
 The roadmap in [`14-roadmap.md`](14-roadmap.md) tracks these.

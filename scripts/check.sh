@@ -35,6 +35,14 @@ echo "==> dynamic trait dispatch smoke test"
 cargo run -p saqima-cli -- build examples/dyn.sqi --optimization release \
   --output /tmp/saqima-check-dyn
 
+echo "==> multi-trait dyn/upcast smoke test"
+cargo run -p saqima-cli -- build examples/dyn_multi.sqi --optimization release \
+  --output /tmp/saqima-check-dyn-multi
+
+echo "==> associated type smoke test"
+cargo run -p saqima-cli -- build examples/associated.sqi --optimization release \
+  --output /tmp/saqima-check-associated
+
 echo "==> effect handler smoke test"
 cargo run -p saqima-cli -- build examples/effects.sqi --optimization release \
   --output /tmp/saqima-check-effects

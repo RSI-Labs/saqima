@@ -1,6 +1,6 @@
 # 23 — Canonical IR
 
-Status: **v2 implemented**. Crate: `saqima-ir`.
+Status: **v3 implemented**. Crate: `saqima-ir`.
 
 ## Purpose
 
@@ -22,7 +22,8 @@ TypedProgram
 
 Every map/set is ordered, so iteration and JSON serialization are canonical.
 `IrProgram` is the executable IR consumed by the LLVM backend: it has stable
-local IDs, full `Ty` annotations and no source spans. The textual
+local IDs, full `Ty` annotations, trait/effect tables (including associated-type
+declarations and impl bindings) and no source spans. The textual
 `CanonicalFunction` bodies are a deterministic view for `saq ir`, hashing and
 debugging.
 
@@ -31,7 +32,7 @@ debugging.
 `saq ir examples/hello.sqi` prints:
 
 ```text
-saqima-ir v2
+saqima-ir v3
 module example.hello
 
 struct Point {
@@ -48,7 +49,7 @@ fn main() -> i32 {
   example.hello::add(40, 2)
 }
 
-ir hash: b5bbbbe49de769583de930915bdc7aa72c781eda4ec30fd5725c1b045cf4a121
+ir hash: ed56a11ddbed2307562f3f95350992410ecd0f2bcef52e8bf1307b84dfd6e966
 ```
 
 The body text uses stable local IDs (`%v0`, `%v1`, ...), canonical type names
@@ -139,4 +140,5 @@ layer keyed by body hashes and per-function dependency maps; see
 - function hash content-addressing;
 - structured `IrProgram` JSON roundtrip;
 - IR-native emission and execution;
-- canonical multi-module linking.
+- canonical multi-module linking;
+- associated-type metadata in the structured program.

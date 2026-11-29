@@ -1,0 +1,25 @@
+module example.associated;
+
+trait Container {
+    type Item;
+    fn get(&self) -> Self::Item;
+}
+
+struct IntBox {
+    value: i32,
+}
+
+impl Container for IntBox {
+    type Item = i32;
+    fn get(&self) -> Self::Item {
+        self.value
+    }
+}
+
+fn unwrap<T: Container>(value: T) -> T::Item {
+    value.get()
+}
+
+fn main() -> i32 {
+    unwrap(IntBox { value: 42 })
+}

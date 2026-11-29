@@ -1,6 +1,6 @@
 # 24 — Persistent Query Database
 
-Status: **schema v4 implemented**. Crate: `saqima-query`.
+Status: **schema v5 implemented**. Crate: `saqima-query`.
 
 ## Why a separate database
 
@@ -70,7 +70,7 @@ output.
 
 `last_seq` is a monotonic counter stored in `meta`. SQLite's `now` has
 one-second resolution, which is too coarse to define a deterministic LRU order
-inside one build or test. Opening a database created before schema v4 deletes
+inside one build or test. Opening a database created before schema v5 deletes
 rows whose `schema_version` no longer matches, because their key digests already
 include the old schema version and can never be addressed again.
 
@@ -170,8 +170,8 @@ function bodies: skipped=2 checked=1
   invalidated changing
 
 $ saq query stats --db /tmp/fn.db
-queries: entries=11 bytes=14064 hits=10
-  check: entries=2 bytes=10480 hits=1
+queries: entries=11 bytes=14224 hits=10
+  check: entries=2 bytes=10640 hits=1
   function: entries=4 bytes=967 hits=5
   function-body: entries=4 bytes=2297 hits=2
   function-index: entries=1 bytes=320 hits=2
@@ -192,8 +192,8 @@ function bodies: skipped=1 checked=2
   checked typecheck: base, caller
 
 $ saq query stats --db /tmp/deps.db
-queries: entries=12 bytes=13914 hits=4
-  check: entries=2 bytes=10180 hits=0
+queries: entries=12 bytes=14074 hits=4
+  check: entries=2 bytes=10340 hits=0
   function: entries=5 bytes=1193 hits=1
   function-body: entries=4 bytes=2220 hits=2
   function-index: entries=1 bytes=321 hits=1
@@ -228,14 +228,14 @@ maintenance.
 
 ```text
 $ saq query stats --db /tmp/saqima-query.db
-queries: entries=4 bytes=11658 hits=2
-  check: entries=1 bytes=5702 hits=1
+queries: entries=4 bytes=11738 hits=2
+  check: entries=1 bytes=5782 hits=1
   codegen: entries=1 bytes=4504 hits=1
   function-body: entries=2 bytes=1452 hits=0
 
 $ saq query evict --db /tmp/saqima-query.db --max-entries 2
 evicted: 2
-remaining: entries=2 bytes=10206
+remaining: entries=2 bytes=10286
 ```
 
 ## Driver integration
@@ -325,7 +325,8 @@ that adding a function reuses existing bodies.
 `signature_change_invalidates_only_dependent_bodies` and
 `type_change_invalidates_only_users_of_the_type` check narrow invalidation.
 `removing_a_trait_impl_invalidates_bound_callers` checks the impl-presence
-dependency.
+dependency, and `associated_type_change_invalidates_projection_users` checks
+that changing `type Item` re-checks bodies whose signatures use the projection.
 `function_body_cache_does_not_hide_layout_errors` changes a struct layout
 while keeping the function source identical, proving a stale body cannot hide a
 missing field. `reused_body_relocates_borrow_diagnostics` prepends source text

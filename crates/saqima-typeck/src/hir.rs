@@ -128,6 +128,12 @@ pub trait FunctionBodyCache {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssocImpl {
+    pub pattern: Ty,
+    pub types: BTreeMap<String, Ty>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TypedProgram {
     pub module: String,
     pub structs: BTreeMap<String, StructInfo>,
@@ -159,6 +165,10 @@ pub struct TypedProgram {
     pub traits: BTreeSet<String>,
     /// Defining module for each trait implementation key.
     pub trait_impl_modules: BTreeMap<String, String>,
+    /// Associated type names declared by each trait.
+    pub trait_assoc_types: BTreeMap<String, Vec<String>>,
+    /// Associated type bindings per trait impl (`Trait|SelfType`).
+    pub assoc_impls: BTreeMap<String, AssocImpl>,
     /// Effect operation signatures, keyed by effect then operation.
     pub effect_methods: BTreeMap<String, BTreeMap<String, FnSig>>,
     /// Effect implementation keys (`Effect|HandlerType`).
@@ -179,6 +189,10 @@ pub struct Externals {
     pub trait_methods: BTreeMap<String, BTreeMap<String, FnSig>>,
     pub traits: BTreeSet<String>,
     pub trait_impl_modules: BTreeMap<String, String>,
+    #[serde(default)]
+    pub trait_assoc_types: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub assoc_impls: BTreeMap<String, AssocImpl>,
     pub effect_methods: BTreeMap<String, BTreeMap<String, FnSig>>,
     pub effect_impls: BTreeSet<String>,
     pub effect_impl_modules: BTreeMap<String, String>,
@@ -197,6 +211,8 @@ impl Externals {
             && self.trait_methods.is_empty()
             && self.traits.is_empty()
             && self.trait_impl_modules.is_empty()
+            && self.trait_assoc_types.is_empty()
+            && self.assoc_impls.is_empty()
             && self.effect_methods.is_empty()
             && self.effect_impls.is_empty()
             && self.effect_impl_modules.is_empty()
@@ -267,6 +283,20 @@ impl Externals {
         }
         for (key, module) in &other.trait_impl_modules {
             self.trait_impl_modules.insert(key.clone(), module.clone());
+        }
+        for (trait_name, names) in &other.trait_assoc_types {
+            let entry = self
+                .trait_assoc_types
+                .entry(trait_name.clone())
+                .or_default();
+            for name in names {
+                if !entry.contains(name) {
+                    entry.push(name.clone());
+                }
+            }
+        }
+        for (key, binding) in &other.assoc_impls {
+            self.assoc_impls.insert(key.clone(), binding.clone());
         }
         for (effect, methods) in &other.effect_methods {
             let entry = self.effect_methods.entry(effect.clone()).or_default();
@@ -401,7 +431,7 @@ pub enum TypedExprKind {
     },
     DynCoerce {
         expr: Box<TypedExpr>,
-        trait_name: String,
+        traits: Vec<String>,
     },
     EffectCall {
         effect: String,

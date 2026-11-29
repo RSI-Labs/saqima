@@ -1153,6 +1153,36 @@ mod tests {
     }
 
     #[test]
+    fn associated_type_change_invalidates_projection_users() {
+        let compiler = Compiler::open_query_database_in_memory().unwrap();
+        let first = r#"
+            module demo.reuse;
+            trait Container { type Item; fn get(&self) -> Self::Item; }
+            struct IntBox { value: i32 }
+            impl Container for IntBox {
+                type Item = i32;
+                fn get(&self) -> Self::Item { self.value }
+            }
+            fn read(value: IntBox) -> i32 { value.get() }
+            fn unrelated() -> i32 { 2 }
+        "#;
+        let (output, _) = compiler.check_incremental(first, "fallback");
+        assert!(output.is_ok(), "{:?}", output.diagnostics);
+
+        // The function source is unchanged, but the associated type is now
+        // i64 while `get` still returns the i32 field.
+        let changed = first.replace("type Item = i32;", "type Item = i64;");
+        let (output, _) = compiler.check_incremental(&changed, "fallback");
+        assert!(!output.is_ok());
+        assert!(output
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.is_error()));
+        // `unrelated` has no projection or associated-type dependency.
+        assert!(compiler.body_cache_hits() >= 1);
+    }
+
+    #[test]
     fn removing_a_trait_impl_invalidates_bound_callers() {
         let compiler = Compiler::open_query_database_in_memory().unwrap();
         let first = r#"

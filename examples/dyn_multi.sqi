@@ -1,0 +1,40 @@
+module example.dyn_multi;
+
+trait Left {
+    fn left(&self) -> i32;
+}
+
+trait Right {
+    fn right(&self) -> i32;
+}
+
+struct Pair {
+    a: i32,
+    b: i32,
+}
+
+impl Left for Pair {
+    fn left(&self) -> i32 {
+        self.a
+    }
+}
+
+impl Right for Pair {
+    fn right(&self) -> i32 {
+        self.b
+    }
+}
+
+fn read_left(value: &dyn Left) -> i32 {
+    value.left()
+}
+
+fn both(value: &dyn Left + Right) -> i32 {
+    let up: &dyn Left = value;
+    read_left(up) + value.right()
+}
+
+fn main() -> i32 {
+    let pair = Pair { a: 40, b: 2 };
+    both(&pair)
+}

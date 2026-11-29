@@ -13,8 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use saqima_ast::{BinOp, UnOp};
 use saqima_typeck::{
-    EnumInfo, FnSig, LocalId, LocalInfo, StructInfo, Ty, TypedArm, TypedBlock, TypedExpr,
-    TypedExprKind, TypedFunction, TypedPattern, TypedProgram, TypedStmt,
+    AssocImpl, EnumInfo, FnSig, LocalId, LocalInfo, StructInfo, Ty, TypedArm, TypedBlock,
+    TypedExpr, TypedExprKind, TypedFunction, TypedPattern, TypedProgram, TypedStmt,
 };
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +37,8 @@ pub struct IrProgram {
     pub trait_methods: BTreeMap<String, BTreeMap<String, FnSig>>,
     pub traits: BTreeSet<String>,
     pub trait_impl_modules: BTreeMap<String, String>,
+    pub trait_assoc_types: BTreeMap<String, Vec<String>>,
+    pub assoc_impls: BTreeMap<String, AssocImpl>,
     pub effect_methods: BTreeMap<String, BTreeMap<String, FnSig>>,
     pub effect_impls: BTreeSet<String>,
     pub effect_impl_modules: BTreeMap<String, String>,
@@ -125,7 +127,7 @@ pub enum IrExprKind {
     },
     DynCoerce {
         expr: Box<IrExpr>,
-        trait_name: String,
+        traits: Vec<String>,
     },
     EffectCall {
         effect: String,
@@ -268,6 +270,8 @@ impl From<&TypedProgram> for IrProgram {
             trait_methods: program.trait_methods.clone(),
             traits: program.traits.clone(),
             trait_impl_modules: program.trait_impl_modules.clone(),
+            trait_assoc_types: program.trait_assoc_types.clone(),
+            assoc_impls: program.assoc_impls.clone(),
             effect_methods: program.effect_methods.clone(),
             effect_impls: program.effect_impls.clone(),
             effect_impl_modules: program.effect_impl_modules.clone(),
@@ -386,9 +390,9 @@ impl From<&TypedExprKind> for IrExprKind {
                 args: args.iter().map(IrExpr::from).collect(),
                 mutable: *mutable,
             },
-            TypedExprKind::DynCoerce { expr, trait_name } => IrExprKind::DynCoerce {
+            TypedExprKind::DynCoerce { expr, traits } => IrExprKind::DynCoerce {
                 expr: Box::new(IrExpr::from(expr.as_ref())),
-                trait_name: trait_name.clone(),
+                traits: traits.clone(),
             },
             TypedExprKind::EffectCall {
                 effect,

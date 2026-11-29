@@ -508,8 +508,8 @@ fn expr_text(expr: &TypedExpr) -> String {
                 )
             }
         ),
-        TypedExprKind::DynCoerce { expr, trait_name } => {
-            format!("coerce<{trait_name}>({})", expr_text(expr))
+        TypedExprKind::DynCoerce { expr, traits } => {
+            format!("coerce<{}>({})", traits.join(" + "), expr_text(expr))
         }
         TypedExprKind::EffectCall {
             effect,

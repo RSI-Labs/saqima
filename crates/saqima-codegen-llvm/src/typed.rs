@@ -10,7 +10,7 @@
 //! rejects features whose ABI/lowering is not implemented yet instead of
 //! producing silently wrong code.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 
@@ -19,7 +19,7 @@ use saqima_ir::{
     CanonicalModule, IrArm, IrBlock, IrExpr, IrExprKind, IrFunction, IrParam, IrPattern, IrProgram,
     IrStmt,
 };
-use saqima_typeck::{LocalId, Ty, TypedProgram};
+use saqima_typeck::{AssocImpl, LocalId, Ty, TypedProgram};
 
 use crate::{CodegenError, CodegenOptions, OptLevel};
 
@@ -1489,14 +1489,25 @@ entry:
             } => self.gen_dynamic_call(trait_name, method, receiver, args, &expr.ty),
             IrExprKind::DynCoerce {
                 expr: inner,
-                trait_name,
+                traits,
             } => {
                 let value = self.gen_expr(inner)?;
+                // Upcasting a trait object to a subset of its traits keeps the
+                // same data/vtable pair. The flattened vtable carries a header
+                // for every original trait, so method lookup still finds the
+                // selected trait without rebuilding the table.
+                if dyn_traits(&inner.ty).is_some() {
+                    return Ok(Value {
+                        operand: value.operand,
+                        ty: expr.ty.clone(),
+                    });
+                }
                 let concrete = match &inner.ty {
-                    Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => inner.as_ref().clone(),
-                    other => other.clone(),
+                    Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => inner.as_ref(),
+                    other => other,
                 };
-                let vtable = self.vtable_for(trait_name, &concrete)?;
+                let target: BTreeSet<String> = traits.iter().cloned().collect();
+                let vtable = self.vtable_for(&target, concrete)?;
                 let first = self.new_temp();
                 self.out.push_str(&format!(
                     "  {first} = insertvalue {{ ptr, ptr }} undef, ptr {}, 0\n",
@@ -2612,48 +2623,76 @@ entry:
         Ok(methods.keys().cloned().collect())
     }
 
-    fn vtable_for(&mut self, trait_name: &str, concrete: &Ty) -> Result<String, CodegenError> {
-        let key = format!("{}.{}", sanitize(trait_name), ty_tag(concrete));
+    fn vtable_for(
+        &mut self,
+        traits: &BTreeSet<String>,
+        concrete: &Ty,
+    ) -> Result<String, CodegenError> {
+        let trait_key = traits
+            .iter()
+            .map(|name| sanitize(name))
+            .collect::<Vec<_>>()
+            .join("_");
+        let key = format!("{trait_key}.{}", ty_tag(concrete));
         let global = format!("@vtable.{key}");
         if self.vtables.contains_key(&key) {
             return Ok(global);
         }
-        let methods = self.trait_method_names(trait_name)?;
         let type_name = concrete_type_name(concrete).ok_or_else(|| {
             CodegenError::Unsupported(format!(
                 "dynamic dispatch requires a struct concrete type, found `{}`",
                 concrete.display()
             ))
         })?;
-        let exact = format!("{trait_name}|{}", concrete.display());
-        let head = format!("{trait_name}|{type_name}");
-        let module = self
-            .program
-            .trait_impl_modules
-            .get(&exact)
-            .or_else(|| self.program.trait_impl_modules.get(&head))
-            .cloned()
-            .unwrap_or_else(|| self.program.module.clone());
-        let mut entries = Vec::new();
-        for method in &methods {
-            let method_key = format!("{type_name}::{method}");
-            let symbol = if self.program.methods.contains_key(&method_key) {
-                symbol(&self.program.module, &method_key)
-            } else if let Some(function) = self
-                .program
-                .external_method_bodies
-                .values()
-                .find(|function| function.module == module && function.name == method_key)
-            {
-                symbol(&function.module, &function.name)
-            } else {
-                return Err(CodegenError::Unsupported(format!(
-                    "dynamic dispatch for `{}` is missing implementation method `{method_key}` in module `{module}`",
-                    concrete.display()
-                )));
-            };
-            entries.push(format!("ptr @{symbol}"));
+        let mut methods_by_trait = Vec::new();
+        for trait_name in traits {
+            methods_by_trait.push((trait_name.clone(), self.trait_method_names(trait_name)?));
         }
+        let method_count: usize = methods_by_trait
+            .iter()
+            .map(|(_, methods)| methods.len())
+            .sum();
+        let mut entries = vec![format!("ptr inttoptr (i64 {} to ptr)", traits.len())];
+        let mut base = 1 + 2 * traits.len();
+        for (trait_name, methods) in &methods_by_trait {
+            entries.push(format!(
+                "ptr inttoptr (i64 {} to ptr)",
+                trait_id(trait_name)
+            ));
+            entries.push(format!("ptr inttoptr (i64 {base} to ptr)"));
+            base += methods.len();
+        }
+        for (trait_name, methods) in &methods_by_trait {
+            let exact = format!("{trait_name}|{}", concrete.display());
+            let head = format!("{trait_name}|{type_name}");
+            let module = self
+                .program
+                .trait_impl_modules
+                .get(&exact)
+                .or_else(|| self.program.trait_impl_modules.get(&head))
+                .cloned()
+                .unwrap_or_else(|| self.program.module.clone());
+            for method in methods {
+                let method_key = format!("{type_name}::{method}");
+                let symbol = if self.program.methods.contains_key(&method_key) {
+                    symbol(&self.program.module, &method_key)
+                } else if let Some(function) = self
+                    .program
+                    .external_method_bodies
+                    .values()
+                    .find(|function| function.module == module && function.name == method_key)
+                {
+                    symbol(&function.module, &function.name)
+                } else {
+                    return Err(CodegenError::Unsupported(format!(
+                        "dynamic dispatch for `{}` is missing implementation method `{method_key}` in module `{module}`",
+                        concrete.display()
+                    )));
+                };
+                entries.push(format!("ptr @{symbol}"));
+            }
+        }
+        debug_assert_eq!(entries.len(), 1 + 2 * traits.len() + method_count);
         self.vtable_globals.push(format!(
             "{global} = private unnamed_addr constant [{} x ptr] [{}]",
             entries.len(),
@@ -2684,20 +2723,89 @@ entry:
             value.operand
         ));
         let methods = self.trait_method_names(trait_name)?;
-        let index = methods
+        let method_index = methods
             .iter()
             .position(|candidate| candidate == method)
             .ok_or_else(|| {
                 CodegenError::Unsupported(format!("trait `{trait_name}` has no method `{method}`"))
             })?;
+        let trait_id = trait_id(trait_name);
+        let counter = self.new_temp();
+        self.out.push_str(&format!(
+            "  {counter} = alloca i64\n  store i64 0, ptr {counter}\n"
+        ));
+        let count_raw = self.new_temp();
+        self.out
+            .push_str(&format!("  {count_raw} = load ptr, ptr {table}\n"));
+        let count = self.new_temp();
+        self.out
+            .push_str(&format!("  {count} = ptrtoint ptr {count_raw} to i64\n"));
+        let loop_label = self.new_label();
+        let check_label = self.new_label();
+        let next_label = self.new_label();
+        let found_label = self.new_label();
+        let missing_label = self.new_label();
+        let call_label = self.new_label();
+        self.out
+            .push_str(&format!("  br label %{loop_label}\n{loop_label}:\n"));
+        let index = self.new_temp();
+        self.out
+            .push_str(&format!("  {index} = load i64, ptr {counter}\n"));
+        let done = self.new_temp();
+        self.out.push_str(&format!(
+            "  {done} = icmp eq i64 {index}, {count}\n  br i1 {done}, label %{missing_label}, label %{check_label}\n{check_label}:\n"
+        ));
+        let pair = self.new_temp();
+        self.out
+            .push_str(&format!("  {pair} = mul i64 {index}, 2\n"));
+        let pair_slot = self.new_temp();
+        self.out
+            .push_str(&format!("  {pair_slot} = add i64 {pair}, 1\n"));
+        let id_ptr = self.new_temp();
+        self.out.push_str(&format!(
+            "  {id_ptr} = getelementptr ptr, ptr {table}, i64 {pair_slot}\n"
+        ));
+        let id_raw = self.new_temp();
+        self.out
+            .push_str(&format!("  {id_raw} = load ptr, ptr {id_ptr}\n"));
+        let id = self.new_temp();
+        self.out
+            .push_str(&format!("  {id} = ptrtoint ptr {id_raw} to i64\n"));
+        let matched = self.new_temp();
+        self.out.push_str(&format!(
+            "  {matched} = icmp eq i64 {id}, {trait_id}\n  br i1 {matched}, label %{found_label}, label %{next_label}\n{next_label}:\n"
+        ));
+        let next = self.new_temp();
+        self.out
+            .push_str(&format!("  {next} = add i64 {index}, 1\n"));
+        self.out.push_str(&format!(
+            "  store i64 {next}, ptr {counter}\n  br label %{loop_label}\n{found_label}:\n"
+        ));
+        let base_ptr_index = self.new_temp();
+        self.out
+            .push_str(&format!("  {base_ptr_index} = add i64 {pair_slot}, 1\n"));
+        let base_ptr = self.new_temp();
+        self.out.push_str(&format!(
+            "  {base_ptr} = getelementptr ptr, ptr {table}, i64 {base_ptr_index}\n"
+        ));
+        let base_raw = self.new_temp();
+        self.out
+            .push_str(&format!("  {base_raw} = load ptr, ptr {base_ptr}\n"));
+        let base = self.new_temp();
+        self.out
+            .push_str(&format!("  {base} = ptrtoint ptr {base_raw} to i64\n"));
+        let slot_index = self.new_temp();
+        self.out.push_str(&format!(
+            "  {slot_index} = add i64 {base}, {method_index}\n"
+        ));
         let slot = self.new_temp();
         self.out.push_str(&format!(
-            "  {slot} = getelementptr inbounds [{} x ptr], ptr {table}, i64 0, i64 {index}\n",
-            methods.len()
+            "  {slot} = getelementptr ptr, ptr {table}, i64 {slot_index}\n"
         ));
         let function = self.new_temp();
-        self.out
-            .push_str(&format!("  {function} = load ptr, ptr {slot}\n"));
+        self.out.push_str(&format!(
+            "  {function} = load ptr, ptr {slot}\n  br label %{call_label}\n{missing_label}:\n  call void @exit(i32 101)\n  unreachable\n{call_label}:\n"
+        ));
 
         let values = args
             .iter()
@@ -3039,6 +3147,8 @@ struct FunctionResolver {
     queue: Vec<IrFunction>,
     local_module: String,
     trait_impl_modules: BTreeMap<String, String>,
+    trait_assoc_types: BTreeMap<String, Vec<String>>,
+    assoc_impls: BTreeMap<String, AssocImpl>,
 }
 
 impl FunctionResolver {
@@ -3082,12 +3192,33 @@ impl FunctionResolver {
                 type_args.len()
             )));
         }
-        let substitution: BTreeMap<String, Ty> = definition
+        let mut substitution: BTreeMap<String, Ty> = definition
             .generic_params
             .iter()
             .cloned()
             .zip(type_args.iter().cloned())
             .collect();
+        let snapshot = substitution.clone();
+        for (param, concrete) in snapshot {
+            if matches!(concrete, Ty::Param(_) | Ty::Error) {
+                continue;
+            }
+            let Some(bounds) = definition.generic_bounds.get(&param) else {
+                continue;
+            };
+            for trait_name in bounds {
+                let Some(names) = self.trait_assoc_types.get(trait_name) else {
+                    continue;
+                };
+                for name in names {
+                    if let Some(ty) =
+                        lookup_assoc_binding(&self.assoc_impls, trait_name, &concrete, name)
+                    {
+                        substitution.entry(format!("{param}::{name}")).or_insert(ty);
+                    }
+                }
+            }
+        }
         let specialized = substitute_function(&definition, &substitution, specialized_name.clone());
         self.queue.push(specialized);
         Ok(specialized_name)
@@ -3146,6 +3277,8 @@ fn resolve_program(program: &IrProgram) -> Result<BTreeMap<String, IrFunction>, 
         queue: seeds,
         local_module: program.module.clone(),
         trait_impl_modules: program.trait_impl_modules.clone(),
+        trait_assoc_types: program.trait_assoc_types.clone(),
+        assoc_impls: program.assoc_impls.clone(),
     };
 
     while let Some(mut function) = resolver.queue.pop() {
@@ -3929,6 +4062,74 @@ fn substitute_ty(ty: &Ty, substitution: &BTreeMap<String, Ty>) -> Ty {
     }
 }
 
+fn lookup_assoc_binding(
+    assoc_impls: &BTreeMap<String, AssocImpl>,
+    trait_name: &str,
+    self_ty: &Ty,
+    assoc: &str,
+) -> Option<Ty> {
+    let exact = format!("{trait_name}|{}", self_ty.display());
+    if let Some(binding) = assoc_impls.get(&exact) {
+        if let Some(ty) = binding.types.get(assoc) {
+            let mut substitution = BTreeMap::new();
+            unify_ir_pattern(&binding.pattern, self_ty, &mut substitution);
+            return Some(substitute_ty(ty, &substitution));
+        }
+    }
+    let Ty::Generic(name, _) = self_ty else {
+        return None;
+    };
+    let head = format!("{trait_name}|{name}");
+    let binding = assoc_impls.get(&head)?;
+    let ty = binding.types.get(assoc)?;
+    let mut substitution = BTreeMap::new();
+    unify_ir_pattern(&binding.pattern, self_ty, &mut substitution);
+    Some(substitute_ty(ty, &substitution))
+}
+
+fn unify_ir_pattern(pattern: &Ty, actual: &Ty, substitution: &mut BTreeMap<String, Ty>) {
+    match (pattern, actual) {
+        (Ty::Param(name), ty) => {
+            substitution
+                .entry(name.clone())
+                .or_insert_with(|| ty.clone());
+        }
+        (
+            Ty::Ref {
+                mutable: expected,
+                inner: expected_inner,
+            },
+            Ty::Ref {
+                mutable: actual_mut,
+                inner: actual_inner,
+            },
+        ) if expected == actual_mut => unify_ir_pattern(expected_inner, actual_inner, substitution),
+        (
+            Ty::Ptr {
+                mutable: expected,
+                inner: expected_inner,
+            },
+            Ty::Ptr {
+                mutable: actual_mut,
+                inner: actual_inner,
+            },
+        ) if expected == actual_mut => unify_ir_pattern(expected_inner, actual_inner, substitution),
+        (Ty::Generic(expected, expected_args), Ty::Generic(actual, actual_args))
+            if expected == actual && expected_args.len() == actual_args.len() =>
+        {
+            for (expected, actual) in expected_args.iter().zip(actual_args) {
+                unify_ir_pattern(expected, actual, substitution);
+            }
+        }
+        (Ty::Array(expected, expected_len), Ty::Array(actual, actual_len))
+            if expected_len == actual_len =>
+        {
+            unify_ir_pattern(expected, actual, substitution);
+        }
+        _ => {}
+    }
+}
+
 fn specialized_name(name: &str, type_args: &[Ty]) -> String {
     format!(
         "{name}__{}",
@@ -3976,7 +4177,14 @@ fn ty_tag(ty: &Ty) -> String {
         ),
         Ty::Fn { .. } => "fn".to_string(),
         Ty::Never => "never".to_string(),
-        Ty::Dyn(name) => format!("dyn_{}", sanitize(name)),
+        Ty::Dyn(traits) => format!(
+            "dyn_{}",
+            traits
+                .iter()
+                .map(|name| sanitize(name))
+                .collect::<Vec<_>>()
+                .join("_")
+        ),
         Ty::Error => "error".to_string(),
     }
 }
@@ -4140,6 +4348,22 @@ fn is_yield_await(function: &IrFunction, index: usize) -> bool {
         .get(index.saturating_sub(1))
         .copied()
         .unwrap_or(false)
+}
+
+fn trait_id(name: &str) -> u32 {
+    let hash = saqima_common::hash_bytes(name.as_bytes());
+    u32::from_le_bytes([hash[0], hash[1], hash[2], hash[3]]) & 0x7fff_ffff
+}
+
+fn dyn_traits(ty: &Ty) -> Option<&BTreeSet<String>> {
+    match ty {
+        Ty::Dyn(traits) => Some(traits),
+        Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => match inner.as_ref() {
+            Ty::Dyn(traits) => Some(traits),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn effect_id(name: &str) -> u32 {
@@ -4710,6 +4934,94 @@ mod tests {
             fn main() -> i32 {
                 let user = User { id: 42 };
                 read(&user)
+            }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn compiles_associated_type_projection() {
+        let (code, _) = run(r#"
+            module demo;
+            trait Container {
+                type Item;
+                fn get(&self) -> Self::Item;
+            }
+            struct IntBox { value: i32 }
+            impl Container for IntBox {
+                type Item = i32;
+                fn get(&self) -> Self::Item { self.value }
+            }
+            fn unwrap<T: Container>(value: T) -> T::Item {
+                value.get()
+            }
+            fn main() -> i32 {
+                unwrap(IntBox { value: 42 })
+            }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn compiles_generic_impl_associated_type() {
+        let (code, _) = run(r#"
+            module demo;
+            trait Container {
+                type Item;
+                fn get(&self) -> Self::Item;
+            }
+            struct Wrapper<T> { value: T }
+            impl<T> Container for Wrapper<T> {
+                type Item = T;
+                fn get(&self) -> Self::Item { self.value }
+            }
+            fn unwrap<T: Container>(value: T) -> T::Item {
+                value.get()
+            }
+            fn main() -> i32 {
+                unwrap(Wrapper<i32> { value: 42 })
+            }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn compiles_multi_trait_dynamic_dispatch() {
+        let (code, _) = run(r#"
+            module demo;
+            trait Left { fn left(&self) -> i32; }
+            trait Right { fn right(&self) -> i32; }
+            struct Pair { a: i32, b: i32 }
+            impl Left for Pair { fn left(&self) -> i32 { self.a } }
+            impl Right for Pair { fn right(&self) -> i32 { self.b } }
+            fn sum(value: &dyn Left + Right) -> i32 {
+                value.left() + value.right()
+            }
+            fn main() -> i32 {
+                let pair = Pair { a: 40, b: 2 };
+                sum(&pair)
+            }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn compiles_trait_object_upcast() {
+        let (code, _) = run(r#"
+            module demo;
+            trait Left { fn left(&self) -> i32; }
+            trait Right { fn right(&self) -> i32; }
+            struct Pair { a: i32, b: i32 }
+            impl Left for Pair { fn left(&self) -> i32 { self.a } }
+            impl Right for Pair { fn right(&self) -> i32 { self.b } }
+            fn read(value: &dyn Left) -> i32 { value.left() }
+            fn both(value: &dyn Left + Right) -> i32 {
+                let up: &dyn Left = value;
+                read(up) + value.right()
+            }
+            fn main() -> i32 {
+                let pair = Pair { a: 40, b: 2 };
+                both(&pair)
             }
             "#);
         assert_eq!(code, 42);

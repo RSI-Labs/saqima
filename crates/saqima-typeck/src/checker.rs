@@ -77,6 +77,8 @@ pub fn collect_exports(module: &Module) -> (Externals, Vec<Diagnostic>) {
             trait_methods: checker.trait_methods.clone(),
             traits: checker.traits.clone(),
             trait_impl_modules: checker.trait_impl_modules.clone(),
+            trait_assoc_types: checker.trait_assoc_types.clone(),
+            assoc_impls: checker.assoc_impls.clone(),
             effect_methods: checker.effect_methods.clone(),
             effect_impls: checker.effect_impls.clone(),
             effect_impl_modules: checker.effect_impl_modules.clone(),
@@ -168,6 +170,8 @@ pub fn exports_from_program(program: &TypedProgram) -> Externals {
         trait_methods: program.trait_methods.clone(),
         traits: program.traits.clone(),
         trait_impl_modules: program.trait_impl_modules.clone(),
+        trait_assoc_types: program.trait_assoc_types.clone(),
+        assoc_impls: program.assoc_impls.clone(),
         effect_methods: program.effect_methods.clone(),
         effect_impls: program.effect_impls.clone(),
         effect_impl_modules: program.effect_impl_modules.clone(),
@@ -201,6 +205,11 @@ pub struct TypeChecker {
     trait_impls: BTreeSet<String>,
     trait_methods: BTreeMap<String, BTreeMap<String, FnSig>>,
     trait_impl_modules: BTreeMap<String, String>,
+    trait_assoc_types: BTreeMap<String, Vec<String>>,
+    assoc_impls: BTreeMap<String, AssocImpl>,
+    current_trait: Option<String>,
+    current_bounds: BTreeMap<String, Vec<String>>,
+    method_traits: BTreeMap<String, String>,
     effect_methods: BTreeMap<String, BTreeMap<String, FnSig>>,
     effect_impls: BTreeSet<String>,
     effect_impl_modules: BTreeMap<String, String>,
@@ -265,6 +274,11 @@ impl TypeChecker {
             trait_impls: externals.trait_impls.clone(),
             trait_methods: externals.trait_methods.clone(),
             trait_impl_modules: externals.trait_impl_modules.clone(),
+            trait_assoc_types: externals.trait_assoc_types.clone(),
+            assoc_impls: externals.assoc_impls.clone(),
+            current_trait: None,
+            current_bounds: BTreeMap::new(),
+            method_traits: BTreeMap::new(),
             effect_methods: externals.effect_methods.clone(),
             effect_impls: externals.effect_impls.clone(),
             effect_impl_modules: externals.effect_impl_modules.clone(),
@@ -359,6 +373,8 @@ impl TypeChecker {
             trait_methods: self.trait_methods.clone(),
             traits: self.traits.clone(),
             trait_impl_modules: self.trait_impl_modules.clone(),
+            trait_assoc_types: self.trait_assoc_types.clone(),
+            assoc_impls: self.assoc_impls.clone(),
             effect_methods: self.effect_methods.clone(),
             effect_impls: self.effect_impls.clone(),
             effect_impl_modules: self.effect_impl_modules.clone(),
@@ -437,6 +453,14 @@ impl TypeChecker {
                 }
                 Item::Trait(definition) => {
                     self.traits.insert(definition.name.name.clone());
+                    self.trait_assoc_types.insert(
+                        definition.name.name.clone(),
+                        definition
+                            .assoc_types
+                            .iter()
+                            .map(|assoc| assoc.name.clone())
+                            .collect(),
+                    );
                 }
                 Item::Effect(definition) => {
                     self.effects.insert(definition.name.name.clone());
@@ -453,10 +477,13 @@ impl TypeChecker {
             };
             let trait_generics = generic_names(&definition.generics);
             self.impl_type = Some(Ty::Param("Self".to_string()));
+            self.current_trait = Some(definition.name.name.clone());
             let mut methods = BTreeMap::new();
             for method in &definition.methods {
                 let mut generics = trait_generics.clone();
                 generics.extend(generic_names(&method.generics));
+                self.current_bounds = generic_bounds(&definition.generics);
+                self.current_bounds.extend(generic_bounds(&method.generics));
                 let mut params = Vec::new();
                 for param in &method.params {
                     if param.is_self {
@@ -498,6 +525,7 @@ impl TypeChecker {
                 );
             }
             self.impl_type = None;
+            self.current_trait = None;
             self.trait_methods
                 .insert(definition.name.name.clone(), methods);
         }
@@ -635,6 +663,7 @@ impl TypeChecker {
             }
 
             let generics = generic_names(&function.generics);
+            self.current_bounds = generic_bounds(&function.generics);
             let mut param_tys = Vec::new();
             for param in &function.params {
                 param_tys.push(self.resolve_type(&param.ty, &generics));
@@ -715,6 +744,7 @@ impl TypeChecker {
                 continue;
             }
             let mut impl_effect = None;
+            let mut impl_trait = None;
             if let Some(trait_path) = &block.trait_path {
                 let trait_name = trait_path.as_string();
                 if self.effects.contains(&trait_name) {
@@ -730,6 +760,7 @@ impl TypeChecker {
                             .insert(head, self.module_name.clone());
                     }
                 } else if self.traits.contains(&trait_name) {
+                    impl_trait = Some(trait_name.clone());
                     let exact = format!("{}|{}", trait_name, type_key(&self_type));
                     self.trait_impls.insert(exact.clone());
                     self.trait_impl_modules
@@ -752,13 +783,81 @@ impl TypeChecker {
             }
 
             self.impl_type = Some(self_type.clone());
+            self.current_trait = impl_trait.clone();
+            if let Some(trait_name) = &impl_trait {
+                let declared = self
+                    .trait_assoc_types
+                    .get(trait_name)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut bindings = BTreeMap::new();
+                for item in &block.items {
+                    let Item::TypeAlias(alias) = item else {
+                        continue;
+                    };
+                    if !declared.contains(&alias.name.name) {
+                        self.error(
+                            "SAQ1026",
+                            format!(
+                                "trait `{trait_name}` has no associated type `{}`",
+                                alias.name.name
+                            ),
+                            alias.span,
+                        );
+                        continue;
+                    }
+                    let ty = self.resolve_type(&alias.ty, &impl_generics);
+                    bindings.insert(alias.name.name.clone(), ty);
+                }
+                for name in &declared {
+                    if !bindings.contains_key(name) {
+                        self.error(
+                            "SAQ1026",
+                            format!(
+                                "impl of trait `{trait_name}` is missing associated type `{name}`"
+                            ),
+                            block.span,
+                        );
+                    }
+                }
+                if !declared.is_empty() {
+                    let binding = AssocImpl {
+                        pattern: self_type.clone(),
+                        types: bindings,
+                    };
+                    self.assoc_impls.insert(
+                        format!("{trait_name}|{}", self_type.display()),
+                        binding.clone(),
+                    );
+                    if let Ty::Generic(name, _) = &self_type {
+                        self.assoc_impls
+                            .insert(format!("{trait_name}|{name}"), binding);
+                    }
+                }
+            } else {
+                for item in &block.items {
+                    if let Item::TypeAlias(alias) = item {
+                        self.error(
+                            "SAQ1026",
+                            "associated types require a trait impl",
+                            alias.span,
+                        );
+                    }
+                }
+            }
             for item in &block.items {
                 let Item::Fn(function) = item else {
                     continue;
                 };
                 let key = format!("{type_name}::{}", function.name.name);
+                if let Some(trait_name) = &impl_trait {
+                    self.method_traits.insert(key.clone(), trait_name.clone());
+                }
                 let mut generics = impl_generics.clone();
                 generics.extend(generic_names(&function.generics));
+                self.current_bounds = generic_bounds(&block.generics);
+                self.current_bounds
+                    .extend(generic_bounds(&function.generics));
                 let mut params = Vec::new();
                 for param in &function.params {
                     if param.is_self {
@@ -856,6 +955,7 @@ impl TypeChecker {
                 }
             }
             self.impl_type = None;
+            self.current_trait = None;
         }
     }
 
@@ -970,6 +1070,10 @@ impl TypeChecker {
                     }
                     return Ty::Generic(name, args);
                 }
+                if let Some(projection) = self.resolve_projection(&name, &args, generics, path.span)
+                {
+                    return projection;
+                }
                 self.error("SAQ1001", format!("unknown type `{name}`"), path.span);
                 Ty::Error
             }
@@ -1044,31 +1148,168 @@ impl TypeChecker {
                 Ty::Error
             }
             Type::Dyn { bounds, span } => {
-                if bounds.len() != 1 {
-                    self.error(
-                        "SAQ1022",
-                        "`dyn` currently supports exactly one trait bound",
-                        *span,
-                    );
+                if bounds.is_empty() {
+                    self.error("SAQ1022", "`dyn` requires at least one trait", *span);
                     return Ty::Error;
                 }
-                let trait_name = bounds[0].as_string();
-                if !self.traits.contains(&trait_name) {
-                    self.error(
-                        "SAQ1019",
-                        format!("unknown trait `{trait_name}`"),
-                        bounds[0].span,
-                    );
-                    return Ty::Dyn(trait_name);
+                let mut trait_names = std::collections::BTreeSet::new();
+                for bound in bounds {
+                    let trait_name = bound.as_string();
+                    if !self.traits.contains(&trait_name) {
+                        self.error(
+                            "SAQ1019",
+                            format!("unknown trait `{trait_name}`"),
+                            bound.span,
+                        );
+                        continue;
+                    }
+                    if let Err(reason) = self.trait_object_safety(&trait_name) {
+                        self.error(
+                            "SAQ1022",
+                            format!("trait `{trait_name}` is not object safe: {reason}"),
+                            *span,
+                        );
+                    }
+                    trait_names.insert(trait_name);
                 }
-                if let Err(reason) = self.trait_object_safety(&trait_name) {
-                    self.error(
-                        "SAQ1022",
-                        format!("trait `{trait_name}` is not object safe: {reason}"),
-                        *span,
-                    );
+                if trait_names.is_empty() {
+                    Ty::Error
+                } else {
+                    Ty::Dyn(trait_names)
                 }
-                Ty::Dyn(trait_name)
+            }
+        }
+    }
+
+    fn resolve_projection(
+        &mut self,
+        name: &str,
+        args: &[Ty],
+        generics: &[String],
+        span: Span,
+    ) -> Option<Ty> {
+        let (base_name, assoc_name) = name.rsplit_once("::")?;
+        let base = if base_name == "Self" {
+            match self.impl_type.clone() {
+                Some(ty) => ty,
+                None => {
+                    self.error("SAQ1001", "`Self` is only valid inside an impl", span);
+                    return Some(Ty::Error);
+                }
+            }
+        } else if generics.iter().any(|param| param == base_name) {
+            Ty::Param(base_name.to_string())
+        } else if let Some(info) = self.structs.get(base_name) {
+            if info.generic_params.is_empty() {
+                Ty::Struct(base_name.to_string())
+            } else {
+                Ty::Generic(base_name.to_string(), args.to_vec())
+            }
+        } else if let Some(info) = self.enums.get(base_name) {
+            if info.generic_params.is_empty() {
+                Ty::Enum(base_name.to_string())
+            } else {
+                Ty::Generic(base_name.to_string(), args.to_vec())
+            }
+        } else {
+            return None;
+        };
+        Some(self.resolve_assoc_type(base, assoc_name, span))
+    }
+
+    fn resolve_assoc_type(&mut self, self_ty: Ty, assoc: &str, span: Span) -> Ty {
+        if let Ty::Param(param) = &self_ty {
+            let traits: Vec<String> = if param == "Self" {
+                self.current_trait.iter().cloned().collect()
+            } else {
+                self.current_bounds.get(param).cloned().unwrap_or_default()
+            };
+            let mut candidates: Vec<String> = traits
+                .into_iter()
+                .filter(|trait_name| {
+                    self.trait_assoc_types
+                        .get(trait_name)
+                        .is_some_and(|names| names.iter().any(|name| name == assoc))
+                })
+                .collect();
+            candidates.sort();
+            candidates.dedup();
+            if candidates.len() > 1 {
+                self.error(
+                    "SAQ1026",
+                    format!(
+                        "associated type `{assoc}` is ambiguous for `{param}`: {}",
+                        candidates.join(", ")
+                    ),
+                    span,
+                );
+                return Ty::Error;
+            }
+            if !candidates.is_empty() {
+                return Ty::Param(format!("{param}::{assoc}"));
+            }
+            self.error(
+                "SAQ1026",
+                format!("`{}` has no associated type `{assoc}`", self_ty.display()),
+                span,
+            );
+            return Ty::Error;
+        }
+
+        let mut matches: Vec<(String, Ty)> = Vec::new();
+        for (key, binding) in &self.assoc_impls {
+            let Some((trait_name, pattern_name)) = key.split_once('|') else {
+                continue;
+            };
+            if pattern_name != self_ty.display() {
+                continue;
+            }
+            if let Some(ty) = binding.types.get(assoc) {
+                matches.push((trait_name.to_string(), ty.clone()));
+            }
+        }
+        if matches.is_empty() {
+            if let Ty::Generic(name, _) = &self_ty {
+                for (key, binding) in &self.assoc_impls {
+                    let Some((trait_name, pattern_name)) = key.split_once('|') else {
+                        continue;
+                    };
+                    if pattern_name != name {
+                        continue;
+                    }
+                    if let Some(ty) = binding.types.get(assoc) {
+                        let mut substitution = BTreeMap::new();
+                        unify_pattern(&binding.pattern, &self_ty, &mut substitution);
+                        matches.push((trait_name.to_string(), substitute(ty, &substitution)));
+                    }
+                }
+            }
+        }
+        matches.sort_by(|left, right| left.0.cmp(&right.0));
+        matches.dedup_by(|left, right| left.0 == right.0);
+        match matches.len() {
+            0 => {
+                self.error(
+                    "SAQ1026",
+                    format!(
+                        "type `{}` has no associated type `{assoc}` in scope",
+                        self_ty.display()
+                    ),
+                    span,
+                );
+                Ty::Error
+            }
+            1 => matches.pop().expect("one match").1,
+            _ => {
+                self.error(
+                    "SAQ1026",
+                    format!(
+                        "associated type `{assoc}` is ambiguous for `{}`",
+                        self_ty.display()
+                    ),
+                    span,
+                );
+                Ty::Error
             }
         }
     }
@@ -1118,9 +1359,10 @@ impl TypeChecker {
         }
         for trait_name in self.traits.iter().chain(self.trait_methods.keys()) {
             let methods = self.trait_methods.get(trait_name);
+            let assoc_types = self.trait_assoc_types.get(trait_name);
             world.insert(
                 format!("trait:{trait_name}"),
-                fingerprint(&(trait_name, methods)),
+                fingerprint(&(trait_name, methods, assoc_types)),
             );
         }
         for effect in self.effects.iter().chain(self.effect_methods.keys()) {
@@ -1129,6 +1371,9 @@ impl TypeChecker {
         }
         for key in &self.trait_impls {
             world.insert(format!("trait-impl:{key}"), presence_fingerprint(key));
+        }
+        for (key, binding) in &self.assoc_impls {
+            world.insert(format!("assoc-impl:{key}"), fingerprint(binding));
         }
         for key in &self.effect_impls {
             world.insert(format!("effect-impl:{key}"), presence_fingerprint(key));
@@ -1241,7 +1486,7 @@ impl TypeChecker {
             keys.add_ty(&local.ty);
         }
         keys.add_block(&typed.body, self);
-        keys.expand_impls(&self.trait_impls, &self.effect_impls);
+        keys.expand_impls(&self.trait_impls, &self.effect_impls, &self.assoc_impls);
 
         let mut dependencies = BTreeMap::new();
         for key in keys.world {
@@ -1269,6 +1514,16 @@ impl TypeChecker {
             generic_bounds: signature.generic_bounds.clone(),
             saw_return: false,
         });
+        self.current_bounds = signature.generic_bounds.clone();
+        self.impl_type = signature.params.first().and_then(|param| match param {
+            Ty::Ref { inner, .. } | Ty::Ptr { inner, .. }
+                if matches!(inner.as_ref(), Ty::Struct(_) | Ty::Generic(_, _)) =>
+            {
+                Some(inner.as_ref().clone())
+            }
+            _ => None,
+        });
+        self.current_trait = self.method_traits.get(key).cloned();
         self.scopes = vec![BTreeMap::new()];
         self.locals.clear();
         self.loop_depth = 0;
@@ -2217,16 +2472,36 @@ impl TypeChecker {
             }
             let receiver = self.check_expr(base, None);
             if let Ty::Ref { inner, mutable } = receiver.ty.clone() {
-                if let Ty::Dyn(trait_name) = inner.as_ref() {
-                    let Some(signature) = self
-                        .trait_methods
-                        .get(trait_name)
-                        .and_then(|methods| methods.get(&field.name))
-                        .cloned()
-                    else {
+                if let Ty::Dyn(traits) = inner.as_ref() {
+                    let mut candidates: Vec<(String, FnSig)> = traits
+                        .iter()
+                        .filter_map(|trait_name| {
+                            self.trait_methods
+                                .get(trait_name)
+                                .and_then(|methods| methods.get(&field.name))
+                                .cloned()
+                                .map(|signature| (trait_name.clone(), signature))
+                        })
+                        .collect();
+                    if candidates.len() > 1 {
+                        self.error(
+                            "SAQ1025",
+                            format!(
+                                "method `{}` is ambiguous across traits {}",
+                                field.name,
+                                traits.iter().cloned().collect::<Vec<_>>().join(" + ")
+                            ),
+                            span,
+                        );
+                    }
+                    let Some((trait_name, signature)) = candidates.drain(..).next() else {
                         self.error(
                             "SAQ1002",
-                            format!("trait `{trait_name}` has no method `{}`", field.name),
+                            format!(
+                                "trait object `dyn {}` has no method `{}`",
+                                traits.iter().cloned().collect::<Vec<_>>().join(" + "),
+                                field.name
+                            ),
                             span,
                         );
                         return TypedExpr::error(span);
@@ -2282,7 +2557,7 @@ impl TypeChecker {
                     self.record_effects(&signature.effects, span);
                     return TypedExpr::new(
                         TypedExprKind::DynamicCall {
-                            trait_name: trait_name.clone(),
+                            trait_name,
                             method: field.name.clone(),
                             receiver: Box::new(receiver),
                             args: checked,
@@ -2646,6 +2921,7 @@ impl TypeChecker {
                 }
             }
         }
+        self.extend_assoc_substitution(&signature.generic_bounds, &mut substitution, span);
 
         let mut final_args = Vec::new();
         for (index, mut arg) in checked_args.into_iter().enumerate() {
@@ -3535,6 +3811,15 @@ impl TypeChecker {
     }
 
     fn trait_object_safety(&self, trait_name: &str) -> Result<(), String> {
+        if self
+            .trait_assoc_types
+            .get(trait_name)
+            .is_some_and(|names| !names.is_empty())
+        {
+            return Err(
+                "traits with associated types cannot be used as trait objects yet".to_string(),
+            );
+        }
         let methods = self
             .trait_methods
             .get(trait_name)
@@ -3585,19 +3870,45 @@ impl TypeChecker {
             },
         ) = (expected, &value.ty)
         {
-            if let Ty::Dyn(trait_name) = expected_inner.as_ref() {
+            if let Ty::Dyn(expected_traits) = expected_inner.as_ref() {
                 if !*expected_mut || *value_mut {
+                    let traits: Vec<String> = expected_traits.iter().cloned().collect();
                     match value_inner.as_ref() {
-                        Ty::Dyn(existing) if existing == trait_name => {
-                            return release_span(value);
-                        }
-                        concrete if matches!(concrete, Ty::Struct(_) | Ty::Generic(_, _)) => {
-                            if self.type_implements_dyn(trait_name, concrete) {
+                        Ty::Dyn(source_traits) => {
+                            if expected_traits.is_subset(source_traits) {
                                 let span = value.span;
                                 return TypedExpr::new(
                                     TypedExprKind::DynCoerce {
                                         expr: Box::new(value),
-                                        trait_name: trait_name.clone(),
+                                        traits,
+                                    },
+                                    expected.clone(),
+                                    span,
+                                );
+                            }
+                            self.error(
+                                "SAQ1025",
+                                format!(
+                                    "cannot upcast `{}` to `{}`: target traits are not a subset",
+                                    value.ty.display(),
+                                    expected.display()
+                                ),
+                                value.span,
+                            );
+                        }
+                        concrete if matches!(concrete, Ty::Struct(_) | Ty::Generic(_, _)) => {
+                            let missing: Vec<&String> = expected_traits
+                                .iter()
+                                .filter(|trait_name| {
+                                    !self.type_implements_dyn(trait_name, concrete)
+                                })
+                                .collect();
+                            if missing.is_empty() {
+                                let span = value.span;
+                                return TypedExpr::new(
+                                    TypedExprKind::DynCoerce {
+                                        expr: Box::new(value),
+                                        traits,
                                     },
                                     expected.clone(),
                                     span,
@@ -3606,9 +3917,13 @@ impl TypeChecker {
                             self.error(
                                 "SAQ1018",
                                 format!(
-                                    "type `{}` does not implement trait `{}` for dynamic dispatch",
+                                    "type `{}` does not implement {} for dynamic dispatch",
                                     concrete.display(),
-                                    trait_name
+                                    missing
+                                        .iter()
+                                        .map(|name| format!("trait `{name}`"))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
                                 ),
                                 value.span,
                             );
@@ -3616,7 +3931,7 @@ impl TypeChecker {
                             return TypedExpr::new(
                                 TypedExprKind::DynCoerce {
                                     expr: Box::new(value),
-                                    trait_name: trait_name.clone(),
+                                    traits,
                                 },
                                 expected.clone(),
                                 span,
@@ -3628,6 +3943,44 @@ impl TypeChecker {
             }
         }
         value
+    }
+
+    fn extend_assoc_substitution(
+        &mut self,
+        bounds: &BTreeMap<String, Vec<String>>,
+        substitution: &mut BTreeMap<String, Ty>,
+        span: Span,
+    ) {
+        let snapshot = substitution.clone();
+        for (param, concrete) in snapshot {
+            if matches!(concrete, Ty::Param(_) | Ty::Error) {
+                continue;
+            }
+            let Some(traits) = bounds.get(&param) else {
+                continue;
+            };
+            for trait_name in traits {
+                let Some(names) = self.trait_assoc_types.get(trait_name).cloned() else {
+                    continue;
+                };
+                for name in names {
+                    let key = format!("{param}::{name}");
+                    if substitution.contains_key(&key) {
+                        continue;
+                    }
+                    if self
+                        .assoc_impls
+                        .keys()
+                        .any(|impl_key| impl_key.starts_with(&format!("{trait_name}|")))
+                    {
+                        let resolved = self.resolve_assoc_type(concrete.clone(), &name, span);
+                        if !resolved.is_error() {
+                            substitution.insert(key, resolved);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn check_bounds(&mut self, concrete: &Ty, bounds: &[String], span: Span) {
@@ -3766,10 +4119,6 @@ impl TypeChecker {
     }
 }
 
-fn release_span(value: TypedExpr) -> TypedExpr {
-    value
-}
-
 fn contains_self(ty: &Ty) -> bool {
     match ty {
         Ty::Param(name) => name == "Self",
@@ -3845,7 +4194,11 @@ impl DependencyKeys {
                 }
                 self.add_ty(ret);
             }
-            Ty::Dyn(name) => self.add_trait(name),
+            Ty::Dyn(traits) => {
+                for name in traits {
+                    self.add_trait(name);
+                }
+            }
             Ty::Unit
             | Ty::Bool
             | Ty::I8
@@ -3930,7 +4283,12 @@ impl DependencyKeys {
         }
     }
 
-    fn expand_impls(&mut self, trait_impls: &BTreeSet<String>, effect_impls: &BTreeSet<String>) {
+    fn expand_impls(
+        &mut self,
+        trait_impls: &BTreeSet<String>,
+        effect_impls: &BTreeSet<String>,
+        assoc_impls: &BTreeMap<String, AssocImpl>,
+    ) {
         for key in trait_impls {
             let Some((trait_name, self_ty)) = key.split_once('|') else {
                 continue;
@@ -3945,6 +4303,14 @@ impl DependencyKeys {
             };
             if self.effects.contains(effect) || self.type_matches(self_ty) {
                 self.world.insert(format!("effect-impl:{key}"));
+            }
+        }
+        for key in assoc_impls.keys() {
+            let Some((trait_name, self_ty)) = key.split_once('|') else {
+                continue;
+            };
+            if self.traits.contains(trait_name) || self.type_matches(self_ty) {
+                self.world.insert(format!("assoc-impl:{key}"));
             }
         }
     }
@@ -4020,8 +4386,10 @@ impl DependencyKeys {
                     self.add_expr(arg, checker);
                 }
             }
-            TypedExprKind::DynCoerce { expr, trait_name } => {
-                self.add_trait(trait_name);
+            TypedExprKind::DynCoerce { expr, traits } => {
+                for trait_name in traits {
+                    self.add_trait(trait_name);
+                }
                 self.add_expr(expr, checker);
             }
             TypedExprKind::EffectCall { effect, args, .. } => {
@@ -4222,10 +4590,17 @@ fn unify_branch_types(a: &Ty, b: &Ty) -> Option<Ty> {
 
 pub(crate) fn substitute(ty: &Ty, substitution: &BTreeMap<String, Ty>) -> Ty {
     match ty {
-        Ty::Param(name) => substitution
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| ty.clone()),
+        Ty::Param(name) => {
+            if let Some(value) = substitution.get(name) {
+                return value.clone();
+            }
+            if let Some((prefix, suffix)) = name.split_once("::") {
+                if let Some(value) = substitution.get(prefix) {
+                    return Ty::Param(format!("{}::{suffix}", value.display()));
+                }
+            }
+            ty.clone()
+        }
         Ty::Ref { mutable, inner } => Ty::Ref {
             mutable: *mutable,
             inner: Box::new(substitute(inner, substitution)),

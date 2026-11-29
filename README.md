@@ -37,7 +37,7 @@ Rust workspace that proves the architecture end to end:
 - package manifest, lockfile and a deterministic semver resolver;
 - `saq` CLI, including `build`, `run`, `lsp`, `abi` and `package resolve`;
 - NLL borrow checking with liveness, alias classes and storage lifetimes;
-- static trait bounds and dynamic `&dyn Trait` dispatch with private vtables;
+- static trait bounds, multi-trait `&dyn A + B` dispatch/upcasting and associated-type projections;
 - runtime effect handlers with `handle Effect with Handler { ... }`;
 - async functions as resumable state machines with `poll`/`destroy` and an inline executor;
 - versioned canonical IR, per-function hashes and a persistent SQLite query database with per-function dependency body-check skipping, function-granular reuse, IR-keyed codegen caching and LRU quotas;
@@ -105,7 +105,7 @@ crates/
   saqima-server/        Global Manager HTTP server
   saqima-client/        Global Manager client + local offline cache
   saqima-driver/        compiler frontend driver
-  saqima-ir/            canonical IR v2: metadata + structured IrProgram
+  saqima-ir/            canonical IR v3: metadata + structured IrProgram
   saqima-query/         persistent query database
   saqima-codegen-llvm/  canonical IR -> LLVM IR -> object/executable via clang
   saqima-package/       manifest, lockfile and semver resolver
@@ -131,7 +131,7 @@ Agent / CLI / LSP
        |            Scheduler / Workers      CAS (content-addressed)
        |                 |
        v                 v
-  Compiler frontend -> canonical IR v2 (IrProgram) -> IR-native LLVM -> object -> linker
+  Compiler frontend -> canonical IR v3 (IrProgram) -> IR-native LLVM -> object -> linker
 ```
 
 The critical invariant is that **cache identity is derived from a complete

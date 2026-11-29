@@ -76,9 +76,13 @@ Cross-module calls support:
 - trait-bound dispatch: a generic function `fn f<T: Trait>(v: T)` may call
   `v.method()`; the bound is checked at the call site, and the body is
   monomorphized to the concrete impl;
-- dynamic dispatch: an imported function taking `&dyn Trait` can be called with
-  a local type implementing an exported trait. The caller builds the vtable;
-  the callee performs the indirect call.
+- dynamic dispatch: an imported function taking `&dyn Trait` or
+  `&dyn A + B` can be called with a local type implementing every exported
+  trait. The caller builds the header vtable; the callee performs the indirect
+  lookup. Subset upcasting happens in the caller.
+- associated types: exported `trait_assoc_types` and `assoc_impls` travel with
+  the interface, so imported generic functions returning `T::Item` resolve the
+  binding in the importing module.
 - private generic/non-generic helpers called by imported generic bodies.
 
 The project compiler exports the complete function/method body closure after
