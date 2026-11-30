@@ -5,9 +5,9 @@ v0.1 + the compiler/runtime patches. P0/P1, i32 mpsc/mutex/rwlock/semaphore,
 split oneshot, Copy-payload mpsc/broadcast/watch/mutex/rwlock, polling timers,
 bounded interval, fixed-arity/collection join/select, generic task timeouts,
 line-oriented TCP/UDP/Unix layers, filesystem handles, child processes,
-non-Copy mpsc/broadcast/watch/mutex/rwlock and a general i64 semaphore are
-implemented; macro variadic combinators and sync-drop permit RAII are still
-blocked.
+non-Copy mpsc/broadcast/watch/mutex/rwlock, a general i64 semaphore,
+synchronous local-guard Drop and reference-aware `Sync` auto-trait checking are
+implemented; general branch-body `select!` is still blocked.
 
 ## What Saqima already provides
 
@@ -55,7 +55,8 @@ The compiler patch `patches/0001-task-handles.patch` adds:
 | `JoinSetI32` | ✅ variadic by collection | Runtime list of i32 task handles; `join_sum` / `select_first` accept any count |
 | `JoinSet<T>` | ✅ generic by collection | Runtime task list + codegen result copy; arbitrary-count `join_next_into` / `select_first_into` for Copy payloads |
 | `try_join2_i32` | ✅ fixed arity | Non-blocking result read; returns handles when pending |
-| `select!`, `join!`, `try_join!` macro syntax | ❌ blocked | No macro system; dynamic `JoinSetI32` covers arbitrary counts without macro syntax |
+| `join!` / `select!` literal syntax | ✅ parser expansion | `join!` returns a result array; `select!` accepts i32 task handles and returns the first result |
+| `select!` over arbitrary futures/branches | ❌ blocked | No general `Future`/branch-body macro expansion |
 | `oneshot_i32` (split) | ✅ runtime-backed | Sender/receiver handles over a single runtime slot |
 | `oneshot<T>` (pre-filled) | ⚠️ partial | Task-backed one-value handoff |
 | `mpsc_i32` | ✅ runtime-backed | Unbounded queue in `tasks.c` (pthread mutex + linked list), opaque `u64` handles |
@@ -72,7 +73,7 @@ The compiler patch `patches/0001-task-handles.patch` adds:
 | `RwLock<T>` (Copy payload) | ⚠️ partial | Byte-copy payload + sample scratch |
 | `OwnedRwLock<T>` | ✅ Clone+Drop runtime-backed | `clone_into` get, drop on set/free |
 | `SemaphoreI32` | ✅ runtime-backed | i32 counting semaphore + cooperative acquire/release |
-| `Semaphore` | ✅ runtime-backed | i64 permits, runtime mutex, explicit permit release |
+| `Semaphore` | ✅ runtime-backed | i64 permits, runtime mutex, explicit release + sync-drop guard RAII |
 | TCP listener / stream (line-oriented) | ⚠️ partial | Nonblocking sockets + cooperative accept/connect/read/write; 4 KiB lines, no byte buffers/timeouts |
 | UDP datagram (line-oriented) | ⚠️ partial | Nonblocking `send_to`/`recv_from`; 4 KiB payloads, no byte buffers/timeouts |
 | Unix-domain sockets | ⚠️ partial | Nonblocking listener/stream + cooperative accept/connect/read/write; no byte buffers/timeouts |
@@ -81,17 +82,20 @@ The compiler patch `patches/0001-task-handles.patch` adds:
 | `spawn_blocking` | ❌ blocked | First-class function values fail in codegen |
 | Task-local storage | ❌ blocked | No per-task map/heap storage |
 | `tracing` / instrumentation | ❌ blocked | No macro system or subscriber layer |
+| `Sync` auto-trait | ✅ reference-aware | Structural field/generic check; `&T`/`&mut T` recurse into `T`; raw/fn pointers are non-`Sync` |
 | Stable cross-module async ABI | ✅ partially | Opaque handle protocol exists; library-level handles now work |
 
 ## Evidence
 
 ### Task handles work
 
-`libs/saqima-network/src/network.sqi` has 102 passing tests, including:
+`libs/saqima-network/src/network.sqi` has 107 passing tests, including:
 
 ```text
 test network::join2_works ... ok
 test network::join3_works ... ok
+test network::join_bang_variadic ... ok
+test network::select_bang_variadic ... ok
 test network::select3_join_i32_picks_first ... ok
 test network::join_set_i32_variadic ... ok
 test network::select_set_i32_variadic ... ok
@@ -131,6 +135,7 @@ test network::semaphore_i32_concurrent ... ok
 test network::semaphore_generic_basic ... ok
 test network::semaphore_generic_async ... ok
 test network::semaphore_generic_concurrent ... ok
+test network::semaphore_generic_drop ... ok
 test network::broadcast_i32_two_receivers ... ok
 test network::broadcast_generic_i32 ... ok
 test network::broadcast_generic_struct ... ok
@@ -151,6 +156,8 @@ test network::process_echo_line ... ok
 test network::process_cat_stdin_line ... ok
 test network::process_missing_program ... ok
 test network::string_helpers_work ... ok
+test network::sync_bound_accepts_i32 ... ok
+test network::sync_bound_accepts_references ... ok
 test network::watch_generic_struct ... ok
 test network::select2_recv_i32_picks_ready ... ok
 test network::select2_join_i32_picks_first ... ok
@@ -162,7 +169,7 @@ test network::timeout_into_struct ... ok
 test network::task_is_finished_eventually ... ok
 test network::abort_handle_works ... ok
 test network::spawn_double_handle_works ... ok
-test result: ok. 102 passed; 0 failed; 0 cached
+test result: ok. 107 passed; 0 failed; 0 cached
 ```
 
 ### Cross-module channels, broadcast/watch and select work
@@ -286,9 +293,9 @@ stderr capture, PTY or signal API.
 ### 5. Combinators and safety
 
 No `Future` trait or user-defined futures; only fixed `select2_*`/`join2`/
-`try_join2_i32`. `Send` checking exists, but `Sync` checking, structured
-concurrency and variadic `select!`/`join!` are still missing. `spawn` requires a
-direct async function call.
+`try_join2_i32`. `Send` and reference-aware `Sync` checking exist; structured
+concurrency and general branch-body `select!` are still missing. `spawn`
+requires a direct async function call.
 
 ## Roadmap
 
@@ -298,7 +305,7 @@ direct async function call.
 | P1 | Surface `Task<T>`, `JoinHandle<T>`, generic join/abort, cross-module generic async | done |
 | P2 | Runtime-backed i32 mpsc/mutex/rwlock/semaphore/broadcast/watch; generic channels/sync | partial: i32 primitives + split oneshot + Copy mpsc<T>/broadcast<T>/watch<T>/Mutex<T>/RwLock<T> |
 | P3 | Timer wheel + reactor + async TCP/UDP/Unix/fs/process | partial: polling `sleep_ms`, channel timeout, bounded `interval_i32`, line TCP/UDP/Unix/fs and piped child stdio; reactor/PTY/signals blocked |
-| P4 | `Future`/variadic `select!`/`join!`, `Sync`, structured concurrency | partial: fixed select/join + generic `JoinSet<T>` arbitrary-count collection + generic task timeout; macros/arbitrary futures blocked |
+| P4 | `Future`/variadic `select!`/`join!`, `Sync`, structured concurrency | partial: literal `join!`/`select!`, generic `JoinSet<T>`, timeout, reference-aware `Sync`; arbitrary futures/structured concurrency blocked |
 
 ## Bottom line
 
@@ -307,8 +314,10 @@ P0, P1, split/oneshot channels, Copy-payload `mpsc<T>`/`broadcast<T>`/
 watch, fixed select/join (two and three tasks), dynamic `JoinSetI32` and generic
 `JoinSet<T>` arbitrary-count collections, generic task timeouts, polling timers,
 bounded interval, line-oriented TCP/UDP/Unix layers, line-oriented filesystem
-handles, piped child processes, non-Copy mpsc/broadcast/watch/mutex/rwlock and a
-general i64 `Semaphore` are implemented, tested and documented. A feature-complete
-Tokio port is still not possible in Saqima v0.1 alone: permit Drop RAII, a timer
-wheel, arbitrary-future timeout, macro `join!`/`select!` and process
-PTY/signals/stderr require P2–P4 compiler/runtime work.
+handles, piped child processes, non-Copy mpsc/broadcast/watch/mutex/rwlock, a
+general i64 `Semaphore` with sync-drop guard RAII, reference-aware `Sync`
+checking and literal `join!`/`select!` parser expansions are implemented,
+tested and documented. A feature-complete Tokio port is still not possible in
+Saqima v0.1 alone: a timer wheel, arbitrary-future timeout, general
+branch-body `select!` and process PTY/signals/stderr require P2–P4
+compiler/runtime work.

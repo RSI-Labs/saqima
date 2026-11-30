@@ -285,10 +285,36 @@ macOS specifics:
 - Frame/local values are visible through `frame variable`; `dwarf` variable
   locations use frame-base offsets under `-O0`.
 
+### Debug containers
+
+`CodegenOptions.debug_format` (CLI `--debug-format`) selects the container:
+
+| Format | Flags / output | Host |
+|---|---|---|
+| `dwarf` | `-g`; dSYM on macOS | all hosts |
+| `split-dwarf` | `-g -gsplit-dwarf`; `.dwo` copied next to the executable | ELF hosts |
+| `pdb` | `-g -gcodeview`; link `-Wl,/DEBUG -Wl,/PDB:<exe>.pdb` | Windows |
+
+Unsupported combinations fail before invoking the linker:
+
+```text
+$ saq build ... --debug-format split-dwarf     # on Mach-O
+Error: unsupported code generation: split DWARF requires an ELF target;
+       the host toolchain cannot emit .dwo
+
+$ saq build ... --debug-format pdb             # on non-Windows
+Error: unsupported code generation: PDB debug information requires a
+       Windows host/linker
+```
+
+The format is part of the action-key codegen flags and the project key, so
+switching formats cannot restore a stale executable. Remote actions currently
+accept only the default DWARF format.
+
 Lossless source spans are not in `IrProgram`: v0 maps at function granularity
-(`line` and `line + 1`), not per statement/expression. DWARF across compiler
-versions, Windows CodeView/PDB and split DWARF remain future work. A formal
-`saqdbg` wrapper is implemented in `crates/saqima-dbg`.
+(`line` and `line + 1`), not per statement/expression. Per-statement/await
+mapping remains future work. A formal `saqdbg` wrapper is implemented in
+`crates/saqima-dbg`.
 
 ## Target machine
 

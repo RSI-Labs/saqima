@@ -6,6 +6,7 @@
 pub mod cancel;
 pub mod diagnostic;
 pub mod hash;
+pub mod inventory;
 pub mod scheduling;
 pub mod span;
 pub mod version;
@@ -16,6 +17,7 @@ pub use hash::{
     canonical_json, from_hex, hash_bytes, hash_canonical_json, hash_str, to_hex, ContentHash, Hash,
     HashParseError,
 };
+pub use inventory::{ClientInventory, InventoryModule, InventoryPackage, CLIENT_INVENTORY_SCHEMA};
 pub use scheduling::{
     normalize_capabilities, normalize_capability, validate_capability, ActionPriority,
     ActionRequirements, WorkerPressure, WorkerResources,

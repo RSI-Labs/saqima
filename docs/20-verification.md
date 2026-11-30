@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 670
+total tests: 674
 ```
 
 Coverage includes:
@@ -2148,6 +2148,50 @@ $ grep -E "DICompileUnit|DISubprogram|#dbg_declare|llvm.dbg.cu" \\
 Entry/prologue instructions use the function line; body instructions use
 `line + 1`, so a source breakpoint lands after parameters are stored.
 
+### Debug containers
+
+```text
+$ saq build --help | grep debug-format
+--debug-format <DEBUG_FORMAT>  Debug info container: dwarf, split-dwarf or pdb
+                               [default: dwarf] [possible values: dwarf, split-dwarf, pdb]
+
+$ saq build examples/hello.sqi --debug-format split-dwarf ...
+Error: unsupported code generation: split DWARF requires an ELF target;
+       the host toolchain cannot emit .dwo
+split_exit=1
+
+$ saq build examples/hello.sqi --debug-format pdb ...
+Error: unsupported code generation: PDB debug information requires a
+       Windows host/linker
+pdb_exit=1
+
+$ saq build examples/hello.sqi --debug-format dwarf ...
+dSYM: /tmp/debugfmt-dwarf.dSYM
+dwarf_exit=0
+$ /tmp/debugfmt-dwarf; echo $?
+42
+```
+
+```text
+$ cargo test -p saqima-codegen-llvm --quiet
+running 102 tests
+...............................................................................
+test result: ok. 102 passed
+
+$ cargo test -p saqima-cli --quiet debug_format_validation
+running 1 test
+.
+test result: ok. 1 passed
+```
+
+Coverage: `debug_format_flags_cover_dwarf_split_and_pdb`,
+`pdb_link_arguments_name_the_pdb_file`,
+`pdb_debug_format_is_rejected_off_windows`,
+`split_dwarf_is_rejected_on_non_elf_hosts`, and
+`debug_format_validation_is_platform_aware`. On Linux the test suite also runs
+`split_dwarf_preserves_a_dwo_and_runs`; Windows builds use the CodeView/PDB
+path.
+
 ### DWARF artifact
 
 macOS executables keep a debug map; `dsymutil` produces the adjacent bundle.
@@ -2301,9 +2345,10 @@ not per statement/await; struct member/array element DI metadata is shallow;
 source paths are not remapped; async helper prologues map to the function line,
 so stepping from a helper breakpoint may require `next` before locals are
 visible; the `saqima-state` command shows state/flags/result/child pointers but
-not a decoded cancellation token or await source location; Windows PDB and
-split DWARF are not implemented; the final static link still reads module
-objects/bundles.
+not a decoded cancellation token or await source location; PDB/split-DWARF
+containers are implemented and platform-validated, but per-statement/await
+mapping and WinDbg pretty-printer scripts are not; the final static link still
+reads module objects/bundles.
 
 ## 4ad. ThinLTO
 
@@ -4689,10 +4734,12 @@ $ cargo test -p saqima-server --lib default_optimization
 test tests::default_optimization_applies_when_package_omits_profile ... ok
 ```
 
-The test sets `default_optimization = "o3"`, posts a package reference with no
-target or optimization, and verifies the stored record uses the manager host
-triple and `o3`; `GET /v1/config` reports the same default. Package prepare
-falls back in the same order: request, package reference, manager default.
+The test sets `default_optimization = "o3"` and
+`default_compiler_version = "saqc test (host)"`, posts a package reference with
+no target/optimization/compiler version, and verifies the stored record uses the
+manager host triple, `o3`, and the concrete compiler fingerprint;
+`GET /v1/config` reports both defaults. Package prepare falls back in the same
+order: request, package reference, manager default.
 
 ## 4bd. Per-action maximum compiler threads
 
@@ -4715,14 +4762,27 @@ claim report explains the rejection. The DB merge keeps the largest requested
 value, and the worker exports `SAQ_MAX_THREADS`, `RAYON_NUM_THREADS` and
 `OMP_NUM_THREADS` to the compiler subprocess.
 
-## 4be. Draft item 11 and deferred surfaces
+## 4be. Remote client inventory
 
-Remote clients may expose an optional HTTP(S) endpoint; the manager health
-probes it during reconciliation and renews the lease when it answers.
-Outbound-only clients remain lease-driven. Full server-initiated module/path
-inventory is explicitly deferred in docs/17 section F, together with TLS
-termination/mutual client auth, a packaged agent SDK and multi-package
-workspace resolution.
+Remote clients now serve an authenticated inventory endpoint:
+
+```text
+$ cargo test -p saqima-client --lib inventory_scan
+test tests::inventory_scan_reports_modules_and_locked_packages ... ok
+$ cargo test -p saqima-cli --bin saq inventory_endpoint
+test tests::client_inventory_endpoint_requires_a_bearer_token ... ok
+$ cargo test -p saqima-server --lib remote_inventory
+test tests::remote_inventory_is_authenticated_and_reconciled ... ok
+```
+
+`saq client serve` exposes `GET /health` and `GET /v1/inventory`; the latter
+requires `Authorization: Bearer <token>` when `--token` is set. The manager
+sends `client_inventory_token`, parses the module/package payload, synchronizes
+adds/removals, and renews the lease. A 404 falls back to the legacy health
+probe; 401/403 is logged and does not renew.
+
+Remaining explicit deferrals are TLS termination/mutual client auth, a
+packaged agent SDK, and multi-package workspace resolution (docs/17 section F).
 
 ## 5. Global Manager end-to-end
 

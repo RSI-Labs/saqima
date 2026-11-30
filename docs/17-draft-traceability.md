@@ -53,12 +53,12 @@ Status values:
 | L93 | transitive deps cached, reference graph, GC | docs/06, 07, crates/saqima-db | done (artifact_deps + reachability) |
 | L95–97 | per-client optimization level | docs/06, 16 | implemented: target/profile artifact variants, per-profile binaries/sources, and a manager `default_optimization` used when the client omits a profile; small profile set, bitcode cache later |
 | L99–101 | source/binary packages with target metadata | docs/05, 07, 09, crates/saqima-abi | package metadata/signing/vendoring, durable publisher accounts/rotation/transparency, registry HTTP/blob transport and binary artifact vendoring done; manager-side target/optimization/compiler variants and package artifact availability/preparation done; vendor platform/profile filtering implemented |
-| L103–105 | OS/arch/compiler defaults | docs/05, 09 | target defaults to the manager host triple, optimization to `default_optimization`; an omitted compiler version is a latest-compatible wildcard, while explicit mismatches are rejected |
+| L103–105 | OS/arch/compiler defaults | docs/05, 09 | target defaults to the manager host triple, optimization to `default_optimization`, and compiler version to a concrete effective fingerprint (`default_compiler_version` or `saqc <version> (<host>)`); explicit mismatches are rejected |
 | L107 | server download strategy | docs/07, 09 | implemented: `source_only`, `host_platform`, `all`, wired into package prepare |
 | L109–111 | client delete reports | docs/07, 08 | done (DELETE client/roots, `saq client remove`) |
 | L113–115 | server scans local repo for orphans | docs/07 | implemented: native/local-Docker module rescan removes deleted modules |
 | L117–123 | pin/unpin, pin disabled behavior | docs/07, crates/saqima-db | implemented: pin roots, pin ownership cleanup, and pin-disable GC policy |
-| L125–133 | native / local Docker / remote modes | docs/08 | implemented: capability negotiation (`same_host`, `outbound_only`, `sandbox`, `mounted_paths`), native scan, Docker host-mount scan and optional remote endpoint health probe; outbound-only remote clients are lease-driven. Full server-initiated module/path inventory over the remote endpoint is explicitly deferred because clients do not expose an inbound repository server in v0 |
+| L125–133 | native / local Docker / remote modes | docs/08 | implemented: capability negotiation (`same_host`, `outbound_only`, `sandbox`, `mounted_paths`), native scan, Docker host-mount scan, and an authenticated remote `/v1/inventory` endpoint that the manager queries and reconciles (modules, packages, removals, lease renewal); outbound-only clients remain lease-driven with an optional health probe |
 | L131 | delete client data when unreachable | docs/07, ADR-0006 | changed: lease + grace, never nuke on one failure |
 | L135 | database for clients/deps | docs/15, crates/saqima-db | done (SQLite) |
 | L137 | request handling + one compile per module | docs/07, crates/saqima-build/db | changed: ActionKey single-flight |
@@ -103,7 +103,7 @@ Status values:
 | Part XVII | diagnostics/LSP/agent interface | docs/03, 11, crates/saqima-lsp | diagnostics, JSON-RPC, formatting, lint quick fixes, definition/completion/rename, hover/signature help, semantic tokens, workspace index/references and cooperative mid-request cancellation done; completion resolve pending |
 | Part XVIII | runtime/platform | docs/10, crates/saqima-runtime | block_on done |
 | Part XIX | versioning | docs/05, crates/saqima-common | constants done |
-| Part XX | testing/conformance | docs/13 | 666 workspace tests; full conformance suites planned |
+| Part XX | testing/conformance | docs/13 | 674 workspace tests; full conformance suites planned |
 | Part XXI | example program | examples/hello.sqi | subset done |
 | Part XXII | roadmap | docs/14 | done |
 | Part XXIII | decisions/deferred | docs/16 | done |
@@ -140,8 +140,7 @@ These are not omissions. They are corrections based on the architecture review.
 - web UI before P4;
 - TLS termination and mutual client authentication; v0 expects loopback/reverse-proxy TLS plus the optional worker bearer token;
 - a packaged agent SDK; the JSON API and `saqima-client` library are the supported embedding surface;
-- multi-package workspace resolution; v0 resolves one manifest/lockfile per repository;
-- server-initiated remote module/path inventory; outbound-only remote clients are lease-driven and optionally health-probed at their endpoint.
+- multi-package workspace resolution; v0 resolves one manifest/lockfile per repository.
 
 Every deferred item has a phase or an open decision in
 [`14-roadmap.md`](14-roadmap.md) and [`16-open-decisions.md`](16-open-decisions.md).

@@ -21,6 +21,10 @@ join3 total:
 42
 select3:
 42
+join! total:
+42
+select!:
+42
 join set total:
 42
 select set:

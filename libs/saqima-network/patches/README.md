@@ -181,32 +181,65 @@ handles could not move into spawned tasks now that `spawn` enforces `Send`.
 - The `Semaphore` / `SemaphorePermit` wrappers live in
   `libs/saqima-network/src/network.sqi`; permits use explicit `release()`.
 
+## `0016-sync-drop.patch`
+
+- Adds synchronous local-guard drop glue in LLVM codegen:
+  - tracks initialized/moved locals for sync functions;
+  - emits the existing drop plan at function exit and before `return`;
+  - skips uninitialized and moved locals.
+- Enables `SemaphorePermit` to release automatically when a synchronous local
+  guard goes out of scope.
+- This patch is incremental against the current `HEAD`; earlier patch files are
+  historical snapshots.
+
+## `0017-sync-trait.patch`
+
+- Adds compiler-provided `Sync` auto-trait checking:
+  - structural field/generic recursion mirroring `Send`;
+  - `T: Sync` generic bounds via `check_bounds`;
+  - conservative treatment of references/raw pointers as non-`Sync`.
+- Enables `require_sync<T: Sync>` and cross-module Sync bound diagnostics.
+- This patch is incremental against the current `HEAD`.
+
+## `0018-sync-refs.patch`
+
+- Refines `Sync` auto-trait rules for references:
+  - `&T` / `&mut T` are `Sync` exactly when `T` is `Sync`;
+  - raw pointers and function pointers remain non-`Sync`.
+- Adds valid shared/mutable reference coverage and a `&dyn Marker` rejection
+  test.
+- This patch is incremental against `0017`.
+
 ## Apply
 
 ```text
-git apply libs/saqima-network/patches/0001-task-handles.patch
-git apply libs/saqima-network/patches/0002-runtime-sync.patch
-git apply libs/saqima-network/patches/0003-task-timeout.patch
-git apply libs/saqima-network/patches/0004-tcp.patch
-git apply libs/saqima-network/patches/0005-udp.patch
-git apply libs/saqima-network/patches/0006-fs.patch
-git apply libs/saqima-network/patches/0007-timeout.patch
-git apply libs/saqima-network/patches/0008-joinset.patch
-git apply libs/saqima-network/patches/0009-joinset-generic.patch
-git apply libs/saqima-network/patches/0010-unix.patch
-git apply libs/saqima-network/patches/0011-process.patch
-git apply libs/saqima-network/patches/0012-owned-mpsc.patch
-git apply libs/saqima-network/patches/0013-owned-bcast-watch.patch
-git apply libs/saqima-network/patches/0014-owned-sync.patch
-git apply libs/saqima-network/patches/0015-semaphore.patch
+# git apply libs/saqima-network/patches/0001-task-handles.patch
+# git apply libs/saqima-network/patches/0002-runtime-sync.patch
+# git apply libs/saqima-network/patches/0003-task-timeout.patch
+# git apply libs/saqima-network/patches/0004-tcp.patch
+# git apply libs/saqima-network/patches/0005-udp.patch
+# git apply libs/saqima-network/patches/0006-fs.patch
+# git apply libs/saqima-network/patches/0007-timeout.patch
+# git apply libs/saqima-network/patches/0008-joinset.patch
+# git apply libs/saqima-network/patches/0009-joinset-generic.patch
+# git apply libs/saqima-network/patches/0010-unix.patch
+# git apply libs/saqima-network/patches/0011-process.patch
+# git apply libs/saqima-network/patches/0012-owned-mpsc.patch
+# git apply libs/saqima-network/patches/0013-owned-bcast-watch.patch
+# git apply libs/saqima-network/patches/0014-owned-sync.patch
+# git apply libs/saqima-network/patches/0015-semaphore.patch
+# On current HEAD, apply the incremental sync-drop patch:
+git apply libs/saqima-network/patches/0016-sync-drop.patch
+git apply libs/saqima-network/patches/0017-sync-trait.patch
+git apply libs/saqima-network/patches/0018-sync-refs.patch
 cargo build -p saqima-cli --release
 ```
 
 The working tree also contains the `saqima-network` tests and the driver
-regression tests. The three patches were verified to apply sequentially to a
-clean `HEAD` export and reproduce the current compiler/runtime files exactly.
-If later work changes the same regions, treat the current source as
-authoritative and regenerate the snapshots with `git diff HEAD`.
+regression tests. The patch files are historical snapshots of the enabling
+compiler/runtime work. Later compiler changes, including the parser-level
+`join!` / `select!` expansion, are already present in the current `HEAD`; if a
+snapshot no longer applies, treat the current source as authoritative.
 
 ## Verified
 
@@ -231,6 +264,7 @@ test network::semaphore_i32_concurrent ... ok
 test network::semaphore_generic_basic ... ok
 test network::semaphore_generic_async ... ok
 test network::semaphore_generic_concurrent ... ok
+test network::semaphore_generic_drop ... ok
 test network::broadcast_i32_two_receivers ... ok
 test network::broadcast_generic_i32 ... ok
 test network::broadcast_generic_struct ... ok
@@ -265,10 +299,14 @@ test network::timeout_completes ... ok
 test network::timeout_expires ... ok
 test network::timeout_into_struct ... ok
 test network::string_helpers_work ... ok
+test network::sync_bound_accepts_i32 ... ok
+test network::sync_bound_accepts_references ... ok
 test network::select2_recv_i32_picks_ready ... ok
 test network::select2_join_i32_picks_first ... ok
 test network::join3_works ... ok
+test network::join_bang_variadic ... ok
 test network::select3_join_i32_picks_first ... ok
+test network::select_bang_variadic ... ok
 test network::join_set_i32_variadic ... ok
 test network::select_set_i32_variadic ... ok
 test network::join_set_i32_empty ... ok
@@ -279,7 +317,7 @@ test network::try_join2_i32_becomes_ready ... ok
 test network::oneshot_i32_works ... ok
 test network::sleep_ms_waits ... ok
 ...
-test result: ok. 102 passed; 0 failed; 0 cached
+test result: ok. 107 passed; 0 failed; 0 cached
 ```
 
 Cross-module driver tests:
@@ -302,6 +340,10 @@ test project::tests::builds_and_runs_cross_module_owned_mpsc ... ok
 test project::tests::builds_and_runs_cross_module_owned_broadcast_watch ... ok
 test project::tests::builds_and_runs_cross_module_owned_sync ... ok
 test project::tests::builds_and_runs_cross_module_semaphore ... ok
+test project::tests::builds_and_runs_cross_module_sync_bound ... ok
+test project::tests::builds_and_runs_cross_module_sync_references ... ok
+test project::tests::rejects_non_sync_bound ... ok
+test project::tests::builds_and_runs_cross_module_variadic_macros ... ok
 ```
 
 The integration test now also runs a loopback TCP line round-trip through the

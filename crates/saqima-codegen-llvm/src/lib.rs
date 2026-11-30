@@ -61,6 +61,19 @@ pub struct DebugMap {
     pub functions: std::collections::BTreeMap<String, DebugFunction>,
 }
 
+/// Debug information container emitted by the backend.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DebugInfoFormat {
+    /// Platform default: DWARF/dSYM on Unix, PDB on Windows.
+    #[default]
+    Dwarf,
+    /// DWARF split into `.dwo` object files (ELF/Unix).
+    SplitDwarf,
+    /// CodeView objects linked into a `.pdb` (Windows).
+    Pdb,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodegenOptions {
     pub opt_level: OptLevel,
@@ -84,6 +97,9 @@ pub struct CodegenOptions {
     /// Emit ThinLTO bitcode objects and link with `-flto=thin`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub thin_lto: bool,
+    /// Debug information container.
+    #[serde(default)]
+    pub debug_format: DebugInfoFormat,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -104,6 +120,7 @@ impl Default for CodegenOptions {
             entry_function: None,
             debug_map: None,
             thin_lto: false,
+            debug_format: DebugInfoFormat::Dwarf,
         }
     }
 }

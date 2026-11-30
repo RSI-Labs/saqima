@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+axum.workspace = true
 clap.workspace = true
 saqima-abi = { path = "../saqima-abi" }
 saqima-build = { path = "../saqima-build" }
@@ -38,5 +39,6 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-axum.workspace = true
+http-body-util.workspace = true
+tower.workspace = true
 ureq.workspace = true

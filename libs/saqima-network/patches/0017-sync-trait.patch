@@ -1,0 +1,130 @@
+diff --git a/crates/saqima-typeck/src/checker.rs b/crates/saqima-typeck/src/checker.rs
+index be24839..cac89cf 100644
+--- a/crates/saqima-typeck/src/checker.rs
++++ b/crates/saqima-typeck/src/checker.rs
+@@ -291,6 +291,7 @@ impl TypeChecker {
+         // `drop(&mut self)`, optionally declared `async`.
+         traits.insert("Drop".to_string());
+         traits.insert("Send".to_string());
++        traits.insert("Sync".to_string());
+         Self {
+             module,
+             module_name,
+@@ -1556,6 +1557,99 @@ impl TypeChecker {
+         }
+     }
+ 
++    fn is_sync(&self, ty: &Ty) -> bool {
++        self.is_sync_depth(ty, 0)
++    }
++
++    fn is_sync_depth(&self, ty: &Ty, depth: usize) -> bool {
++        if depth > 16 {
++            return false;
++        }
++        match ty {
++            Ty::Unit
++            | Ty::Bool
++            | Ty::I8
++            | Ty::I16
++            | Ty::I32
++            | Ty::I64
++            | Ty::I128
++            | Ty::U8
++            | Ty::U16
++            | Ty::U32
++            | Ty::U64
++            | Ty::U128
++            | Ty::Usize
++            | Ty::Isize
++            | Ty::F32
++            | Ty::F64
++            | Ty::Char
++            | Ty::String
++            | Ty::Str
++            | Ty::Task(_)
++            | Ty::Never
++            | Ty::Error => true,
++            Ty::Array(element, _) => self.is_sync_depth(element, depth + 1),
++            // Conservative subset: references and raw pointers are not treated as Sync.
++            Ty::Ptr { .. } | Ty::Ref { .. } | Ty::Fn { .. } => false,
++            Ty::Dyn { traits, .. } => traits.iter().any(|trait_name| trait_name == "Sync"),
++            Ty::Param(name) => self
++                .current_bounds
++                .get(name)
++                .is_some_and(|bounds| bounds.iter().any(|bound| bound == "Sync")),
++            Ty::Struct(name) => self
++                .structs
++                .get(name)
++                .is_none_or(|info| self.fields_are_sync(&info.fields, &BTreeMap::new(), depth + 1)),
++            Ty::Enum(name) => self.enums.get(name).is_none_or(|info| {
++                info.variants.iter().all(|variant| {
++                    variant
++                        .fields
++                        .iter()
++                        .all(|field| self.is_sync_depth(field, depth + 1))
++                })
++            }),
++            Ty::Generic(name, args) => {
++                if !args.iter().all(|arg| self.is_sync_depth(arg, depth + 1)) {
++                    return false;
++                }
++                if let Some(info) = self.structs.get(name) {
++                    let substitution: BTreeMap<String, Ty> = info
++                        .generic_params
++                        .iter()
++                        .cloned()
++                        .zip(args.iter().cloned())
++                        .collect();
++                    self.fields_are_sync(&info.fields, &substitution, depth + 1)
++                } else if let Some(info) = self.enums.get(name) {
++                    let substitution: BTreeMap<String, Ty> = info
++                        .generic_params
++                        .iter()
++                        .cloned()
++                        .zip(args.iter().cloned())
++                        .collect();
++                    info.variants.iter().all(|variant| {
++                        variant.fields.iter().all(|field| {
++                            self.is_sync_depth(&substitute(field, &substitution), depth + 1)
++                        })
++                    })
++                } else {
++                    false
++                }
++            }
++        }
++    }
++
++    fn fields_are_sync(
++        &self,
++        fields: &[FieldInfo],
++        substitution: &BTreeMap<String, Ty>,
++        depth: usize,
++    ) -> bool {
++        fields
++            .iter()
++            .all(|field| self.is_sync_depth(&substitute(&field.ty, substitution), depth))
++    }
++
+     fn fields_are_send(
+         &self,
+         fields: &[FieldInfo],
+@@ -5874,6 +5968,17 @@ impl TypeChecker {
+                         span,
+                     );
+                 }
++            } else if bound == "Sync" {
++                if !self.is_sync(concrete) {
++                    self.error(
++                        "SAQ1018",
++                        format!(
++                            "type `{}` does not implement trait `Sync`",
++                            concrete.display()
++                        ),
++                        span,
++                    );
++                }
+             } else {
+                 let exact = format!("{bound}|{}", type_key(concrete));
+                 let head = match concrete {

@@ -321,6 +321,11 @@ pub async fn join_set_select(set: JoinSetI32) -> i32 {
  set.select_first().await
 }
 
+/// Free-function push used by the `select!` expansion.
+pub fn join_set_push_i32(set: JoinSetI32, h: JoinHandle<i32>) {
+ set.push(h);
+}
+
 /// A runtime-backed generic task set for Copy-like payloads.
 ///
 /// The constructor's sample value exists only to carry `T`; results are
@@ -426,6 +431,11 @@ pub async fn join_set_next<T>(set: JoinSet<T>, out: &mut T) -> bool {
 /// Free-function generic select-first for cross-module use.
 pub async fn join_set_select_first<T>(set: JoinSet<T>, out: &mut T) -> bool {
  set.select_first_into(out).await
+}
+
+/// Require a `Sync` type; primarily a compiler auto-trait check.
+pub fn require_sync<T: Sync>(value: T) -> T {
+ value
 }
 
 async fn produce<T>(value: T) -> T {
@@ -1629,6 +1639,14 @@ impl SemaphorePermit {
   if self.held {
    semaphore_release(self.ptr);
    self.held = false;
+  }
+ }
+}
+
+impl Drop for SemaphorePermit {
+ fn drop(&mut self) {
+  if self.held {
+   semaphore_release(self.ptr);
   }
  }
 }
@@ -3601,6 +3619,18 @@ async fn semaphore_generic_worker(sem: Semaphore, count: i32) {
  }
 }
 
+fn semaphore_hold_and_drop_sync(sem: Semaphore) {
+ let _permit = sem.try_acquire();
+}
+
+#[test]
+fn semaphore_generic_drop() {
+ let sem = semaphore(1);
+ semaphore_hold_and_drop_sync(sem);
+ assert(sem.available() == 1);
+ sem.free();
+}
+
 #[test]
 fn semaphore_generic_basic() {
  let sem = semaphore(2);
@@ -3691,6 +3721,20 @@ async fn tcp_client_line(port: i32) -> i32 {
   }
  }
  result
+}
+
+#[test]
+fn sync_bound_accepts_i32() {
+ assert_eq_i32(require_sync(42), 42);
+}
+
+#[test]
+fn sync_bound_accepts_references() {
+ let value = 42;
+ let shared = &value;
+ let _ = require_sync(shared);
+ let mut mutable = 42;
+ let _ = require_sync(&mut mutable);
 }
 
 #[test]
@@ -4106,6 +4150,28 @@ async fn join2_works() {
  let b = spawn_double_handle(1);
  let pair = join2(a, b).await;
  assert_eq_i32(pair.first + pair.second, 42);
+}
+
+#[test]
+async fn join_bang_variadic() {
+ let values = join!(
+  join_handle(spawn(slow(20, 1))),
+  join_handle(spawn(slow(11, 1))),
+  join_handle(spawn(slow(5, 1))),
+  join_handle(spawn(slow(6, 1)))
+ );
+ assert_eq_i32(values[0] + values[1] + values[2] + values[3], 42);
+}
+
+#[test]
+async fn select_bang_variadic() {
+ let value = select!(
+  join_handle(spawn(slow(7, 30))),
+  join_handle(spawn(slow(42, 1))),
+  join_handle(spawn(slow(9, 60))),
+  join_handle(spawn(slow(11, 45)))
+ );
+ assert_eq_i32(value, 42);
 }
 
 #[test]

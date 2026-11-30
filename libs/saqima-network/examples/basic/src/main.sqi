@@ -87,6 +87,27 @@ async fn main() -> i32 {
     println_i32(selected3);
     assert_eq_i32(selected3, 42);
 
+    let macro_values = join!(
+        join_handle(spawn(delayed(20, 1))),
+        join_handle(spawn(delayed(11, 1))),
+        join_handle(spawn(delayed(5, 1))),
+        join_handle(spawn(delayed(6, 1)))
+    );
+    let macro_sum = macro_values[0] + macro_values[1] + macro_values[2] + macro_values[3];
+    println_str("join! total:");
+    println_i32(macro_sum);
+    assert_eq_i32(macro_sum, 42);
+
+    let macro_selected = select!(
+        join_handle(spawn(delayed(7, 30))),
+        join_handle(spawn(delayed(42, 1))),
+        join_handle(spawn(delayed(9, 60))),
+        join_handle(spawn(delayed(11, 45)))
+    );
+    println_str("select!:");
+    println_i32(macro_selected);
+    assert_eq_i32(macro_selected, 42);
+
     let join_set = join_set_i32();
     join_set.push(spawn_double_handle(10));
     join_set.push(spawn_double_handle(5));

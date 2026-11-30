@@ -17,7 +17,8 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use saqima_cas::ContentAddressedStore;
 use saqima_common::{
-    hash_bytes, ActionPriority, ActionRequirements, ContentHash, WorkerPressure, WorkerResources,
+    hash_bytes, ActionPriority, ActionRequirements, ClientInventory, ContentHash, InventoryPackage,
+    WorkerPressure, WorkerResources,
 };
 use saqima_db::{
     now_unix, ActionRecord, ArtifactRecord, ArtifactVariantRecord, ClaimReport, ClientCapabilities,
@@ -106,6 +107,12 @@ pub struct ServerConfig {
     pub suspect_grace_secs: i64,
     /// Optimization profile used when a client omits one.
     pub default_optimization: String,
+    /// Compiler fingerprint used when a package/artifact omits one. `None`
+    /// resolves to the manager's current compiler fingerprint.
+    pub default_compiler_version: Option<String>,
+    /// Bearer token the manager sends to authenticated client inventory
+    /// endpoints. `None` keeps development open mode.
+    pub client_inventory_token: Option<String>,
     /// Maximum CAS bytes; GC purges trash until the limit holds.
     pub max_cache_bytes: Option<u64>,
     /// Start background GC at this percentage of `max_cache_bytes`.
@@ -152,6 +159,8 @@ pub struct ServerConfigFile {
     pub trash_enabled: Option<bool>,
     pub suspect_grace_secs: Option<i64>,
     pub default_optimization: Option<String>,
+    pub default_compiler_version: Option<String>,
+    pub client_inventory_token: Option<String>,
     pub max_cache_bytes: Option<u64>,
     pub cache_soft_watermark_percent: Option<u8>,
     pub cache_high_watermark_percent: Option<u8>,
@@ -220,6 +229,12 @@ impl ServerConfig {
         if let Some(value) = &file.default_optimization {
             self.default_optimization = value.clone();
         }
+        if let Some(value) = &file.default_compiler_version {
+            self.default_compiler_version = Some(value.clone());
+        }
+        if let Some(value) = &file.client_inventory_token {
+            self.client_inventory_token = Some(value.clone());
+        }
         if let Some(value) = file.max_cache_bytes {
             self.max_cache_bytes = Some(value);
         }
@@ -261,6 +276,17 @@ impl ServerConfig {
 }
 
 impl ServerConfig {
+    /// Concrete compiler fingerprint used when a client omits one.
+    pub fn default_compiler_version(&self) -> String {
+        self.default_compiler_version.clone().unwrap_or_else(|| {
+            format!(
+                "saqc {} ({})",
+                env!("CARGO_PKG_VERSION"),
+                host_target_triple()
+            )
+        })
+    }
+
     /// Reject values that would make leases, GC or request limits nonsensical.
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.bind.trim().is_empty() {
@@ -281,6 +307,20 @@ impl ServerConfig {
         }
         if self.default_optimization.trim().is_empty() || self.default_optimization.len() > 64 {
             anyhow::bail!("default_optimization must be 1..=64 characters");
+        }
+        if self
+            .default_compiler_version
+            .as_deref()
+            .is_some_and(|value| value.trim().is_empty() || value.len() > 255)
+        {
+            anyhow::bail!("default_compiler_version must be 1..=255 characters");
+        }
+        if self
+            .client_inventory_token
+            .as_deref()
+            .is_some_and(|value| value.is_empty() || value.len() > 512)
+        {
+            anyhow::bail!("client_inventory_token must be 1..=512 characters");
         }
         if self.max_cache_bytes == Some(0) || self.max_artifact_bytes == Some(0) {
             anyhow::bail!("cache and artifact limits must be positive when set");
@@ -333,6 +373,8 @@ impl Default for ServerConfig {
             trash_enabled: true,
             suspect_grace_secs: 300,
             default_optimization: "release".to_string(),
+            default_compiler_version: None,
+            client_inventory_token: None,
             max_cache_bytes: None,
             cache_soft_watermark_percent: 70,
             cache_high_watermark_percent: 85,
@@ -1176,6 +1218,8 @@ fn config_json(state: &AppState, limits: RuntimeLimits) -> serde_json::Value {
         "suspect_grace_secs": state.config.suspect_grace_secs,
         "gc_grace_secs": state.config.gc_grace_secs,
         "default_optimization": state.config.default_optimization,
+        "default_compiler_version": state.config.default_compiler_version(),
+        "client_inventory_token_configured": state.config.client_inventory_token.is_some(),
         "pins_enabled": state.config.pins_enabled,
         "trash_enabled": state.config.trash_enabled,
         "max_cache_bytes": limits.max_cache_bytes,
@@ -1881,7 +1925,11 @@ async fn put_artifact(
         let mut variant = ArtifactVariantRecord::new(expected.to_hex(), artifact.kind.clone(), now);
         variant.target = query.target.clone().unwrap_or_default();
         variant.optimization = query.optimization.clone().unwrap_or_default();
-        variant.compiler_version = query.compiler_version.clone().unwrap_or_default();
+        variant.compiler_version = query
+            .compiler_version
+            .clone()
+            .filter(|version| !version.trim().is_empty())
+            .unwrap_or_else(|| state.config.default_compiler_version());
         variant.abi_version = query.abi_version.unwrap_or(0);
         variant.interface_hash = query.interface_hash.clone();
         variant.source_hash = query.source_hash.clone();
@@ -2456,6 +2504,11 @@ async fn add_client_package(
     } else {
         request.optimization.clone()
     };
+    let compiler_version = if request.compiler_version.trim().is_empty() {
+        state.config.default_compiler_version()
+    } else {
+        request.compiler_version.clone()
+    };
     let mut db = lock_db(&state)?;
     let now = now_unix();
     enforce_client_reference_quota(
@@ -2479,7 +2532,7 @@ async fn add_client_package(
         request.binary_hash.as_deref(),
         &target,
         &optimization,
-        &request.compiler_version,
+        &compiler_version,
         request.abi_version,
         request.action_key.as_deref(),
         now,
@@ -2919,7 +2972,8 @@ async fn prepare_package(
         let compiler_version = request
             .compiler_version
             .clone()
-            .or((!record.compiler_version.is_empty()).then(|| record.compiler_version.clone()));
+            .or((!record.compiler_version.is_empty()).then(|| record.compiler_version.clone()))
+            .or_else(|| Some(state.config.default_compiler_version()));
         let abi_version = request
             .abi_version
             .or((record.abi_version != 0).then_some(record.abi_version));
@@ -3639,6 +3693,7 @@ fn refresh_client_reports(
         db.list_clients()?
     };
     let mut module_updates = Vec::new();
+    let mut package_updates: Vec<(String, Vec<InventoryPackage>)> = Vec::new();
     let mut heartbeats = Vec::new();
     for client in clients {
         if client.state != "active" {
@@ -3699,30 +3754,145 @@ fn refresh_client_reports(
                 let Some(endpoint) = client.endpoint.as_deref() else {
                     continue;
                 };
-                let agent = ureq::AgentBuilder::new()
-                    .timeout(std::time::Duration::from_millis(500))
-                    .build();
-                let reachable = match agent.get(endpoint).call() {
-                    Ok(_) | Err(ureq::Error::Status(_, _)) => true,
-                    Err(_) => false,
+                let base = endpoint.trim_end_matches('/');
+                let inventory_url = if base.ends_with("/v1/inventory") {
+                    base.to_string()
+                } else {
+                    format!("{base}/v1/inventory")
                 };
-                if reachable {
-                    heartbeats.push(client.id.clone());
+                let agent = ureq::AgentBuilder::new()
+                    .timeout(std::time::Duration::from_secs(2))
+                    .build();
+                let mut request = agent.get(&inventory_url);
+                if let Some(token) = config.client_inventory_token.as_deref() {
+                    request = request.set("authorization", &format!("Bearer {token}"));
+                }
+                match request.call() {
+                    Ok(response) => match response.into_string() {
+                        Ok(text) => match serde_json::from_str::<ClientInventory>(&text) {
+                            Ok(inventory) => {
+                                module_updates.push((
+                                    client.id.clone(),
+                                    inventory
+                                        .modules
+                                        .into_iter()
+                                        .map(|module| (module.module, module.content_hash))
+                                        .collect(),
+                                ));
+                                package_updates.push((client.id.clone(), inventory.packages));
+                                heartbeats.push(client.id.clone());
+                            }
+                            Err(error) => record_event(
+                                state,
+                                "warn",
+                                format!("remote inventory from {} was invalid: {error}", client.id),
+                            ),
+                        },
+                        Err(error) => record_event(
+                            state,
+                            "warn",
+                            format!(
+                                "remote inventory from {} could not be read: {error}",
+                                client.id
+                            ),
+                        ),
+                    },
+                    Err(ureq::Error::Status(404, _)) => {
+                        // Older clients only expose a health endpoint. Keep the
+                        // lease model working while inventory rolls out.
+                        let agent = ureq::AgentBuilder::new()
+                            .timeout(std::time::Duration::from_millis(500))
+                            .build();
+                        let reachable = match agent.get(endpoint).call() {
+                            Ok(_) | Err(ureq::Error::Status(_, _)) => true,
+                            Err(_) => false,
+                        };
+                        if reachable {
+                            heartbeats.push(client.id.clone());
+                        }
+                    }
+                    Err(ureq::Error::Status(code, _)) if code == 401 || code == 403 => {
+                        record_event(
+                            state,
+                            "warn",
+                            format!(
+                                "remote inventory from {} rejected manager authentication (HTTP {code})",
+                                client.id
+                            ),
+                        );
+                    }
+                    Err(_) => {}
                 }
             }
         }
     }
-    if module_updates.is_empty() && heartbeats.is_empty() {
+    if module_updates.is_empty() && package_updates.is_empty() && heartbeats.is_empty() {
         return Ok(());
     }
     let mut db = lock_db(state)?;
     for (client_id, modules) in module_updates {
         let _ = db.sync_client_modules(&client_id, &modules, now);
     }
+    for (client_id, packages) in package_updates {
+        if let Err(error) = sync_inventory_packages(&mut db, &client_id, &packages, now) {
+            record_event(
+                state,
+                "warn",
+                format!("remote inventory packages from {client_id} were not applied: {error:?}"),
+            );
+        }
+    }
     for client_id in heartbeats {
         // The remote client answered its health probe; renew its lease
         // exactly as a normal heartbeat would.
         let _ = db.heartbeat(&client_id, now, config.lease_ttl_secs);
+    }
+    Ok(())
+}
+
+fn sync_inventory_packages(
+    db: &mut Database,
+    client_id: &str,
+    packages: &[InventoryPackage],
+    now: i64,
+) -> Result<(), ApiError> {
+    let existing = db.client_packages(client_id)?;
+    let keep = packages
+        .iter()
+        .map(|package| (package.name.clone(), package.version.clone()))
+        .collect::<std::collections::HashSet<_>>();
+    for package in packages {
+        db.add_client_package_with_artifacts(
+            client_id,
+            &package.name,
+            &package.version,
+            &package.source,
+            package.source_hash.as_deref(),
+            package.interface_hash.as_deref(),
+            package.binary_hash.as_deref(),
+            &package.target,
+            &package.optimization,
+            &package.compiler_version,
+            package.abi_version,
+            None,
+            now,
+        )?;
+        for hash in [
+            package.source_hash.as_deref(),
+            package.interface_hash.as_deref(),
+            package.binary_hash.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            db.restore_artifact_hash(hash)?;
+            db.touch_artifact_hash(hash, now)?;
+        }
+    }
+    for package in existing {
+        if !keep.contains(&(package.name.clone(), package.version.clone())) {
+            db.remove_client_package(client_id, &package.name, &package.version)?;
+        }
     }
     Ok(())
 }
@@ -3843,6 +4013,8 @@ mod tests {
             trash_enabled: true,
             suspect_grace_secs: 300,
             default_optimization: "release".to_string(),
+            default_compiler_version: None,
+            client_inventory_token: None,
             max_cache_bytes: None,
             cache_soft_watermark_percent: 70,
             cache_high_watermark_percent: 85,
@@ -3903,6 +4075,8 @@ mod tests {
             log_file = "/tmp/saqima.log"
             suspect_grace_secs = 42
             default_optimization = "o3"
+            default_compiler_version = "saqc test (host)"
+            client_inventory_token = "secret"
             download_strategy = "source_only"
             "#,
         )
@@ -3910,6 +4084,11 @@ mod tests {
         let config = ServerConfig::from_file(&path).unwrap();
         assert_eq!(config.bind, "127.0.0.1:9999");
         assert_eq!(config.default_optimization, "o3");
+        assert_eq!(
+            config.default_compiler_version.as_deref(),
+            Some("saqc test (host)")
+        );
+        assert_eq!(config.client_inventory_token.as_deref(), Some("secret"));
         assert_eq!(config.gc_grace_secs, 86_400);
         assert_eq!(config.lease_ttl_secs, 11);
         assert_eq!(config.max_cache_bytes, Some(4096));
@@ -5143,6 +5322,7 @@ mod tests {
         let (_dir, mut state) = test_state();
         let mut config = (*state.config).clone();
         config.default_optimization = "o3".to_string();
+        config.default_compiler_version = Some("saqc test (host)".to_string());
         state.config = Arc::new(config);
         let app = router(state);
 
@@ -5178,6 +5358,7 @@ mod tests {
         let record: ClientPackageRecord = body_json(response).await;
         assert_eq!(record.optimization, "o3");
         assert_eq!(record.target, host_target_triple());
+        assert_eq!(record.compiler_version, "saqc test (host)");
 
         let response = app
             .oneshot(
@@ -6797,6 +6978,98 @@ mod tests {
         let action: ActionRecord = body_json(action).await;
         assert_eq!(action.state, "queued");
         assert_eq!(action.payload.as_deref(), Some(r#"{"module":"demo"}"#));
+    }
+
+    #[tokio::test]
+    async fn remote_inventory_is_authenticated_and_reconciled() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let module_hash = "11".repeat(32);
+        let package_hash = "22".repeat(32);
+        let inventory = serde_json::json!({
+            "schema": 1,
+            "root_path": "/remote/repo",
+            "generated_at": 123,
+            "modules": [{"module": "demo.app", "content_hash": module_hash}],
+            "packages": [{
+                "name": "math",
+                "version": "1.0.0",
+                "source": "registry+test",
+                "source_hash": package_hash,
+                "target": host_target_triple(),
+                "optimization": "release",
+                "compiler_version": "saqc test",
+                "abi_version": 1
+            }]
+        });
+        let body = serde_json::to_string(&inventory).unwrap();
+        let (auth_tx, auth_rx) = mpsc::channel();
+        let stub = std::thread::spawn(move || {
+            for _ in 0..500 {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut request = [0u8; 4096];
+                        let read = stream.read(&mut request).unwrap_or(0);
+                        let request =
+                            String::from_utf8_lossy(&request[..read]).to_ascii_lowercase();
+                        let _ = auth_tx.send(request.contains("authorization: bearer secret"));
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        return;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+
+        let (_dir, mut state) = test_state();
+        let mut config = (*state.config).clone();
+        config.client_inventory_token = Some("secret".to_string());
+        state.config = Arc::new(config);
+        let app = router(state.clone());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/clients")
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"kind":"remote","root_path":"/remote/repo","endpoint":"http://{address}"}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let registered: RegisterClientResponse = body_json(response).await;
+
+        refresh_client_reports(&state, saqima_db::now_unix(), &state.config).unwrap();
+        stub.join().unwrap();
+        assert!(
+            auth_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            "manager did not send the configured bearer token"
+        );
+        let db = lock_db(&state).unwrap();
+        let modules = db.client_modules(&registered.client_id).unwrap();
+        assert_eq!(modules.len(), 1);
+        assert_eq!(modules[0].module, "demo.app");
+        let packages = db.client_packages(&registered.client_id).unwrap();
+        assert_eq!(packages.len(), 1);
+        assert_eq!(packages[0].name, "math");
+        assert_eq!(packages[0].compiler_version, "saqc test");
     }
 
     #[tokio::test]

@@ -229,6 +229,8 @@ worker_lease_ttl_secs = 60
 action_lease_ttl_secs = 60
 suspect_grace_secs = 300
 default_optimization = "release"
+# default_compiler_version = "saqc 0.1.0 (aarch64-apple-darwin)"
+# client_inventory_token = "shared-inventory-secret"
 max_cache_bytes = 1073741824
 cache_soft_watermark_percent = 70
 cache_high_watermark_percent = 85
@@ -263,6 +265,14 @@ max_log_bytes = 10485760
   default an empty `target` to the manager host triple. The value is exposed
   in `GET /v1/config` and `/v1/monitor`; `--default-optimization` overrides the
   config file.
+- `default_compiler_version` is the concrete fingerprint applied when a
+  package reference, artifact variant or prepare request omits one. When unset
+  the manager derives `saqc <version> (<host triple>)`; `--default-compiler-version`
+  overrides it. The effective value is exposed in `GET /v1/config`.
+- `client_inventory_token` is sent as `Authorization: Bearer` when the manager
+  queries a remote client's `/v1/inventory` endpoint. Both sides must configure
+  the same token; without it the endpoint stays in explicit development open
+  mode.
 - `per_client_byte_quota` and `per_client_artifact_quota` cap a tenant's
   reachable storage. Root/pin admission is rejected with 507
   `client_quota_exceeded` when the projected usage exceeds either quota; the
@@ -332,6 +342,11 @@ GET    /v1/module-references                  [{module,clients}]
   and aggregate clients per module. Package/module references protect the
   matching artifact content hashes, including transitive artifact-dependency
   edges.
+- Remote clients may serve an authenticated `GET /v1/inventory` payload with
+  `modules[]` and `packages[]`. The manager queries it with the configured
+  `client_inventory_token`, reconciles module/package references, and renews
+  the lease. A 404 falls back to the legacy health probe; 401/403 is logged and
+  does not renew the lease.
 - Client registration accepts capability fields: `same_host`, `outbound_only`,
   `sandbox` (`none|docker|nsjail|seatbelt`) and `mounted_paths`
   (`host_path`/`client_path` pairs). Native clients are scanned at
@@ -572,6 +587,7 @@ Do not pretend SQLite is HA. Document the recovery procedure instead.
 | default optimization profile for omitted package requests | implemented (`default_optimization` / `--default-optimization`) |
 | worker sandbox (`saqima-worker`: isolated dirs/env/limits/logs) | implemented |
 | worker bearer-token authentication | implemented (optional; open without a token) |
+| remote client inventory (`/v1/inventory`) + authenticated reconciliation | implemented |
 | client package reference reporting | implemented (add/list/remove/aggregate, binary variant metadata) |
 | package artifact availability and preparation | implemented (read + registry fetch + build queue) |
 | configurable package download strategy | implemented (`source_only`, `host_platform`, `all`) |

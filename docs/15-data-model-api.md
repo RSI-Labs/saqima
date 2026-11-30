@@ -296,6 +296,36 @@ For a local-Docker client, `kind` is `local_docker`, `sandbox` is `docker`, and
 `outbound_only` clients must not send an endpoint. The manager scans native
 `root_path` or the host side of Docker mounts during reconciliation.
 
+### Remote client inventory
+
+A remote client may serve:
+
+```http
+GET /health
+GET /v1/inventory
+Authorization: Bearer <client_inventory_token>
+```
+
+```json
+{
+  "schema": 1,
+  "root_path": "/remote/repo",
+  "generated_at": 1770000000,
+  "modules": [{"module": "lib.math", "content_hash": "blake3-hex"}],
+  "packages": [{
+    "name": "math", "version": "1.2.0", "source": "registry+https://...",
+    "source_hash": "blake3-hex", "interface_hash": "blake3-hex",
+    "target": "aarch64-apple-darwin", "optimization": "release",
+    "compiler_version": "saqc 0.1.0 (aarch64-apple-darwin)", "abi_version": 1
+  }]
+}
+```
+
+The manager sends its configured `client_inventory_token` as a bearer token,
+synchronizes the module/package sets (including removals), and renews the lease.
+A 404 falls back to the legacy health probe; 401/403 is logged and does not
+renew the lease.
+
 `201 Created`:
 
 ```json
@@ -433,7 +463,8 @@ with a different local cache gets a shared build.
 
 A publish can also carry `target`, `optimization`, `compiler_version`,
 `abi_version`, `interface_hash` and `source_hash`. Those fields create a
-target/profile variant record for the object:
+target/profile variant record for the object; an omitted compiler version uses
+the manager's concrete `default_compiler_version`:
 
 ```http
 GET /v1/artifacts/{hash}/variants
@@ -543,9 +574,9 @@ GET    /v1/package-references
 `POST` body: `{ "name": "...", "version": "...", "source": "...",
 "source_hash": "blake3-hex", "interface_hash": "blake3-hex" }`. Hashes are
 validated; `source_hash`/`interface_hash` are optional. An omitted `target`
-defaults to the manager host triple and an omitted `optimization` defaults to
-`default_optimization`. Deleting a client removes all of its package
-references.
+defaults to the manager host triple, `optimization` to `default_optimization`,
+and `compiler_version` to `default_compiler_version`. Deleting a client removes
+all of its package references.
 
 ### Client module references
 
@@ -622,6 +653,8 @@ Content-Type: application/json
 {
   "bind": "127.0.0.1:7878",
   "default_optimization": "release",
+  "default_compiler_version": "saqc 0.1.0 (aarch64-apple-darwin)",
+  "client_inventory_token_configured": true,
   "max_cache_bytes": 1073741824,
   "max_log_bytes": 10485760,
   "cache_watermarks_percent": [70, 85, 95],

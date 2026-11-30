@@ -1,0 +1,14 @@
+--- a/crates/saqima-typeck/src/checker.rs
++++ b/crates/saqima-typeck/src/checker.rs
+@@ -1589,8 +1589,9 @@
+             | Ty::Never
+             | Ty::Error => true,
+             Ty::Array(element, _) => self.is_sync_depth(element, depth + 1),
+-            // Conservative subset: references and raw pointers are not treated as Sync.
+-            Ty::Ptr { .. } | Ty::Ref { .. } | Ty::Fn { .. } => false,
++            // `&T` / `&mut T` are Sync when `T` is Sync, matching Rust's rules.
++            Ty::Ref { inner, .. } => self.is_sync_depth(inner, depth + 1),
++            Ty::Ptr { .. } | Ty::Fn { .. } => false,
+             Ty::Dyn { traits, .. } => traits.iter().any(|trait_name| trait_name == "Sync"),
+             Ty::Param(name) => self
+                 .current_bounds

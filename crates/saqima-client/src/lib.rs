@@ -5,12 +5,13 @@
 //! possible to run the same logic against an in-process manager later.
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use saqima_cas::{CasError, ContentAddressedStore};
 use saqima_common::{
-    hash_bytes, ActionPriority, ActionRequirements, ContentHash, WorkerPressure, WorkerResources,
+    hash_bytes, ActionPriority, ActionRequirements, ClientInventory, ContentHash, InventoryModule,
+    InventoryPackage, WorkerPressure, WorkerResources,
 };
 use saqima_db::{
     ActionRecord, ArtifactRecord, ArtifactVariantRecord, ClaimReport, ClientKind,
@@ -116,6 +117,161 @@ impl ClientConfig {
         });
         self
     }
+}
+
+/// Scan a repository into the payload served by `/v1/inventory`.
+///
+/// Module hashes include the repo-relative filename and source bytes, matching
+/// the manager's native scan. Package dependencies come from `saqima.lock`
+/// when present; the manifest build section supplies target/optimization.
+pub fn scan_inventory(
+    root: impl AsRef<Path>,
+    generated_at: i64,
+    default_target: &str,
+    default_optimization: &str,
+    compiler_version: &str,
+    abi_version: u32,
+) -> Result<ClientInventory, ClientError> {
+    let root = root.as_ref();
+    if !root.is_dir() {
+        return Err(ClientError::Transport(format!(
+            "inventory root `{}` is not a directory",
+            root.display()
+        )));
+    }
+    let manifest = match std::fs::read_to_string(root.join("saqima.toml")) {
+        Ok(text) => Some(
+            saqima_package::Manifest::parse(&text)
+                .map_err(|error| ClientError::Transport(format!("invalid saqima.toml: {error}")))?,
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(ClientError::Io(error)),
+    };
+    let target = manifest
+        .as_ref()
+        .map(|manifest| manifest.build.target.trim())
+        .filter(|target| !target.is_empty() && *target != "native")
+        .unwrap_or(default_target)
+        .to_string();
+    let optimization = manifest
+        .as_ref()
+        .map(|manifest| manifest.build.optimization.trim())
+        .filter(|optimization| !optimization.is_empty())
+        .unwrap_or(default_optimization)
+        .to_string();
+
+    fn ignored_directory(name: &str) -> bool {
+        matches!(
+            name,
+            ".git" | ".hg" | ".svn" | ".saqima" | "target" | "node_modules"
+        )
+    }
+
+    fn walk(
+        root: &Path,
+        directory: &Path,
+        depth: usize,
+        found: &mut std::collections::BTreeMap<String, String>,
+    ) -> Result<bool, ClientError> {
+        if depth > 64 || found.len() > 10_000 {
+            return Ok(false);
+        }
+        let entries = match std::fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(ClientError::Io(error)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(ClientError::Io)?;
+            let path = entry.path();
+            if path.is_dir() {
+                if !ignored_directory(
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or_default(),
+                ) && !walk(root, &path, depth + 1, found)?
+                {
+                    return Ok(false);
+                }
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("sqi") {
+                let bytes = match std::fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(ClientError::Io(error)),
+                };
+                let text = String::from_utf8_lossy(&bytes);
+                let fallback = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or("module");
+                let module = text
+                    .lines()
+                    .find_map(|line| {
+                        let line = line.trim();
+                        if line.starts_with("//") {
+                            return None;
+                        }
+                        line.strip_prefix("module ")
+                            .map(|rest| rest.trim_end_matches(';').trim().to_string())
+                    })
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| fallback.to_string());
+                let relative = path.strip_prefix(root).unwrap_or(&path);
+                let mut material = relative.to_string_lossy().as_bytes().to_vec();
+                material.push(0);
+                material.extend_from_slice(&bytes);
+                found.insert(module, ContentHash::new(hash_bytes(&material)).to_hex());
+            }
+        }
+        Ok(true)
+    }
+
+    let mut modules = std::collections::BTreeMap::new();
+    if !walk(root, root, 0, &mut modules)? {
+        return Err(ClientError::Transport(format!(
+            "inventory scan of `{}` was truncated",
+            root.display()
+        )));
+    }
+    let modules = modules
+        .into_iter()
+        .map(|(module, content_hash)| InventoryModule {
+            module,
+            content_hash,
+        })
+        .collect();
+
+    let packages = match std::fs::read_to_string(root.join("saqima.lock")) {
+        Ok(text) => {
+            let lockfile = saqima_package::Lockfile::parse(&text)
+                .map_err(|error| ClientError::Transport(format!("invalid saqima.lock: {error}")))?;
+            lockfile
+                .packages
+                .into_iter()
+                .map(|package| InventoryPackage {
+                    name: package.name,
+                    version: package.version,
+                    source: package.source,
+                    source_hash: package.source_hash.map(|hash| hash.to_hex()),
+                    interface_hash: package.interface_hash.map(|hash| hash.to_hex()),
+                    binary_hash: None,
+                    target: target.clone(),
+                    optimization: optimization.clone(),
+                    compiler_version: compiler_version.to_string(),
+                    abi_version,
+                })
+                .collect()
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(ClientError::Io(error)),
+    };
+
+    Ok(ClientInventory::new(
+        root.to_string_lossy(),
+        generated_at,
+        modules,
+        packages,
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1297,6 +1453,49 @@ mod tests {
         assert_eq!(manager.pin("user", "object:abc").unwrap(), "root-1");
         assert!(manager.unpin("root-1").unwrap());
         assert_eq!(*manager.registered.borrow(), 1);
+    }
+
+    #[test]
+    fn inventory_scan_reports_modules_and_locked_packages() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("main.sqi"), "module demo.app;\n").unwrap();
+        std::fs::write(
+            directory.path().join("saqima.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\
+             [build]\noptimization = \"release\"\ntarget = \"native\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            directory.path().join("saqima.lock"),
+            "version = 1\n\
+             [[package]]\nname = \"math\"\nversion = \"1.0.0\"\n\
+             source = \"registry+test\"\nchecksum = \"math-1\"\n\
+             source_hash = \"2222222222222222222222222222222222222222222222222222222222222222\"\n",
+        )
+        .unwrap();
+        let inventory = scan_inventory(
+            directory.path(),
+            123,
+            "aarch64-apple-darwin",
+            "debug",
+            "saqc test (aarch64-apple-darwin)",
+            1,
+        )
+        .unwrap();
+        assert_eq!(inventory.schema, saqima_common::CLIENT_INVENTORY_SCHEMA);
+        assert_eq!(inventory.generated_at, 123);
+        assert_eq!(inventory.modules.len(), 1);
+        assert_eq!(inventory.modules[0].module, "demo.app");
+        assert_eq!(inventory.modules[0].content_hash.len(), 64);
+        assert_eq!(inventory.packages.len(), 1);
+        assert_eq!(inventory.packages[0].name, "math");
+        assert_eq!(inventory.packages[0].target, "aarch64-apple-darwin");
+        assert_eq!(inventory.packages[0].optimization, "release");
+        assert_eq!(
+            inventory.packages[0].compiler_version,
+            "saqc test (aarch64-apple-darwin)"
+        );
+        assert_eq!(inventory.packages[0].abi_version, 1);
     }
 
     #[test]

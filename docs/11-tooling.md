@@ -304,7 +304,7 @@ Current debug information:
   and child task pointers; LLDB also installs an `async.*` type summary;
 - source mapping remains function-granular: async helper bodies map to
   `line`/`line + 1`, not per-statement/await locations;
-- WinDbg/PDB and split DWARF are not implemented.
+- PDB/split-DWARF containers are codegen options; the WinDbg pretty-printer scripts and per-statement/await source mapping are not implemented.
 
 ## Agent interface
 

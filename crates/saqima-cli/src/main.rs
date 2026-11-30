@@ -13,8 +13,8 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use saqima_build::{ActionCache, ActionKind, ActionSpec};
 use saqima_client::{
-    wait_for_action_artifact, ClientConfig, GlobalManager, HttpGlobalManager, LocalCache,
-    PackagePrepareOptions,
+    scan_inventory, wait_for_action_artifact, ClientConfig, GlobalManager, HttpGlobalManager,
+    LocalCache, PackagePrepareOptions,
 };
 use saqima_codegen_llvm::{
     compile_ir_text_to_executable, CodegenBackend, CodegenOptions, OptLevel, StubBackend,
@@ -132,6 +132,24 @@ impl PriorityArg {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, ValueEnum)]
+enum DebugFormatArg {
+    #[default]
+    Dwarf,
+    SplitDwarf,
+    Pdb,
+}
+
+impl DebugFormatArg {
+    fn into_codegen(self) -> saqima_codegen_llvm::DebugInfoFormat {
+        match self {
+            Self::Dwarf => saqima_codegen_llvm::DebugInfoFormat::Dwarf,
+            Self::SplitDwarf => saqima_codegen_llvm::DebugInfoFormat::SplitDwarf,
+            Self::Pdb => saqima_codegen_llvm::DebugInfoFormat::Pdb,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Parse a source file, extract its interface and report syntax diagnostics.
@@ -162,6 +180,9 @@ enum Command {
         /// Emit ThinLTO bitcode objects and link with -flto=thin.
         #[arg(long)]
         thin_lto: bool,
+        /// Debug info container: dwarf, split-dwarf or pdb.
+        #[arg(long, value_enum, default_value_t = DebugFormatArg::Dwarf)]
+        debug_format: DebugFormatArg,
         #[arg(long, value_enum, default_value_t = BackendArg::Llvm)]
         backend: BackendArg,
         #[arg(long)]
@@ -204,6 +225,9 @@ enum Command {
         optimization: String,
         #[arg(long)]
         thin_lto: bool,
+        /// Debug info container: dwarf, split-dwarf or pdb.
+        #[arg(long, value_enum, default_value_t = DebugFormatArg::Dwarf)]
+        debug_format: DebugFormatArg,
         #[arg(long)]
         query_db: Option<PathBuf>,
         /// Build a project offline from a lockfile and local package cache.
@@ -390,6 +414,12 @@ enum Command {
         /// Default optimization profile when a package reference omits one.
         #[arg(long)]
         default_optimization: Option<String>,
+        /// Default compiler fingerprint when a package/artifact omits one.
+        #[arg(long)]
+        default_compiler_version: Option<String>,
+        /// Bearer token sent to authenticated remote client inventory endpoints.
+        #[arg(long)]
+        client_inventory_token: Option<String>,
         /// Maximum CAS bytes; GC purges trash until the limit holds.
         #[arg(long)]
         max_cache_bytes: Option<u64>,
@@ -605,6 +635,18 @@ enum ClientCommand {
         /// Host-to-client path mapping, repeatable: --mount HOST:CLIENT.
         #[arg(long = "mount")]
         mounted_paths: Vec<String>,
+    },
+    /// Serve an authenticated module/package inventory for a remote manager.
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:0")]
+        listen: String,
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        /// Bearer token required by `/v1/inventory` when set.
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        client_id: Option<String>,
     },
     /// Renew a client lease, optionally as a foreground heartbeat loop.
     Heartbeat {
@@ -972,6 +1014,7 @@ async fn main() -> Result<()> {
             path,
             optimization,
             thin_lto,
+            debug_format,
             backend,
             output,
             emit_ir,
@@ -990,6 +1033,7 @@ async fn main() -> Result<()> {
             &path,
             &optimization,
             thin_lto,
+            debug_format.into_codegen(),
             &requirements.to_requirements()?,
             requirements.priority(),
             requirements.callback_url.as_deref(),
@@ -1014,6 +1058,7 @@ async fn main() -> Result<()> {
             path,
             optimization,
             thin_lto,
+            debug_format,
             query_db,
             offline,
             lockfile,
@@ -1026,6 +1071,7 @@ async fn main() -> Result<()> {
             &path,
             &optimization,
             thin_lto,
+            debug_format.into_codegen(),
             &requirements.to_requirements()?,
             requirements.priority(),
             requirements.callback_url.as_deref(),
@@ -1142,6 +1188,8 @@ async fn main() -> Result<()> {
             no_enforce_pressure,
             suspect_grace,
             default_optimization,
+            default_compiler_version,
+            client_inventory_token,
             max_cache_bytes,
             cache_soft_watermark,
             cache_high_watermark,
@@ -1194,6 +1242,12 @@ async fn main() -> Result<()> {
             }
             if let Some(value) = default_optimization {
                 config.default_optimization = value;
+            }
+            if let Some(value) = default_compiler_version {
+                config.default_compiler_version = Some(value);
+            }
+            if let Some(value) = client_inventory_token {
+                config.client_inventory_token = Some(value);
             }
             if let Some(value) = max_cache_bytes {
                 config.max_cache_bytes = Some(value);
@@ -1276,7 +1330,15 @@ async fn main() -> Result<()> {
             host.as_deref(),
         ),
         Command::WorkerExec { payload, output } => run_worker_exec(&payload, &output),
-        Command::Client { command } => run_client(command),
+        Command::Client { command } => match command {
+            ClientCommand::Serve {
+                listen,
+                path,
+                token,
+                client_id,
+            } => run_client_serve(&listen, path, token, client_id).await,
+            command => run_client(command),
+        },
         Command::Package { command } => run_package(command),
         Command::LtoIndex {
             path,
@@ -1613,6 +1675,7 @@ fn run_project_build(
     path: &PathBuf,
     optimization: &str,
     thin_lto: bool,
+    debug_format: saqima_codegen_llvm::DebugInfoFormat,
     output_path: Option<&std::path::Path>,
     run: bool,
     root: &std::path::Path,
@@ -1644,6 +1707,7 @@ fn run_project_build(
         debug_info: matches!(opt_level, OptLevel::O0),
         target: "host".to_string(),
         thin_lto,
+        debug_format,
         ..CodegenOptions::default()
     };
     let executable = output_path
@@ -2046,6 +2110,7 @@ fn run_build_with_dependencies(
     path: &PathBuf,
     optimization: &str,
     thin_lto: bool,
+    debug_format: saqima_codegen_llvm::DebugInfoFormat,
     requirements: &ActionRequirements,
     priority: ActionPriority,
     callback_url: Option<&str>,
@@ -2068,6 +2133,7 @@ fn run_build_with_dependencies(
             path,
             optimization,
             thin_lto,
+            debug_format,
             requirements,
             priority,
             callback_url,
@@ -2105,6 +2171,7 @@ fn run_build_with_dependencies(
         &staged_path,
         optimization,
         thin_lto,
+        debug_format,
         Some(&output),
         run,
         root,
@@ -2119,6 +2186,7 @@ fn run_build(
     path: &PathBuf,
     optimization: &str,
     thin_lto: bool,
+    debug_format: saqima_codegen_llvm::DebugInfoFormat,
     requirements: &ActionRequirements,
     priority: ActionPriority,
     callback_url: Option<&str>,
@@ -2138,6 +2206,9 @@ fn run_build(
     if thin_lto && remote {
         anyhow::bail!("--thin-lto is not supported for remote actions yet");
     }
+    if remote && debug_format != saqima_codegen_llvm::DebugInfoFormat::Dwarf {
+        anyhow::bail!("--debug-format is not supported for remote actions yet");
+    }
     let opt_level = parse_opt_level(optimization)?;
     if thin_lto && matches!(opt_level, OptLevel::O0) {
         anyhow::bail!("--thin-lto requires -O1 or higher");
@@ -2156,6 +2227,7 @@ fn run_build(
             path,
             optimization,
             thin_lto,
+            debug_format,
             output_path,
             run,
             root,
@@ -2189,6 +2261,7 @@ fn run_build(
         debug_info: matches!(opt_level, OptLevel::O0),
         target: compiler.fingerprint.target.triple.clone(),
         thin_lto,
+        debug_format,
         ..CodegenOptions::default()
     };
     let source = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
@@ -2216,6 +2289,9 @@ fn run_build(
     };
     if options.thin_lto {
         codegen_flags.push("thin-lto".to_string());
+    }
+    if options.debug_format != saqima_codegen_llvm::DebugInfoFormat::Dwarf {
+        codegen_flags.push(format!("debug-format:{:?}", options.debug_format));
     }
     let key = compiler
         .action_key(
@@ -3356,8 +3432,98 @@ fn execute_remote_spec(spec: &ActionSpec) -> Result<Vec<u8>> {
     result
 }
 
+#[derive(Clone)]
+struct InventoryServerState {
+    path: PathBuf,
+    token: Option<String>,
+    client_id: Option<String>,
+}
+
+fn client_inventory_router(state: InventoryServerState) -> axum::Router {
+    axum::Router::new()
+        .route(
+            "/health",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "status": "ok",
+                    "service": "saqima-client",
+                }))
+            }),
+        )
+        .route("/v1/inventory", axum::routing::get(inventory_payload))
+        .with_state(state)
+}
+
+async fn inventory_payload(
+    axum::extract::State(state): axum::extract::State<InventoryServerState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if let Some(token) = state.token.as_deref() {
+        let expected = format!("Bearer {token}");
+        let actual = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|value: &axum::http::HeaderValue| value.to_str().ok());
+        if actual != Some(expected.as_str()) {
+            return (
+                axum::http::StatusCode::UNAUTHORIZED,
+                axum::Json(serde_json::json!({"error": "unauthorized"})),
+            )
+                .into_response();
+        }
+    }
+    let fingerprint = CompilerFingerprint::current();
+    match scan_inventory(
+        &state.path,
+        saqima_db::now_unix(),
+        &fingerprint.target.triple,
+        "debug",
+        &fingerprint.as_string(),
+        saqima_common::MODULE_ABI_VERSION,
+    ) {
+        Ok(mut inventory) => {
+            inventory.client_id = state.client_id.clone();
+            axum::Json(inventory).into_response()
+        }
+        Err(error) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({"error": error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn run_client_serve(
+    listen: &str,
+    path: PathBuf,
+    token: Option<String>,
+    client_id: Option<String>,
+) -> Result<()> {
+    let path = path.canonicalize().unwrap_or(path);
+    let app = client_inventory_router(InventoryServerState {
+        path,
+        token,
+        client_id,
+    });
+    let listener = tokio::net::TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("binding client inventory listener `{listen}`"))?;
+    let address = listener.local_addr()?;
+    println!("client inventory: http://{address}");
+    println!("inventory endpoint: http://{address}/v1/inventory");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}
+
 fn run_client(command: ClientCommand) -> Result<()> {
     match command {
+        ClientCommand::Serve { .. } => {
+            unreachable!("client serve is handled by the async command dispatcher")
+        }
         ClientCommand::Register {
             server,
             path,
@@ -4903,6 +5069,65 @@ mod tests {
     }
 
     #[test]
+    fn debug_format_validation_is_platform_aware() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("debug-format.sqi");
+        std::fs::write(&source, "module demo; fn main() -> i32 { 42 }").unwrap();
+        let dependencies = DependencyBuildOptions {
+            offline: false,
+            lockfile: None,
+            vendor: None,
+            package_cache: directory.path().join("package-cache"),
+            require_signature: false,
+        };
+        let build = |format, output: &std::path::Path| {
+            run_build_with_dependencies(
+                &source,
+                "debug",
+                false,
+                format,
+                &ActionRequirements::default(),
+                ActionPriority::Foreground,
+                None,
+                BackendArg::Llvm,
+                Some(output),
+                false,
+                false,
+                None,
+                false,
+                &directory.path().join("cache"),
+                None,
+                &[],
+                &dependencies,
+            )
+        };
+        build(
+            saqima_codegen_llvm::DebugInfoFormat::Dwarf,
+            &directory.path().join("dwarf-bin"),
+        )
+        .unwrap();
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let error = build(
+                saqima_codegen_llvm::DebugInfoFormat::Pdb,
+                &directory.path().join("pdb-bin"),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("PDB"), "{error}");
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
+        {
+            let error = build(
+                saqima_codegen_llvm::DebugInfoFormat::SplitDwarf,
+                &directory.path().join("split-bin"),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("split DWARF"), "{error}");
+        }
+    }
+
+    #[test]
     fn interface_cli_writes_signed_binary_artifacts_and_rejects_tampering() {
         let directory = tempfile::tempdir().unwrap();
         let library = directory.path().join("lib.sqi");
@@ -5357,6 +5582,7 @@ mod tests {
             &project,
             "release",
             false,
+            saqima_codegen_llvm::DebugInfoFormat::Dwarf,
             &ActionRequirements::default(),
             ActionPriority::Foreground,
             None,
@@ -5427,6 +5653,7 @@ mod tests {
             &project,
             "release",
             false,
+            saqima_codegen_llvm::DebugInfoFormat::Dwarf,
             &ActionRequirements::default(),
             ActionPriority::Foreground,
             None,
@@ -5489,6 +5716,7 @@ mod tests {
             &source,
             "debug",
             true,
+            saqima_codegen_llvm::DebugInfoFormat::Dwarf,
             &ActionRequirements::default(),
             ActionPriority::Foreground,
             None,
@@ -5507,6 +5735,7 @@ mod tests {
             &source,
             "release",
             true,
+            saqima_codegen_llvm::DebugInfoFormat::Dwarf,
             &ActionRequirements::default(),
             ActionPriority::Foreground,
             None,
@@ -5730,6 +5959,61 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn client_inventory_endpoint_requires_a_bearer_token() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("main.sqi"), "module demo.app;\n").unwrap();
+        let app = client_inventory_router(InventoryServerState {
+            path: directory.path().to_path_buf(),
+            token: Some("secret".to_string()),
+            client_id: Some("client-1".to_string()),
+        });
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/inventory")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/inventory")
+                    .header("authorization", "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let inventory: saqima_common::ClientInventory = serde_json::from_slice(&body).unwrap();
+        assert_eq!(inventory.client_id.as_deref(), Some("client-1"));
+        assert_eq!(inventory.modules[0].module, "demo.app");
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+    }
+
     #[test]
     fn compiler_thread_limit_is_propagated_to_child_env() {
         let mut command = std::process::Command::new("true");
@@ -5802,6 +6086,7 @@ mod tests {
                 &client_source,
                 "release",
                 false,
+                saqima_codegen_llvm::DebugInfoFormat::Dwarf,
                 &ActionRequirements::default(),
                 ActionPriority::Foreground,
                 None,

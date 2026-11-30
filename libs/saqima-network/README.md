@@ -2,7 +2,7 @@
 
 An async runtime library for Saqima, modeled on Tokio's API shape.
 
-**Status: v0.21 runtime subset, not a full Tokio port.** Saqima implements
+**Status: v0.25 runtime subset, not a full Tokio port.** Saqima implements
 `async fn`, `await`, `spawn`, `cancel`, `yield_now`, a work-stealing executor
 and async drop in the language/runtime. This package adds a runtime facade,
 task handles, channels, synchronization primitives, timers and fixed-arity
@@ -46,6 +46,8 @@ working tree). See [`GAP.md`](GAP.md) for the Tokio feature comparison.
 | `join_handle(task)` / `join_task(h)` / `abort_task(h)` | Task helpers |
 | `join2(a, b) -> Pair<T>` | Join two tasks |
 | `join3(a, b, c) -> Triple<T>` | Join three tasks |
+| `join!(a, b, c, ...)` | Literal variadic join; returns `[T; N]` |
+| `select!(a, b, c, ...)` | Literal variadic select over i32 task handles; returns first result |
 | `select3_join_i32(a, b, c)` | First finished of three i32 tasks; abort the other two |
 | `JoinSetI32` / `join_set_i32()` | Runtime-backed task set accepting any number of i32 handles |
 | `JoinSetI32::join_sum()` / `select_first()` | Variadic-by-collection join/select over the set |
@@ -55,6 +57,7 @@ working tree). See [`GAP.md`](GAP.md) for the Tokio feature comparison.
 | `try_join2_i32(a, b) -> TryJoin2I32` | Non-blocking result read; returns handles if pending |
 | `JoinHandle::try_result_into(&mut out)` | Copy a finished task result without consuming the handle |
 | `timeout_into(h, ms, &mut out)` | General task timeout; aborts on expiry and returns `false` |
+| `require_sync<T: Sync>(v)` | Assert/check the compiler's `Sync` auto-trait bound |
 | `oneshot(value)` / `recv(h)` | Pre-filled task-backed one-shot |
 | `oneshot_i32()` | Split one-shot: `sender()` / `receiver()` |
 | `channel_i32()` | Unbounded mpsc channel of `i32` |
@@ -89,6 +92,7 @@ working tree). See [`GAP.md`](GAP.md) for the Tokio feature comparison.
 | `semaphore(n: i64)` / `Semaphore` | General runtime-backed counting semaphore |
 | `Semaphore::acquire()` / `try_acquire()` / `try_acquire_raw()` | Cooperative/polled permit acquisition |
 | `SemaphorePermit::release()` | Explicit permit release |
+| `Drop for SemaphorePermit` | Synchronous local-guard drop releases the permit automatically |
 | `broadcast_i32()` | Multi-subscriber i32 broadcast channel |
 | `broadcast<T>(sample)` | Generic Copy-payload broadcast; sample is the recv scratch slot |
 | `BroadcastSender<T>::send(v)` | Send a generic broadcast payload |
@@ -157,6 +161,10 @@ join2 total:
 join3 total:
 42
 select3:
+42
+join! total:
+42
+select!:
 42
 join set total:
 42
@@ -239,13 +247,15 @@ cache root.
 
 ## Tests
 
-The library has 102 tests. Representative output:
+The library has 107 tests. Representative output:
 
 ```text
 $ saq test libs/saqima-network/src/network.sqi --no-cache --jobs 1
 test network::join_handle_method_works ... ok
 test network::join2_works ... ok
 test network::join3_works ... ok
+test network::join_bang_variadic ... ok
+test network::select_bang_variadic ... ok
 test network::select3_join_i32_picks_first ... ok
 test network::join_set_i32_variadic ... ok
 test network::select_set_i32_variadic ... ok
@@ -285,6 +295,7 @@ test network::semaphore_i32_concurrent ... ok
 test network::semaphore_generic_basic ... ok
 test network::semaphore_generic_async ... ok
 test network::semaphore_generic_concurrent ... ok
+test network::semaphore_generic_drop ... ok
 test network::broadcast_i32_two_receivers ... ok
 test network::broadcast_generic_i32 ... ok
 test network::watch_i32_latest ... ok
@@ -304,10 +315,12 @@ test network::process_echo_line ... ok
 test network::process_cat_stdin_line ... ok
 test network::process_missing_program ... ok
 test network::string_helpers_work ... ok
+test network::sync_bound_accepts_i32 ... ok
+test network::sync_bound_accepts_references ... ok
 test network::select2_recv_i32_picks_ready ... ok
 test network::sleep_ms_waits ... ok
 ...
-test result: ok. 102 passed; 0 failed; 0 cached
+test result: ok. 107 passed; 0 failed; 0 cached
 ```
 
 The async tests are never result-cached by the runner; `--no-cache` makes that
@@ -360,9 +373,13 @@ saq doc libs/saqima-network/src/network.sqi --html \
 - `OwnedMutex<T>` / `OwnedRwLock<T>` clone the initial sample into runtime storage,
   drop the old value on `set` and drop the stored value on `free`; `get_into`
   clones the payload into a caller slot.
-- `Semaphore` uses an `i64` permit count and a runtime pthread mutex. Permits must
-  be released explicitly with `SemaphorePermit::release()`; sync-drop RAII for
-  permits is not wired into the current synchronous codegen.
+- `Semaphore` uses an `i64` permit count and a runtime pthread mutex.
+  `SemaphorePermit` releases on synchronous local-scope Drop; `release()` is
+  available for explicit early release.
+- `Send` and `Sync` are compiler-provided auto traits. `Sync` mirrors
+  field/generic structure and follows Rust's reference rule: `&T` / `&mut T` are
+  `Sync` exactly when `T` is `Sync`. Raw pointers and function pointers are
+  conservatively non-`Sync`.
 - `sleep_ticks` is a cooperative yield loop. `sleep_ms`/`sleep_ns` poll
   CLOCK_REALTIME; this is not a timer wheel and can burn CPU while waiting.
 - `broadcast_i32` / `broadcast<T>` keep messages until the hub is freed; each
@@ -376,7 +393,10 @@ saq doc libs/saqima-network/src/network.sqi --html \
   (`push` then `join_sum` / `select_first`). `JoinSet<T>` generalizes the set to
   Copy payloads: `join_next_into` joins one result at a time into a caller slot;
   `select_first_into` returns the first finished result and aborts the rest.
-  Saqima has no macro system, so there is no literal `join!` / `select!` syntax.
+- Literal `join!(...)` / `select!(...)` are parser-level expansions, not a
+  general macro system. `join!` expands to an array of awaited `join_task`
+  results. `select!` expands to a `JoinSetI32` block and currently accepts only
+  `JoinHandle<i32>` arguments.
 - `timeout_into` is a general task-result timeout: it polls `is_finished`,
   copies the result into a caller-provided `&mut T`, and aborts the task on
   expiry. It requires the result type to be Copy/plain-data.
@@ -431,11 +451,12 @@ This is not a drop-in Tokio replacement. Missing today:
 - generic `spawn`, generic `block_on`;
 - timer wheel, repeatable `interval`, general `timeout(future)`;
 - macro `select!` / `join!` (fixed-arity helpers and generic `JoinSet<T>` exist);
-- RAII permit Drop for the general `Semaphore` (explicit `release()` works);
-- RAII permit Drop for the general `Semaphore` (explicit `release()` works);
+- general `select!` over non-i32 task results and arbitrary branch bodies;
+- general `select!` over non-i32 task results and arbitrary branch bodies;
 - raw byte-buffer TCP/UDP/Unix/file/process I/O, network timeouts and half-close;
 - shell quoting, stderr capture, PTY and signal APIs for child processes;
 - `spawn_blocking`, task-local storage, tracing.
+- raw-pointer / fn-pointer `Sync` and precise `Send` reference rules.
 
 The blockers and the compiler/runtime work needed to remove them are listed in
 [`GAP.md`](GAP.md).

@@ -1,0 +1,130 @@
+diff --git a/crates/saqima-codegen-llvm/src/typed.rs b/crates/saqima-codegen-llvm/src/typed.rs
+index 6b456cf..f2d6b37 100644
+--- a/crates/saqima-codegen-llvm/src/typed.rs
++++ b/crates/saqima-codegen-llvm/src/typed.rs
+@@ -506,6 +556,9 @@ struct Emitter<'a> {
+     active_drop_flags: Option<String>,
+     active_drop_bits: BTreeMap<LocalId, u32>,
+     scope_stack: Vec<String>,
++    sync_drop_locals: Option<Vec<(LocalId, Ty)>>,
++    sync_initialized: Option<BTreeSet<LocalId>>,
++    sync_moved: Option<BTreeSet<LocalId>>,
+ }
+ 
+ impl<'a> Emitter<'a> {
+@@ -539,6 +592,9 @@ impl<'a> Emitter<'a> {
+             active_drop_flags: None,
+             active_drop_bits: BTreeMap::new(),
+             scope_stack: Vec::new(),
++            sync_drop_locals: None,
++            sync_initialized: None,
++            sync_moved: None,
+         }
+     }
+ 
+@@ -2502,11 +2558,57 @@ entry:
+         ))
+     }
+ 
++    fn emit_sync_drops(&mut self) -> Result<(), CodegenError> {
++        let Some(locals) = self.sync_drop_locals.clone() else {
++            return Ok(());
++        };
++        let moved = self.sync_moved.clone().unwrap_or_default();
++        let initialized = self.sync_initialized.clone().unwrap_or_default();
++        for (id, ty) in locals {
++            if moved.contains(&id) || !initialized.contains(&id) {
++                continue;
++            }
++            if self.drop_plan(&ty).is_none() {
++                continue;
++            }
++            let Some((slot, _)) = self.locals.get(&id).cloned() else {
++                continue;
++            };
++            self.emit_drop_plan(&slot, &ty, "null", "-1", 0)?;
++        }
++        Ok(())
++    }
++
+     fn emit_function(&mut self, function: &IrFunction) -> Result<(), CodegenError> {
+         self.locals.clear();
+         self.break_targets.clear();
+         self.current_ret = Some(function.ret.clone());
+         self.terminated = false;
++        self.sync_drop_locals = if function.is_async {
++            None
++        } else {
++            Some(
++                function
++                    .locals
++                    .iter()
++                    .map(|local| (local.id, local.ty.clone()))
++                    .collect(),
++            )
++        };
++        self.sync_initialized = if function.is_async {
++            None
++        } else {
++            let mut initialized = BTreeSet::new();
++            for local in function.locals.iter().take(function.params.len()) {
++                initialized.insert(local.id);
++            }
++            Some(initialized)
++        };
++        self.sync_moved = if function.is_async {
++            None
++        } else {
++            Some(BTreeSet::new())
++        };
+         let debug = self.debug_function_metadata(function)?;
+         let debug_entry = debug.as_ref().map(|(_, location, _)| *location);
+         let debug_body = debug.as_ref().map(|(_, _, location)| *location);
+@@ -2569,6 +2671,7 @@ entry:
+         let body_start = self.out.len();
+         let tail = self.emit_block_value(&function.body)?;
+         if !self.terminated {
++            self.emit_sync_drops()?;
+             match (&function.ret, tail) {
+                 (Ty::Unit, _) => self.out.push_str("  ret void\n"),
+                 (Ty::Never, _) => self.out.push_str("  unreachable\n"),
+@@ -2760,6 +2863,9 @@ entry:
+                                     value.operand
+                                 ));
+                             }
++                            if let Some(initialized) = &mut self.sync_initialized {
++                                initialized.insert(*local);
++                            }
+                         }
+                     }
+                 }
+@@ -2772,9 +2878,16 @@ entry:
+                     local, iter, body, ..
+                 } => self.emit_for(*local, iter, body)?,
+                 IrStmt::Return(value) => {
+-                    match value {
++                    let result = match value {
+                         Some(value) => {
+                             let value = self.gen_expr(value)?;
++                            Some(value)
++                        }
++                        None => None,
++                    };
++                    self.emit_sync_drops()?;
++                    match result {
++                        Some(value) => {
+                             let ty = self.llvm_ty(&value.ty)?;
+                             self.out
+                                 .push_str(&format!("  ret {ty} {}\n", value.operand));
+@@ -2966,6 +3079,11 @@ entry:
+                 let temp = self.new_temp();
+                 self.out
+                     .push_str(&format!("  {temp} = load {llvm_ty}, ptr {slot}\n"));
++                if self.drop_plan(&ty).is_some() {
++                    if let Some(moved) = &mut self.sync_moved {
++                        moved.insert(*id);
++                    }
++                }
+                 // Loading a droppable value by value is a move. Clearing the
+                 // ownership flag at runtime makes destruction path-sensitive:
+                 // a move on one branch does not suppress a drop on another.

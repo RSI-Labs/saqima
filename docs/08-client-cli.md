@@ -90,7 +90,7 @@ ship as the standalone `saqfmt`, `saqlint`, `saqtest`, `saqdoc` and `saqdbg` bin
 ```text
 saq check <path> [--json] [--query-db <db>] [--functions]
 saq ir <path> [--json] [--functions]
-saq build <path> [--optimization] [--thin-lto] [--backend llvm|stub] [--output]
+saq build <path> [--optimization] [--thin-lto] [--debug-format dwarf|split-dwarf|pdb] [--backend llvm|stub] [--output]
                  [--emit-ir] [--run] [--server URL] [--remote] [--root DIR]
                  [--query-db <db>] [--offline] [--lockfile <lock>]
                  [--vendor <dir>] [--package-cache <dir>] [--require-signature]
@@ -132,6 +132,7 @@ saq server [--config server.toml] [--bind] [--db] [--cas] [--lease-ttl]
                   [--no-pins] [--no-trash]
                   [--log-file PATH] [--max-log-bytes N]
 saq client register [--server] [--path] [--kind] [--endpoint]
+saq client serve [--listen] [--path] [--token] [--client-id]
                     [--same-host] [--outbound-only] [--sandbox KIND]
                     [--mount HOST_PATH:CLIENT_PATH]...
 saq client heartbeat [--server] [--client-id] [--watch] [--interval SECS]
@@ -248,6 +249,13 @@ hard-coded mode: `same_host` means the manager may read absolute paths,
 `outbound_only` forbids an inbound endpoint, and `sandbox` selects
 `none|docker|nsjail|seatbelt`. The manager scans the host side of Docker mounts
 during reconciliation.
+
+Remote clients can run `saq client serve` to expose `GET /health` and
+`GET /v1/inventory`. The inventory includes scanned `modules[]` and the
+`packages[]` from `saqima.lock`; `--token` makes the inventory require
+`Authorization: Bearer <token>`, matching the manager's
+`client_inventory_token`. Register the printed endpoint with
+`saq client register --kind remote --endpoint http://...`.
 
 When `<path>` is a directory, `check`/`build`/`run` use the project compiler:
 modules are loaded, ordered, checked and linked together (see
@@ -386,5 +394,6 @@ shelling out to the CLI. The CLI is a thin layer over the same library.
 | heartbeat loop | implemented (`client heartbeat --watch`; builds keep their lease alive) |
 | offline lockfile/vendor build | implemented (stages locked dependency sources) |
 | capability negotiation and Docker mounts | implemented |
-| TLS/auth | deferred (terminate TLS at the proxy; optional worker bearer token) |
+| remote client inventory server (`/v1/inventory`, bearer token) | implemented |
+| TLS/auth | deferred (terminate TLS at the proxy; optional worker/inventory bearer tokens) |
 | agent SDK | deferred (use the JSON API or `saqima-client` library) |

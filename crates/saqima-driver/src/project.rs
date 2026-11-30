@@ -2746,6 +2746,139 @@ mod tests {
     }
 
     #[test]
+    fn builds_and_runs_cross_module_sync_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+            fn main() -> i32 {
+                require_sync(42)
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_sync_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+            fn main() -> i32 {
+                let value = 42;
+                let shared = &value;
+                let _ = require_sync(shared);
+                let mut mutable = 42;
+                let _ = require_sync(&mut mutable);
+                42
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn rejects_non_sync_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+            trait Marker { fn value(&self) -> i32; }
+            struct Item { v: i32 }
+            impl Marker for Item { fn value(&self) -> i32 { self.v } }
+            fn main() -> i32 {
+                let item = Item { v: 1 };
+                let dynamic: &dyn Marker = &item;
+                let _ = require_sync(dynamic);
+                0
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        match project.build(&output, &options()) {
+            Err(ProjectError::TypeCheck(message)) => {
+                assert!(message.contains("SAQ1018"), "{message}");
+                assert!(message.contains("Sync"), "{message}");
+            }
+            other => panic!("expected a Sync type-check failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_variadic_macros() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn delayed(value: i32, ms: i32) -> i32 {
+                sleep_ms(ms).await;
+                value
+            }
+
+            async fn main() -> i32 {
+                let values = join!(
+                    join_handle(spawn(delayed(20, 1))),
+                    join_handle(spawn(delayed(11, 1))),
+                    join_handle(spawn(delayed(5, 1))),
+                    join_handle(spawn(delayed(6, 1)))
+                );
+                let sum = values[0] + values[1] + values[2] + values[3];
+                let selected = select!(
+                    join_handle(spawn(delayed(7, 30))),
+                    join_handle(spawn(delayed(42, 1))),
+                    join_handle(spawn(delayed(9, 60))),
+                    join_handle(spawn(delayed(11, 45)))
+                );
+                if sum == 42 && selected == 42 { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
     fn builds_and_runs_cross_module_semaphore() {
         let dir = tempfile::tempdir().unwrap();
         let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2756,6 +2889,10 @@ mod tests {
             r#"
             module app.main;
             import network;
+
+            fn sem_hold(sem: Semaphore) {
+                let _permit = sem.try_acquire();
+            }
 
             async fn sem_worker(sem: Semaphore, count: i32) {
                 var i = 0;
@@ -2782,8 +2919,10 @@ mod tests {
                 let _ = await b;
                 let _ = await c;
                 let ok = sem.available() == 2;
+                sem_hold(sem);
+                let drop_ok = sem.available() == 2;
                 sem.free();
-                if ok { 42 } else { 1 }
+                if ok && drop_ok { 42 } else { 1 }
             }
             "#,
         )

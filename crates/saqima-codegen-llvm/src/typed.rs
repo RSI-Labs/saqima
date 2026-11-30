@@ -21,7 +21,7 @@ use saqima_ir::{
 };
 use saqima_typeck::{AssocImpl, LocalId, Ty, TypedProgram};
 
-use crate::{CodegenError, CodegenOptions, OptLevel};
+use crate::{CodegenError, CodegenOptions, DebugInfoFormat, OptLevel};
 
 /// Stackful multi-shot continuation runtime, compiled by clang next to the
 /// emitted LLVM IR. It is an internal runtime, not a stable ABI.
@@ -85,6 +85,7 @@ pub fn compile_ir_text_to_executable(
     options: &CodegenOptions,
     output: &Path,
 ) -> Result<(), CodegenError> {
+    validate_debug_format(options)?;
     if options.debug_info && options.emit_debug_symbols && cfg!(target_os = "macos") {
         // ld64 keeps a debug map in the executable and reads DWARF from the
         // object files. Keep a temporary object alive until dsymutil has run.
@@ -96,6 +97,7 @@ pub fn compile_ir_text_to_executable(
         let ir_path = output.with_extension("ll");
         std::fs::write(&ir_path, ir).map_err(|error| CodegenError::Io(error.to_string()))?;
         compile_ir_text_to_object(ir, options, &object)?;
+        preserve_split_dwarf(&object, output);
         let result = link_object_files(std::slice::from_ref(&object), output, options);
         let _ = std::fs::remove_file(&object);
         let _ = std::fs::remove_file(object.with_extension("ll"));
@@ -104,7 +106,8 @@ pub fn compile_ir_text_to_executable(
     let ir_path = output.with_extension("ll");
     std::fs::write(&ir_path, ir).map_err(|error| CodegenError::Io(error.to_string()))?;
     let (multishot_path, tasks_path) = write_runtimes(output)?;
-    let output_result = Command::new(clang_binary())
+    let mut command = Command::new(clang_binary());
+    command
         .arg("-x")
         .arg("ir")
         .arg(&ir_path)
@@ -115,10 +118,12 @@ pub fn compile_ir_text_to_executable(
         .arg("-o")
         .arg(output)
         .arg(opt_flag(options.opt_level))
-        .arg(debug_flag(options))
+        .args(debug_flags(options))
         .push_lto(options)
         .arg("-pthread")
-        .arg("-Wno-override-module")
+        .arg("-Wno-override-module");
+    push_pdb_link_flags(&mut command, options, output);
+    let output_result = command
         .output()
         .map_err(|error| CodegenError::Io(error.to_string()))?;
     if !output_result.status.success() {
@@ -137,6 +142,7 @@ pub fn link_llvm_ir(
     output: &Path,
     options: &CodegenOptions,
 ) -> Result<(), CodegenError> {
+    validate_debug_format(options)?;
     if ir_files.is_empty() {
         return Err(CodegenError::Unsupported("no LLVM IR inputs".into()));
     }
@@ -156,10 +162,11 @@ pub fn link_llvm_ir(
         .arg("-o")
         .arg(output)
         .arg(opt_flag(options.opt_level))
-        .arg(debug_flag(options))
+        .args(debug_flags(options))
         .push_lto(options)
         .arg("-pthread")
         .arg("-Wno-override-module");
+    push_pdb_link_flags(&mut command, options, output);
     let output = command
         .output()
         .map_err(|error| CodegenError::Io(error.to_string()))?;
@@ -183,6 +190,7 @@ pub fn link_relocatable_objects(
     output: &Path,
     options: &CodegenOptions,
 ) -> Result<(), CodegenError> {
+    validate_debug_format(options)?;
     if object_files.is_empty() {
         return Err(CodegenError::Unsupported("no object inputs".into()));
     }
@@ -195,7 +203,7 @@ pub fn link_relocatable_objects(
         .arg("-o")
         .arg(output)
         .arg(opt_flag(options.opt_level))
-        .arg(debug_flag(options))
+        .args(debug_flags(options))
         .push_lto(options)
         .arg("-Wno-override-module")
         .arg("-Wno-unused-command-line-argument");
@@ -278,7 +286,7 @@ pub fn link_object_files(
         .arg("-o")
         .arg(output)
         .arg(opt_flag(options.opt_level))
-        .arg(debug_flag(options))
+        .args(debug_flags(options))
         .push_lto(options)
         .arg("-pthread")
         .arg("-Wno-override-module");
@@ -349,6 +357,7 @@ pub fn compile_ir_text_to_object(
     options: &CodegenOptions,
     output: &Path,
 ) -> Result<(), CodegenError> {
+    validate_debug_format(options)?;
     let ir_path = output.with_extension("ll");
     std::fs::write(&ir_path, ir).map_err(|error| CodegenError::Io(error.to_string()))?;
     let result = Command::new(clang_binary())
@@ -359,7 +368,7 @@ pub fn compile_ir_text_to_object(
         .arg("-o")
         .arg(output)
         .arg(opt_flag(options.opt_level))
-        .arg(debug_flag(options))
+        .args(debug_flags(options))
         .push_lto(options)
         .arg("-Wno-override-module")
         .output()
@@ -395,11 +404,63 @@ impl LtoCommand for Command {
     }
 }
 
-fn debug_flag(options: &CodegenOptions) -> &'static str {
-    if options.debug_info && options.emit_debug_symbols {
-        "-g"
-    } else {
-        "-g0"
+fn debug_flags(options: &CodegenOptions) -> Vec<&'static str> {
+    if !(options.debug_info && options.emit_debug_symbols) {
+        return vec!["-g0"];
+    }
+    match options.debug_format {
+        DebugInfoFormat::Dwarf => vec!["-g"],
+        DebugInfoFormat::SplitDwarf => vec!["-g", "-gsplit-dwarf"],
+        DebugInfoFormat::Pdb => vec!["-g", "-gcodeview"],
+    }
+}
+
+fn validate_debug_format(options: &CodegenOptions) -> Result<(), CodegenError> {
+    if !(options.debug_info && options.emit_debug_symbols) {
+        return Ok(());
+    }
+    match options.debug_format {
+        DebugInfoFormat::Pdb if !cfg!(target_os = "windows") => Err(CodegenError::Unsupported(
+            "PDB debug information requires a Windows host/linker".to_string(),
+        )),
+        DebugInfoFormat::SplitDwarf
+            if !cfg!(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd"
+            )) =>
+        {
+            Err(CodegenError::Unsupported(
+                "split DWARF requires an ELF target; the host toolchain cannot emit .dwo"
+                    .to_string(),
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn push_pdb_link_flags(command: &mut Command, options: &CodegenOptions, output: &Path) {
+    if options.debug_info
+        && options.emit_debug_symbols
+        && options.debug_format == DebugInfoFormat::Pdb
+    {
+        command.args(pdb_link_args(output));
+    }
+}
+
+/// Split DWARF writes a sibling `.dwo` next to the object. Keep a copy next to
+/// the executable so debuggers can resolve the split units after temps vanish.
+fn pdb_link_args(output: &Path) -> Vec<String> {
+    vec![
+        "-Wl,/DEBUG".to_string(),
+        format!("-Wl,/PDB:{}", output.with_extension("pdb").display()),
+    ]
+}
+
+fn preserve_split_dwarf(object: &Path, output: &Path) {
+    let dwo = object.with_extension("dwo");
+    if dwo.is_file() {
+        let _ = std::fs::copy(&dwo, output.with_extension("dwo"));
     }
 }
 
@@ -506,6 +567,9 @@ struct Emitter<'a> {
     active_drop_flags: Option<String>,
     active_drop_bits: BTreeMap<LocalId, u32>,
     scope_stack: Vec<String>,
+    sync_drop_locals: Option<Vec<(LocalId, Ty)>>,
+    sync_initialized: Option<BTreeSet<LocalId>>,
+    sync_moved: Option<BTreeSet<LocalId>>,
 }
 
 impl<'a> Emitter<'a> {
@@ -539,6 +603,9 @@ impl<'a> Emitter<'a> {
             active_drop_flags: None,
             active_drop_bits: BTreeMap::new(),
             scope_stack: Vec::new(),
+            sync_drop_locals: None,
+            sync_initialized: None,
+            sync_moved: None,
         }
     }
 
@@ -2502,11 +2569,57 @@ entry:
         ))
     }
 
+    fn emit_sync_drops(&mut self) -> Result<(), CodegenError> {
+        let Some(locals) = self.sync_drop_locals.clone() else {
+            return Ok(());
+        };
+        let moved = self.sync_moved.clone().unwrap_or_default();
+        let initialized = self.sync_initialized.clone().unwrap_or_default();
+        for (id, ty) in locals {
+            if moved.contains(&id) || !initialized.contains(&id) {
+                continue;
+            }
+            if self.drop_plan(&ty).is_none() {
+                continue;
+            }
+            let Some((slot, _)) = self.locals.get(&id).cloned() else {
+                continue;
+            };
+            self.emit_drop_plan(&slot, &ty, "null", "-1", 0)?;
+        }
+        Ok(())
+    }
+
     fn emit_function(&mut self, function: &IrFunction) -> Result<(), CodegenError> {
         self.locals.clear();
         self.break_targets.clear();
         self.current_ret = Some(function.ret.clone());
         self.terminated = false;
+        self.sync_drop_locals = if function.is_async {
+            None
+        } else {
+            Some(
+                function
+                    .locals
+                    .iter()
+                    .map(|local| (local.id, local.ty.clone()))
+                    .collect(),
+            )
+        };
+        self.sync_initialized = if function.is_async {
+            None
+        } else {
+            let mut initialized = BTreeSet::new();
+            for local in function.locals.iter().take(function.params.len()) {
+                initialized.insert(local.id);
+            }
+            Some(initialized)
+        };
+        self.sync_moved = if function.is_async {
+            None
+        } else {
+            Some(BTreeSet::new())
+        };
         let debug = self.debug_function_metadata(function)?;
         let debug_entry = debug.as_ref().map(|(_, location, _)| *location);
         let debug_body = debug.as_ref().map(|(_, _, location)| *location);
@@ -2569,6 +2682,7 @@ entry:
         let body_start = self.out.len();
         let tail = self.emit_block_value(&function.body)?;
         if !self.terminated {
+            self.emit_sync_drops()?;
             match (&function.ret, tail) {
                 (Ty::Unit, _) => self.out.push_str("  ret void\n"),
                 (Ty::Never, _) => self.out.push_str("  unreachable\n"),
@@ -2760,6 +2874,9 @@ entry:
                                     value.operand
                                 ));
                             }
+                            if let Some(initialized) = &mut self.sync_initialized {
+                                initialized.insert(*local);
+                            }
                         }
                     }
                 }
@@ -2772,9 +2889,16 @@ entry:
                     local, iter, body, ..
                 } => self.emit_for(*local, iter, body)?,
                 IrStmt::Return(value) => {
-                    match value {
+                    let result = match value {
                         Some(value) => {
                             let value = self.gen_expr(value)?;
+                            Some(value)
+                        }
+                        None => None,
+                    };
+                    self.emit_sync_drops()?;
+                    match result {
+                        Some(value) => {
                             let ty = self.llvm_ty(&value.ty)?;
                             self.out
                                 .push_str(&format!("  ret {ty} {}\n", value.operand));
@@ -2966,6 +3090,11 @@ entry:
                 let temp = self.new_temp();
                 self.out
                     .push_str(&format!("  {temp} = load {llvm_ty}, ptr {slot}\n"));
+                if self.drop_plan(&ty).is_some() {
+                    if let Some(moved) = &mut self.sync_moved {
+                        moved.insert(*id);
+                    }
+                }
                 // Loading a droppable value by value is a move. Clearing the
                 // ownership flag at runtime makes destruction path-sensitive:
                 // a move on one branch does not suppress a drop on another.
@@ -9139,6 +9268,88 @@ mod tests {
 
     fn canonical(source: &str) -> CanonicalModule {
         CanonicalModule::from_typed(&typed(source))
+    }
+
+    #[test]
+    fn debug_format_flags_cover_dwarf_split_and_pdb() {
+        let mut options = options();
+        options.debug_info = true;
+        assert_eq!(debug_flags(&options), vec!["-g"]);
+        options.debug_format = DebugInfoFormat::SplitDwarf;
+        assert_eq!(debug_flags(&options), vec!["-g", "-gsplit-dwarf"]);
+        options.debug_format = DebugInfoFormat::Pdb;
+        assert_eq!(debug_flags(&options), vec!["-g", "-gcodeview"]);
+        options.debug_info = false;
+        assert_eq!(debug_flags(&options), vec!["-g0"]);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn pdb_debug_format_is_rejected_off_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = options();
+        options.debug_info = true;
+        options.debug_format = DebugInfoFormat::Pdb;
+        let error = compile_ir_text_to_executable(
+            "define i32 @main() { ret i32 0 }",
+            &options,
+            &dir.path().join("pdb"),
+        )
+        .unwrap_err();
+        assert!(matches!(error, CodegenError::Unsupported(_)), "{error:?}");
+    }
+
+    #[test]
+    fn pdb_link_arguments_name_the_pdb_file() {
+        let args = pdb_link_args(Path::new("/tmp/demo"));
+        assert_eq!(args[0], "-Wl,/DEBUG");
+        assert!(args[1].contains("/PDB:"));
+        assert!(args[1].ends_with("demo.pdb"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn split_dwarf_preserves_a_dwo_and_runs() {
+        let program = typed("module demo; fn main() -> i32 { 42 }");
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("split-dwarf");
+        let mut options = options();
+        options.debug_info = true;
+        options.emit_debug_symbols = true;
+        options.debug_format = DebugInfoFormat::SplitDwarf;
+        options.debug_map = Some(crate::DebugMap {
+            file: "split.sqi".to_string(),
+            functions: std::collections::BTreeMap::from([(
+                "main".to_string(),
+                crate::DebugFunction {
+                    name: "main".to_string(),
+                    line: 1,
+                },
+            )]),
+        });
+        compile_to_executable(&program, &options, &output).unwrap();
+        assert!(
+            output.with_extension("dwo").is_file(),
+            "split DWARF did not preserve a .dwo file"
+        );
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn split_dwarf_is_rejected_on_non_elf_hosts() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut options = options();
+        options.debug_info = true;
+        options.debug_format = DebugInfoFormat::SplitDwarf;
+        let error = compile_ir_text_to_executable(
+            "define i32 @main() { ret i32 0 }",
+            &options,
+            &directory.path().join("split"),
+        )
+        .unwrap_err();
+        assert!(matches!(error, CodegenError::Unsupported(_)), "{error:?}");
     }
 
     fn options() -> CodegenOptions {
