@@ -495,6 +495,10 @@ pub enum Expr {
         block: Block,
         span: Span,
     },
+    Scope {
+        block: Block,
+        span: Span,
+    },
     Await {
         expr: Box<Expr>,
         span: Span,
@@ -544,6 +548,7 @@ impl Expr {
             | Expr::For { span, .. }
             | Expr::Handle { span, .. }
             | Expr::AsyncBlock { span, .. }
+            | Expr::Scope { span, .. }
             | Expr::Await { span, .. }
             | Expr::Try { span, .. }
             | Expr::Cast { span, .. }

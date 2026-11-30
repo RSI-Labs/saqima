@@ -1292,7 +1292,9 @@ fn collect_expr_dependencies(expr: &TypedExpr, module: &str, out: &mut BTreeSet<
                 collect_expr_dependencies(&arm.body, module, out);
             }
         }
-        TypedExprKind::Block(block) => collect_block_dependencies(block, module, out),
+        TypedExprKind::Block(block) | TypedExprKind::Scope { block } => {
+            collect_block_dependencies(block, module, out)
+        }
         TypedExprKind::Return(value) => {
             if let Some(value) = value {
                 collect_expr_dependencies(value, module, out);

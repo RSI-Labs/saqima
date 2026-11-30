@@ -104,7 +104,11 @@ fn classify(token: &Token, index: &SymbolIndex) -> Option<(u32, u32)> {
         TokenKind::DocComment(_) => Some((TYPE_COMMENT, 0)),
         TokenKind::SelfType => Some((TYPE_TYPE, 0)),
         TokenKind::SelfValue => Some((TYPE_VARIABLE, 0)),
-        TokenKind::Pub | TokenKind::Mut | TokenKind::Async | TokenKind::Unsafe => Some((
+        TokenKind::Pub
+        | TokenKind::Mut
+        | TokenKind::Async
+        | TokenKind::Unsafe
+        | TokenKind::Scope => Some((
             TYPE_KEYWORD,
             if matches!(token.kind, TokenKind::Mut) {
                 MOD_MUTABLE

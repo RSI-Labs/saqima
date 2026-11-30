@@ -1,0 +1,20 @@
+module example.scope;
+
+async fn step() -> i32 {
+    await yield_now();
+    println_i32(7);
+    1
+}
+
+async fn work() -> i32 {
+    scope {
+        let task = spawn(step());
+        1
+    }
+}
+
+fn main() -> i32 {
+    let task = spawn(work());
+    let _ = await task;
+    0
+}

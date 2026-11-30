@@ -450,6 +450,21 @@ orphan rule is defined only for traits.
   specialization/overlap resolution is not implemented;
 - trait objects are not allowed as enum payload fields.
 
+### Structured scopes and Send
+
+`Expr::Scope` typechecks its block and propagates the block type. `spawn`
+requires every argument value to satisfy `Send` (`SAQ1034`):
+
+- primitives, `String`, arrays of `Send`, tasks and structs/enums whose fields
+  are all `Send` are accepted;
+- references, raw pointers, function values and `dyn Trait` without a `Send`
+  bound are rejected;
+- a generic parameter is `Send` only when its bounds include `Send`.
+
+`Send` is a compiler-provided marker trait (like `Drop`), so user code may write
+`fn f<T: Send>(...)`. Negative impls and auto-trait leakage through unsafe code
+are not modeled.
+
 ## 4c. Runtime effect handlers
 
 Effects are capability interfaces. An effect declaration names operations:

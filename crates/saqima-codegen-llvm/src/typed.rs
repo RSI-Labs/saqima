@@ -503,6 +503,7 @@ struct Emitter<'a> {
     /// Current async task ownership flags while generating a poll body.
     active_drop_flags: Option<String>,
     active_drop_bits: BTreeMap<LocalId, u32>,
+    scope_stack: Vec<String>,
 }
 
 impl<'a> Emitter<'a> {
@@ -533,6 +534,7 @@ impl<'a> Emitter<'a> {
             debug_types: BTreeMap::new(),
             active_drop_flags: None,
             active_drop_bits: BTreeMap::new(),
+            scope_stack: Vec::new(),
         }
     }
 
@@ -780,7 +782,19 @@ entry:
              declare i32 @saq_executor_workers()\n\
              declare i32 @saq_executor_pending()\n\
              declare i32 @saq_executor_dropped()\n\
-             declare i32 @saq_executor_shutdown()\n\n",
+             declare i32 @saq_executor_shutdown()\ndeclare ptr @saq_scope_begin()\ndeclare void @saq_scope_add(ptr, ptr)\ndeclare void @saq_scope_end(ptr)\n\
+             declare i64 @saq_mpsc_i32_new()\n\
+             declare i32 @saq_mpsc_i32_send(i64, i32)\n\
+             declare i64 @saq_mpsc_i32_try_recv(i64)\n\
+             declare void @saq_mpsc_i32_close(i64)\n\
+             declare void @saq_mpsc_i32_free(i64)\n\
+             declare i64 @saq_mutex_i32_new(i32)\n\
+             declare i32 @saq_mutex_i32_try_lock(i64)\n\
+             declare i32 @saq_mutex_i32_lock(i64)\n\
+             declare void @saq_mutex_i32_unlock(i64)\n\
+             declare i32 @saq_mutex_i32_get(i64)\n\
+             declare void @saq_mutex_i32_set(i64, i32)\n\
+             declare void @saq_mutex_i32_free(i64)\n\n",
         );
     }
 
@@ -1818,6 +1832,11 @@ entry:
         self.out.push_str(&format!(
             "  {handle} = call ptr @saq_task_spawn(ptr {state}, ptr @{base}_poll, ptr {result_fn}, ptr @{base}_destroy)\n"
         ));
+        if let Some(scope) = self.scope_stack.last().cloned() {
+            self.out.push_str(&format!(
+                "  call void @saq_scope_add(ptr {scope}, ptr {handle})\n"
+            ));
+        }
         Ok(Value {
             operand: handle,
             ty: Ty::Task(Box::new(result_ty.clone())),
@@ -2977,6 +2996,17 @@ entry:
             IrExprKind::Block(block) => {
                 let value = self.emit_block_value(block)?;
                 Ok(value.unwrap_or_else(Value::unit))
+            }
+            IrExprKind::Scope { block } => {
+                let scope = self.new_temp();
+                self.out
+                    .push_str(&format!("  {scope} = call ptr @saq_scope_begin()\n"));
+                self.scope_stack.push(scope.clone());
+                let value = self.emit_block_value(block);
+                self.scope_stack.pop();
+                self.out
+                    .push_str(&format!("  call void @saq_scope_end(ptr {scope})\n"));
+                Ok(value?.unwrap_or_else(Value::unit))
             }
             IrExprKind::Cast { expr: inner } => self.gen_cast(inner, &expr.ty),
             // v0 executes async functions eagerly: an `await` on an already
@@ -5324,6 +5354,7 @@ fn rewrite_expr(expr: &mut IrExpr, resolver: &mut FunctionResolver) -> Result<()
             }
         }
         IrExprKind::Block(block) => rewrite_block(block, resolver)?,
+        IrExprKind::Scope { block } => rewrite_block(block, resolver)?,
         IrExprKind::Cast { expr } => rewrite_expr(expr, resolver)?,
         IrExprKind::Await { expr } | IrExprKind::Try { expr } => rewrite_expr(expr, resolver)?,
         IrExprKind::SpawnTask { call, .. } => rewrite_expr(call, resolver)?,
@@ -8292,6 +8323,43 @@ mod tests {
             "#);
         assert_eq!(code, 0);
         assert_eq!(stdout, "41\n42\n");
+    }
+
+    #[test]
+    fn structured_scope_joins_spawned_tasks() {
+        let (code, stdout) = run(r#"
+            module demo;
+            async fn step() -> i32 {
+                await yield_now();
+                println_i32(7);
+                1
+            }
+            async fn work() -> i32 {
+                scope {
+                    let task = spawn(step());
+                    1
+                }
+            }
+            fn main() -> i32 {
+                let task = spawn(work());
+                let _ = await task;
+                0
+            }
+            "#);
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "7\n");
+    }
+
+    #[test]
+    fn structured_scope_returns_its_block_value() {
+        let (code, _) = run(r#"
+            module demo;
+            fn main() -> i32 {
+                let value = scope { 42 };
+                value
+            }
+            "#);
+        assert_eq!(code, 42);
     }
 
     #[test]

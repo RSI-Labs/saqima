@@ -2554,6 +2554,49 @@ fn checks_async_drop_impl() {
 }
 
 #[test]
+fn rejects_non_send_spawn_arguments() {
+    assert_error(
+        r#"
+        module demo;
+        struct Resource { value: i32 }
+        async fn read(resource: &Resource) -> i32 {
+            let _ = resource.value;
+            1
+        }
+        async fn work() -> i32 {
+            let resource = Resource { value: 1 };
+            let task = spawn(read(&resource));
+            await task
+        }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1034",
+    );
+}
+
+#[test]
+fn accepts_send_spawn_arguments_and_scopes() {
+    assert_ok(
+        r#"
+        module demo;
+        struct Resource { value: i32 }
+        async fn read(resource: Resource) -> i32 {
+            let _ = resource.value;
+            1
+        }
+        async fn work() -> i32 {
+            let value = scope {
+                let task = spawn(read(Resource { value: 1 }));
+                40
+            };
+            value + 2
+        }
+        fn main() -> i32 { work() }
+        "#,
+    );
+}
+
+#[test]
 fn rejects_missing_drop_method() {
     assert_error(
         r#"

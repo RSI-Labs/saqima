@@ -41,6 +41,7 @@ struct saq_task {
     atomic_int cancel;
     atomic_int done;
     atomic_int destroyed;
+    atomic_int refs;
     pthread_mutex_t lock;
     pthread_cond_t done_cond;
     saq_task *all_next;
@@ -274,6 +275,7 @@ void *saq_task_spawn(void *state, void *poll, void *result, void *destroy) {
     atomic_init(&task->cancel, 0);
     atomic_init(&task->done, 0);
     atomic_init(&task->destroyed, 0);
+    atomic_init(&task->refs, 1);
     pthread_mutex_lock(&g_all_lock);
     task->all_next = g_all_tasks;
     g_all_tasks = task;
@@ -301,17 +303,18 @@ void *saq_task_result_fn(void *handle) {
     return task ? (void *)task->result : NULL;
 }
 
-void saq_task_destroy(void *handle) {
-    saq_task *task = (saq_task *)handle;
-    if (!task) {
-        return;
-    }
-    atomic_store(&task->cancel, 1);
+static void task_wait_done(saq_task *task) {
     pthread_mutex_lock(&task->lock);
     while (!atomic_load(&task->done)) {
         pthread_cond_wait(&task->done_cond, &task->lock);
     }
     pthread_mutex_unlock(&task->lock);
+}
+
+static void task_release(saq_task *task) {
+    if (atomic_fetch_sub(&task->refs, 1) != 1) {
+        return;
+    }
     if (atomic_exchange(&task->destroyed, 1) == 0) {
         if (task->destroy) {
             task->destroy(task->state);
@@ -322,6 +325,72 @@ void saq_task_destroy(void *handle) {
     pthread_mutex_destroy(&task->lock);
     pthread_cond_destroy(&task->done_cond);
     free(task);
+}
+
+void saq_task_retain(void *handle) {
+    saq_task *task = (saq_task *)handle;
+    if (task) {
+        atomic_fetch_add(&task->refs, 1);
+    }
+}
+
+void saq_task_destroy(void *handle) {
+    saq_task *task = (saq_task *)handle;
+    if (!task) {
+        return;
+    }
+    atomic_store(&task->cancel, 1);
+    task_wait_done(task);
+    task_release(task);
+}
+
+typedef struct saq_scope_entry {
+    saq_task *task;
+    struct saq_scope_entry *next;
+} saq_scope_entry;
+
+typedef struct {
+    saq_scope_entry *head;
+} saq_scope;
+
+void *saq_scope_begin(void) {
+    saq_scope *scope = calloc(1, sizeof(saq_scope));
+    if (!scope) {
+        exit(106);
+    }
+    return scope;
+}
+
+void saq_scope_add(void *handle, void *task_handle) {
+    saq_scope *scope = (saq_scope *)handle;
+    saq_task *task = (saq_task *)task_handle;
+    if (!scope || !task) {
+        return;
+    }
+    saq_scope_entry *entry = calloc(1, sizeof(saq_scope_entry));
+    if (!entry) {
+        exit(106);
+    }
+    atomic_fetch_add(&task->refs, 1);
+    entry->task = task;
+    entry->next = scope->head;
+    scope->head = entry;
+}
+
+void saq_scope_end(void *handle) {
+    saq_scope *scope = (saq_scope *)handle;
+    if (!scope) {
+        return;
+    }
+    saq_scope_entry *entry = scope->head;
+    while (entry) {
+        saq_scope_entry *next = entry->next;
+        task_wait_done(entry->task);
+        task_release(entry->task);
+        free(entry);
+        entry = next;
+    }
+    free(scope);
 }
 
 int32_t saq_executor_workers(void) {
@@ -380,4 +449,171 @@ int32_t saq_executor_shutdown(void) {
     pthread_mutex_unlock(&g_all_lock);
     pthread_mutex_unlock(&g_start_lock);
     return dropped;
+}
+
+/* ------------------------------------------------------------------------- */
+/* mpsc_i32: runtime-backed, unbounded, polled by the Saqima wrapper.        */
+/* ------------------------------------------------------------------------- */
+
+typedef struct saq_mpsc_i32_node {
+    int32_t value;
+    struct saq_mpsc_i32_node *next;
+} saq_mpsc_i32_node;
+
+typedef struct {
+    pthread_mutex_t lock;
+    saq_mpsc_i32_node *head;
+    saq_mpsc_i32_node *tail;
+    int closed;
+} saq_mpsc_i32;
+
+uint64_t saq_mpsc_i32_new(void) {
+    saq_mpsc_i32 *channel = calloc(1, sizeof(*channel));
+    if (!channel) {
+        abort();
+    }
+    pthread_mutex_init(&channel->lock, NULL);
+    return (uint64_t)(uintptr_t)channel;
+}
+
+int32_t saq_mpsc_i32_send(uint64_t handle, int32_t value) {
+    saq_mpsc_i32 *channel = (saq_mpsc_i32 *)(uintptr_t)handle;
+    if (!channel) {
+        return -1;
+    }
+    saq_mpsc_i32_node *node = malloc(sizeof(*node));
+    if (!node) {
+        abort();
+    }
+    node->value = value;
+    node->next = NULL;
+    pthread_mutex_lock(&channel->lock);
+    if (channel->closed) {
+        pthread_mutex_unlock(&channel->lock);
+        free(node);
+        return 1;
+    }
+    if (channel->tail) {
+        channel->tail->next = node;
+    } else {
+        channel->head = node;
+    }
+    channel->tail = node;
+    pthread_mutex_unlock(&channel->lock);
+    return 0;
+}
+
+int64_t saq_mpsc_i32_try_recv(uint64_t handle) {
+    saq_mpsc_i32 *channel = (saq_mpsc_i32 *)(uintptr_t)handle;
+    if (!channel) {
+        return -2;
+    }
+    pthread_mutex_lock(&channel->lock);
+    saq_mpsc_i32_node *node = channel->head;
+    if (!node) {
+        int closed = channel->closed;
+        pthread_mutex_unlock(&channel->lock);
+        return closed ? -2 : -1;
+    }
+    channel->head = node->next;
+    if (!channel->head) {
+        channel->tail = NULL;
+    }
+    pthread_mutex_unlock(&channel->lock);
+    int32_t value = node->value;
+    free(node);
+    return (int64_t)(uint32_t)value;
+}
+
+void saq_mpsc_i32_close(uint64_t handle) {
+    saq_mpsc_i32 *channel = (saq_mpsc_i32 *)(uintptr_t)handle;
+    if (!channel) {
+        return;
+    }
+    pthread_mutex_lock(&channel->lock);
+    channel->closed = 1;
+    pthread_mutex_unlock(&channel->lock);
+}
+
+void saq_mpsc_i32_free(uint64_t handle) {
+    saq_mpsc_i32 *channel = (saq_mpsc_i32 *)(uintptr_t)handle;
+    if (!channel) {
+        return;
+    }
+    pthread_mutex_lock(&channel->lock);
+    saq_mpsc_i32_node *node = channel->head;
+    channel->head = NULL;
+    channel->tail = NULL;
+    channel->closed = 1;
+    pthread_mutex_unlock(&channel->lock);
+    while (node) {
+        saq_mpsc_i32_node *next = node->next;
+        free(node);
+        node = next;
+    }
+    pthread_mutex_destroy(&channel->lock);
+    free(channel);
+}
+
+/* ------------------------------------------------------------------------- */
+/* mutex_i32: opaque pthread mutex + i32 payload for the Saqima wrapper.     */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    pthread_mutex_t lock;
+    int32_t value;
+} saq_mutex_i32;
+
+uint64_t saq_mutex_i32_new(int32_t value) {
+    saq_mutex_i32 *mutex = calloc(1, sizeof(*mutex));
+    if (!mutex) {
+        abort();
+    }
+    pthread_mutex_init(&mutex->lock, NULL);
+    mutex->value = value;
+    return (uint64_t)(uintptr_t)mutex;
+}
+
+int32_t saq_mutex_i32_try_lock(uint64_t handle) {
+    saq_mutex_i32 *mutex = (saq_mutex_i32 *)(uintptr_t)handle;
+    if (!mutex) {
+        return 0;
+    }
+    return pthread_mutex_trylock(&mutex->lock) == 0 ? 1 : 0;
+}
+
+int32_t saq_mutex_i32_lock(uint64_t handle) {
+    saq_mutex_i32 *mutex = (saq_mutex_i32 *)(uintptr_t)handle;
+    if (!mutex) {
+        return 0;
+    }
+    return pthread_mutex_lock(&mutex->lock) == 0 ? 1 : 0;
+}
+
+void saq_mutex_i32_unlock(uint64_t handle) {
+    saq_mutex_i32 *mutex = (saq_mutex_i32 *)(uintptr_t)handle;
+    if (mutex) {
+        pthread_mutex_unlock(&mutex->lock);
+    }
+}
+
+int32_t saq_mutex_i32_get(uint64_t handle) {
+    saq_mutex_i32 *mutex = (saq_mutex_i32 *)(uintptr_t)handle;
+    return mutex ? mutex->value : 0;
+}
+
+void saq_mutex_i32_set(uint64_t handle, int32_t value) {
+    saq_mutex_i32 *mutex = (saq_mutex_i32 *)(uintptr_t)handle;
+    if (mutex) {
+        mutex->value = value;
+    }
+}
+
+void saq_mutex_i32_free(uint64_t handle) {
+    saq_mutex_i32 *mutex = (saq_mutex_i32 *)(uintptr_t)handle;
+    if (!mutex) {
+        return;
+    }
+    pthread_mutex_destroy(&mutex->lock);
+    free(mutex);
 }

@@ -161,6 +161,10 @@ fn fetch(url: String) -> Result<Data, Error> !{Network} { ... }
   effect.
 - Effect signatures are part of `InterfaceHash`.
 - Handlers are lexically scoped and have a defined lifetime.
+- `scope { ... }` is a structured-concurrency expression: tasks spawned inside
+  the block are joined at block exit, even if no explicit `await` is written.
+- `spawn` arguments must be `Send` (`SAQ1034`); references, raw pointers,
+  function values and non-`Send` `dyn` values are rejected.
 - v1 supports capability-style effects and one-shot handlers. Multi-shot
   continuations are a later extension.
 

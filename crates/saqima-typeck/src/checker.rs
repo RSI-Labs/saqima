@@ -290,6 +290,7 @@ impl TypeChecker {
         // `Drop` is a compiler-provided marker trait. A user impl supplies
         // `drop(&mut self)`, optionally declared `async`.
         traits.insert("Drop".to_string());
+        traits.insert("Send".to_string());
         Self {
             module,
             module_name,
@@ -1472,6 +1473,98 @@ impl TypeChecker {
             }
         }
         fallback
+    }
+
+    fn is_send(&self, ty: &Ty) -> bool {
+        self.is_send_depth(ty, 0)
+    }
+
+    fn is_send_depth(&self, ty: &Ty, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match ty {
+            Ty::Unit
+            | Ty::Bool
+            | Ty::I8
+            | Ty::I16
+            | Ty::I32
+            | Ty::I64
+            | Ty::I128
+            | Ty::U8
+            | Ty::U16
+            | Ty::U32
+            | Ty::U64
+            | Ty::U128
+            | Ty::Usize
+            | Ty::Isize
+            | Ty::F32
+            | Ty::F64
+            | Ty::Char
+            | Ty::String
+            | Ty::Str
+            | Ty::Task(_)
+            | Ty::Never
+            | Ty::Error => true,
+            Ty::Array(element, _) => self.is_send_depth(element, depth + 1),
+            Ty::Ptr { .. } | Ty::Ref { .. } | Ty::Fn { .. } => false,
+            Ty::Dyn { traits, .. } => traits.iter().any(|trait_name| trait_name == "Send"),
+            Ty::Param(name) => self
+                .current_bounds
+                .get(name)
+                .is_some_and(|bounds| bounds.iter().any(|bound| bound == "Send")),
+            Ty::Struct(name) => self
+                .structs
+                .get(name)
+                .is_none_or(|info| self.fields_are_send(&info.fields, &BTreeMap::new(), depth + 1)),
+            Ty::Enum(name) => self.enums.get(name).is_none_or(|info| {
+                info.variants.iter().all(|variant| {
+                    variant
+                        .fields
+                        .iter()
+                        .all(|field| self.is_send_depth(field, depth + 1))
+                })
+            }),
+            Ty::Generic(name, args) => {
+                if !args.iter().all(|arg| self.is_send_depth(arg, depth + 1)) {
+                    return false;
+                }
+                if let Some(info) = self.structs.get(name) {
+                    let substitution: BTreeMap<String, Ty> = info
+                        .generic_params
+                        .iter()
+                        .cloned()
+                        .zip(args.iter().cloned())
+                        .collect();
+                    self.fields_are_send(&info.fields, &substitution, depth + 1)
+                } else if let Some(info) = self.enums.get(name) {
+                    let substitution: BTreeMap<String, Ty> = info
+                        .generic_params
+                        .iter()
+                        .cloned()
+                        .zip(args.iter().cloned())
+                        .collect();
+                    info.variants.iter().all(|variant| {
+                        variant.fields.iter().all(|field| {
+                            self.is_send_depth(&substitute(field, &substitution), depth + 1)
+                        })
+                    })
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    fn fields_are_send(
+        &self,
+        fields: &[FieldInfo],
+        substitution: &BTreeMap<String, Ty>,
+        depth: usize,
+    ) -> bool {
+        fields
+            .iter()
+            .all(|field| self.is_send_depth(&substitute(&field.ty, substitution), depth))
     }
 
     fn check_impl_coherence(
@@ -2812,6 +2905,11 @@ impl TypeChecker {
                 let span = block.span;
                 TypedExpr::new(TypedExprKind::Block(block), ty, span)
             }
+            Expr::Scope { block, span } => {
+                let block = self.check_block(block);
+                let ty = block.ty.clone();
+                TypedExpr::new(TypedExprKind::Scope { block }, ty, *span)
+            }
             Expr::AsyncBlock { block, span } => {
                 self.check_block(block);
                 TypedExpr::new(TypedExprKind::Unit, Ty::Unit, *span)
@@ -4017,6 +4115,20 @@ impl TypeChecker {
             }
         }
         let call = self.check_call(callee, call_args, *call_span, None);
+        if let TypedExprKind::Call { args, .. } = &call.kind {
+            for arg in args {
+                if !self.is_send(&arg.ty) {
+                    self.error(
+                        "SAQ1034",
+                        format!(
+                            "spawned task argument of type `{}` is not `Send`",
+                            arg.ty.display()
+                        ),
+                        arg.span,
+                    );
+                }
+            }
+        }
         let result_ty = call.ty.clone();
         TypedExpr::new(
             TypedExprKind::SpawnTask {
@@ -5129,6 +5241,17 @@ impl TypeChecker {
                         span,
                     );
                 }
+            } else if bound == "Send" {
+                if !self.is_send(concrete) {
+                    self.error(
+                        "SAQ1018",
+                        format!(
+                            "type `{}` does not implement trait `Send`",
+                            concrete.display()
+                        ),
+                        span,
+                    );
+                }
             } else {
                 let exact = format!("{bound}|{}", type_key(concrete));
                 let head = match concrete {
@@ -5654,7 +5777,9 @@ impl DependencyKeys {
                     self.add_expr(&arm.body, checker);
                 }
             }
-            TypedExprKind::Block(block) => self.add_block(block, checker),
+            TypedExprKind::Block(block) | TypedExprKind::Scope { block } => {
+                self.add_block(block, checker)
+            }
             TypedExprKind::Return(value) => {
                 if let Some(value) = value {
                     self.add_expr(value, checker);
@@ -5774,7 +5899,9 @@ fn expr_uses_resume(expr: &Expr) -> bool {
         Expr::Loop { body, .. } => block_uses_resume(body),
         Expr::For { iter, body, .. } => expr_uses_resume(iter) || block_uses_resume(body),
         Expr::Handle { body, handler, .. } => block_uses_resume(body) || expr_uses_resume(handler),
-        Expr::Block(block) | Expr::AsyncBlock { block, .. } => block_uses_resume(block),
+        Expr::Block(block) | Expr::AsyncBlock { block, .. } | Expr::Scope { block, .. } => {
+            block_uses_resume(block)
+        }
         Expr::Return(value, _) => value.as_ref().is_some_and(|value| expr_uses_resume(value)),
         Expr::Break(value, _) => value.as_ref().is_some_and(|value| expr_uses_resume(value)),
         Expr::Tuple(items, _) | Expr::Array { items, .. } => items.iter().any(expr_uses_resume),
@@ -5860,9 +5987,9 @@ fn typed_expr_has_return(expr: &TypedExpr) -> bool {
                         || typed_expr_has_return(&arm.body)
                 })
         }
-        TypedExprKind::Block(block) | TypedExprKind::HandleEffect { body: block, .. } => {
-            typed_block_has_return(block)
-        }
+        TypedExprKind::Block(block)
+        | TypedExprKind::Scope { block }
+        | TypedExprKind::HandleEffect { body: block, .. } => typed_block_has_return(block),
         TypedExprKind::Unit
         | TypedExprKind::Int(_)
         | TypedExprKind::Float(_)

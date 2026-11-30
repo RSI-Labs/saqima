@@ -168,6 +168,14 @@ async_drop_output=$(cargo run --quiet -p saqima-cli -- run /tmp/saqima-check-asy
 printf '%s' "$async_drop_output" | grep -q "40"
 printf '%s' "$async_drop_output" | grep -q "41"
 
+echo "==> structured concurrency scope smoke test"
+rm -rf /tmp/saqima-check-scope-root /tmp/saqima-check-scope
+cargo run --quiet -p saqima-cli -- build examples/scope.sqi \
+  --optimization release --root /tmp/saqima-check-scope-root \
+  --output /tmp/saqima-check-scope
+scope_output=$(/tmp/saqima-check-scope)
+printf '%s' "$scope_output" | grep -q "7"
+
 echo "==> path-sensitive, field and generic async-drop smoke test"
 cat > /tmp/saqima-check-async-drop-glue.sqi <<'EOF'
 module demo;

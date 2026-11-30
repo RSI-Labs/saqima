@@ -192,6 +192,9 @@ pub enum IrExprKind {
         arms: Vec<IrArm>,
     },
     Block(IrBlock),
+    Scope {
+        block: IrBlock,
+    },
     Cast {
         expr: Box<IrExpr>,
     },
@@ -499,6 +502,9 @@ impl From<&TypedExprKind> for IrExprKind {
                 arms: arms.iter().map(IrArm::from).collect(),
             },
             TypedExprKind::Block(block) => IrExprKind::Block(IrBlock::from(block)),
+            TypedExprKind::Scope { block } => IrExprKind::Scope {
+                block: IrBlock::from(block),
+            },
             TypedExprKind::Cast { expr } => IrExprKind::Cast {
                 expr: Box::new(IrExpr::from(expr.as_ref())),
             },

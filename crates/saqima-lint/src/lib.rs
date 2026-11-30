@@ -304,7 +304,7 @@ impl Linter<'_> {
 
     fn lint_expr_unreachable(&mut self, expr: &Expr) {
         match expr {
-            Expr::Block(block) => self.lint_block_unreachable(block),
+            Expr::Block(block) | Expr::Scope { block, .. } => self.lint_block_unreachable(block),
             Expr::If {
                 then_branch,
                 else_branch,
@@ -434,7 +434,7 @@ fn collect_expr_lets(expr: &Expr, out: &mut Vec<(String, Span)>) {
         | Expr::Loop { body, .. }
         | Expr::For { body, .. }
         | Expr::Handle { body, .. } => collect_lets(body, out),
-        Expr::AsyncBlock { block, .. } => collect_lets(block, out),
+        Expr::AsyncBlock { block, .. } | Expr::Scope { block, .. } => collect_lets(block, out),
         Expr::Call { callee, args, .. } => {
             collect_expr_lets(callee, out);
             for arg in args {
@@ -583,7 +583,9 @@ fn collect_expr_uses(expr: &Expr, used: &mut BTreeSet<String>) {
             collect_block_uses(body, used);
         }
         Expr::Block(block) => collect_block_uses(block, used),
-        Expr::AsyncBlock { block, .. } => collect_block_uses(block, used),
+        Expr::AsyncBlock { block, .. } | Expr::Scope { block, .. } => {
+            collect_block_uses(block, used)
+        }
         Expr::Return(value, _) | Expr::Break(value, _) => {
             if let Some(value) = value {
                 collect_expr_uses(value, used);

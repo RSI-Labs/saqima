@@ -6,7 +6,7 @@
 Saqima Runtime
   Core Runtime       process start, panic, TLS, version negotiation
   Memory Runtime     allocator, drop glue, arenas
-  Task Runtime       spawn, join, cancellation, structured concurrency
+  Task Runtime       spawn, join, cancellation, structured concurrency scopes
   Async Runtime      executor, reactor, timer, waker
   Effect Runtime     capability set, handler table, effect context
   IO Runtime         filesystem, sockets, stdio
@@ -169,7 +169,7 @@ destructor. This is the task-level async-drop path. A task's parameter/local/res
 their async drop state machine before the task state is freed. The same path runs for `cancel`, `await` cleanup and
 explicit executor shutdown. The effect handler stack is
 `thread_local`, so each worker/task has isolated handlers. A task may use
-effects if it installs its own `handle` scope; spawn rejects functions with
+effects if it installs its own `handle` scopes; spawn rejects functions with
 unhandled exported effects.
 
 The pool size can be overridden with `SAQ_WORKERS` (minimum two, maximum 16).
@@ -207,3 +207,30 @@ executor_shutdown()  -> i32   stop/cancel/join; returns dropped states
 | panic strategy | planned |
 | allocator interface | planned |
 | process/thread APIs | planned |
+
+## Structured concurrency scopes
+
+`scope { ... }` opens a lexical task scope. Every `spawn(...)` executed inside
+the block is registered with the scope; at block exit `saq_scope_end` waits for
+each task and releases the scope's reference. A task that was explicitly
+awaited/destroyed is still safe because task handles are reference-counted
+(owner handle + scope entry); the state is destroyed exactly once when the last
+reference is released.
+
+```saqima
+async fn work() -> i32 {
+    scope {
+        let task = spawn(step());
+        1
+    }
+}
+```
+
+No explicit `await` is required for the scope to join `task`. Nested scopes
+attach tasks to the innermost lexical scope. `Send` checking rejects spawn
+arguments that would move non-thread-safe values across the executor.
+
+Limitations: scope cancellation propagation, `Send` for user-defined negative
+impls and a full process model are not implemented.
+
+## Processor model

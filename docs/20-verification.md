@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 583
+total tests: 588
 ```
 
 Coverage includes:
@@ -3650,7 +3650,7 @@ running 2 tests
 test result: ok. 2 passed
 
 $ cargo test --workspace --quiet
-tests=583
+tests=588
 ```
 
 `old-trait-lib.smi.json` (producer `0.0.9`) declares `Point`, trait `Show`
@@ -4184,6 +4184,85 @@ runs only during GC, not after every upload; log rotation replaces a single
 `.1` file (no numbered history/compression), and stdout logging has no size
 limit.
 
+## 4aw. Structured-concurrency scopes and Send checking
+
+`scope { ... }` is a lexical task scope. Spawned tasks are registered with the
+scope and joined at block exit; explicit `await`/`cancel` remains valid because
+task handles are reference-counted (owner + scope entry) and state destruction
+is idempotent.
+
+```saqima
+async fn step() -> i32 {
+    await yield_now();
+    println_i32(7);
+    1
+}
+async fn work() -> i32 {
+    scope {
+        let task = spawn(step());
+        1
+    }
+}
+```
+
+```text
+$ saq build examples/scope.sqi --optimization release \
+    --root /tmp/scope-root --output /tmp/scope-bin
+$ /tmp/scope-bin
+7
+$ echo $?
+0
+```
+
+`7` is printed even though `task` is never explicitly awaited; without scope
+joining, executor shutdown would cancel it at the yield point.
+
+### Send checking
+
+`spawn` requires every argument to be `Send`:
+
+```text
+async fn read(resource: &Resource) -> i32 { ... }
+spawn(read(&resource))
+Error[SAQ1034]: spawned task argument of type `&Resource` is not `Send`
+```
+
+Primitives, `String`, arrays of `Send`, `Task`, and structs/enums with `Send`
+fields are accepted. Generic parameters need a `Send` bound. References, raw
+pointers, function values and non-`Send` `dyn` values are rejected.
+
+### Evidence
+
+```text
+$ cargo test -p saqima-codegen-llvm --quiet structured_scope
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-typeck --quiet send_spawn
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test --workspace --quiet
+tests=588
+```
+
+Coverage:
+
+- `structured_scope_joins_spawned_tasks`
+- `structured_scope_returns_its_block_value`
+- `rejects_non_send_spawn_arguments`
+- `accepts_send_spawn_arguments_and_scopes`
+
+`scripts/check.sh` builds `examples/scope.sqi`, runs it and asserts the scoped
+task printed `7`.
+
+Limitations: scope exit waits rather than canceling siblings on error; parent
+cancellation does not automatically cancel all scope members; `Send` is a
+conservative syntactic/field check, not a full auto-trait/negative-impl system;
+process spawning remains unimplemented.
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -4287,7 +4366,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 27 workspace crates
-~60,500 lines of Rust
+~61,100 lines of Rust
 ```
 
 ## 7. What this does not prove
