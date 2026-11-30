@@ -2753,12 +2753,29 @@ void saq_unix_stream_free(uint64_t handle) {
 /* Child processes: pipes + nonblocking stdio + waitpid.                     */
 /* ------------------------------------------------------------------------- */
 
+typedef struct saq_process_scope_entry {
+    uint64_t handle;
+    struct saq_process_scope_entry *next;
+} saq_process_scope_entry;
+
+typedef struct saq_process_scope {
+    saq_process_scope_entry *head;
+    struct saq_process_scope *parent;
+} saq_process_scope;
+
+static __thread saq_process_scope *g_process_scope = NULL;
+static void saq_process_scope_add(void *scope_handle, uint64_t handle);
+
 typedef struct {
     pid_t pid;
     int stdin_fd;
     int stdout_fd;
     int reaped;
     int status;
+    int term_signal;
+    int exited;
+    int refs;
+    int user_freed;
     size_t line_len;
     char line[SAQ_TCP_BUFFER];
     size_t out_off;
@@ -2869,7 +2886,12 @@ uint64_t saq_process_spawn(const char *program, const char *args) {
     process->pid = pid;
     process->stdin_fd = stdin_pipe[1];
     process->stdout_fd = stdout_pipe[0];
-    return (uint64_t)(uintptr_t)process;
+    process->refs = 1;
+    uint64_t handle = (uint64_t)(uintptr_t)process;
+    if (g_process_scope) {
+        saq_process_scope_add(g_process_scope, handle);
+    }
+    return handle;
 }
 
 int32_t saq_process_pid(uint64_t handle) {
@@ -2988,17 +3010,15 @@ void saq_process_close_stdin(uint64_t handle) {
     }
 }
 
-int32_t saq_process_try_wait_into(uint64_t handle, int32_t *out) {
-    saq_process *process = (saq_process *)(uintptr_t)handle;
-    if (!process || !out) {
-        return 0;
+static int saq_process_try_reap(saq_process *process, int block) {
+    if (!process) {
+        return -1;
     }
     if (process->reaped) {
-        *out = process->status;
         return 1;
     }
     int status = 0;
-    pid_t result = waitpid(process->pid, &status, WNOHANG);
+    pid_t result = waitpid(process->pid, &status, block ? 0 : WNOHANG);
     if (result == 0) {
         return 0;
     }
@@ -3006,33 +3026,193 @@ int32_t saq_process_try_wait_into(uint64_t handle, int32_t *out) {
         return -1;
     }
     process->reaped = 1;
+    process->term_signal = 0;
+    process->exited = 0;
     if (WIFEXITED(status)) {
         process->status = WEXITSTATUS(status);
+        process->exited = 1;
     } else if (WIFSIGNALED(status)) {
         process->status = 128 + WTERMSIG(status);
+        process->term_signal = WTERMSIG(status);
     } else {
         process->status = -1;
     }
-    *out = process->status;
     return 1;
+}
+
+int32_t saq_process_try_wait_into(uint64_t handle, int32_t *out) {
+    saq_process *process = (saq_process *)(uintptr_t)handle;
+    if (!process || !out) {
+        return 0;
+    }
+    int reaped = saq_process_try_reap(process, 0);
+    if (reaped == 1) {
+        *out = process->status;
+        return 1;
+    }
+    return reaped < 0 ? -1 : 0;
+}
+
+int32_t saq_process_cancel(uint64_t handle, int32_t grace_ms) {
+    saq_process *process = (saq_process *)(uintptr_t)handle;
+    if (!process) {
+        return -1;
+    }
+    if (process->reaped) {
+        return process->status;
+    }
+    if (process->pid > 0) {
+        kill(process->pid, SIGTERM);
+    }
+    int waited = 0;
+    int grace = grace_ms > 0 ? grace_ms : 0;
+    while (waited < grace) {
+        int step = grace - waited < 10 ? grace - waited : 10;
+        struct timespec pause = {0, (long)step * 1000000L};
+        nanosleep(&pause, NULL);
+        waited += step;
+        if (saq_process_try_reap(process, 0) != 0) {
+            return process->reaped ? process->status : -1;
+        }
+    }
+    if (process->pid > 0 && !process->reaped) {
+        kill(process->pid, SIGKILL);
+    }
+    saq_process_try_reap(process, 1);
+    return process->reaped ? process->status : -1;
+}
+
+int32_t saq_process_kill(uint64_t handle) {
+    saq_process *process = (saq_process *)(uintptr_t)handle;
+    if (!process) {
+        return -1;
+    }
+    if (!process->reaped && process->pid > 0) {
+        kill(process->pid, SIGKILL);
+    }
+    saq_process_try_reap(process, 1);
+    return process->reaped ? process->status : -1;
+}
+
+int32_t saq_process_exit_code(uint64_t handle) {
+    saq_process *process = (saq_process *)(uintptr_t)handle;
+    if (!process) {
+        return -1;
+    }
+    saq_process_try_reap(process, 0);
+    if (!process->reaped || !process->exited || process->term_signal != 0) {
+        return -1;
+    }
+    return process->status;
+}
+
+int32_t saq_process_termination_signal(uint64_t handle) {
+    saq_process *process = (saq_process *)(uintptr_t)handle;
+    if (!process) {
+        return -1;
+    }
+    saq_process_try_reap(process, 0);
+    if (!process->reaped) {
+        return -1;
+    }
+    return process->term_signal;
+}
+
+int32_t saq_process_is_running(uint64_t handle) {
+    saq_process *process = (saq_process *)(uintptr_t)handle;
+    if (!process) {
+        return 0;
+    }
+    if (saq_process_try_reap(process, 0) == 0) {
+        return 1;
+    }
+    return 0;
 }
 
 void saq_process_free(uint64_t handle) {
     saq_process *process = (saq_process *)(uintptr_t)handle;
-    if (!process) {
+    if (!process || process->user_freed) {
         return;
     }
+    process->user_freed = 1;
     if (process->stdin_fd >= 0) {
         close(process->stdin_fd);
+        process->stdin_fd = -1;
     }
     if (process->stdout_fd >= 0) {
         close(process->stdout_fd);
+        process->stdout_fd = -1;
     }
-    if (!process->reaped) {
-        kill(process->pid, SIGTERM);
-        waitpid(process->pid, NULL, 0);
+    if (--process->refs == 0) {
+        if (!process->reaped) {
+            if (process->pid > 0) {
+                kill(process->pid, SIGTERM);
+            }
+            saq_process_try_reap(process, 1);
+        }
+        free(process);
     }
-    free(process);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Structured process scopes: every child spawned in the block is terminated */
+/* and reaped at block exit.                                                  */
+/* ------------------------------------------------------------------------- */
+
+void *saq_process_scope_begin(void) {
+    saq_process_scope *scope = calloc(1, sizeof(*scope));
+    if (!scope) {
+        abort();
+    }
+    scope->parent = g_process_scope;
+    g_process_scope = scope;
+    return scope;
+}
+
+void saq_process_scope_add(void *scope_handle, uint64_t handle) {
+    saq_process_scope *scope = (saq_process_scope *)scope_handle;
+    saq_process *process = (saq_process *)(uintptr_t)handle;
+    if (!scope || !process) {
+        return;
+    }
+    saq_process_scope_entry *entry = calloc(1, sizeof(*entry));
+    if (!entry) {
+        abort();
+    }
+    process->refs += 1;
+    entry->handle = handle;
+    entry->next = scope->head;
+    scope->head = entry;
+}
+
+void saq_process_scope_end(void *scope_handle) {
+    saq_process_scope *scope = (saq_process_scope *)scope_handle;
+    if (!scope) {
+        return;
+    }
+    if (g_process_scope == scope) {
+        g_process_scope = scope->parent;
+    }
+    saq_process_scope_entry *entry = scope->head;
+    while (entry) {
+        saq_process_scope_entry *next = entry->next;
+        saq_process *process = (saq_process *)(uintptr_t)entry->handle;
+        if (process && !process->reaped) {
+            saq_process_cancel(entry->handle, 250);
+        }
+        if (process && --process->refs == 0) {
+            if (!process->reaped) {
+                if (process->pid > 0) {
+                    kill(process->pid, SIGKILL);
+                }
+                saq_process_try_reap(process, 1);
+            }
+            free(process);
+        }
+        free(entry);
+        entry = next;
+    }
+    free(scope);
 }
 
 /* ------------------------------------------------------------------------- */

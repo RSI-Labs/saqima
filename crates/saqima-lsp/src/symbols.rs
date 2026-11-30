@@ -287,7 +287,8 @@ impl SymbolIndex {
             | Expr::For { body, .. }
             | Expr::Handle { body, .. }
             | Expr::AsyncBlock { block: body, .. }
-            | Expr::Scope { block: body, .. } => self.collect_block(body, scope),
+            | Expr::Scope { block: body, .. }
+            | Expr::Process { block: body, .. } => self.collect_block(body, scope),
             Expr::Call { callee, args, .. } => {
                 self.collect_expr(callee, scope);
                 for arg in args {

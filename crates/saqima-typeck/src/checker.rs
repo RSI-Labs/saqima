@@ -3019,6 +3019,11 @@ impl TypeChecker {
                 let ty = block.ty.clone();
                 TypedExpr::new(TypedExprKind::Scope { block }, ty, *span)
             }
+            Expr::Process { block, span } => {
+                let block = self.check_block(block);
+                let ty = block.ty.clone();
+                TypedExpr::new(TypedExprKind::Process { block }, ty, *span)
+            }
             Expr::AsyncBlock { block, span } => {
                 self.check_block(block);
                 TypedExpr::new(TypedExprKind::Unit, Ty::Unit, *span)
@@ -6532,9 +6537,9 @@ impl DependencyKeys {
                     self.add_expr(&arm.body, checker);
                 }
             }
-            TypedExprKind::Block(block) | TypedExprKind::Scope { block } => {
-                self.add_block(block, checker)
-            }
+            TypedExprKind::Block(block)
+            | TypedExprKind::Scope { block }
+            | TypedExprKind::Process { block } => self.add_block(block, checker),
             TypedExprKind::Return(value) => {
                 if let Some(value) = value {
                     self.add_expr(value, checker);
@@ -6654,9 +6659,10 @@ fn expr_uses_resume(expr: &Expr) -> bool {
         Expr::Loop { body, .. } => block_uses_resume(body),
         Expr::For { iter, body, .. } => expr_uses_resume(iter) || block_uses_resume(body),
         Expr::Handle { body, handler, .. } => block_uses_resume(body) || expr_uses_resume(handler),
-        Expr::Block(block) | Expr::AsyncBlock { block, .. } | Expr::Scope { block, .. } => {
-            block_uses_resume(block)
-        }
+        Expr::Block(block)
+        | Expr::AsyncBlock { block, .. }
+        | Expr::Scope { block, .. }
+        | Expr::Process { block, .. } => block_uses_resume(block),
         Expr::Return(value, _) => value.as_ref().is_some_and(|value| expr_uses_resume(value)),
         Expr::Break(value, _) => value.as_ref().is_some_and(|value| expr_uses_resume(value)),
         Expr::Tuple(items, _) | Expr::Array { items, .. } => items.iter().any(expr_uses_resume),
@@ -6744,6 +6750,7 @@ fn typed_expr_has_return(expr: &TypedExpr) -> bool {
         }
         TypedExprKind::Block(block)
         | TypedExprKind::Scope { block }
+        | TypedExprKind::Process { block }
         | TypedExprKind::HandleEffect { body: block, .. } => typed_block_has_return(block),
         TypedExprKind::Unit
         | TypedExprKind::Int(_)
@@ -7031,6 +7038,11 @@ fn builtin_signature(name: &str) -> Option<FnSig> {
         "process_flush" => (vec![Ty::U64], Ty::I32),
         "process_close_stdin" => (vec![Ty::U64], Ty::Unit),
         "process_free" => (vec![Ty::U64], Ty::Unit),
+        "process_cancel" => (vec![Ty::U64, Ty::I32], Ty::I32),
+        "process_kill" => (vec![Ty::U64], Ty::I32),
+        "process_exit_code" => (vec![Ty::U64], Ty::I32),
+        "process_termination_signal" => (vec![Ty::U64], Ty::I32),
+        "process_is_running" => (vec![Ty::U64], Ty::Bool),
         "unix_listener_new" => (vec![Ty::String], Ty::U64),
         "unix_listener_try_accept" => (vec![Ty::U64], Ty::U64),
         "unix_listener_free" => (vec![Ty::U64], Ty::Unit),

@@ -386,9 +386,9 @@ fn visit_expr(
             visit_expr(handler, offset, program, best);
             visit_block(body, offset, program, best);
         }
-        TypedExprKind::Block(block) | TypedExprKind::Scope { block } => {
-            visit_block(block, offset, program, best)
-        }
+        TypedExprKind::Block(block)
+        | TypedExprKind::Scope { block }
+        | TypedExprKind::Process { block } => visit_block(block, offset, program, best),
         TypedExprKind::Return(value) => {
             if let Some(value) = value {
                 visit_expr(value, offset, program, best);

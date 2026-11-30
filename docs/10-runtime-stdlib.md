@@ -86,8 +86,16 @@ EffectContext
 - `Thread::spawn` returns a join handle with failure propagation.
 - Channels: bounded and unbounded, MPSC and MPMC.
 - `Mutex`, `RwLock`, `Atomic`, `Semaphore`, `Barrier`.
-- Process spawn with explicit stdio, environment and signal handling.
-- All process operations require the `process` capability.
+- Process spawn with piped stdin/stdout, argument splitting, nonblocking line
+  I/O and cooperative wait.
+- `process { ... }` scopes terminate and reap every child spawned inside the
+  block. Handles are reference-counted between the user and the scope, so an
+  explicit `free` is safe before or after scope exit.
+- Cancellation sends SIGTERM, waits up to a grace period, then SIGKILL; exit
+  status distinguishes normal exit (`exit_code`) from signal termination
+  (`termination_signal`, status `128 + signal`).
+- Process operations are an explicit OS effect at the API boundary; the
+  compiler does not yet enforce a `Process` capability.
 
 ## Standard library layout
 
@@ -206,7 +214,8 @@ executor_shutdown()  -> i32   stop/cancel/join; returns dropped states
 | stdlib modules | facade only |
 | panic strategy | planned |
 | allocator interface | planned |
-| process/thread APIs | planned |
+| process APIs + structured process scopes | implemented |
+| language-level Thread API | planned |
 
 ## Structured concurrency scopes
 
@@ -227,10 +236,15 @@ async fn work() -> i32 {
 ```
 
 No explicit `await` is required for the scope to join `task`. Nested scopes
-attach tasks to the innermost lexical scope. `Send` checking rejects spawn
-arguments that would move non-thread-safe values across the executor.
+attach tasks to the innermost lexical scope. If the enclosing task is canceled
+while the scope is joining, `saq_scope_end` cancels the remaining children and
+reaps them before returning. `Send` checking rejects spawn arguments that would
+move non-thread-safe values across the executor.
 
-Limitations: scope cancellation propagation, `Send` for user-defined negative
-impls and a full process model are not implemented.
+Limitations: cancellation while the parent is suspended inside a scope body is
+not propagated until scope exit, and `await` inside a scope block is not yet
+lowered through the scope. `Send` for user-defined negative impls is not
+implemented. Process scopes are thread-local: a child spawned inside a task that
+migrates to another worker thread is not attached to the lexical process scope.
 
 ## Processor model

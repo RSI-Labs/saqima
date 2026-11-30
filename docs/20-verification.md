@@ -4497,9 +4497,9 @@ pointers, function values and non-`Send` `dyn` values are rejected.
 
 ```text
 $ cargo test -p saqima-codegen-llvm --quiet structured_scope
-running 2 tests
-..
-test result: ok. 2 passed
+running 4 tests
+....
+test result: ok. 4 passed
 
 $ cargo test -p saqima-typeck --quiet send_spawn
 running 2 tests
@@ -4514,16 +4514,18 @@ Coverage:
 
 - `structured_scope_joins_spawned_tasks`
 - `structured_scope_returns_its_block_value`
+- `structured_scope_parent_cancel_propagates`
+- `structured_scope_parent_cancel_runs_drop_glue`
 - `rejects_non_send_spawn_arguments`
 - `accepts_send_spawn_arguments_and_scopes`
 
 `scripts/check.sh` builds `examples/scope.sqi`, runs it and asserts the scoped
 task printed `7`.
 
-Limitations: scope exit waits rather than canceling siblings on error; parent
-cancellation does not automatically cancel all scope members; `Send` is a
-conservative syntactic/field check, not a full auto-trait/negative-impl system;
-process spawning remains unimplemented.
+Limitations: normal scope exit joins children and parent cancellation at scope
+exit cancels/reaps them, but cancellation while the parent is suspended inside a
+scope body and `await` inside a scope block are not yet handled; `Send` is a
+conservative syntactic/field check, not a full auto-trait/negative-impl system.
 
 ## 4ax. Server/client audit and hardening
 
@@ -4947,3 +4949,70 @@ all relative links resolve
 
 Those are tracked in [`14-roadmap.md`](14-roadmap.md) and
 [`16-open-decisions.md`](16-open-decisions.md).
+
+## 4bf. Process model, cancellation and exit status
+
+`process { ... }` is a structured process scope. `process_spawn` registers a
+child with the runtime's thread-local current scope; block exit sends SIGTERM,
+waits up to 250 ms, then SIGKILL and reaps. Handles are reference-counted between
+the user and the scope, so `free` is safe before or after exit.
+
+New builtins:
+
+```text
+process_cancel(handle, grace_ms) -> i32
+process_kill(handle) -> i32
+process_exit_code(handle) -> i32
+process_termination_signal(handle) -> i32
+process_is_running(handle) -> bool
+```
+
+`exit_code` is `-1` while running or after a signal; `termination_signal` is
+`0` for a normal exit, the signal number for a signaled child, and `-1` while
+running. Invalid handles return `-1`/`false`.
+
+```text
+$ saq build /tmp/projproc --optimization debug \
+      --root /tmp/projproc/cache --output /tmp/projproc/app
+...
+output: /tmp/projproc/app
+$ /tmp/projproc/app; echo $?
+42
+```
+
+The project spawns `/usr/bin/false` (exit 1), cancels `/bin/sleep 5`, checks
+signal/status values and exits a process scope containing another sleeper.
+
+```text
+$ cargo test -p saqima-codegen-llvm --quiet process_lifecycle
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet process_scope_terminates
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-driver --quiet builds_and_runs_process_cancel
+running 1 test
+.
+test result: ok. 1 passed  (child pid gone at scope exit)
+
+$ cargo test -p saqima-typeck --quiet process_scope
+running 1 test
+.
+test result: ok. 1 passed
+```
+
+Coverage: `process_lifecycle_reports_exit_codes_and_signals`,
+`process_scope_terminates_and_reaps_children_at_block_exit`,
+`builds_and_runs_process_cancel_scope_and_exit_status`,
+`accepts_process_scope_and_lifecycle_builtins`,
+`rejects_invalid_process_builtin_arguments`.
+
+Limitations: process scopes are thread-local and do not follow tasks that
+migrate between executor workers; stderr is inherited rather than piped;
+environment/cwd/argv-vector APIs and a compile-time `Process` effect check are
+not implemented.
+

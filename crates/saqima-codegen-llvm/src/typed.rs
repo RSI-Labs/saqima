@@ -869,7 +869,7 @@ entry:
              declare i32 @saq_executor_workers()\n\
              declare i32 @saq_executor_pending()\n\
              declare i32 @saq_executor_dropped()\n\
-             declare i32 @saq_executor_shutdown()\ndeclare ptr @saq_scope_begin()\ndeclare void @saq_scope_add(ptr, ptr)\ndeclare void @saq_scope_cancel(ptr)\ndeclare void @saq_scope_end(ptr)\n\
+             declare i32 @saq_executor_shutdown()\ndeclare ptr @saq_scope_begin()\ndeclare void @saq_scope_add(ptr, ptr)\ndeclare void @saq_scope_cancel(ptr)\ndeclare void @saq_scope_end(ptr)\ndeclare ptr @saq_process_scope_begin()\ndeclare void @saq_process_scope_add(ptr, i64)\ndeclare void @saq_process_scope_end(ptr)\n\
              declare i64 @saq_process_spawn(ptr, ptr)\n\
              declare i32 @saq_process_pid(i64)\n\
              declare i32 @saq_process_try_read_line(i64)\n\
@@ -879,6 +879,11 @@ entry:
              declare void @saq_process_close_stdin(i64)\n\
              declare i32 @saq_process_try_wait_into(i64, ptr)\n\
              declare void @saq_process_free(i64)\n\
+             declare i32 @saq_process_cancel(i64, i32)\n\
+             declare i32 @saq_process_kill(i64)\n\
+             declare i32 @saq_process_exit_code(i64)\n\
+             declare i32 @saq_process_termination_signal(i64)\n\
+             declare i32 @saq_process_is_running(i64)\n\
              declare i64 @saq_unix_listener_new(ptr)\n\
              declare i64 @saq_unix_listener_try_accept(i64)\n\
              declare void @saq_unix_listener_free(i64)\n\
@@ -3572,6 +3577,19 @@ entry:
                 }
                 Ok(value?.unwrap_or_else(Value::unit))
             }
+            IrExprKind::Process { block } => {
+                let scope = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {scope} = call ptr @saq_process_scope_begin()\n"
+                ));
+                let value = self.emit_block_value(block);
+                if !self.terminated {
+                    self.out.push_str(&format!(
+                        "  call void @saq_process_scope_end(ptr {scope})\n"
+                    ));
+                }
+                Ok(value?.unwrap_or_else(Value::unit))
+            }
             IrExprKind::Cast { expr: inner } => self.gen_cast(inner, &expr.ty),
             // v0 executes async functions eagerly: an `await` on an already
             // evaluated call is the identity. The real task/state-machine
@@ -4588,6 +4606,82 @@ entry:
                     handle.operand
                 ));
                 Ok(Value::unit())
+            }
+            "process_cancel" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing process handle".into()))?;
+                let grace = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing process grace".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_process_cancel(i64 {}, i32 {})\n",
+                    handle.operand, grace.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "process_kill" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing process handle".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_process_kill(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "process_exit_code" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing process handle".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_process_exit_code(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "process_termination_signal" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing process handle".into()))?;
+                let signal = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {signal} = call i32 @saq_process_termination_signal(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: signal,
+                    ty: Ty::I32,
+                })
+            }
+            "process_is_running" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing process handle".into()))?;
+                let running = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {running} = call i32 @saq_process_is_running(i64 {})\n",
+                    handle.operand
+                ));
+                let boolean = self.new_temp();
+                self.out
+                    .push_str(&format!("  {boolean} = icmp ne i32 {running}, 0\n"));
+                Ok(Value {
+                    operand: boolean,
+                    ty: Ty::Bool,
+                })
             }
             "unix_listener_new" => {
                 let path = values
@@ -8209,7 +8303,9 @@ fn rewrite_expr(expr: &mut IrExpr, resolver: &mut FunctionResolver) -> Result<()
             }
         }
         IrExprKind::Block(block) => rewrite_block(block, resolver)?,
-        IrExprKind::Scope { block } => rewrite_block(block, resolver)?,
+        IrExprKind::Scope { block } | IrExprKind::Process { block } => {
+            rewrite_block(block, resolver)?
+        }
         IrExprKind::Cast { expr } => rewrite_expr(expr, resolver)?,
         IrExprKind::Await { expr } | IrExprKind::Try { expr } => rewrite_expr(expr, resolver)?,
         IrExprKind::SpawnTask { call, .. } => rewrite_expr(call, resolver)?,
@@ -9435,6 +9531,89 @@ mod tests {
 
     fn canonical(source: &str) -> CanonicalModule {
         CanonicalModule::from_typed(&typed(source))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_lifecycle_reports_exit_codes_and_signals() {
+        let source = r#"
+            module demo;
+            fn main() -> i32 {
+                let failed = process_spawn("/usr/bin/false", "");
+                var status = -1;
+                var done = false;
+                while !done {
+                    let ready = process_try_wait_into(failed, &mut status);
+                    if ready != 0 { done = true; }
+                }
+                let code = process_exit_code(failed);
+                let normal_signal = process_termination_signal(failed);
+                process_free(failed);
+
+                let sleeper = process_spawn("/bin/sleep", "5");
+                let cancel_status = process_cancel(sleeper, 100);
+                let running = process_is_running(sleeper);
+                let cancel_signal = process_termination_signal(sleeper);
+                let canceled_code = process_exit_code(sleeper);
+                process_free(sleeper);
+
+                let invalid_cancel = process_cancel(0, 10);
+                let invalid_running = process_is_running(0);
+                if code == 1
+                    && normal_signal == 0
+                    && (cancel_status == 143 || cancel_status == 137)
+                    && !running
+                    && (cancel_signal == 15 || cancel_signal == 9)
+                    && canceled_code == -1
+                    && invalid_cancel == -1
+                    && !invalid_running
+                {
+                    42
+                } else {
+                    1
+                }
+            }
+        "#;
+        let program = typed(source);
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("process-lifecycle");
+        compile_to_executable(&program, &options(), &output).unwrap();
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_scope_terminates_and_reaps_children_at_block_exit() {
+        let source = r#"
+            module demo;
+            fn main() -> i32 {
+                let pid = process {
+                    let child = process_spawn("/bin/sleep", "10");
+                    let pid = process_pid(child);
+                    println_i32(pid);
+                    0
+                };
+                if pid == 0 { 42 } else { 1 }
+            }
+        "#;
+        let program = typed(source);
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("process-scope");
+        compile_to_executable(&program, &options(), &output).unwrap();
+        let start = std::time::Instant::now();
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+        assert!(start.elapsed() < std::time::Duration::from_secs(4));
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        let pid: i32 = stdout.trim().parse().expect("child pid");
+        assert!(pid > 0);
+        let alive = Command::new("sh")
+            .arg("-c")
+            .arg(format!("kill -0 {pid}"))
+            .status()
+            .unwrap();
+        assert!(!alive.success(), "scope left child {pid} alive");
     }
 
     #[test]
@@ -11408,6 +11587,87 @@ fn main() -> i32 {
             "#);
         assert_eq!(code, 0);
         assert_eq!(stdout, "7\n");
+    }
+
+    #[test]
+    fn structured_scope_parent_cancel_propagates() {
+        let (code, _) = run(r#"
+            module demo;
+            async fn child(flag: u64) -> i32 {
+                mutex_i32_set(flag, 1);
+                var i = 0;
+                while i < 1000000 {
+                    await yield_now();
+                    i = i + 1;
+                }
+                0
+            }
+            async fn work(flag: u64) -> i32 {
+                scope {
+                    let task = spawn(child(flag));
+                    1
+                }
+            }
+            fn main() -> i32 {
+                let flag = mutex_i32_new(0);
+                let task = spawn(work(flag));
+                while mutex_i32_get(flag) == 0 {
+                }
+                cancel(task);
+                mutex_i32_free(flag);
+                0
+            }
+            "#);
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn structured_scope_parent_cancel_runs_drop_glue() {
+        let (code, stdout) = run(r#"
+            module demo;
+            struct Guard { value: i32 }
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    println_str("dropped");
+                    println_i32(self.value);
+                }
+            }
+            async fn child(flag: u64) -> i32 {
+                let guard = Guard { value: 7 };
+                mutex_i32_set(flag, 1);
+                var i = 0;
+                while i < 1000000 {
+                    await yield_now();
+                    i = i + 1;
+                }
+                let _ = guard.value;
+                0
+            }
+            async fn work(flag: u64) -> i32 {
+                scope {
+                    let task = spawn(child(flag));
+                    1
+                }
+            }
+            fn main() -> i32 {
+                let flag = mutex_i32_new(0);
+                let task = spawn(work(flag));
+                while mutex_i32_get(flag) == 0 {
+                }
+                cancel(task);
+                mutex_i32_free(flag);
+                0
+            }
+            "#);
+        assert_eq!(code, 0);
+        assert!(
+            stdout.contains(
+                "dropped
+7
+"
+            ),
+            "{stdout:?}"
+        );
     }
 
     #[test]

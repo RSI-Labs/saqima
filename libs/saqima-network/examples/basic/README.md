@@ -27,6 +27,8 @@ select!:
 42
 select!<T>:
 42
+scope join:
+40
 join set total:
 42
 select set:

@@ -125,6 +125,17 @@ async fn main() -> i32 {
     assert(macro_got);
     assert_eq_i32(macro_msg.a + macro_msg.b, 42);
 
+    let scope_mutex = mutex_i32(0);
+    let _scope_value = scope {
+        let scope_task = spawn(mutex_increment(scope_mutex, 40));
+        0
+    };
+    let scoped_total = scope_mutex.get();
+    println_str("scope join:");
+    println_i32(scoped_total);
+    assert_eq_i32(scoped_total, 40);
+    scope_mutex.free();
+
     let join_set = join_set_i32();
     join_set.push(spawn_double_handle(10));
     join_set.push(spawn_double_handle(5));

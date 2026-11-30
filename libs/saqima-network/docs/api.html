@@ -14,7 +14,7 @@ Saqima already provides `async fn`, `await`, `spawn`, `cancel` and
 that can be built on top of those primitives today. See README.md and
 GAP.md for the supported surface and the Tokio features that are blocked
 by missing language/runtime support.</pre>
-<p class="kind">interface bc7aa59add75203c198a3c775c99f2d3cd6a84e1d8d9e5d40b5cabe29c411058</p>
+<p class="kind">interface 7370f5cb4f8cc7211c2d1351e0f9ec8fa3f98b263b5b1028939297b79a247fc8</p>
 <section id="item-0">
 <h2>Clone <span class="kind">trait</span></h2>
 <pre><code>trait Clone</code></pre>
@@ -2536,6 +2536,33 @@ unchanged with `ready == false`.</pre>
 <h4>wait <span class="kind">method</span></h4>
 <pre><code>async fn wait(&amp;self) -&gt; i32</code></pre>
 <pre class="docs">Cooperatively wait for the child and return its exit status.</pre>
+</div>
+<div class="member">
+<h4>cancel <span class="kind">method</span></h4>
+<pre><code>fn cancel(&amp;self, grace_ms: i32) -&gt; i32</code></pre>
+<pre class="docs">Send SIGTERM, wait up to `grace_ms`, then SIGKILL. Returns the final
+status (128 + signal when terminated).</pre>
+</div>
+<div class="member">
+<h4>kill <span class="kind">method</span></h4>
+<pre><code>fn kill(&amp;self) -&gt; i32</code></pre>
+<pre class="docs">Send SIGKILL immediately and reap the child.</pre>
+</div>
+<div class="member">
+<h4>exit_code <span class="kind">method</span></h4>
+<pre><code>fn exit_code(&amp;self) -&gt; i32</code></pre>
+<pre class="docs">Exit code once the child has exited normally; -1 while running or after
+a signal.</pre>
+</div>
+<div class="member">
+<h4>termination_signal <span class="kind">method</span></h4>
+<pre><code>fn termination_signal(&amp;self) -&gt; i32</code></pre>
+<pre class="docs">Termination signal once exited; 0 for a normal exit, -1 while running.</pre>
+</div>
+<div class="member">
+<h4>is_running <span class="kind">method</span></h4>
+<pre><code>fn is_running(&amp;self) -&gt; bool</code></pre>
+<pre class="docs">Whether the child is still running (polls and reaps opportunistically).</pre>
 </div>
 <div class="member">
 <h4>free <span class="kind">method</span></h4>

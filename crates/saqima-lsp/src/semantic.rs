@@ -108,7 +108,8 @@ fn classify(token: &Token, index: &SymbolIndex) -> Option<(u32, u32)> {
         | TokenKind::Mut
         | TokenKind::Async
         | TokenKind::Unsafe
-        | TokenKind::Scope => Some((
+        | TokenKind::Scope
+        | TokenKind::Process => Some((
             TYPE_KEYWORD,
             if matches!(token.kind, TokenKind::Mut) {
                 MOD_MUTABLE

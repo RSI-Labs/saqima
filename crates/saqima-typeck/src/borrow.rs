@@ -434,7 +434,9 @@ impl<'a> Builder<'a> {
                 else_branch,
             } => self.emit_if(cond, then_block, else_branch.as_deref()),
             TypedExprKind::Match { scrutinee, arms } => self.emit_match(scrutinee, arms),
-            TypedExprKind::Block(block) | TypedExprKind::Scope { block } => {
+            TypedExprKind::Block(block)
+            | TypedExprKind::Scope { block }
+            | TypedExprKind::Process { block } => {
                 self.walk_block(block, false);
             }
             TypedExprKind::Cast { expr } | TypedExprKind::Await { expr } => {

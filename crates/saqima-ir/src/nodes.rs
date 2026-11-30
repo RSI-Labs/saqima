@@ -195,6 +195,9 @@ pub enum IrExprKind {
     Scope {
         block: IrBlock,
     },
+    Process {
+        block: IrBlock,
+    },
     Cast {
         expr: Box<IrExpr>,
     },
@@ -503,6 +506,9 @@ impl From<&TypedExprKind> for IrExprKind {
             },
             TypedExprKind::Block(block) => IrExprKind::Block(IrBlock::from(block)),
             TypedExprKind::Scope { block } => IrExprKind::Scope {
+                block: IrBlock::from(block),
+            },
+            TypedExprKind::Process { block } => IrExprKind::Process {
                 block: IrBlock::from(block),
             },
             TypedExprKind::Cast { expr } => IrExprKind::Cast {

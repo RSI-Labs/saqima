@@ -584,6 +584,9 @@ pub enum TypedExprKind {
     Scope {
         block: TypedBlock,
     },
+    Process {
+        block: TypedBlock,
+    },
     Cast {
         expr: Box<TypedExpr>,
     },
@@ -794,7 +797,9 @@ fn shift_expr(expr: &mut TypedExpr, delta: isize) {
             }
         }
         TypedExprKind::SpawnTask { call, .. } => shift_expr(call, delta),
-        TypedExprKind::Block(block) | TypedExprKind::Scope { block } => shift_block(block, delta),
+        TypedExprKind::Block(block)
+        | TypedExprKind::Scope { block }
+        | TypedExprKind::Process { block } => shift_block(block, delta),
         TypedExprKind::Return(value) => {
             if let Some(value) = value {
                 shift_expr(value, delta);

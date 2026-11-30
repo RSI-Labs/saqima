@@ -1,0 +1,197 @@
+diff --git a/crates/saqima-codegen-llvm/src/typed.rs b/crates/saqima-codegen-llvm/src/typed.rs
+index b799518..70fa25e 100644
+--- a/crates/saqima-codegen-llvm/src/typed.rs
++++ b/crates/saqima-codegen-llvm/src/typed.rs
+@@ -11410,6 +11589,87 @@ fn main() -> i32 {
+         assert_eq!(stdout, "7\n");
+     }
+ 
++    #[test]
++    fn structured_scope_parent_cancel_propagates() {
++        let (code, _) = run(r#"
++            module demo;
++            async fn child(flag: u64) -> i32 {
++                mutex_i32_set(flag, 1);
++                var i = 0;
++                while i < 1000000 {
++                    await yield_now();
++                    i = i + 1;
++                }
++                0
++            }
++            async fn work(flag: u64) -> i32 {
++                scope {
++                    let task = spawn(child(flag));
++                    1
++                }
++            }
++            fn main() -> i32 {
++                let flag = mutex_i32_new(0);
++                let task = spawn(work(flag));
++                while mutex_i32_get(flag) == 0 {
++                }
++                cancel(task);
++                mutex_i32_free(flag);
++                0
++            }
++            "#);
++        assert_eq!(code, 0);
++    }
++
++    #[test]
++    fn structured_scope_parent_cancel_runs_drop_glue() {
++        let (code, stdout) = run(r#"
++            module demo;
++            struct Guard { value: i32 }
++            impl Drop for Guard {
++                fn drop(&mut self) {
++                    println_str("dropped");
++                    println_i32(self.value);
++                }
++            }
++            async fn child(flag: u64) -> i32 {
++                let guard = Guard { value: 7 };
++                mutex_i32_set(flag, 1);
++                var i = 0;
++                while i < 1000000 {
++                    await yield_now();
++                    i = i + 1;
++                }
++                let _ = guard.value;
++                0
++            }
++            async fn work(flag: u64) -> i32 {
++                scope {
++                    let task = spawn(child(flag));
++                    1
++                }
++            }
++            fn main() -> i32 {
++                let flag = mutex_i32_new(0);
++                let task = spawn(work(flag));
++                while mutex_i32_get(flag) == 0 {
++                }
++                cancel(task);
++                mutex_i32_free(flag);
++                0
++            }
++            "#);
++        assert_eq!(code, 0);
++        assert!(
++            stdout.contains(
++                "dropped
++7
++"
++            ),
++            "{stdout:?}"
++        );
++    }
++
+     #[test]
+     fn structured_scope_returns_its_block_value() {
+         let (code, _) = run(r#"
+diff --git a/crates/saqima-driver/src/project.rs b/crates/saqima-driver/src/project.rs
+index 5aa61bb..1a17ec7 100644
+--- a/crates/saqima-driver/src/project.rs
++++ b/crates/saqima-driver/src/project.rs
+@@ -2745,6 +2745,100 @@ mod tests {
+         assert_eq!(result.status.code(), Some(42));
+     }
+ 
++    #[test]
++    fn builds_and_runs_cross_module_scope_join() {
++        let dir = tempfile::tempdir().unwrap();
++        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
++            .join("../../libs/saqima-network/src/network.sqi");
++        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
++        std::fs::write(
++            dir.path().join("main.sqi"),
++            r#"
++            module app.main;
++            import network;
++
++            async fn increment(m: MutexI32) {
++                mutex_increment(m, 40).await;
++            }
++
++            async fn parent(m: MutexI32) -> i32 {
++                scope {
++                    let task = spawn(increment(m));
++                    0
++                }
++            }
++
++            fn main() -> i32 {
++                let m = mutex_i32(0);
++                let task = spawn(parent(m));
++                var value = -1;
++                while value < 0 {
++                    value = task_try_result_i32(&task) as i32;
++                }
++                let ok = value == 0 && m.get() == 40;
++                m.free();
++                if ok { 42 } else { 1 }
++            }
++            "#,
++        )
++        .unwrap();
++        let project = Project::load(dir.path()).unwrap();
++        let output = dir.path().join("app");
++        let checked = project.build(&output, &options()).unwrap();
++        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
++        let result = Command::new(&output).output().unwrap();
++        assert_eq!(result.status.code(), Some(42));
++    }
++
++    #[test]
++    fn builds_and_runs_cross_module_scope_cancel() {
++        let dir = tempfile::tempdir().unwrap();
++        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
++            .join("../../libs/saqima-network/src/network.sqi");
++        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
++        std::fs::write(
++            dir.path().join("main.sqi"),
++            r#"
++            module app.main;
++            import network;
++
++            async fn spin(flag: MutexI32) {
++                flag.set(1);
++                var i = 0;
++                while i < 1000000 {
++                    await yield_now();
++                    i = i + 1;
++                }
++            }
++
++            async fn parent(flag: MutexI32) -> i32 {
++                scope {
++                    let task = spawn(spin(flag));
++                    0
++                }
++            }
++
++            fn main() -> i32 {
++                let flag = mutex_i32(0);
++                let task = spawn(parent(flag));
++                while flag.get() == 0 {
++                }
++                cancel(task);
++                let ok = flag.get() == 1;
++                flag.free();
++                if ok { 42 } else { 1 }
++            }
++            "#,
++        )
++        .unwrap();
++        let project = Project::load(dir.path()).unwrap();
++        let output = dir.path().join("app");
++        let checked = project.build(&output, &options()).unwrap();
++        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
++        let result = Command::new(&output).output().unwrap();
++        assert_eq!(result.status.code(), Some(42));
++    }
++
+     #[test]
+     fn builds_and_runs_cross_module_generic_spawn() {
+         let dir = tempfile::tempdir().unwrap();

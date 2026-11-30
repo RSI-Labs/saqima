@@ -2948,6 +2948,33 @@ impl Child {
   status
  }
 
+ /// Send SIGTERM, wait up to `grace_ms`, then SIGKILL. Returns the final
+ /// status (128 + signal when terminated).
+ pub fn cancel(&self, grace_ms: i32) -> i32 {
+  process_cancel(self.ptr, grace_ms)
+ }
+
+ /// Send SIGKILL immediately and reap the child.
+ pub fn kill(&self) -> i32 {
+  process_kill(self.ptr)
+ }
+
+ /// Exit code once the child has exited normally; -1 while running or after
+ /// a signal.
+ pub fn exit_code(&self) -> i32 {
+  process_exit_code(self.ptr)
+ }
+
+ /// Termination signal once exited; 0 for a normal exit, -1 while running.
+ pub fn termination_signal(&self) -> i32 {
+  process_termination_signal(self.ptr)
+ }
+
+ /// Whether the child is still running (polls and reaps opportunistically).
+ pub fn is_running(&self) -> bool {
+  process_is_running(self.ptr)
+ }
+
  pub fn free(self) {
   process_free(self.ptr);
  }
@@ -4173,6 +4200,48 @@ async fn mutex_i32_async_lock() {
  m.unlock();
  assert_eq_i32(m.get(), 1);
  m.free();
+}
+
+async fn scope_increment_task(m: MutexI32) {
+ mutex_increment(m, 10).await;
+}
+
+#[test]
+async fn scope_joins_spawned_tasks() {
+ let m = mutex_i32(0);
+ let _ = scope {
+  let _task = spawn(scope_increment_task(m));
+  0
+ };
+ assert_eq_i32(m.get(), 10);
+ m.free();
+}
+
+async fn scope_spin_task(flag: MutexI32) {
+ flag.set(1);
+ var i = 0;
+ while i < 1000000 {
+  await yield_now();
+  i = i + 1;
+ }
+}
+
+async fn scope_cancel_parent_task(flag: MutexI32) -> i32 {
+ scope {
+  let _task = spawn(scope_spin_task(flag));
+  0
+ }
+}
+
+#[test]
+fn scope_cancels_child_on_parent_cancel() {
+ let flag = mutex_i32(0);
+ let parent = spawn(scope_cancel_parent_task(flag));
+ while flag.get() == 0 {
+ }
+ cancel(parent);
+ assert_eq_i32(flag.get(), 1);
+ flag.free();
 }
 
 #[test]

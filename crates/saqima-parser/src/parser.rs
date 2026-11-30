@@ -1732,6 +1732,12 @@ impl Parser {
                 let span = Span::new(start, block.span.end);
                 Ok(Expr::Scope { block, span })
             }
+            TokenKind::Process => {
+                let start = self.bump().span.start;
+                let block = self.parse_block()?;
+                let span = Span::new(start, block.span.end);
+                Ok(Expr::Process { block, span })
+            }
             TokenKind::Async => {
                 let start = self.bump().span.start;
                 if self.eat(&TokenKind::Move) {
@@ -2108,6 +2114,7 @@ impl Parser {
                     | Expr::Block(_)
                     | Expr::AsyncBlock { .. }
                     | Expr::Scope { .. }
+                    | Expr::Process { .. }
             );
             if self.eat(&TokenKind::Semicolon) {
                 stmts.push(Stmt::Expr {

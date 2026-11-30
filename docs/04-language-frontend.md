@@ -226,6 +226,12 @@ let value = task.await;
 
 - `await` suspends the current task and never blocks the OS thread.
 - `spawn` returns a task handle.
+- `process { ... }` is a structured process scope: children spawned by
+  `spawn_process`/`process_spawn` inside the block are terminated and reaped
+  when the block exits.
+- `process_cancel(handle, grace_ms)`, `process_kill`, `process_exit_code`,
+  `process_termination_signal` and `process_is_running` expose lifecycle and
+  exit status.
 - Threads, channels, mutexes, semaphores and processes are library types with
   explicit capabilities.
 

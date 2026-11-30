@@ -1292,9 +1292,9 @@ fn collect_expr_dependencies(expr: &TypedExpr, module: &str, out: &mut BTreeSet<
                 collect_expr_dependencies(&arm.body, module, out);
             }
         }
-        TypedExprKind::Block(block) | TypedExprKind::Scope { block } => {
-            collect_block_dependencies(block, module, out)
-        }
+        TypedExprKind::Block(block)
+        | TypedExprKind::Scope { block }
+        | TypedExprKind::Process { block } => collect_block_dependencies(block, module, out),
         TypedExprKind::Return(value) => {
             if let Some(value) = value {
                 collect_expr_dependencies(value, module, out);
@@ -2746,6 +2746,100 @@ mod tests {
     }
 
     #[test]
+    fn builds_and_runs_cross_module_scope_join() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn increment(m: MutexI32) {
+                mutex_increment(m, 40).await;
+            }
+
+            async fn parent(m: MutexI32) -> i32 {
+                scope {
+                    let task = spawn(increment(m));
+                    0
+                }
+            }
+
+            fn main() -> i32 {
+                let m = mutex_i32(0);
+                let task = spawn(parent(m));
+                var value = -1;
+                while value < 0 {
+                    value = task_try_result_i32(&task) as i32;
+                }
+                let ok = value == 0 && m.get() == 40;
+                m.free();
+                if ok { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_scope_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn spin(flag: MutexI32) {
+                flag.set(1);
+                var i = 0;
+                while i < 1000000 {
+                    await yield_now();
+                    i = i + 1;
+                }
+            }
+
+            async fn parent(flag: MutexI32) -> i32 {
+                scope {
+                    let task = spawn(spin(flag));
+                    0
+                }
+            }
+
+            fn main() -> i32 {
+                let flag = mutex_i32(0);
+                let task = spawn(parent(flag));
+                while flag.get() == 0 {
+                }
+                cancel(task);
+                let ok = flag.get() == 1;
+                flag.free();
+                if ok { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
     fn builds_and_runs_cross_module_generic_spawn() {
         let dir = tempfile::tempdir().unwrap();
         let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3233,6 +3327,61 @@ mod tests {
                 let _ = remove_file("/tmp/saqima-network-owned-driver.txt");
 
                 if recv_ok && drop_ok { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_process_cancel_scope_and_exit_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn main() -> i32 {
+                let failed = spawn_process("/usr/bin/false", "");
+                let status = process_wait(failed).await;
+                let code = failed.exit_code();
+                let normal_signal = failed.termination_signal();
+                failed.free();
+
+                let sleeper = spawn_process("/bin/sleep", "5");
+                let cancel_status = sleeper.cancel(50);
+                let cancel_signal = sleeper.termination_signal();
+                let running = sleeper.is_running();
+                sleeper.free();
+
+                let scoped = process {
+                    let child = spawn_process("/bin/sleep", "5");
+                    child.pid()
+                };
+                let invalid = process_cancel(0, 10);
+                if status == 1
+                    && code == 1
+                    && normal_signal == 0
+                    && (cancel_status == 143 || cancel_status == 137)
+                    && (cancel_signal == 15 || cancel_signal == 9)
+                    && !running
+                    && scoped > 0
+                    && invalid == -1
+                {
+                    42
+                } else {
+                    1
+                }
             }
             "#,
         )

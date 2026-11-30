@@ -2554,6 +2554,51 @@ fn checks_async_drop_impl() {
 }
 
 #[test]
+fn accepts_process_scope_and_lifecycle_builtins() {
+    assert_ok(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            let cancelled = process {
+                let child = process_spawn("/bin/sleep", "5");
+                let cancelled = process_cancel(child, 20);
+                let running = process_is_running(child);
+                let code = process_exit_code(child);
+                let signal = process_termination_signal(child);
+                let killed = process_kill(child);
+                process_free(child);
+                cancelled + killed + code + signal + (if running { 1 } else { 0 })
+            };
+            cancelled
+        }
+        "#,
+    );
+}
+
+#[test]
+fn rejects_invalid_process_builtin_arguments() {
+    assert_error(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            process_cancel(1)
+        }
+        "#,
+        "SAQ1005",
+    );
+    assert_error(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            process_spawn();
+            0
+        }
+        "#,
+        "SAQ1005",
+    );
+}
+
+#[test]
 fn rejects_non_send_spawn_arguments() {
     assert_error(
         r#"

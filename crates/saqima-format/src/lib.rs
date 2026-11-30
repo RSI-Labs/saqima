@@ -842,6 +842,11 @@ impl Formatter {
                 PREC_ATOM,
                 parent,
             ),
+            Expr::Process { block, .. } => wrap(
+                format!("process {}", self.format_block(block, level)),
+                PREC_ATOM,
+                parent,
+            ),
             Expr::Await { expr, .. } => {
                 let base = self.format_expr_prec(expr, level, PREC_POSTFIX);
                 wrap(format!("{base}.await"), PREC_POSTFIX, parent)
