@@ -6,7 +6,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-use std::sync::{Arc, RwLock};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
@@ -15,7 +16,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use saqima_common::{hash_bytes, ContentHash};
-use saqima_package::{RegistryIndex, RegistryPackage};
+use saqima_package::{PublisherStore, RegistryIndex, RegistryPackage};
 use serde_json::json;
 use tracing::info;
 
@@ -60,6 +61,8 @@ pub struct RegistryState {
     index: Arc<RwLock<RegistryIndex>>,
     policy: RegistryPolicy,
     publishers: Arc<RwLock<PublisherPolicy>>,
+    /// Durable accounts, pinned keys and the transparency log.
+    publisher_store: Option<Arc<Mutex<PublisherStore>>>,
     blobs: Arc<RwLock<BTreeMap<String, Vec<u8>>>>,
 }
 
@@ -68,18 +71,58 @@ pub fn router(index: RegistryIndex) -> Router {
 }
 
 pub fn router_with_policy(index: RegistryIndex, policy: RegistryPolicy) -> Router {
+    router_with_publisher_store(index, policy, None).expect("registry router without a store")
+}
+
+/// Build a registry with an optional durable publisher store. The store path is
+/// opened at startup, seeded from preconfigured pins/revocations, and saved on
+/// every account/key change.
+pub fn router_with_publisher_store(
+    index: RegistryIndex,
+    policy: RegistryPolicy,
+    publisher_store: Option<PathBuf>,
+) -> anyhow::Result<Router> {
     let publishers = PublisherPolicy {
         pinned: policy.pinned.clone(),
         revoked_publishers: policy.revoked_publishers.clone(),
         revoked_keys: policy.revoked_keys.clone(),
     };
+    let publisher_store = match publisher_store {
+        Some(path) => {
+            let mut store = PublisherStore::open(&path)?;
+            let now = now_unix();
+            for (name, key) in &policy.pinned {
+                if store.account(name).is_none() {
+                    store.create_account(name, None, now)?;
+                }
+                let already = store
+                    .account(name)
+                    .is_some_and(|account| account.keys.iter().any(|k| &k.public_key == key));
+                if !already {
+                    store.add_key(name, key, now)?;
+                }
+            }
+            for name in &policy.revoked_publishers {
+                if !store.revoked_publishers.contains(name) {
+                    store.revoke_publisher(name, Some("registry policy"), now)?;
+                }
+            }
+            for key in &policy.revoked_keys {
+                store.revoke_public_key(key, Some("registry policy"), now)?;
+            }
+            store.save_to(&path)?;
+            Some(Arc::new(Mutex::new(store)))
+        }
+        None => None,
+    };
     let state = RegistryState {
         index: Arc::new(RwLock::new(index)),
         policy,
         publishers: Arc::new(RwLock::new(publishers)),
+        publisher_store,
         blobs: Arc::new(RwLock::new(BTreeMap::new())),
     };
-    Router::new()
+    Ok(Router::new()
         .route("/health", get(health))
         .route("/v1/index", get(get_index))
         .route("/v1/packages", get(get_index).post(publish))
@@ -87,8 +130,18 @@ pub fn router_with_policy(index: RegistryIndex, policy: RegistryPolicy) -> Route
         .route("/v1/publishers", get(list_publishers))
         .route("/v1/publishers/{name}/pin", post(pin_publisher))
         .route("/v1/publishers/{name}/revoke", post(revoke_publisher))
+        .route("/v1/publishers/{name}/rotate", post(rotate_publisher))
         .route("/v1/blobs/{hash}", put(put_blob).get(get_blob))
-        .with_state(state)
+        .route("/v1/publisher-accounts", get(list_publisher_accounts))
+        .route("/v1/publishers/transparency", get(transparency_log))
+        .with_state(state))
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
 }
 
 pub async fn run(bind: &str, index: RegistryIndex) -> anyhow::Result<()> {
@@ -107,6 +160,20 @@ pub async fn run_with_policy(
         "saqima registry listening"
     );
     axum::serve(listener, router_with_policy(index, policy)).await?;
+    Ok(())
+}
+
+/// Run the registry with a durable publisher store.
+pub async fn run_with_publisher_store(
+    bind: &str,
+    index: RegistryIndex,
+    policy: RegistryPolicy,
+    publisher_store: PathBuf,
+) -> anyhow::Result<()> {
+    let app = router_with_publisher_store(index, policy, Some(publisher_store))?;
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    info!(bind, "saqima registry listening");
+    axum::serve(listener, app).await?;
     Ok(())
 }
 
@@ -171,6 +238,32 @@ async fn publish(
             status: StatusCode::BAD_REQUEST,
             message: error.to_string(),
         })?;
+    if let (Some(store), Some(signature)) = (&state.publisher_store, &package.signature) {
+        let mut store = store.lock().map_err(|_| RegistryError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: "publisher store lock poisoned".to_string(),
+        })?;
+        let now = now_unix();
+        if state.policy.pin_first_use {
+            if store.account(&signature.publisher).is_none() {
+                store
+                    .create_account(&signature.publisher, None, now)
+                    .map_err(store_error)?;
+            }
+            let needs_key = store
+                .account(&signature.publisher)
+                .is_some_and(|account| account.keys.is_empty());
+            if needs_key {
+                store
+                    .add_key(&signature.publisher, &signature.public_key, now)
+                    .map_err(store_error)?;
+            }
+        }
+        store
+            .verify_package(&package, state.policy.require_signatures)
+            .map_err(store_error)?;
+        store.save().map_err(store_error)?;
+    }
     if let Some(signature) = &package.signature {
         let mut publishers = state.publishers.write().map_err(|_| RegistryError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -237,6 +330,17 @@ async fn publish(
         });
     }
     index.packages.push(package.clone());
+    drop(index);
+    if let (Some(store), Some(_)) = (&state.publisher_store, &package.signature) {
+        let mut store = store.lock().map_err(|_| RegistryError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: "publisher store lock poisoned".to_string(),
+        })?;
+        store
+            .record_package(&package, now_unix())
+            .map_err(store_error)?;
+        store.save().map_err(store_error)?;
+    }
     Ok((StatusCode::CREATED, Json(package)))
 }
 
@@ -316,6 +420,73 @@ async fn pin_publisher(
             message: format!("publisher `{name}` is revoked"),
         });
     }
+    if let Some(store) = &state.publisher_store {
+        let mut store = store.lock().map_err(|_| RegistryError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: "publisher store lock poisoned".to_string(),
+        })?;
+        if store.revoked_publishers.contains(&name) {
+            return Err(RegistryError {
+                status: StatusCode::BAD_REQUEST,
+                message: format!("publisher `{name}` is revoked"),
+            });
+        }
+        let now = now_unix();
+        if store.account(&name).is_none() {
+            store
+                .create_account(&name, None, now)
+                .map_err(store_error)?;
+        }
+        let already = store
+            .account(&name)
+            .is_some_and(|account| account.keys.iter().any(|k| k.public_key == key));
+        if !already {
+            store.add_key(&name, &key, now).map_err(store_error)?;
+        }
+        store.save().map_err(store_error)?;
+    }
+    publishers.pinned.insert(name, key);
+    Ok(Json(publishers.clone()))
+}
+
+async fn rotate_publisher(
+    State(state): State<RegistryState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<PinPublisherRequest>,
+) -> Result<Json<PublisherPolicy>, RegistryError> {
+    authorize_admin(&state, &headers)?;
+    let key = request.public_key.trim().to_ascii_lowercase();
+    if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(RegistryError {
+            status: StatusCode::BAD_REQUEST,
+            message: "public_key must be 32 bytes of lowercase/uppercase hex".to_string(),
+        });
+    }
+    let Some(store) = &state.publisher_store else {
+        return Err(RegistryError {
+            status: StatusCode::BAD_REQUEST,
+            message: "durable publisher store is not configured".to_string(),
+        });
+    };
+    let mut store = store.lock().map_err(|_| RegistryError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: "publisher store lock poisoned".to_string(),
+    })?;
+    if store.account(&name).is_none() {
+        return Err(RegistryError {
+            status: StatusCode::NOT_FOUND,
+            message: format!("publisher `{name}` has no account"),
+        });
+    }
+    store
+        .rotate_key(&name, &key, now_unix())
+        .map_err(store_error)?;
+    store.save().map_err(store_error)?;
+    let mut publishers = state.publishers.write().map_err(|_| RegistryError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: "publisher lock poisoned".to_string(),
+    })?;
     publishers.pinned.insert(name, key);
     Ok(Json(publishers.clone()))
 }
@@ -333,15 +504,76 @@ async fn revoke_publisher(
     })?;
     match request.and_then(|Json(request)| request.public_key) {
         Some(key) => {
-            publishers
-                .revoked_keys
-                .insert(key.trim().to_ascii_lowercase());
+            let key = key.trim().to_ascii_lowercase();
+            if let Some(store) = &state.publisher_store {
+                let mut store = store.lock().map_err(|_| RegistryError {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    message: "publisher store lock poisoned".to_string(),
+                })?;
+                store
+                    .revoke_public_key(&key, Some("registry revocation"), now_unix())
+                    .map_err(store_error)?;
+                store.save().map_err(store_error)?;
+            }
+            publishers.revoked_keys.insert(key);
         }
         None => {
+            if let Some(store) = &state.publisher_store {
+                let mut store = store.lock().map_err(|_| RegistryError {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    message: "publisher store lock poisoned".to_string(),
+                })?;
+                if !store.revoked_publishers.contains(&name) {
+                    store
+                        .revoke_publisher(&name, Some("registry revocation"), now_unix())
+                        .map_err(store_error)?;
+                    store.save().map_err(store_error)?;
+                }
+            }
             publishers.revoked_publishers.insert(name);
         }
     }
     Ok(Json(publishers.clone()))
+}
+
+fn store_error(error: saqima_package::PackageError) -> RegistryError {
+    RegistryError {
+        status: StatusCode::BAD_REQUEST,
+        message: error.to_string(),
+    }
+}
+
+async fn list_publisher_accounts(
+    State(state): State<RegistryState>,
+) -> Result<Json<serde_json::Value>, RegistryError> {
+    let Some(store) = &state.publisher_store else {
+        return Ok(Json(json!({ "accounts": {} })));
+    };
+    let store = store.lock().map_err(|_| RegistryError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: "publisher store lock poisoned".to_string(),
+    })?;
+    Ok(Json(json!({
+        "schema_version": store.schema_version,
+        "accounts": store.accounts,
+    })))
+}
+
+async fn transparency_log(
+    State(state): State<RegistryState>,
+) -> Result<Json<serde_json::Value>, RegistryError> {
+    let Some(store) = &state.publisher_store else {
+        return Ok(Json(json!({ "entries": [] })));
+    };
+    let store = store.lock().map_err(|_| RegistryError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: "publisher store lock poisoned".to_string(),
+    })?;
+    store.verify_log().map_err(store_error)?;
+    Ok(Json(json!({
+        "schema_version": store.schema_version,
+        "entries": store.log,
+    })))
 }
 
 async fn put_blob(
@@ -957,5 +1189,236 @@ mod tests {
         assert_eq!(response.status(), StatusCode::CREATED);
         let response = app.oneshot(publish_request(&package)).await.unwrap();
         assert_eq!(response.status(), StatusCode::CREATED);
+    }
+
+    async fn publish_package(app: Router, package: &RegistryPackage) -> StatusCode {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/packages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(package).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        response.status()
+    }
+
+    #[tokio::test]
+    async fn durable_publisher_store_pins_keys_and_survives_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("publishers.json");
+        let app =
+            router_with_publisher_store(index(), RegistryPolicy::default(), Some(path.clone()))
+                .unwrap();
+        assert_eq!(
+            publish_package(
+                app.clone(),
+                &signed_package("network", "2.0.0", "network-2")
+            )
+            .await,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            publish_package(
+                app.clone(),
+                &signed_package("network", "2.1.0", "network-3")
+            )
+            .await,
+            StatusCode::CREATED
+        );
+
+        let mut other = package("evil", "1.0.0", "evil-1");
+        PackageSigner::from_seed("alice", [4u8; 32])
+            .unwrap()
+            .sign_package(&mut other)
+            .unwrap();
+        assert_eq!(publish_package(app, &other).await, StatusCode::BAD_REQUEST);
+
+        let persisted = PublisherStore::open(&path).unwrap();
+        persisted.verify_log().unwrap();
+        let account = persisted.account("alice").expect("durable account");
+        assert_eq!(account.keys.len(), 1);
+        assert_eq!(
+            persisted
+                .log
+                .iter()
+                .filter(|entry| entry.action == "package-published")
+                .count(),
+            2
+        );
+
+        let restarted =
+            router_with_publisher_store(index(), RegistryPolicy::default(), Some(path)).unwrap();
+        let response = restarted
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/publisher-accounts")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let accounts: serde_json::Value = body_json(response).await;
+        assert_eq!(
+            accounts["accounts"]["alice"]["keys"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let restarted = router_with_publisher_store(
+            index(),
+            RegistryPolicy::default(),
+            Some(directory.path().join("publishers.json")),
+        )
+        .unwrap();
+        let response = restarted
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/publishers/transparency")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let log: serde_json::Value = body_json(response).await;
+        assert!(log["entries"].as_array().unwrap().len() >= 4);
+    }
+
+    #[tokio::test]
+    async fn durable_revocation_blocks_later_publishes_and_is_logged() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("publishers.json");
+        let policy = RegistryPolicy {
+            admin_token: Some("admin-secret".to_string()),
+            ..RegistryPolicy::default()
+        };
+        let app = router_with_publisher_store(index(), policy, Some(path.clone())).unwrap();
+        assert_eq!(
+            publish_package(
+                app.clone(),
+                &signed_package("network", "2.0.0", "network-2")
+            )
+            .await,
+            StatusCode::CREATED
+        );
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/publishers/alice/revoke")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer admin-secret")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            publish_package(app, &signed_package("network", "2.1.0", "network-3")).await,
+            StatusCode::BAD_REQUEST
+        );
+
+        let store = PublisherStore::open(&path).unwrap();
+        assert!(store.revoked_publishers.contains("alice"));
+        assert!(store
+            .account("alice")
+            .unwrap()
+            .keys
+            .iter()
+            .all(|key| !key.is_active()));
+        assert_eq!(store.log.last().unwrap().action, "publisher-revoked");
+        store.verify_log().unwrap();
+    }
+
+    #[tokio::test]
+    async fn durable_store_rejects_unknown_publishers_when_first_use_is_disabled() {
+        let directory = tempfile::tempdir().unwrap();
+        let policy = RegistryPolicy {
+            pin_first_use: false,
+            ..RegistryPolicy::default()
+        };
+        let app = router_with_publisher_store(
+            index(),
+            policy,
+            Some(directory.path().join("publishers.json")),
+        )
+        .unwrap();
+        assert_eq!(
+            publish_package(app, &signed_package("network", "2.0.0", "network-2")).await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_rotation_retires_the_old_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("publishers.json");
+        let policy = RegistryPolicy {
+            admin_token: Some("admin-secret".to_string()),
+            ..RegistryPolicy::default()
+        };
+        let app = router_with_publisher_store(index(), policy, Some(path.clone())).unwrap();
+        assert_eq!(
+            publish_package(
+                app.clone(),
+                &signed_package("network", "2.0.0", "network-2")
+            )
+            .await,
+            StatusCode::CREATED
+        );
+        let next = PackageSigner::from_seed("alice", [11u8; 32]).unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/publishers/alice/rotate")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer admin-secret")
+                    .body(Body::from(
+                        serde_json::json!({ "public_key": next.public_key_hex() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let mut new_package = package("network", "2.1.0", "network-3");
+        next.sign_package(&mut new_package).unwrap();
+        assert_eq!(
+            publish_package(app.clone(), &new_package).await,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            publish_package(app, &signed_package("network", "2.2.0", "network-4")).await,
+            StatusCode::BAD_REQUEST
+        );
+
+        let store = PublisherStore::open(&path).unwrap();
+        let account = store.account("alice").unwrap();
+        assert_eq!(account.keys.len(), 2);
+        assert!(!account.keys[0].is_active());
+        assert!(account.keys[1].is_active());
+        assert_eq!(account.keys[1].rotation, 1);
+        store.verify_log().unwrap();
+    }
+
+    #[test]
+    fn malformed_publisher_store_is_reported_at_startup() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("publishers.json");
+        std::fs::write(&path, b"not-json").unwrap();
+        assert!(
+            router_with_publisher_store(index(), RegistryPolicy::default(), Some(path)).is_err()
+        );
     }
 }

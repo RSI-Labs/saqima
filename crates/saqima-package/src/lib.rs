@@ -5,6 +5,7 @@
 
 mod cache;
 mod graph;
+mod publisher;
 mod resolver;
 mod signing;
 
@@ -15,6 +16,10 @@ pub use cache::{
     vendor_packages, vendor_packages_with_blobs, PackageCache, VendorBundle, VendorReport,
 };
 pub use graph::{PackageGraph, PackageInvalidation, PackageNode};
+pub use publisher::{
+    key_id, PublisherAccount, PublisherKey, PublisherStore, TransparencyEntry,
+    PUBLISHER_STORE_SCHEMA,
+};
 pub use resolver::{
     resolve_manifest, PackageSignature, RegistryArtifact, RegistryIndex, RegistryPackage,
 };

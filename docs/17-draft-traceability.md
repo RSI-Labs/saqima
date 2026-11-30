@@ -52,7 +52,7 @@ Status values:
 | L91 | module checksum = source files + filenames | docs/05, 06, ADR-0005 | changed: InterfaceHash + ImplHash + ActionKey |
 | L93 | transitive deps cached, reference graph, GC | docs/06, 07, crates/saqima-db | done (artifact_deps + reachability) |
 | L95–97 | per-client optimization level | docs/06, 16 | changed: small profile set; bitcode cache later |
-| L99–101 | source/binary packages with target metadata | docs/05, 09, crates/saqima-abi | package metadata/signing/vendoring, registry HTTP/blob transport and binary artifact vendoring done; multi-artifact target/optimization selection done; vendor platform filtering pending |
+| L99–101 | source/binary packages with target metadata | docs/05, 09, crates/saqima-abi | package metadata/signing/vendoring, durable publisher accounts/rotation/transparency, registry HTTP/blob transport and binary artifact vendoring done; multi-artifact target/optimization selection done; vendor platform filtering pending |
 | L103–105 | OS/arch/compiler defaults | docs/05, 09 | target model done; "latest" default rejected |
 | L107 | server download strategy | docs/07, 09 | planned |
 | L109–111 | client delete reports | docs/07, 08 | done (DELETE client/roots); reconcile planned |

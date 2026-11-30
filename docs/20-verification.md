@@ -3949,7 +3949,29 @@ The registry now pins Ed25519 publisher keys:
 - a later package from the same publisher with another key is rejected;
 - startup pins can be fixed with `--pin PUBLISHER=KEY`;
 - `--revoke-publisher` / `--revoke-key` reject identities;
-- `--registry-admin-token` protects live pin/revoke endpoints.
+- `--registry-admin-token` protects live pin/revoke endpoints;
+- `--publisher-store PATH` enables durable accounts, key rotation and a
+  hash-chained transparency log.
+
+### Durable accounts, rotation and transparency
+
+`PublisherStore` persists accounts/keys/log atomically. Accepted publishes pin
+the embedded key, later packages must use the pinned key, and verification uses
+the pinned key rather than trusting the embedded one. `POST
+/v1/publishers/{name}/rotate` retires active keys and pins the next generation.
+`GET /v1/publisher-accounts` and `GET /v1/publishers/transparency` expose the
+durable state; the log chains BLAKE3 payload hashes and is verified on read.
+
+```text
+$ saq registry --bind 127.0.0.1:18811 --index examples/registry.toml \
+    --publisher-store /tmp/saqima-publisher-e2e/publishers.json \
+    --registry-admin-token admin-secret
+$ curl -X POST .../v1/publishers/alice/pin ... {"public_key":"1111..."}
+$ curl .../v1/publisher-accounts
+account_keys 1
+$ curl .../v1/publishers/transparency
+log_actions ['account-created', 'key-added']
+```
 
 ### CLI evidence
 
@@ -3975,9 +3997,14 @@ registry: pinned=1 revoked_publishers=1 revoked_keys=0
 
 ```text
 $ cargo test -p saqima-registry --quiet
-running 8 tests
-........
-test result: ok. 8 passed
+running 15 tests
+...............
+test result: ok. 15 passed
+
+$ cargo test -p saqima-package --quiet publisher
+running 5 tests
+.....
+test result: ok. 5 passed
 ```
 
 Coverage:
@@ -3985,6 +4012,11 @@ Coverage:
 - `publish_pins_the_first_key_and_rejects_key_changes`
 - `revoked_publishers_and_keys_are_rejected`
 - `admin_pin_and_revoke_require_a_token`
+- `durable_publisher_store_pins_keys_and_survives_restart`
+- `durable_revocation_blocks_later_publishes_and_is_logged`
+- `durable_rotation_retires_the_old_key`
+- `durable_store_rejects_unknown_publishers_when_first_use_is_disabled`
+- `malformed_publisher_store_is_reported_at_startup`
 
 The first test publishes with key A, then re-signs the same publisher with key B
 and asserts HTTP 400 plus the pinned key in `GET /v1/publishers`. The second
@@ -3992,9 +4024,10 @@ checks revoked publisher and revoked key rejection. The third checks 401
 without the admin token, successful pin with it, key-mismatch rejection, and
 live revocation visibility.
 
-Limitations: pins and revocations are process-local unless supplied at startup;
-there is no durable publisher account database, rotation grace period,
-transparency log, or cross-registry key distribution.
+Limitations: rotation retires the old key immediately (no overlap/grace
+window); the transparency log is a local append-only file with no public mirror
+or cross-registry distribution. Interface signatures still do not consult the
+package publisher store.
 
 ## 4aq. Registry artifact blob transport
 

@@ -270,9 +270,41 @@ POST /v1/publishers/{name}/pin     {"public_key":"..."}
 POST /v1/publishers/{name}/revoke  {} | {"public_key":"..."}
 ```
 
-Limitations: pins live in registry memory unless supplied as startup flags; there
-is no durable publisher account database, rotation grace period, transparency
-log or cross-registry key distribution.
+### Durable publisher accounts and transparency
+
+`saqima_package::PublisherStore` persists publisher accounts, pinned keys,
+rotation generations and a hash-chained transparency log. The registry can open
+one with `router_with_publisher_store(index, policy, Some(path))` or
+`run_with_publisher_store`; the file is written atomically after every accepted
+publish, pin, rotation or revocation.
+
+```text
+account: name, display_name, keys[]
+key:     key_id, public_key, rotation, created_at, revoked_at?, reason?
+log:     sequence, action, publisher, key_id, public_key, subject,
+         recorded_at, previous, hash
+```
+
+- The first accepted package pins its publisher key (when `pin_first_use` is
+  on). Later packages must name the same pinned key.
+- Verification uses the **pinned** key, not the embedded key, so replacing the
+  signature key fails even if the new signature is internally valid.
+- `rotate_key` revokes active keys and pins the next generation; `revoke_key`
+  and `revoke_publisher` are durable and immediately block later publishes.
+- Log entries chain with BLAKE3 over the canonical payload and the previous
+  hash. `verify_log()` rejects reordering, tampering and broken links.
+- Preconfigured `--pin` and `--revoke-*` values are seeded into the store at
+  startup, so a restart keeps the same decisions.
+
+Registry endpoints:
+
+```text
+GET  /v1/publisher-accounts       {schema_version, accounts}
+GET  /v1/publishers/transparency  {schema_version, entries[]}
+```
+
+Rotation grace periods, cross-registry key distribution and a public
+append-only mirror remain future work.
 
 ### Persistent package cache
 

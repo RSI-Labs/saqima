@@ -462,6 +462,9 @@ enum Command {
         /// Bearer token required by pin/revoke admin endpoints.
         #[arg(long, env = "SAQIMA_REGISTRY_ADMIN_TOKEN")]
         registry_admin_token: Option<String>,
+        /// Durable publisher accounts, pinned keys and transparency log.
+        #[arg(long)]
+        publisher_store: Option<PathBuf>,
     },
     /// Run the language server over stdin/stdout.
     Lsp,
@@ -1070,6 +1073,7 @@ async fn main() -> Result<()> {
             revoked_publishers,
             revoked_keys,
             registry_admin_token,
+            publisher_store,
         } => {
             let text = std::fs::read_to_string(&index)
                 .with_context(|| format!("reading {}", index.display()))?;
@@ -1098,7 +1102,12 @@ async fn main() -> Result<()> {
                     .collect(),
                 admin_token: registry_admin_token,
             };
-            saqima_registry::run_with_policy(&bind, registry, policy).await
+            match publisher_store {
+                Some(path) => {
+                    saqima_registry::run_with_publisher_store(&bind, registry, policy, path).await
+                }
+                None => saqima_registry::run_with_policy(&bind, registry, policy).await,
+            }
         }
         Command::Lsp => {
             saqima_lsp::run_stdio()?;

@@ -212,7 +212,7 @@ impl RegistryIndex {
     }
 }
 
-fn signing_payload(
+pub(crate) fn signing_payload(
     package: &RegistryPackage,
     publisher: &str,
     public_key: &str,
