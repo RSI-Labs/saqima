@@ -1599,6 +1599,27 @@ entry:
                     if let IrExprKind::Await { expr } = &expr.kind {
                         self.emit_async_await(expr, ctx)?;
                     } else {
+                        // Overwriting an initialized local must destroy the old
+                        // value before the new value is stored. `x = x` is a
+                        // move, not an overwrite, so it keeps the ownership bit.
+                        if let IrExprKind::Assign { target, value } = &expr.kind {
+                            if let IrExprKind::Local(id) = &target.kind {
+                                let same_local = matches!(&value.kind, IrExprKind::Local(source) if source == id);
+                                if !same_local {
+                                    if let (Some(bit), Some((slot, ty))) = (
+                                        ctx.drop_bits.get(id).copied(),
+                                        self.locals.get(id).cloned(),
+                                    ) {
+                                        let mask = self.new_temp();
+                                        self.out.push_str(&format!(
+                                            "  {mask} = load i32, ptr {}\n",
+                                            ctx.flags
+                                        ));
+                                        self.emit_drop_plan(&slot, &ty, &ctx.flags, &mask, bit)?;
+                                    }
+                                }
+                            }
+                        }
                         self.gen_expr(expr)?;
                         if let IrExprKind::Assign { target, .. } = &expr.kind {
                             if let IrExprKind::Local(id) = &target.kind {
@@ -8271,6 +8292,32 @@ mod tests {
             "#);
         assert_eq!(code, 0);
         assert_eq!(stdout, "41\n42\n");
+    }
+
+    #[test]
+    fn assigning_over_a_local_drops_the_old_value() {
+        let (code, stdout) = run(r#"
+            module demo;
+            struct Resource { value: i32 }
+            impl Drop for Resource {
+                async fn drop(&mut self) {
+                    println_i32(self.value);
+                }
+            }
+            async fn work() -> i32 {
+                var value = Resource { value: 1 };
+                value = Resource { value: 2 };
+                await yield_now();
+                1
+            }
+            fn main() -> i32 {
+                let task = spawn(work());
+                let _ = await task;
+                0
+            }
+            "#);
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "1\n2\n");
     }
 
     #[test]

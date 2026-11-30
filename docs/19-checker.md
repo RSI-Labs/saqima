@@ -952,8 +952,9 @@ Limitations:
 - a partial move (`let inner = outer.inner`) clears the whole owner's bit, so
   other droppable fields of the partially moved struct are conservatively not
   dropped (they are never dropped twice);
-- assignment that overwrites an existing droppable field/local does not yet run
-  the old value's destructor;
+- assigning over a droppable *local* drops the old value first; assigning over
+  a droppable struct/enum *field* still overwrites it without running the old
+  field's destructor;
 - the async-drop ABI is internal and not part of the stable boundary.
 
 ### Runtime and executor

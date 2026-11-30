@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 565
+total tests: 566
 ```
 
 Coverage includes:
@@ -2778,6 +2778,7 @@ The same `40/41` output occurs for:
 - `impl<T> Drop for Wrapper<T>` runs for `Wrapper<i32>`;
 - two locals drop in reverse declaration order (`2` then `1`);
 - a moved struct field is not dropped again with the remaining owner;
+- assigning a new value over an initialized local drops the old value first;
 - result drop glue is generated and `_result` clears the result ownership bit
   (verified in emitted LLVM IR).
 
@@ -2878,6 +2879,7 @@ Coverage:
 - `enum_payload_async_drop_glue_runs_for_the_active_variant`
 - `generic_enum_payload_async_drop_is_instantiated`
 - `moving_a_field_clears_the_owner_ownership_flag`
+- `assigning_over_a_local_drops_the_old_value`
 - `result_async_drop_glue_is_generated`
 - `builds_and_runs_cross_module_async_drop`
 - `builds_and_runs_cross_module_local_async_drop`
@@ -2888,8 +2890,8 @@ asserts `40`/`41`; the second completes a task containing a generic `Drop` local
 and a struct field with an async destructor, asserting both run.
 
 Limitations: a partial move clears the whole owner's flag, so other droppable
-fields are conservatively not dropped; overwriting an existing droppable
-field/local does not run the old value's destructor. The async-drop ABI is internal, not a stable boundary.
+fields are conservatively not dropped; assigning over a droppable struct/enum
+field still overwrites it without running the old field's destructor. The async-drop ABI is internal, not a stable boundary.
 
 ## 4ah. Worker sandboxing and resource-aware scheduling
 
@@ -3647,7 +3649,7 @@ running 2 tests
 test result: ok. 2 passed
 
 $ cargo test --workspace --quiet
-tests=565
+tests=566
 ```
 
 `old-trait-lib.smi.json` (producer `0.0.9`) declares `Point`, trait `Show`
@@ -4047,7 +4049,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 27 workspace crates
-~58,000 lines of Rust
+~58,200 lines of Rust
 ```
 
 ## 7. What this does not prove
