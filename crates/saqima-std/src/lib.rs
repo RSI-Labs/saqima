@@ -1,11 +1,12 @@
 //! Standard library modules.
 //!
-//! `math`, `io` and `time` have real Rust implementations alongside their
-//! compiled Saqima modules; `collections` and the remaining surfaces are still
-//! planned. The crate also re-exports the runtime primitives.
+//! `core`, `math`, `io` and `time` have real Rust implementations alongside
+//! their compiled Saqima modules; `collections` and the remaining surfaces are
+//! still planned. The crate also re-exports the runtime primitives.
 
 pub use saqima_runtime::{block_on, CapabilitySet, EffectContext, Runtime};
 
+pub mod core;
 pub mod io;
 pub mod math;
 pub mod time;

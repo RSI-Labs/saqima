@@ -138,6 +138,47 @@ fn checks_enums_and_match() {
 }
 
 #[test]
+fn checks_methods_on_generic_enums() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        enum Maybe<T> { None, Some(T) }
+        impl<T> Maybe<T> {
+            fn is_some(self) -> bool {
+                match self {
+                    Maybe::Some(_) => true,
+                    Maybe::None => false,
+                }
+            }
+        }
+        fn main() -> i32 {
+            let some: Maybe<i32> = Maybe::Some(42);
+            let none: Maybe<i32> = Maybe::None;
+            if some.is_some() && !none.is_some() { 42 } else { 1 }
+        }
+        "#,
+    );
+    assert!(program.methods.keys().any(|key| key.ends_with("::is_some")));
+}
+
+#[test]
+fn checks_expected_type_propagation_into_enum_variants() {
+    assert_ok(
+        r#"
+        module demo;
+        enum PairResult<T, E> { Ok(T), Err(E) }
+        fn main() -> i32 {
+            let good: PairResult<i32, i32> = PairResult::Ok(42);
+            match good {
+                PairResult::Ok(inner) => inner,
+                PairResult::Err(error) => error,
+            }
+        }
+        "#,
+    );
+}
+
+#[test]
 fn checks_generic_function_inference() {
     let program = assert_ok(
         r#"

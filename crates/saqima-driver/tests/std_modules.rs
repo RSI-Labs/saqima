@@ -49,6 +49,61 @@ fn builds_and_runs_std_time_module() {
 }
 
 #[test]
+fn builds_and_runs_std_core_module() {
+    let dir = tempfile::tempdir().unwrap();
+    let library =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../libs/saqima-std/src/core.sqi");
+    std::fs::copy(library, dir.path().join("core.sqi")).unwrap();
+    std::fs::write(
+        dir.path().join("main.sqi"),
+        r#"
+        module app.main;
+        import core;
+
+        fn main() -> i32 {
+            let some_a: Option<i32> = Option::Some(42);
+            let none_b: Option<i32> = Option::None;
+            let some_c: Option<i32> = Option::Some(42);
+            let none_d: Option<i32> = Option::None;
+            let some_e: Option<i32> = Option::Some(42);
+
+            let ok_a: Result<i32, i32> = Result::Ok(42);
+            let err_b: Result<i32, i32> = Result::Err(9);
+            let ok_c: Result<i32, i32> = Result::Ok(42);
+            let err_d: Result<i32, i32> = Result::Err(9);
+            let ok_e: Result<i32, i32> = Result::Ok(42);
+            let err_f: Result<i32, i32> = Result::Err(9);
+            let a = some_a.is_some();
+            let b = none_b.is_none();
+            let value = some_c.unwrap_or(0);
+            let fallback = none_d.unwrap_or(7);
+            let unwrapped = some_e.unwrap();
+
+            let c = ok_a.is_ok();
+            let d = err_b.is_err();
+            let ok_value = ok_c.unwrap_or(0);
+            let err_value = err_d.unwrap_or(7);
+            let unwrapped_result = ok_e.unwrap();
+            if a && b && value == 42 && fallback == 7 && unwrapped == 42
+                && c && d && ok_value == 42 && err_value == 7 && unwrapped_result == 42
+            {
+                42
+            } else {
+                1
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let project = Project::load(dir.path()).unwrap();
+    let output = dir.path().join("app");
+    let checked = project.build(&output, &options()).unwrap();
+    assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+    let result = Command::new(&output).output().unwrap();
+    assert_eq!(result.status.code(), Some(42));
+}
+
+#[test]
 fn builds_and_runs_std_io_module() {
     let dir = tempfile::tempdir().unwrap();
     let library =

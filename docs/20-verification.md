@@ -5391,3 +5391,60 @@ Limitations: `File::close` is explicit (no `Drop` glue in the Saqima module);
 only the four most recent line payloads stay stable; `collections` is still
 planned.
 
+## 4bl. Generic enum methods and `std.core`
+
+`libs/saqima-std/src/core.sqi` now defines real `Option<T>` and `Result<T, E>`
+library types (not compiler magic) with methods:
+
+```text
+Option<T>:  is_some, is_none, unwrap_or, unwrap
+Result<T,E>: is_ok, is_err, unwrap_or, unwrap
+```
+
+Two compiler fixes were required:
+
+1. **Methods on enums.** `collect_methods` previously rejected any `impl`
+   whose target was not a struct (`impl target ... is not a struct`). It now
+   accepts `Ty::Enum`/`Ty::Generic` enum heads and stores their methods through
+   the same `method_defs` table as struct methods.
+2. **Expected type propagation into calls.** `check_expr` passed `None` as the
+   expected type for every `Expr::Call`, so `Result<T, E>` could not infer the
+   parameter not present in the variant payload. It now forwards `expected`,
+   which lets `let value: Result<i32, i32> = Result::Ok(42)` infer both
+   parameters.
+
+`crates/saqima-std/src/core.rs` re-exports Rust `Option`/`Result` and mirrors
+the helper surface with `option_is_some`, `option_unwrap_or`, `result_is_ok`
+and `result_unwrap_or`.
+
+### Evidence
+
+```text
+$ cargo test -p saqima-std --quiet
+running 8 tests
+........
+test result: ok. 8 passed
+
+$ cargo test -p saqima-driver --test std_modules --quiet
+running 3 tests
+...
+test result: ok. 3 passed   # core, io and time project tests
+
+$ cargo test -p saqima-typeck --quiet
+running 147 tests
+...
+test result: ok. 147 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+running 119 tests
+...
+test result: ok. 119 passed
+```
+
+The compiled core test exercises every method on fresh `Option`/`Result`
+values: `is_some`, `is_none`, `unwrap_or` on both variants, and `unwrap`.
+
+Limitations: methods consume `self` (reference-receiver matching on generic
+enums is not lowered yet), so a value cannot be checked and then unwrapped;
+`?` propagation and `ok`/`err` conversions are not implemented.
+

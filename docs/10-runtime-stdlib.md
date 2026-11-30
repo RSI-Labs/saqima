@@ -239,7 +239,7 @@ executor_shutdown()  -> i32   stop/cancel/join; returns dropped states
 | reactor/timer | implemented: `poll(2)` readiness for TCP/Unix streams + millisecond timer primitive |
 | task-level async drop | implemented (cancel/await/shutdown destroys state) |
 | user-defined async destructors (`impl Drop { async fn drop }`) | implemented for live parameters/locals/results (path-insensitive move analysis) |
-| stdlib modules | `std.math`, `std.io` and `std.time` have real Rust implementations and compiled `.sqi` modules; `collections` remains planned |
+| stdlib modules | `std.core`, `std.math`, `std.io` and `std.time` have real Rust implementations and compiled `.sqi` modules; `collections` remains planned |
 | panic strategy | `--panic unwind` (exit 101) and `--panic abort` (SIGABRT), including worker-task propagation |
 | allocator interface | implemented: system/tracking modes, fail-after injection, hook table, arena and pointer access helpers |
 | process APIs + structured process scopes | implemented |
@@ -304,6 +304,13 @@ so they exit 101 in unwind mode and abort in abort mode.
 
 ## Standard library modules
 
+- `core`: `libs/saqima-std/src/core.sqi` defines `Option<T>` and
+  `Result<T, E>` with `is_some`, `is_none`, `unwrap_or`, `unwrap`, `is_ok`,
+  `is_err`. Methods are declared in `impl<T> Option<T>` and
+  `impl<T, E> Result<T, E>` blocks; enum methods now go through the same
+  checker/codegen path as struct methods. The Rust surface re-exports
+  `Option`/`Result` plus `option_is_some`, `option_unwrap_or`,
+  `result_is_ok` and `result_unwrap_or`.
 - `math`: `crates/saqima-std/src/math.rs` and
   `libs/saqima-std/src/math.sqi` provide `gcd`, `lcm`, `is_prime`, `clamp`
   and `abs`.
@@ -320,6 +327,10 @@ so they exit 101 in unwind mode and abort in abort mode.
 Project-level tests import and exercise each compiled module. Other std
 modules (`collections`, ...) remain planned. Consecutive file/TCP line reads
 keep the four most recent payloads stable; older payloads are overwritten.
+
+Limitations: `Option`/`Result` methods consume `self`, so a value cannot be
+checked and then unwrapped; matching through `&Option<T>`/`&Result<T, E>` is
+not lowered correctly yet. `?` propagation for `Result` is not implemented.
 
 ## Structured concurrency scopes
 

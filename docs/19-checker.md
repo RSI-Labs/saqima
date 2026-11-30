@@ -1071,7 +1071,7 @@ executor_shutdown()  explicit shutdown, returns dropped states
 
 - AST, parser and interface extraction: implemented.
 - Name resolution: implemented for module-local names.
-- Type checking: implemented for primitives, structs, enums, methods, static
+- Type checking: implemented for primitives, structs, enums, methods on structs and enums, static
   traits, generics and the executable expression subset.
 - Effects: declared/inferred sets with public enforcement, handler masking,
   runtime `handle` dispatch and stackful multi-shot continuations; aggregate

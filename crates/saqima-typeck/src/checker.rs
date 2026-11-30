@@ -1052,13 +1052,13 @@ impl TypeChecker {
             let impl_generics = generic_names(&block.generics);
             let self_type = self.resolve_type(&block.self_ty, &impl_generics);
             let type_name = match &self_type {
-                Ty::Struct(name) | Ty::Generic(name, _) => name.clone(),
+                Ty::Struct(name) | Ty::Enum(name) | Ty::Generic(name, _) => name.clone(),
                 Ty::Error => continue,
                 other => {
                     self.error(
                         "SAQ1014",
                         format!(
-                            "methods are only supported on structs, found `{}`",
+                            "methods are only supported on structs and enums, found `{}`",
                             other.display()
                         ),
                         block.self_ty.span(),
@@ -1066,10 +1066,10 @@ impl TypeChecker {
                     continue;
                 }
             };
-            if !self.structs.contains_key(&type_name) {
+            if !self.structs.contains_key(&type_name) && !self.enums.contains_key(&type_name) {
                 self.error(
                     "SAQ1001",
-                    format!("impl target `{type_name}` is not a struct"),
+                    format!("impl target `{type_name}` is not a struct or enum"),
                     block.self_ty.span(),
                 );
                 continue;
@@ -2893,7 +2893,7 @@ impl TypeChecker {
         match expr {
             Expr::Literal(literal) => self.check_literal(literal, expected),
             Expr::Path(path) => self.check_path(path, expected),
-            Expr::Call { callee, args, span } => self.check_call(callee, args, *span, None),
+            Expr::Call { callee, args, span } => self.check_call(callee, args, *span, expected),
             Expr::Binary { op, lhs, rhs, span } => self.check_binary(*op, lhs, rhs, *span),
             Expr::Unary { op, expr, span } => self.check_unary(*op, expr, *span),
             Expr::Assign {
