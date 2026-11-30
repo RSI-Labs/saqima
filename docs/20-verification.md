@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 698
+total tests: 701
 ```
 
 Coverage includes:
@@ -4497,9 +4497,9 @@ pointers, function values and non-`Send` `dyn` values are rejected.
 
 ```text
 $ cargo test -p saqima-codegen-llvm --quiet structured_scope
-running 4 tests
-....
-test result: ok. 4 passed
+running 5 tests
+.....
+test result: ok. 5 passed
 
 $ cargo test -p saqima-typeck --quiet send_spawn
 running 2 tests
@@ -4516,16 +4516,18 @@ Coverage:
 - `structured_scope_returns_its_block_value`
 - `structured_scope_parent_cancel_propagates`
 - `structured_scope_parent_cancel_runs_drop_glue`
+- `structured_scope_await_and_mid_suspension_cancel`
 - `rejects_non_send_spawn_arguments`
 - `accepts_send_spawn_arguments_and_scopes`
 
 `scripts/check.sh` builds `examples/scope.sqi`, runs it and asserts the scoped
 task printed `7`.
 
-Limitations: normal scope exit joins children and parent cancellation at scope
-exit cancels/reaps them, but cancellation while the parent is suspended inside a
-scope body and `await` inside a scope block are not yet handled; `Send` is a
-conservative syntactic/field check, not a full auto-trait/negative-impl system.
+Limitations: normal scope exit joins children; `await` inside scope bodies is
+lowered and the scope handle persists across suspension points, and parent
+cancellation while suspended cancels/reaps the children. `await` inside
+`if`/`match`/`for` scope bodies is still not lowered; `Send` is a conservative
+syntactic/field check, not a full auto-trait/negative-impl system.
 
 ## 4ax. Server/client audit and hardening
 
