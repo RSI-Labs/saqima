@@ -78,7 +78,8 @@ CREATE TABLE build_actions (
     required_capabilities TEXT NOT NULL DEFAULT '',
     min_cpus INTEGER NOT NULL DEFAULT 0,
     min_memory_mb INTEGER NOT NULL DEFAULT 0,
-    require_sandbox INTEGER NOT NULL DEFAULT 0
+    require_sandbox INTEGER NOT NULL DEFAULT 0,
+    priority INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE workers (
@@ -99,7 +100,7 @@ CREATE TABLE workers (
 );
 ```
 
-`schema_meta` records `schema_version = 5`; opening an earlier database adds the
+`schema_meta` records `schema_version = 6`; opening an earlier database adds the
 new worker/action columns with their conservative defaults.
 
 Indexes cover content hash, artifact state, root artifact/owner/expiry, reverse
@@ -336,7 +337,7 @@ with a different local cache gets a shared build.
 ### Actions
 
 ```http
-POST /v1/actions          {"action_key":"...","requirements":{"capabilities":["arm64"],"min_cpus":4,"min_memory_mb":4096,"sandbox":true}}
+POST /v1/actions          {"action_key":"...","priority":"interactive","requirements":{"capabilities":["arm64"],"min_cpus":4,"min_memory_mb":4096,"sandbox":true}}
 GET  /v1/actions/{key}
 GET  /v1/actions?limit=50
 POST /v1/actions/{key}/start     {"worker_id":"..."}  (legacy)

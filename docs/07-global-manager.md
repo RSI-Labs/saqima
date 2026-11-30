@@ -215,6 +215,9 @@ GET    /v1/package-references                 [{name,version,clients}]
 - waiters are reference-counted;
 - priority classes: interactive (LSP), foreground (build), background (GC,
   prewarm);
+- priority classes: `interactive`, `foreground` and `background`; claims are
+  ordered by priority, then age. A deduplicated action keeps the highest
+  priority requested by any waiter;
 - resource-aware admission: the scheduler checks declared CPU, memory,
   capabilities and sandbox support, not just a max concurrency number;
 - queued actions carry `ActionRequirements`; a worker only claims an action

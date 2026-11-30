@@ -63,7 +63,7 @@ Status values:
 | L135 | database for clients/deps | docs/15, crates/saqima-db | done (SQLite) |
 | L137 | request handling + one compile per module | docs/07, crates/saqima-build/db | changed: ActionKey single-flight |
 | L139 | server config file | docs/08, 15 | partial (CLI flags) |
-| L141–143 | actions, workers, local/remote execution | docs/07, 20 | action queue, worker registry, resource-aware claim/lease/heartbeat/complete, sandboxed remote source build, blocked-action diagnostics, per-host quotas and opt-in live-pressure admission done; priority preemption/push notifications pending |
+| L141–143 | actions, workers, local/remote execution | docs/07, 20 | action queue, worker registry, resource-aware claim/lease/heartbeat/complete, sandboxed remote source build, blocked-action diagnostics, per-host quotas, opt-in live-pressure admission and priority ordering done; preemption/push notifications pending |
 | L145 | web UI | docs/11, 14 | read-only dashboard implemented; full UI P5 |
 | L147 | logging system | docs/12 | planned (structured logs) |
 | L149 | cache size and log size limits | docs/07, 12 | quotas/watermarks designed |
@@ -103,7 +103,7 @@ Status values:
 | Part XVII | diagnostics/LSP/agent interface | docs/03, 11, crates/saqima-lsp | diagnostics, JSON-RPC, formatting, lint quick fixes, definition/completion/rename, hover/signature help, semantic tokens, workspace index/references and cooperative mid-request cancellation done; completion resolve pending |
 | Part XVIII | runtime/platform | docs/10, crates/saqima-runtime | block_on done |
 | Part XIX | versioning | docs/05, crates/saqima-common | constants done |
-| Part XX | testing/conformance | docs/13 | 570 tests; full conformance suites planned |
+| Part XX | testing/conformance | docs/13 | 571 tests; full conformance suites planned |
 | Part XXI | example program | examples/hello.sqi | subset done |
 | Part XXII | roadmap | docs/14 | done |
 | Part XXIII | decisions/deferred | docs/16 | done |

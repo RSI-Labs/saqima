@@ -19,7 +19,8 @@ use saqima_codegen_llvm::{
     compile_ir_text_to_executable, CodegenBackend, CodegenOptions, OptLevel, StubBackend,
 };
 use saqima_common::{
-    hash_bytes, hash_canonical_json, ActionRequirements, ContentHash, WorkerResources,
+    hash_bytes, hash_canonical_json, ActionPriority, ActionRequirements, ContentHash,
+    WorkerResources,
 };
 use saqima_db::ClientKind;
 use saqima_dbg::{DebugBuildOptions, DebugSession};
@@ -62,6 +63,9 @@ struct RemoteRequirementsArgs {
     /// Require a worker that executes actions in a sandbox.
     #[arg(long)]
     require_sandbox: bool,
+    /// Scheduler priority: background, foreground or interactive.
+    #[arg(long, value_enum, default_value_t = PriorityArg::Foreground)]
+    priority: PriorityArg,
 }
 
 impl RemoteRequirementsArgs {
@@ -82,6 +86,28 @@ impl RemoteRequirementsArgs {
             .validate()
             .map_err(|message| anyhow::anyhow!("invalid remote requirements: {message}"))?;
         Ok(requirements)
+    }
+
+    fn priority(&self) -> ActionPriority {
+        self.priority.into_action()
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, Default)]
+enum PriorityArg {
+    Background,
+    #[default]
+    Foreground,
+    Interactive,
+}
+
+impl PriorityArg {
+    fn into_action(self) -> ActionPriority {
+        match self {
+            Self::Background => ActionPriority::Background,
+            Self::Foreground => ActionPriority::Foreground,
+            Self::Interactive => ActionPriority::Interactive,
+        }
     }
 }
 
@@ -729,6 +755,7 @@ async fn main() -> Result<()> {
             &optimization,
             thin_lto,
             &requirements.to_requirements()?,
+            requirements.priority(),
             backend,
             output.as_deref(),
             emit_ir,
@@ -751,6 +778,7 @@ async fn main() -> Result<()> {
             &optimization,
             thin_lto,
             &requirements.to_requirements()?,
+            requirements.priority(),
             BackendArg::Llvm,
             None,
             false,
@@ -1370,6 +1398,7 @@ fn run_build(
     optimization: &str,
     thin_lto: bool,
     requirements: &ActionRequirements,
+    priority: ActionPriority,
     backend: BackendArg,
     output_path: Option<&std::path::Path>,
     emit_ir: bool,
@@ -1555,10 +1584,11 @@ fn run_build(
                         compiler.fingerprint.as_string(),
                     )
                     .with_requirements(requirements.clone());
-                    manager.queue_action_with_requirements(
+                    manager.queue_action_with_priority(
                         &action_key_hex,
                         Some(&spec.encode()),
                         requirements,
+                        priority,
                     )?;
                     if requirements.is_empty() {
                         println!("remote action: queued ({action_key_hex})");
@@ -3911,6 +3941,7 @@ mod tests {
             "debug",
             true,
             &ActionRequirements::default(),
+            ActionPriority::Foreground,
             BackendArg::Llvm,
             None,
             false,
@@ -3927,6 +3958,7 @@ mod tests {
             "release",
             true,
             &ActionRequirements::default(),
+            ActionPriority::Foreground,
             BackendArg::Stub,
             None,
             false,
@@ -4107,6 +4139,7 @@ mod tests {
             min_cpus: 2,
             min_memory_mb: 0,
             require_sandbox: true,
+            priority: PriorityArg::Foreground,
         };
         assert!(invalid.to_requirements().is_err());
         let invalid = RemoteRequirementsArgs {
@@ -4114,6 +4147,7 @@ mod tests {
             min_cpus: 0,
             min_memory_mb: 0,
             require_sandbox: false,
+            priority: PriorityArg::Foreground,
         };
         assert!(invalid.to_requirements().is_err());
 
@@ -4122,6 +4156,7 @@ mod tests {
             min_cpus: 4,
             min_memory_mb: 4096,
             require_sandbox: true,
+            priority: PriorityArg::Foreground,
         };
         let requirements = args.to_requirements().unwrap();
         assert_eq!(requirements.capabilities, vec!["arm64"]);
@@ -4190,6 +4225,7 @@ mod tests {
                 "release",
                 false,
                 &ActionRequirements::default(),
+                ActionPriority::Foreground,
                 BackendArg::Llvm,
                 Some(&client_output),
                 false,

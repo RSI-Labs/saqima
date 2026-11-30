@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use saqima_common::{ActionRequirements, WorkerPressure, WorkerResources};
+use saqima_common::{ActionPriority, ActionRequirements, WorkerPressure, WorkerResources};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -169,6 +169,8 @@ pub struct ActionRecord {
     pub error: Option<String>,
     #[serde(default)]
     pub requirements: ActionRequirements,
+    #[serde(default)]
+    pub priority: ActionPriority,
 }
 
 /// Why a queued action could not be claimed by a worker, with the admission
@@ -320,9 +322,10 @@ impl Database {
             "require_sandbox",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        self.ensure_column("build_actions", "priority", "INTEGER NOT NULL DEFAULT 1")?;
         self.conn.execute(
-            "INSERT INTO schema_meta(key, value) VALUES('schema_version', '5')
-             ON CONFLICT(key) DO UPDATE SET value = '5'",
+            "INSERT INTO schema_meta(key, value) VALUES('schema_version', '6')
+             ON CONFLICT(key) DO UPDATE SET value = '6'",
             [],
         )?;
         Ok(())
@@ -832,11 +835,12 @@ impl Database {
         now: Timestamp,
         payload: Option<&str>,
     ) -> Result<QueueOutcome> {
-        self.queue_action_with_requirements(
+        self.queue_action_with_priority(
             action_key,
             now,
             payload,
             &ActionRequirements::default(),
+            ActionPriority::Foreground,
         )
     }
 
@@ -849,6 +853,25 @@ impl Database {
         now: Timestamp,
         payload: Option<&str>,
         requirements: &ActionRequirements,
+    ) -> Result<QueueOutcome> {
+        self.queue_action_with_priority(
+            action_key,
+            now,
+            payload,
+            requirements,
+            ActionPriority::Foreground,
+        )
+    }
+
+    /// Queue with explicit scheduling priority. A deduplicated action keeps
+    /// the highest priority requested by any waiter.
+    pub fn queue_action_with_priority(
+        &mut self,
+        action_key: &str,
+        now: Timestamp,
+        payload: Option<&str>,
+        requirements: &ActionRequirements,
+        priority: ActionPriority,
     ) -> Result<QueueOutcome> {
         let mut requirements = requirements.clone();
         requirements.normalize();
@@ -876,6 +899,7 @@ impl Database {
                      min_cpus = ?4,
                      min_memory_mb = ?5,
                      require_sandbox = ?6,
+                     priority = MAX(priority, ?7),
                      state = CASE WHEN state = 'failed' THEN 'queued' ELSE state END,
                      error = CASE WHEN state = 'failed' THEN NULL ELSE error END,
                      worker_id = CASE WHEN state = 'failed' THEN NULL ELSE worker_id END,
@@ -889,7 +913,8 @@ impl Database {
                     capabilities,
                     min_cpus,
                     min_memory_mb,
-                    require_sandbox
+                    require_sandbox,
+                    priority.as_i64()
                 ],
             )?;
             Ok(QueueOutcome::Deduplicated)
@@ -899,8 +924,9 @@ impl Database {
             self.conn.execute(
                 "INSERT INTO build_actions(
                      action_key, state, created_at, waiters, payload,
-                     required_capabilities, min_cpus, min_memory_mb, require_sandbox
-                 ) VALUES(?1, 'queued', ?2, 1, ?3, ?4, ?5, ?6, ?7)",
+                     required_capabilities, min_cpus, min_memory_mb, require_sandbox,
+                     priority
+                 ) VALUES(?1, 'queued', ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     action_key,
                     now,
@@ -908,7 +934,8 @@ impl Database {
                     capabilities,
                     min_cpus,
                     min_memory_mb,
-                    require_sandbox
+                    require_sandbox,
+                    priority.as_i64()
                 ],
             )?;
             Ok(QueueOutcome::New)
@@ -1012,10 +1039,11 @@ impl Database {
                 "SELECT action_key, state, worker_id, created_at,
                         started_at, finished_at, waiters, payload,
                         lease_expires_at, attempts, error,
-                        required_capabilities, min_cpus, min_memory_mb, require_sandbox
+                        required_capabilities, min_cpus, min_memory_mb, require_sandbox,
+                        priority
                  FROM build_actions
                  WHERE state = 'queued'
-                 ORDER BY created_at ASC, rowid ASC",
+                 ORDER BY priority DESC, created_at ASC, rowid ASC",
             )?;
             let rows = statement.query_map([], action_from_row)?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -1164,7 +1192,8 @@ impl Database {
                 "SELECT action_key, state, worker_id, created_at,
                         started_at, finished_at, waiters, payload,
                         lease_expires_at, attempts, error,
-                        required_capabilities, min_cpus, min_memory_mb, require_sandbox
+                        required_capabilities, min_cpus, min_memory_mb, require_sandbox,
+                        priority
                  FROM build_actions WHERE action_key = ?1",
                 params![action_key],
                 action_from_row,
@@ -1178,7 +1207,8 @@ impl Database {
             "SELECT action_key, state, worker_id, created_at,
                     started_at, finished_at, waiters, payload,
                     lease_expires_at, attempts, error,
-                    required_capabilities, min_cpus, min_memory_mb, require_sandbox
+                    required_capabilities, min_cpus, min_memory_mb, require_sandbox,
+                    priority
              FROM build_actions ORDER BY created_at DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], action_from_row)?;
@@ -1382,6 +1412,7 @@ fn action_from_row(row: &Row<'_>) -> rusqlite::Result<ActionRecord> {
         attempts: row.get::<_, i64>(9)? as u32,
         error: row.get(10)?,
         requirements: requirements_from_row_at(row, 11)?,
+        priority: ActionPriority::from_i64(row.get::<_, i64>(15)?),
     })
 }
 
@@ -1566,7 +1597,8 @@ CREATE TABLE IF NOT EXISTS build_actions (
     required_capabilities TEXT NOT NULL DEFAULT '',
     min_cpus INTEGER NOT NULL DEFAULT 0,
     min_memory_mb INTEGER NOT NULL DEFAULT 0,
-    require_sandbox INTEGER NOT NULL DEFAULT 0
+    require_sandbox INTEGER NOT NULL DEFAULT 0,
+    priority INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS workers (
@@ -1743,6 +1775,70 @@ mod tests {
             .unwrap();
         assert_eq!(db.release_client(&client.id).unwrap(), 2);
         assert_eq!(db.root_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn claims_follow_priority_then_age() {
+        let mut db = Database::open_in_memory().unwrap();
+        let worker = db
+            .register_worker_with_resources(
+                "remote",
+                "http://worker",
+                &[],
+                &WorkerResources::default(),
+                100,
+                60,
+            )
+            .unwrap();
+        let requirements = ActionRequirements::default();
+        db.queue_action_with_priority(
+            "background",
+            101,
+            None,
+            &requirements,
+            ActionPriority::Background,
+        )
+        .unwrap();
+        db.queue_action_with_priority(
+            "foreground",
+            102,
+            None,
+            &requirements,
+            ActionPriority::Foreground,
+        )
+        .unwrap();
+        db.queue_action_with_priority(
+            "interactive",
+            103,
+            None,
+            &requirements,
+            ActionPriority::Interactive,
+        )
+        .unwrap();
+        assert_eq!(
+            db.claim_action_report(&worker.id, 104, 60)
+                .unwrap()
+                .action
+                .unwrap()
+                .action_key,
+            "interactive"
+        );
+        assert_eq!(
+            db.claim_action_report(&worker.id, 105, 60)
+                .unwrap()
+                .action
+                .unwrap()
+                .action_key,
+            "foreground"
+        );
+        assert_eq!(
+            db.claim_action_report(&worker.id, 106, 60)
+                .unwrap()
+                .action
+                .unwrap()
+                .action_key,
+            "background"
+        );
     }
 
     #[test]

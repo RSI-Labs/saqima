@@ -17,8 +17,8 @@ pub use hash::{
     HashParseError,
 };
 pub use scheduling::{
-    normalize_capabilities, normalize_capability, validate_capability, ActionRequirements,
-    WorkerPressure, WorkerResources,
+    normalize_capabilities, normalize_capability, validate_capability, ActionPriority,
+    ActionRequirements, WorkerPressure, WorkerResources,
 };
 pub use span::Span;
 pub use version::{

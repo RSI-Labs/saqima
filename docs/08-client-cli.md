@@ -168,7 +168,9 @@ the deterministic stub path for cache experiments. Async functions are executed
 as resumable state machines in v0; synchronous callers use an inline poll
 bridge and async callers propagate `Pending`. `--server`
 enables shared action lookup and publication through the Global Manager.
-Worker control-plane endpoints accept an optional bearer token
+Remote builds accept `--priority` (`background`, `foreground`, `interactive`);
+the manager orders claims by priority then age. Worker control-plane endpoints
+accept an optional bearer token
 (`--worker-token` on the server, `--token` or `SAQIMA_WORKER_TOKEN` on the
 worker). Without a configured server token the manager runs in open development
 mode.

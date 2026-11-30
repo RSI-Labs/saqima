@@ -9,7 +9,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use saqima_cas::{CasError, ContentAddressedStore};
-use saqima_common::{ActionRequirements, ContentHash, WorkerPressure, WorkerResources};
+use saqima_common::{
+    ActionPriority, ActionRequirements, ContentHash, WorkerPressure, WorkerResources,
+};
 use saqima_db::{ActionRecord, ClaimReport, ClientKind, ClientPackageRecord, PackageReference};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -223,6 +225,17 @@ pub trait GlobalManager {
     ) -> Result<(), ClientError> {
         let _ = requirements;
         self.queue_action(action_key, payload)
+    }
+
+    /// Queue an action with an explicit scheduler priority.
+    fn queue_action_with_priority(
+        &self,
+        action_key: &str,
+        payload: Option<&str>,
+        requirements: &ActionRequirements,
+        _priority: ActionPriority,
+    ) -> Result<(), ClientError> {
+        self.queue_action_with_requirements(action_key, payload, requirements)
     }
 
     /// Claim with admission diagnostics. Managers that do not implement the
@@ -582,6 +595,23 @@ impl GlobalManager for HttpGlobalManager {
             "action_key": action_key,
             "payload": payload,
             "requirements": requirements,
+        });
+        ureq::post(&self.url("/v1/actions")).send_json(payload)?;
+        Ok(())
+    }
+
+    fn queue_action_with_priority(
+        &self,
+        action_key: &str,
+        payload: Option<&str>,
+        requirements: &ActionRequirements,
+        priority: ActionPriority,
+    ) -> Result<(), ClientError> {
+        let payload = serde_json::json!({
+            "action_key": action_key,
+            "payload": payload,
+            "requirements": requirements,
+            "priority": priority.as_str(),
         });
         ureq::post(&self.url("/v1/actions")).send_json(payload)?;
         Ok(())

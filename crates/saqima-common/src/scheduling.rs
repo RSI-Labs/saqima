@@ -58,6 +58,47 @@ impl Default for WorkerResources {
     }
 }
 
+/// Scheduling priority for queued build actions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionPriority {
+    Background = 0,
+    #[default]
+    Foreground = 1,
+    Interactive = 2,
+}
+
+impl ActionPriority {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "background" | "bg" | "low" => Some(Self::Background),
+            "foreground" | "normal" | "default" => Some(Self::Foreground),
+            "interactive" | "high" => Some(Self::Interactive),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Background => "background",
+            Self::Foreground => "foreground",
+            Self::Interactive => "interactive",
+        }
+    }
+
+    pub fn as_i64(self) -> i64 {
+        self as i64
+    }
+
+    pub fn from_i64(value: i64) -> Self {
+        match value {
+            0 => Self::Background,
+            2 => Self::Interactive,
+            _ => Self::Foreground,
+        }
+    }
+}
+
 /// Live pressure reported by a worker heartbeat.
 ///
 /// `load_percent` is the host load average scaled by 100 (load 2.5 -> 250).

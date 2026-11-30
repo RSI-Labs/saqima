@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 570
+total tests: 571
 ```
 
 Coverage includes:
@@ -3650,7 +3650,7 @@ running 2 tests
 test result: ok. 2 passed
 
 $ cargo test --workspace --quiet
-tests=570
+tests=571
 ```
 
 `old-trait-lib.smi.json` (producer `0.0.9`) declares `Point`, trait `Show`
@@ -4026,6 +4026,32 @@ Limitations: package references are metadata only; they do not trigger
 source/binary fetching, module-level references, package-level GC or automatic
 pin release beyond the existing client-owned roots.
 
+## 4as. Scheduler priority classes
+
+Queued actions carry `background`, `foreground` or `interactive` priority.
+Claims sort by `priority DESC, created_at ASC`; a deduplicated action keeps the
+highest priority requested by any waiter.
+
+```text
+$ saq build examples/hello.sqi --remote --server ... \
+    --priority interactive
+```
+
+### Evidence
+
+```text
+$ cargo test -p saqima-db --quiet claims_follow_priority
+running 1 test
+.
+test result: ok. 1 passed
+```
+
+The test queues background, foreground and interactive actions in that order and
+asserts claims return interactive, foreground, background.
+
+Limitations: priority changes ordering only; it does not preempt a running
+lower-priority action. Worker push/callback notifications are also pending.
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -4129,7 +4155,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 27 workspace crates
-~58,200 lines of Rust
+~58,500 lines of Rust
 ```
 
 ## 7. What this does not prove

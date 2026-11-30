@@ -14,7 +14,9 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use saqima_cas::ContentAddressedStore;
-use saqima_common::{hash_bytes, ActionRequirements, ContentHash, WorkerPressure, WorkerResources};
+use saqima_common::{
+    hash_bytes, ActionPriority, ActionRequirements, ContentHash, WorkerPressure, WorkerResources,
+};
 use saqima_db::{
     now_unix, ActionRecord, ArtifactRecord, ClaimReport, ClientKind, ClientPackageRecord,
     ClientRecord, Database, GcReport, PackageReference, QueueOutcome, RootKind, Stats,
@@ -321,6 +323,9 @@ pub struct QueueActionRequest {
     /// CPU/memory/capability/sandbox admission requirements.
     #[serde(default)]
     pub requirements: ActionRequirements,
+    /// `background`, `foreground` or `interactive`.
+    #[serde(default)]
+    pub priority: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -800,13 +805,23 @@ async fn queue_action(
     requirements
         .validate()
         .map_err(|message| ApiError::bad_request("invalid_requirements", message))?;
+    let priority = match request.priority.as_deref() {
+        Some(value) => ActionPriority::parse(value).ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid_priority",
+                format!("unknown action priority `{value}`"),
+            )
+        })?,
+        None => ActionPriority::Foreground,
+    };
     let outcome = {
         let mut db = lock_db(&state)?;
-        db.queue_action_with_requirements(
+        db.queue_action_with_priority(
             &request.action_key,
             now_unix(),
             request.payload.as_deref(),
             &requirements,
+            priority,
         )?
     };
     let outcome = match outcome {
