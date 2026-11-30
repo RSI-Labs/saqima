@@ -4,13 +4,14 @@
 //! small: clients register, renew leases, publish content-addressed artifacts,
 //! create roots, and run reconciliation-based GC.
 
-use std::path::PathBuf;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
+use axum::middleware::{self, Next};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use saqima_cas::ContentAddressedStore;
@@ -43,6 +44,12 @@ pub struct ServerConfig {
     pub max_actions_per_host: Option<u32>,
     /// Whether live load/memory pressure blocks claims.
     pub enforce_pressure: bool,
+    /// Whether pin roots are accepted. Disabling lets GC reclaim everything
+    /// that is not otherwise referenced.
+    pub pins_enabled: bool,
+    /// Whether GC keeps a trash window before purging. Disabling purges
+    /// unreferenced artifacts immediately.
+    pub trash_enabled: bool,
     /// Grace after a client becomes suspect before its references are released.
     pub suspect_grace_secs: i64,
     /// Maximum CAS bytes; GC purges trash until the limit holds.
@@ -67,6 +74,8 @@ pub struct ServerConfigFile {
     pub worker_token: Option<String>,
     pub max_actions_per_host: Option<u32>,
     pub enforce_pressure: Option<bool>,
+    pub pins_enabled: Option<bool>,
+    pub trash_enabled: Option<bool>,
     pub suspect_grace_secs: Option<i64>,
     pub max_cache_bytes: Option<u64>,
     pub log_file: Option<PathBuf>,
@@ -115,6 +124,12 @@ impl ServerConfig {
         if let Some(value) = file.enforce_pressure {
             self.enforce_pressure = value;
         }
+        if let Some(value) = file.pins_enabled {
+            self.pins_enabled = value;
+        }
+        if let Some(value) = file.trash_enabled {
+            self.trash_enabled = value;
+        }
         if let Some(value) = file.suspect_grace_secs {
             self.suspect_grace_secs = value;
         }
@@ -145,6 +160,8 @@ impl Default for ServerConfig {
             worker_token: None,
             max_actions_per_host: None,
             enforce_pressure: false,
+            pins_enabled: true,
+            trash_enabled: true,
             suspect_grace_secs: 300,
             max_cache_bytes: None,
             log_file: None,
@@ -224,12 +241,30 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/workers/{id}/claim-report", post(claim_action_report))
         .route("/v1/reconcile", post(reconcile))
         .route("/v1/gc", post(run_gc))
+        .layer(middleware::from_fn(log_request))
         .with_state(state)
+}
+
+async fn log_request(request: Request, next: Next) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_string();
+    let started = std::time::Instant::now();
+    let response = next.run(request).await;
+    info!(%method, %path, status = response.status().as_u16(), elapsed_ms = started.elapsed().as_millis() as u64, "request");
+    response
 }
 
 pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
     let state = AppState::new(config.clone())?;
+    let dispatch_state = state.clone();
     let app = router(state);
+    tokio::spawn(async move {
+        loop {
+            let state = dispatch_state.clone();
+            let _ = tokio::task::spawn_blocking(move || dispatch_callbacks_once(&state)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+    });
     let listener = tokio::net::TcpListener::bind(&config.bind).await?;
     info!(bind = %config.bind, "saqima global manager listening");
     axum::serve(listener, app).await?;
@@ -428,6 +463,9 @@ pub struct QueueActionRequest {
     /// Optional HTTP(S) URL notified on completion/failure.
     #[serde(default)]
     pub callback_url: Option<String>,
+    /// Bearer token sent with the callback.
+    #[serde(default)]
+    pub callback_token: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -739,6 +777,19 @@ async fn register_client(
             "root_path must not be empty",
         ));
     }
+    if request.kind == ClientKind::Remote
+        && request
+            .endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|endpoint| !endpoint.is_empty())
+            .is_none()
+    {
+        return Err(ApiError::bad_request(
+            "missing_remote_endpoint",
+            "remote clients must provide an endpoint",
+        ));
+    }
     let now = now_unix();
     let mut db = lock_db(&state)?;
     let client = db.register_client(
@@ -871,6 +922,12 @@ async fn add_root(
                 .unwrap_or(state.config.default_root_ttl_secs)
         }
     };
+    if request.kind == RootKind::Pin && !state.config.pins_enabled {
+        return Err(ApiError::bad_request(
+            "pins_disabled",
+            "pin roots are disabled by server configuration",
+        ));
+    }
     let mut db = lock_db(&state)?;
     if db.artifact(&request.artifact_id)?.is_none() {
         return Err(ApiError::not_found(
@@ -878,6 +935,7 @@ async fn add_root(
             format!("artifact `{}`", request.artifact_id),
         ));
     }
+    db.restore_artifact(&request.artifact_id)?;
     let root_id = db.add_root(
         request.kind,
         &request.owner_id,
@@ -927,6 +985,16 @@ async fn queue_action(
             ));
         }
     }
+    if request
+        .callback_token
+        .as_deref()
+        .is_some_and(|token| token.len() > 512)
+    {
+        return Err(ApiError::bad_request(
+            "invalid_callback_token",
+            "callback_token must be at most 512 characters",
+        ));
+    }
     let priority = match request.priority.as_deref() {
         Some(value) => ActionPriority::parse(value).ok_or_else(|| {
             ApiError::bad_request(
@@ -945,6 +1013,7 @@ async fn queue_action(
             &requirements,
             priority,
             callback_url,
+            request.callback_token.as_deref(),
         )?
     };
     let outcome = match outcome {
@@ -1027,7 +1096,8 @@ async fn complete_action(
         let action = db
             .action(&key)?
             .ok_or_else(|| ApiError::not_found("action_not_found", format!("action `{key}`")))?;
-        schedule_callback(&action);
+        drop(db);
+        schedule_callback(&state, &action);
         return Ok(Json(action));
     };
     let Some(worker_id) = request.worker_id else {
@@ -1069,7 +1139,8 @@ async fn complete_action(
         request.success,
         request.error.as_deref(),
     )?;
-    schedule_callback(&action);
+    drop(db);
+    schedule_callback(&state, &action);
     Ok(Json(action))
 }
 
@@ -1198,7 +1269,7 @@ async fn package_references(
     Ok(Json(db.package_references()?))
 }
 
-fn schedule_callback(action: &ActionRecord) {
+fn schedule_callback(state: &AppState, action: &ActionRecord) {
     let Some(url) = action.callback_url.clone() else {
         return;
     };
@@ -1210,31 +1281,91 @@ fn schedule_callback(action: &ActionRecord) {
         "error": action.error,
         "finished_at": action.finished_at,
         "priority": action.priority.as_str(),
-    });
+    })
+    .to_string();
+    if let Ok(mut db) = state.db.lock() {
+        let _ = db.enqueue_callback(
+            &action.action_key,
+            &url,
+            action.callback_token.as_deref(),
+            &payload,
+            now_unix(),
+        );
+    }
+    let state = state.clone();
     tokio::spawn(async move {
-        let _ = tokio::task::spawn_blocking(move || deliver_callback(&url, &payload)).await;
+        let _ = tokio::task::spawn_blocking(move || dispatch_callbacks_once(&state)).await;
     });
 }
 
-fn deliver_callback(url: &str, payload: &serde_json::Value) -> Result<(), String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(std::time::Duration::from_secs(2))
-        .build();
-    let mut last_error = String::new();
-    for attempt in 0..3 {
-        match agent.post(url).send_json(payload.clone()) {
-            Ok(_) => return Ok(()),
-            Err(error) => {
-                last_error = error.to_string();
-                if attempt < 2 {
-                    std::thread::sleep(std::time::Duration::from_millis(
-                        100 * (attempt + 1) as u64,
-                    ));
-                }
+fn dispatch_callbacks_once(state: &AppState) {
+    let due = take_due_callbacks(state);
+    let mut reschedule = false;
+    for delivery in due {
+        let url = delivery.url.clone();
+        let token = delivery.token.clone();
+        let payload = delivery.payload.clone();
+        let result = deliver_callback_once(&url, token.as_deref(), &payload);
+        if finish_callback(state, &delivery, result) {
+            reschedule = true;
+        }
+    }
+    if reschedule {
+        let state = state.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            dispatch_callbacks_once(&state);
+        });
+    }
+}
+
+fn take_due_callbacks(state: &AppState) -> Vec<saqima_db::CallbackDelivery> {
+    let Ok(db) = state.db.lock() else {
+        return Vec::new();
+    };
+    db.due_callbacks(now_unix(), 16).unwrap_or_default()
+}
+
+fn finish_callback(
+    state: &AppState,
+    delivery: &saqima_db::CallbackDelivery,
+    result: Result<(), String>,
+) -> bool {
+    let Ok(mut db) = state.db.lock() else {
+        return false;
+    };
+    let now = now_unix();
+    match result {
+        Ok(()) => {
+            let _ = db.complete_callback(delivery.id, now);
+            false
+        }
+        Err(error) => {
+            let attempts = delivery.attempts + 1;
+            if attempts >= 5 {
+                let _ = db.fail_callback(delivery.id, &error);
+                false
+            } else {
+                let backoff = i64::from(attempts.min(4));
+                let _ = db.retry_callback(delivery.id, now + backoff, &error);
+                true
             }
         }
     }
-    Err(last_error)
+}
+
+fn deliver_callback_once(url: &str, token: Option<&str>, payload: &str) -> Result<(), String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(2))
+        .build();
+    let mut request = agent.post(url).set("content-type", "application/json");
+    if let Some(token) = token {
+        request = request.set("authorization", &format!("Bearer {token}"));
+    }
+    request
+        .send_string(payload)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 fn authorize_worker(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
@@ -1409,6 +1540,7 @@ async fn list_workers(
 async fn reconcile(State(state): State<AppState>) -> Result<Json<ReconcileResponse>, ApiError> {
     let now = now_unix();
     let mut db = lock_db(&state)?;
+    refresh_client_reports(&mut db, now)?;
     let suspect_clients = db.mark_suspect_clients(now, state.config.lease_ttl_secs)?;
     let released_clients = db.release_suspect_clients(now, state.config.suspect_grace_secs)?;
     let expired_leases = db.expire_leases(now)?;
@@ -1429,10 +1561,21 @@ async fn run_gc(
     let (report, purged_objects) = {
         let mut db = lock_db(&state)?;
         db.expire_leases(now)?;
-        let mut report = db.run_gc(now, request.apply)?;
+        let max_cache_bytes = state.config.max_cache_bytes.filter(|max| *max > 0);
+        let quota_pressure = request.apply && max_cache_bytes.is_some();
+        let mut report = match max_cache_bytes {
+            Some(max) if request.apply => db.run_gc_to_limit(now, max, true)?,
+            _ => db.run_gc(now, request.apply)?,
+        };
         let mut purged_objects = 0;
-        if request.purge_trash {
-            let trash = db.trash_artifacts(now, state.config.gc_grace_secs)?;
+        let immediate = quota_pressure || !state.config.trash_enabled;
+        if request.purge_trash || immediate {
+            let grace = if immediate {
+                0
+            } else {
+                state.config.gc_grace_secs
+            };
+            let trash = db.trash_artifacts(now, grace)?;
             for artifact in &trash {
                 if let Ok(hash) = ContentHash::from_hex(&artifact.content_hash) {
                     if state.cas.remove(&hash).unwrap_or(false) {
@@ -1440,32 +1583,9 @@ async fn run_gc(
                     }
                 }
             }
-            let purge = db.purge_trash(now, state.config.gc_grace_secs)?;
+            let purge = db.purge_trash(now, grace)?;
             report.purged = purge.purged;
             report.reclaimed_bytes = purge.reclaimed_bytes;
-        }
-        if request.apply {
-            if let Some(max_cache_bytes) = state.config.max_cache_bytes.filter(|max| *max > 0) {
-                loop {
-                    let total = state.cas.total_size()?;
-                    if total <= max_cache_bytes {
-                        break;
-                    }
-                    let trash = db.trash_artifacts(now, 0)?;
-                    if trash.is_empty() {
-                        break;
-                    }
-                    for artifact in &trash {
-                        if let Ok(hash) = ContentHash::from_hex(&artifact.content_hash) {
-                            let _ = state.cas.remove(&hash);
-                        }
-                    }
-                    let purge = db.purge_trash(now, 0)?;
-                    report.purged += purge.purged;
-                    report.reclaimed_bytes =
-                        report.reclaimed_bytes.saturating_add(purge.reclaimed_bytes);
-                }
-            }
         }
         (report, purged_objects)
     };
@@ -1474,6 +1594,76 @@ async fn run_gc(
         report,
         purged_objects,
     }))
+}
+
+fn refresh_client_reports(db: &mut saqima_db::Database, now: i64) -> Result<(), ApiError> {
+    for client in db.list_clients()? {
+        if client.state != "active" {
+            continue;
+        }
+        match client.kind {
+            saqima_db::ClientKind::Native | saqima_db::ClientKind::LocalDocker => {
+                let root = FsPath::new(&client.root_path);
+                if root.is_dir() {
+                    for (module, hash) in scan_repository(root) {
+                        let _ = db.add_client_module(&client.id, &module, &hash, None, None, now);
+                    }
+                }
+            }
+            saqima_db::ClientKind::Remote => {
+                let Some(endpoint) = client.endpoint.as_deref() else {
+                    continue;
+                };
+                let agent = ureq::AgentBuilder::new()
+                    .timeout(std::time::Duration::from_millis(500))
+                    .build();
+                let reachable = match agent.get(endpoint).call() {
+                    Ok(_) | Err(ureq::Error::Status(_, _)) => true,
+                    Err(_) => false,
+                };
+                if reachable {
+                    let _ = db.heartbeat(&client.id, now, 3_600);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn scan_repository(root: &FsPath) -> Vec<(String, String)> {
+    fn walk(dir: &FsPath, found: &mut Vec<(String, String)>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, found);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("sqi") {
+                let Ok(bytes) = std::fs::read(&path) else {
+                    continue;
+                };
+                let text = String::from_utf8_lossy(&bytes);
+                let fallback = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or("module");
+                let module = text
+                    .lines()
+                    .find_map(|line| {
+                        let line = line.trim();
+                        line.strip_prefix("module ")
+                            .map(|rest| rest.trim_end_matches(';').trim().to_string())
+                    })
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| fallback.to_string());
+                found.push((module, ContentHash::new(hash_bytes(&bytes)).to_hex()));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(root, &mut found);
+    found
 }
 
 fn html_escape(value: &str) -> String {
@@ -1510,6 +1700,8 @@ mod tests {
             worker_token: None,
             max_actions_per_host: None,
             enforce_pressure: false,
+            pins_enabled: true,
+            trash_enabled: true,
             suspect_grace_secs: 300,
             max_cache_bytes: None,
             log_file: None,
@@ -2644,6 +2836,121 @@ mod tests {
         }
         callback_server.abort();
         assert!(delivered, "callback was not retried/delivered");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn callbacks_send_the_bearer_token_and_survive_a_manager_reopen() {
+        let captured = Arc::new(Mutex::new(None::<String>));
+        let handler_captured = Arc::clone(&captured);
+        let callback_app = Router::new().route(
+            "/hook",
+            post(move |headers: HeaderMap| {
+                let captured = Arc::clone(&handler_captured);
+                async move {
+                    *captured.lock().unwrap() = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_string);
+                    "ok"
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let callback_server = tokio::spawn(async move {
+            axum::serve(listener, callback_app).await.unwrap();
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let config = ServerConfig {
+            db_path: directory.path().join("manager.db"),
+            cas_root: directory.path().join("cas"),
+            ..ServerConfig::default()
+        };
+        let state = AppState::new(config.clone()).unwrap();
+        let app = router(state.clone());
+        let body = serde_json::json!({
+            "action_key": "authenticated-callback",
+            "callback_url": format!("http://{address}/hook"),
+            "callback_token": "callback-secret",
+        });
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/actions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/actions/authenticated-callback/complete")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        for _ in 0..100 {
+            if captured.lock().unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        callback_server.abort();
+        assert_eq!(
+            captured.lock().unwrap().as_deref(),
+            Some("Bearer callback-secret")
+        );
+
+        let failing_body = serde_json::json!({
+            "action_key": "durable-callback",
+            "callback_url": "http://127.0.0.1:1/hook",
+        });
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/actions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&failing_body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/actions/durable-callback/complete")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let reopened = AppState::new(config).unwrap();
+        assert!(
+            reopened
+                .db
+                .lock()
+                .unwrap()
+                .pending_callback_count()
+                .unwrap()
+                >= 1,
+            "failed callback should persist for retry"
+        );
     }
 
     #[tokio::test]

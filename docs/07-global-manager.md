@@ -308,10 +308,15 @@ Worker
   the action key; completion without an artifact or from the wrong worker is
   rejected.
 - Outputs are uploaded to CAS before the action is marked complete.
-- A queued action may carry a `callback_url`. On success/failure the manager
+- A queued action may carry `callback_url` and optional `callback_token`. On
+  success/failure the manager inserts a row into the `callback_outbox` and
   POSTs a JSON result (`action_key`, `state`, `worker_id`, `attempts`, `error`,
-  `finished_at`, `priority`) with a 2 s timeout and up to three attempts. Callback
-  delivery is best-effort and never changes the stored action result.
+  `finished_at`, `priority`) with a 2 s timeout.
+- `callback_token` is sent as `Authorization: Bearer <token>` and is omitted
+  from action JSON responses.
+- Failed deliveries remain pending with attempts/backoff (1s, 2s, 3s, 4s, then
+  failed after 5 attempts). A server restart resumes pending deliveries from
+  SQLite; callback failure never changes the stored action result.
 - Retries are idempotent because the key is stable.
 
 ### Remote execution

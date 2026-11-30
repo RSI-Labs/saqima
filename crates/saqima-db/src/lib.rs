@@ -192,6 +192,23 @@ pub struct ActionRecord {
     /// Optional completion callback URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callback_url: Option<String>,
+    /// Bearer token sent to the callback. Never serialized back to clients.
+    #[serde(default, skip_serializing)]
+    pub callback_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallbackDelivery {
+    pub id: i64,
+    pub action_key: String,
+    pub url: String,
+    pub token: Option<String>,
+    pub payload: String,
+    pub attempts: u32,
+    pub next_attempt: Timestamp,
+    pub state: String,
+    pub last_error: Option<String>,
+    pub created_at: Timestamp,
 }
 
 /// Why a queued action could not be claimed by a worker, with the admission
@@ -345,8 +362,8 @@ impl Database {
         )?;
         self.ensure_column("build_actions", "priority", "INTEGER NOT NULL DEFAULT 1")?;
         self.conn.execute(
-            "INSERT INTO schema_meta(key, value) VALUES('schema_version', '8')
-             ON CONFLICT(key) DO UPDATE SET value = '8'",
+            "INSERT INTO schema_meta(key, value) VALUES('schema_version', '9')
+             ON CONFLICT(key) DO UPDATE SET value = '9'",
             [],
         )?;
         Ok(())
@@ -459,6 +476,91 @@ impl Database {
             params![cutoff],
         )?;
         Ok(updated)
+    }
+
+    // -----------------------------------------------------------------
+    // Durable callback outbox
+    // -----------------------------------------------------------------
+
+    pub fn enqueue_callback(
+        &mut self,
+        action_key: &str,
+        url: &str,
+        token: Option<&str>,
+        payload: &str,
+        now: Timestamp,
+    ) -> Result<i64> {
+        let existing: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM callback_outbox
+                 WHERE action_key = ?1 AND state IN ('pending', 'delivered')",
+                params![action_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            return Ok(id);
+        }
+        self.conn.execute(
+            "INSERT INTO callback_outbox(
+                 action_key, url, token, payload, attempts, next_attempt, state, created_at
+             ) VALUES(?1, ?2, ?3, ?4, 0, ?5, 'pending', ?5)",
+            params![action_key, url, token, payload, now],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn due_callbacks(&self, now: Timestamp, limit: u32) -> Result<Vec<CallbackDelivery>> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, action_key, url, token, payload, attempts, next_attempt,
+                    state, last_error, created_at
+             FROM callback_outbox
+             WHERE state = 'pending' AND next_attempt <= ?1
+             ORDER BY next_attempt, id LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![now, limit as i64], callback_from_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(DbError::from)
+    }
+
+    pub fn complete_callback(&mut self, id: i64, now: Timestamp) -> Result<()> {
+        self.conn.execute(
+            "UPDATE callback_outbox SET state = 'delivered', last_error = NULL,
+                    next_attempt = ?1 WHERE id = ?2",
+            params![now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn retry_callback(&mut self, id: i64, next_attempt: Timestamp, error: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE callback_outbox SET attempts = attempts + 1,
+                    next_attempt = ?1, last_error = ?2
+             WHERE id = ?3 AND state = 'pending'",
+            params![next_attempt, error, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn fail_callback(&mut self, id: i64, error: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE callback_outbox SET state = 'failed', attempts = attempts + 1,
+                    last_error = ?1 WHERE id = ?2",
+            params![error, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn pending_callback_count(&self) -> Result<u64> {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM callback_outbox WHERE state = 'pending'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|value| value as u64)
+            .map_err(DbError::from)
     }
 
     // -----------------------------------------------------------------
@@ -864,11 +966,28 @@ impl Database {
                  SELECT d.to_artifact
                  FROM artifact_deps d
                  JOIN reachable r ON d.from_artifact = r.id
+             ),
+             refs(hash) AS (
+                 SELECT m.content_hash FROM client_modules m
+                 JOIN clients c ON c.id = m.client_id WHERE c.state != 'offline'
+                 UNION SELECT m.interface_hash FROM client_modules m
+                 JOIN clients c ON c.id = m.client_id
+                 WHERE c.state != 'offline' AND m.interface_hash IS NOT NULL
+                 UNION SELECT m.binary_hash FROM client_modules m
+                 JOIN clients c ON c.id = m.client_id
+                 WHERE c.state != 'offline' AND m.binary_hash IS NOT NULL
+                 UNION SELECT p.source_hash FROM client_packages p
+                 JOIN clients c ON c.id = p.client_id
+                 WHERE c.state != 'offline' AND p.source_hash IS NOT NULL
+                 UNION SELECT p.interface_hash FROM client_packages p
+                 JOIN clients c ON c.id = p.client_id
+                 WHERE c.state != 'offline' AND p.interface_hash IS NOT NULL
              )
              SELECT a.id, a.content_hash, a.kind, a.size, a.action_key, a.state,
                     a.created_at, a.last_used, a.recompute_cost_ms
              FROM artifacts a
              WHERE a.state = 'ready' AND a.id NOT IN (SELECT id FROM reachable)
+               AND a.content_hash NOT IN (SELECT hash FROM refs)
              ORDER BY a.recompute_cost_ms ASC, a.last_used ASC, a.size DESC",
         )?;
         let rows = stmt.query_map(params![now], artifact_from_row)?;
@@ -880,10 +999,49 @@ impl Database {
     /// purging is a separate operation.
     pub fn run_gc(&mut self, now: Timestamp, apply: bool) -> Result<GcReport> {
         let candidates = self.gc_candidates(now)?;
+        self.trash_records(&candidates, apply, candidates.len())
+    }
+
+    /// Trash only the cheapest unreferenced artifacts needed to satisfy a
+    /// byte budget. Pinned/reported artifacts are excluded by gc_candidates.
+    pub fn run_gc_to_limit(
+        &mut self,
+        now: Timestamp,
+        max_bytes: u64,
+        apply: bool,
+    ) -> Result<GcReport> {
+        let candidates = self.gc_candidates(now)?;
+        let total: u64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(size), 0) FROM artifacts WHERE state IN ('ready', 'trash')",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|value| value as u64)?;
+        let mut projected = total;
+        let mut selected = Vec::new();
+        for artifact in candidates {
+            if projected <= max_bytes {
+                break;
+            }
+            projected = projected.saturating_sub(artifact.size);
+            selected.push(artifact);
+        }
+        let count = selected.len();
+        self.trash_records(&selected, apply, count)
+    }
+
+    fn trash_records(
+        &mut self,
+        candidates: &[ArtifactRecord],
+        apply: bool,
+        candidate_count: usize,
+    ) -> Result<GcReport> {
         let mut trashed = 0;
         if apply {
             let tx = self.conn.transaction()?;
-            for artifact in &candidates {
+            for artifact in candidates {
                 trashed += tx.execute(
                     "UPDATE artifacts SET state = 'trash' WHERE id = ?1 AND state = 'ready'",
                     params![artifact.id],
@@ -892,24 +1050,57 @@ impl Database {
             tx.commit()?;
         }
         Ok(GcReport {
-            candidates: candidates.len(),
+            candidates: candidate_count,
             trashed,
             purged: 0,
             reclaimed_bytes: 0,
         })
     }
 
-    /// Trash artifacts whose grace period has elapsed. The caller can remove
-    /// the corresponding CAS objects before calling `purge_trash`.
+    /// Revive a trashed artifact when a new root claims it.
+    pub fn restore_artifact(&mut self, artifact_id: &str) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE artifacts SET state = 'ready' WHERE id = ?1 AND state = 'trash'",
+            params![artifact_id],
+        )? > 0)
+    }
+
+    /// Trash artifacts whose grace period has elapsed and which are still not
+    /// reachable from roots or active client reports.
     pub fn trash_artifacts(&self, now: Timestamp, grace_secs: i64) -> Result<Vec<ArtifactRecord>> {
         let cutoff = now - grace_secs;
         let mut stmt = self.conn.prepare(
-            "SELECT id, content_hash, kind, size, action_key, state,
-                    created_at, last_used, recompute_cost_ms
-             FROM artifacts
-             WHERE state = 'trash' AND last_used <= ?1",
+            "WITH RECURSIVE reachable(id) AS (
+                 SELECT artifact_id FROM roots
+                 WHERE expires_at = 0 OR expires_at > ?1
+                 UNION
+                 SELECT d.to_artifact FROM artifact_deps d
+                 JOIN reachable r ON d.from_artifact = r.id
+             ),
+             refs(hash) AS (
+                 SELECT m.content_hash FROM client_modules m
+                 JOIN clients c ON c.id = m.client_id WHERE c.state != 'offline'
+                 UNION SELECT m.interface_hash FROM client_modules m
+                 JOIN clients c ON c.id = m.client_id
+                 WHERE c.state != 'offline' AND m.interface_hash IS NOT NULL
+                 UNION SELECT m.binary_hash FROM client_modules m
+                 JOIN clients c ON c.id = m.client_id
+                 WHERE c.state != 'offline' AND m.binary_hash IS NOT NULL
+                 UNION SELECT p.source_hash FROM client_packages p
+                 JOIN clients c ON c.id = p.client_id
+                 WHERE c.state != 'offline' AND p.source_hash IS NOT NULL
+                 UNION SELECT p.interface_hash FROM client_packages p
+                 JOIN clients c ON c.id = p.client_id
+                 WHERE c.state != 'offline' AND p.interface_hash IS NOT NULL
+             )
+             SELECT a.id, a.content_hash, a.kind, a.size, a.action_key, a.state,
+                    a.created_at, a.last_used, a.recompute_cost_ms
+             FROM artifacts a
+             WHERE a.state = 'trash' AND a.last_used <= ?2
+               AND a.id NOT IN (SELECT id FROM reachable)
+               AND a.content_hash NOT IN (SELECT hash FROM refs)",
         )?;
-        let rows = stmt.query_map(params![cutoff], artifact_from_row)?;
+        let rows = stmt.query_map(params![now, cutoff], artifact_from_row)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(DbError::from)
     }
@@ -1011,10 +1202,11 @@ impl Database {
         requirements: &ActionRequirements,
         priority: ActionPriority,
     ) -> Result<QueueOutcome> {
-        self.queue_action_with_options(action_key, now, payload, requirements, priority, None)
+        self.queue_action_with_options(action_key, now, payload, requirements, priority, None, None)
     }
 
     /// Queue with all scheduler/notification options.
+    #[allow(clippy::too_many_arguments)]
     pub fn queue_action_with_options(
         &mut self,
         action_key: &str,
@@ -1023,6 +1215,7 @@ impl Database {
         requirements: &ActionRequirements,
         priority: ActionPriority,
         callback_url: Option<&str>,
+        callback_token: Option<&str>,
     ) -> Result<QueueOutcome> {
         let mut requirements = requirements.clone();
         requirements.normalize();
@@ -1052,6 +1245,7 @@ impl Database {
                      require_sandbox = ?6,
                      priority = MAX(priority, ?7),
                      callback_url = COALESCE(?8, callback_url),
+                     callback_token = COALESCE(?9, callback_token),
                      state = CASE WHEN state = 'failed' THEN 'queued' ELSE state END,
                      error = CASE WHEN state = 'failed' THEN NULL ELSE error END,
                      worker_id = CASE WHEN state = 'failed' THEN NULL ELSE worker_id END,
@@ -1067,7 +1261,8 @@ impl Database {
                     min_memory_mb,
                     require_sandbox,
                     priority.as_i64(),
-                    callback_url
+                    callback_url,
+                    callback_token
                 ],
             )?;
             Ok(QueueOutcome::Deduplicated)
@@ -1078,8 +1273,8 @@ impl Database {
                 "INSERT INTO build_actions(
                      action_key, state, created_at, waiters, payload,
                      required_capabilities, min_cpus, min_memory_mb, require_sandbox,
-                     priority, callback_url
-                 ) VALUES(?1, 'queued', ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                     priority, callback_url, callback_token
+                 ) VALUES(?1, 'queued', ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     action_key,
                     now,
@@ -1089,7 +1284,8 @@ impl Database {
                     min_memory_mb,
                     require_sandbox,
                     priority.as_i64(),
-                    callback_url
+                    callback_url,
+                    callback_token
                 ],
             )?;
             Ok(QueueOutcome::New)
@@ -1194,7 +1390,7 @@ impl Database {
                         started_at, finished_at, waiters, payload,
                         lease_expires_at, attempts, error,
                         required_capabilities, min_cpus, min_memory_mb, require_sandbox,
-                        priority, callback_url
+                        priority, callback_url, callback_token
                  FROM build_actions
                  WHERE state = 'queued'
                  ORDER BY priority DESC, created_at ASC, rowid ASC",
@@ -1347,7 +1543,7 @@ impl Database {
                         started_at, finished_at, waiters, payload,
                         lease_expires_at, attempts, error,
                         required_capabilities, min_cpus, min_memory_mb, require_sandbox,
-                        priority, callback_url
+                        priority, callback_url, callback_token
                  FROM build_actions WHERE action_key = ?1",
                 params![action_key],
                 action_from_row,
@@ -1362,7 +1558,7 @@ impl Database {
                     started_at, finished_at, waiters, payload,
                     lease_expires_at, attempts, error,
                     required_capabilities, min_cpus, min_memory_mb, require_sandbox,
-                    priority, callback_url
+                    priority, callback_url, callback_token
              FROM build_actions ORDER BY created_at DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], action_from_row)?;
@@ -1568,6 +1764,7 @@ fn action_from_row(row: &Row<'_>) -> rusqlite::Result<ActionRecord> {
         requirements: requirements_from_row_at(row, 11)?,
         priority: ActionPriority::from_i64(row.get::<_, i64>(15)?),
         callback_url: row.get(16)?,
+        callback_token: row.get(17)?,
     })
 }
 
@@ -1665,6 +1862,21 @@ fn client_module_from_row(row: &Row<'_>) -> rusqlite::Result<ClientModuleRecord>
     })
 }
 
+fn callback_from_row(row: &Row<'_>) -> rusqlite::Result<CallbackDelivery> {
+    Ok(CallbackDelivery {
+        id: row.get(0)?,
+        action_key: row.get(1)?,
+        url: row.get(2)?,
+        token: row.get(3)?,
+        payload: row.get(4)?,
+        attempts: row.get::<_, i64>(5)? as u32,
+        next_attempt: row.get(6)?,
+        state: row.get(7)?,
+        last_error: row.get(8)?,
+        created_at: row.get(9)?,
+    })
+}
+
 fn artifact_from_row(row: &Row<'_>) -> rusqlite::Result<ArtifactRecord> {
     Ok(ArtifactRecord {
         id: row.get(0)?,
@@ -1722,6 +1934,19 @@ CREATE TABLE IF NOT EXISTS client_modules (
     PRIMARY KEY(client_id, module)
 );
 
+CREATE TABLE IF NOT EXISTS callback_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    action_key TEXT NOT NULL,
+    url TEXT NOT NULL,
+    token TEXT,
+    payload TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending',
+    last_error TEXT,
+    created_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS repos (
     id TEXT PRIMARY KEY,
     client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
@@ -1775,7 +2000,8 @@ CREATE TABLE IF NOT EXISTS build_actions (
     min_memory_mb INTEGER NOT NULL DEFAULT 0,
     require_sandbox INTEGER NOT NULL DEFAULT 0,
     priority INTEGER NOT NULL DEFAULT 1,
-    callback_url TEXT
+    callback_url TEXT,
+    callback_token TEXT
 );
 
 CREATE TABLE IF NOT EXISTS workers (
