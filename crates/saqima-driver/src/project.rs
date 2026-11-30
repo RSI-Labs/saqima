@@ -1236,6 +1236,10 @@ fn collect_expr_dependencies(expr: &TypedExpr, module: &str, out: &mut BTreeSet<
         | TypedExprKind::Field { base: expr, .. } => {
             collect_expr_dependencies(expr, module, out);
         }
+        TypedExprKind::Catch { body, handler, .. } => {
+            collect_block_dependencies(body, module, out);
+            collect_block_dependencies(handler, module, out);
+        }
         TypedExprKind::HandleEffect { handler, body, .. } => {
             collect_expr_dependencies(handler, module, out);
             collect_block_dependencies(body, module, out);

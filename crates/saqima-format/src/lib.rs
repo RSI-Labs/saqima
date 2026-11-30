@@ -816,6 +816,21 @@ impl Formatter {
                 PREC_ATOM,
                 parent,
             ),
+            Expr::Catch {
+                body,
+                param,
+                handler,
+                ..
+            } => wrap(
+                format!(
+                    "catch {} with {} {}",
+                    self.format_block(body, level),
+                    param.name,
+                    self.format_block(handler, level)
+                ),
+                PREC_ATOM,
+                parent,
+            ),
             Expr::Handle {
                 effect,
                 handler,

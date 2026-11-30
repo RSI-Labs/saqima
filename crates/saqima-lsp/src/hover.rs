@@ -382,6 +382,10 @@ fn visit_expr(
                 visit_arm(arm, offset, program, best);
             }
         }
+        TypedExprKind::Catch { body, handler, .. } => {
+            visit_block(body, offset, program, best);
+            visit_block(handler, offset, program, best);
+        }
         TypedExprKind::HandleEffect { handler, body, .. } => {
             visit_expr(handler, offset, program, best);
             visit_block(body, offset, program, best);

@@ -308,6 +308,23 @@ Allocation builtins lower to `saq_alloc`/`saq_dealloc`/`saq_realloc`, with raw
 handles passed as `i64`; arena builtins call the `saq_arena_*` runtime table.
 `ptr_store_i32`/`ptr_load_i32` lower through `inttoptr` to the runtime helpers.
 
+### Catch lowering
+
+`catch { body } with message { handler }` is lowered inline in the current
+function:
+
+- a 512-byte, 16-aligned `jmp_buf` is allocated and `@setjmp` is called with
+  the `returns_twice` attribute;
+- the body branch calls `saq_panic_push_frame(buffer)` and runs the body;
+  normal completion calls `saq_panic_pop_frame()` and stores the value;
+- the handler branch (reached by `longjmp`) pops the frame, loads
+  `saq_panic_message()`, stores it into the handler parameter slot and runs the
+  handler;
+- both branches store into one result slot and continue after the merge label.
+
+The runtime keeps a thread-local stack of up to 64 frames, so nested catches
+and worker-task guards compose. `saq_panic_abort` ignores frames.
+
 ### Debug containers
 
 `CodegenOptions.debug_format` (CLI `--debug-format`) selects the container:

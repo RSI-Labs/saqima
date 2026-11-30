@@ -490,6 +490,12 @@ pub enum Expr {
         body: Block,
         span: Span,
     },
+    Catch {
+        body: Block,
+        param: Ident,
+        handler: Block,
+        span: Span,
+    },
     Block(Block),
     AsyncBlock {
         block: Block,
@@ -551,6 +557,7 @@ impl Expr {
             | Expr::Loop { span, .. }
             | Expr::For { span, .. }
             | Expr::Handle { span, .. }
+            | Expr::Catch { span, .. }
             | Expr::AsyncBlock { span, .. }
             | Expr::Scope { span, .. }
             | Expr::Process { span, .. }

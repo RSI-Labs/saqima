@@ -144,6 +144,11 @@ pub enum IrExprKind {
         handler: Box<IrExpr>,
         body: IrBlock,
     },
+    Catch {
+        body: IrBlock,
+        param: LocalId,
+        handler: IrBlock,
+    },
     Builtin {
         name: String,
         args: Vec<IrExpr>,
@@ -436,6 +441,15 @@ impl From<&TypedExprKind> for IrExprKind {
                 effect: effect.clone(),
                 handler: Box::new(IrExpr::from(handler.as_ref())),
                 body: IrBlock::from(body),
+            },
+            TypedExprKind::Catch {
+                body,
+                param,
+                handler,
+            } => IrExprKind::Catch {
+                body: IrBlock::from(body),
+                param: *param,
+                handler: IrBlock::from(handler),
             },
             TypedExprKind::Builtin { name, args } => IrExprKind::Builtin {
                 name: name.clone(),

@@ -677,7 +677,11 @@ impl<'a> Emitter<'a> {
              declare i64 @saq_arena_alloc(i64, i64)\n\
              declare i64 @saq_arena_used_bytes(i64)\n\
              declare void @saq_arena_reset(i64)\n\
-             declare void @saq_arena_free(i64)\n",
+             declare void @saq_arena_free(i64)\n\
+             declare i32 @setjmp(ptr) returns_twice\n\
+             declare void @saq_panic_push_frame(ptr)\n\
+             declare void @saq_panic_pop_frame()\n\
+             declare ptr @saq_panic_message()\n",
         );
         self.out.push('\n');
 
@@ -4243,6 +4247,89 @@ entry:
                 else_branch,
             } => self.gen_if(cond, then_block, else_branch.as_deref(), &expr.ty),
             IrExprKind::Match { scrutinee, arms } => self.gen_match(scrutinee, arms, &expr.ty),
+            IrExprKind::Catch {
+                body,
+                param,
+                handler,
+            } => {
+                let result_ty = expr.ty.clone();
+                let buffer = self.new_temp();
+                self.out
+                    .push_str(&format!("  {buffer} = alloca [512 x i8], align 16\n"));
+                let status = self.new_temp();
+                self.out
+                    .push_str(&format!("  {status} = call i32 @setjmp(ptr {buffer})\n"));
+                let is_zero = self.new_temp();
+                self.out
+                    .push_str(&format!("  {is_zero} = icmp eq i32 {status}, 0\n"));
+                let body_label = self.new_label();
+                let handler_label = self.new_label();
+                let merge_label = self.new_label();
+                let result_slot = if result_ty == Ty::Unit {
+                    None
+                } else {
+                    let slot = self.new_temp();
+                    let llvm_ty = self.llvm_ty(&result_ty)?;
+                    self.out.push_str(&format!("  {slot} = alloca {llvm_ty}\n"));
+                    Some((slot, llvm_ty))
+                };
+                self.out.push_str(&format!(
+                    "  br i1 {is_zero}, label %{body_label}, label %{handler_label}\n"
+                ));
+
+                self.out.push_str(&format!("{body_label}:\n"));
+                self.out.push_str(&format!(
+                    "  call void @saq_panic_push_frame(ptr {buffer})\n"
+                ));
+                self.terminated = false;
+                let body_value = self.emit_block_value(body)?;
+                if !self.terminated {
+                    self.out.push_str("  call void @saq_panic_pop_frame()\n");
+                    if let Some((slot, llvm_ty)) = &result_slot {
+                        let value = body_value.unwrap_or_else(Value::unit);
+                        self.out.push_str(&format!(
+                            "  store {llvm_ty} {}, ptr {slot}\n",
+                            value.operand
+                        ));
+                    }
+                    self.out.push_str(&format!("  br label %{merge_label}\n"));
+                }
+
+                self.out.push_str(&format!("{handler_label}:\n"));
+                self.out.push_str("  call void @saq_panic_pop_frame()\n");
+                if let Some((slot, _)) = self.locals.get(param).cloned() {
+                    let message = self.new_temp();
+                    self.out.push_str(&format!(
+                        "  {message} = call ptr @saq_panic_message()\n  store ptr {message}, ptr {slot}\n"
+                    ));
+                }
+                self.terminated = false;
+                let handler_value = self.emit_block_value(handler)?;
+                if !self.terminated {
+                    if let Some((slot, llvm_ty)) = &result_slot {
+                        let value = handler_value.unwrap_or_else(Value::unit);
+                        self.out.push_str(&format!(
+                            "  store {llvm_ty} {}, ptr {slot}\n",
+                            value.operand
+                        ));
+                    }
+                    self.out.push_str(&format!("  br label %{merge_label}\n"));
+                }
+
+                self.out.push_str(&format!("{merge_label}:\n"));
+                self.terminated = false;
+                if let Some((slot, llvm_ty)) = result_slot {
+                    let result = self.new_temp();
+                    self.out
+                        .push_str(&format!("  {result} = load {llvm_ty}, ptr {slot}\n"));
+                    Ok(Value {
+                        operand: result,
+                        ty: result_ty,
+                    })
+                } else {
+                    Ok(Value::unit())
+                }
+            }
             IrExprKind::Block(block) => {
                 let value = self.emit_block_value(block)?;
                 Ok(value.unwrap_or_else(Value::unit))
@@ -9356,6 +9443,10 @@ fn rewrite_expr(expr: &mut IrExpr, resolver: &mut FunctionResolver) -> Result<()
         IrExprKind::Scope { block } | IrExprKind::Process { block } => {
             rewrite_block(block, resolver)?
         }
+        IrExprKind::Catch { body, handler, .. } => {
+            rewrite_block(body, resolver)?;
+            rewrite_block(handler, resolver)?;
+        }
         IrExprKind::Cast { expr } => rewrite_expr(expr, resolver)?,
         IrExprKind::Await { expr } | IrExprKind::Try { expr } => rewrite_expr(expr, resolver)?,
         IrExprKind::SpawnTask { call, .. } => rewrite_expr(call, resolver)?,
@@ -11734,6 +11825,70 @@ fn main() -> i32 {
             }
             "#);
         assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn catch_handles_panics_and_resumes_after_the_expression() {
+        let source = r#"
+            module demo;
+            fn risky(mode: i32) -> i32 {
+                if mode == 1 { panic("caught-boom"); }
+                10
+            }
+            fn main() -> i32 {
+                let normal = catch { risky(0) } with message { 20 };
+                let caught = catch { risky(1) } with message {
+                    println_str(message);
+                    30
+                };
+                let asserted = catch { assert(false); 1 } with message { 5 };
+                let nested = catch {
+                    let inner = catch { panic("inner"); 1 } with inner_message { 2 };
+                    panic("outer");
+                    inner + 3
+                } with outer_message { 4 };
+                if normal == 10 && caught == 30 && asserted == 5 && nested == 4 {
+                    42
+                } else {
+                    1
+                }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42);
+        assert!(stdout.contains("caught-boom"), "{stdout}");
+    }
+
+    #[test]
+    fn catch_is_not_intercepted_in_abort_mode() {
+        let mut options = options();
+        options.panic_abort = true;
+        let (status, stderr) = run_with_stderr(
+            "module demo; fn main() -> i32 { let value = catch { panic(\"abort-catch\"); 1 } with message { 2 }; value }",
+            &options,
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(status.signal(), Some(6));
+        }
+        assert!(stderr.contains("abort-catch"), "{stderr}");
+    }
+
+    #[test]
+    fn catch_survives_release_optimization() {
+        let source = r#"
+            module demo;
+            fn risky() -> i32 { panic("release-boom") }
+            fn main() -> i32 {
+                let value = catch { risky() } with message { 42 };
+                value
+            }
+        "#;
+        let mut options = options();
+        options.opt_level = OptLevel::O2;
+        let (code, stdout) = run_with_options(source, &options);
+        assert_eq!(code, 42, "stdout={stdout}");
     }
 
     #[test]

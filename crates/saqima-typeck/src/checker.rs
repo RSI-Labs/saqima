@@ -6,6 +6,7 @@ use saqima_common::{
 };
 use serde::Serialize;
 
+use crate::catch::block_has_catch_exit;
 use crate::hir::*;
 use crate::{DynBinding, Ty};
 
@@ -3008,6 +3009,57 @@ impl TypeChecker {
                         effect: effect_name,
                         handler: Box::new(handler),
                         body,
+                    },
+                    ty,
+                    *span,
+                )
+            }
+            Expr::Catch {
+                body,
+                param,
+                handler,
+                span,
+            } => {
+                if self.current_is_async() {
+                    self.error(
+                        "SAQ1031",
+                        "`catch` is not supported in async functions yet",
+                        *span,
+                    );
+                }
+                if block_has_catch_exit(body) {
+                    self.error(
+                        "SAQ1031",
+                        "`catch` bodies cannot use return, break, continue or `?` yet",
+                        body.span,
+                    );
+                }
+                let body = self.check_block(body, expected);
+                self.scopes.push(BTreeMap::new());
+                let local = self.add_local(&param.name, Ty::String, false);
+                let handler = self.check_block(handler, expected);
+                self.scopes.pop();
+                let ty = if compatible(&body.ty, &handler.ty) {
+                    body.ty.clone()
+                } else if compatible(&handler.ty, &body.ty) {
+                    handler.ty.clone()
+                } else {
+                    self.error(
+                        "SAQ1004",
+                        format!(
+                            "catch body has type `{}` but handler has type `{}`",
+                            body.ty.display(),
+                            handler.ty.display()
+                        ),
+                        *span,
+                    );
+                    Ty::Error
+                };
+                TypedExpr::new(
+                    TypedExprKind::Catch {
+                        body,
+                        param: local,
+                        handler,
                     },
                     ty,
                     *span,
@@ -6532,6 +6584,10 @@ impl DependencyKeys {
             }
             TypedExprKind::CancelTask { task } => self.add_expr(task, checker),
             TypedExprKind::Resume { value } => self.add_expr(value, checker),
+            TypedExprKind::Catch { body, handler, .. } => {
+                self.add_block(body, checker);
+                self.add_block(handler, checker);
+            }
             TypedExprKind::HandleEffect {
                 effect,
                 handler,
@@ -6738,6 +6794,7 @@ fn expr_uses_resume(expr: &Expr) -> bool {
         Expr::Loop { body, .. } => block_uses_resume(body),
         Expr::For { iter, body, .. } => expr_uses_resume(iter) || block_uses_resume(body),
         Expr::Handle { body, handler, .. } => block_uses_resume(body) || expr_uses_resume(handler),
+        Expr::Catch { body, handler, .. } => block_uses_resume(body) || block_uses_resume(handler),
         Expr::Block(block)
         | Expr::AsyncBlock { block, .. }
         | Expr::Scope { block, .. }
@@ -6826,6 +6883,9 @@ fn typed_expr_has_return(expr: &TypedExpr) -> bool {
                     arm.guard.as_ref().is_some_and(typed_expr_has_return)
                         || typed_expr_has_return(&arm.body)
                 })
+        }
+        TypedExprKind::Catch { body, handler, .. } => {
+            typed_block_has_return(body) || typed_block_has_return(handler)
         }
         TypedExprKind::Block(block)
         | TypedExprKind::Scope { block }

@@ -530,6 +530,16 @@ fn expr_text(expr: &TypedExpr) -> String {
             expr_text(handler),
             block_text(body)
         ),
+        TypedExprKind::Catch {
+            body,
+            param,
+            handler,
+        } => format!(
+            "catch {{ {} }} with %v{} {{ {} }}",
+            block_text(body),
+            param.0,
+            block_text(handler)
+        ),
         TypedExprKind::Builtin { name, args } => format!(
             "{}({})",
             name,

@@ -5566,3 +5566,73 @@ error-type conversion). `unwrap_or`/`unwrap`/`ok`/`err` consume `self`;
 reference matching copies the scrutinee, so it is only appropriate for
 copy-like payloads.
 
+## 4bo. Resumable `catch` panic recovery
+
+`catch { body } with message { handler }` catches unwind-mode panics, runs the
+handler with the panic message, and resumes execution after the catch
+expression.
+
+Semantics:
+
+```text
+- body completes normally -> body value is the catch result
+- body panics            -> handler runs; its value is the catch result
+- nested catches         -> thread-local frame stack (max 64)
+- abort mode             -> catch is bypassed; SIGABRT still terminates
+```
+
+Lowering:
+
+- `@setjmp` (declared `returns_twice`) into a 512-byte aligned buffer in the
+  current function;
+- `saq_panic_push_frame(buffer)` before the body, `saq_panic_pop_frame()` on
+  normal completion or in the handler branch;
+- `saq_panic_message()` supplies the handler parameter;
+- body and handler store into one result slot and branch to a merge label.
+
+v0 restrictions: catch bodies cannot use `return`, `break`, `continue` or `?`
+(the frame stack would be skipped), and `catch` is rejected inside `async fn`.
+The handler itself may return normally.
+
+### Evidence
+
+```text
+$ saq build /tmp/catchproj --optimization debug ...
+build=0
+$ /tmp/catchproj/app
+run=42
+caught-boom       # handler received the panic message
+```
+
+The manual program checks a normal body (`10`), a panicking body (`30` after
+handler), an assertion body (`5 after handler`), and nested catches (`4` after
+inner and outer panics).
+
+```text
+$ cargo test -p saqima-codegen-llvm --quiet catch
+running 3 tests
+...
+test result: ok. 3 passed   # normal/nested/assert, abort SIGABRT, O2
+
+$ cargo test -p saqima-typeck --quiet catch
+running 2 tests
+..
+test result: ok. 2 passed   # type mismatch, return/? /async rejection
+
+$ cargo test -p saqima-typeck --quiet
+running 152 tests
+...
+test result: ok. 152 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+running 122 tests
+...
+test result: ok. 122 passed
+```
+
+The O2 test verifies the `returns_twice` setjmp declaration survives release
+optimization.
+
+Limitations: the body stack unwinds; the handler cannot resume at the panic
+site, only continue after the catch expression. Catch is synchronous only.
+

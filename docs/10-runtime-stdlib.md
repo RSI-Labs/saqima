@@ -284,6 +284,13 @@ poll loop and worker tasks are polled through a guarded `task_poll`.
 `assert` and `assert_eq_i32` call the same panic path with `assertion failed`,
 so they exit 101 in unwind mode and abort in abort mode.
 
+`catch { ... } with message { ... }` installs a nested panic frame in the
+current function. A panic in unwind mode longjmps to that frame, the handler
+receives the message and its value becomes the catch result; execution resumes
+after the catch expression. Nested catches work through a frame stack. Abort
+mode ignores catch frames. v0 rejects `return`/`break`/`continue`/`?` in the
+body and `catch` inside async functions so frames cannot be skipped.
+
 ## Reactor and timer
 
 - `tcp_stream_wait_readable(handle, millis)` / `wait_writable` use `poll(2)`

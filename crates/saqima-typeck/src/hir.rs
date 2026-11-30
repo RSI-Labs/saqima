@@ -533,6 +533,11 @@ pub enum TypedExprKind {
         handler: Box<TypedExpr>,
         body: TypedBlock,
     },
+    Catch {
+        body: TypedBlock,
+        param: LocalId,
+        handler: TypedBlock,
+    },
     Builtin {
         name: String,
         args: Vec<TypedExpr>,
@@ -744,6 +749,10 @@ fn shift_expr(expr: &mut TypedExpr, delta: isize) {
         | TypedExprKind::Try { expr }
         | TypedExprKind::Unary { expr, .. }
         | TypedExprKind::Field { base: expr, .. } => shift_expr(expr, delta),
+        TypedExprKind::Catch { body, handler, .. } => {
+            shift_block(body, delta);
+            shift_block(handler, delta);
+        }
         TypedExprKind::HandleEffect { handler, body, .. } => {
             shift_expr(handler, delta);
             shift_block(body, delta);

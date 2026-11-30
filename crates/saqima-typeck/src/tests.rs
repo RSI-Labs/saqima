@@ -248,6 +248,55 @@ fn checks_try_propagation_conversions_and_reference_enum_methods() {
 }
 
 #[test]
+fn rejects_catch_handler_type_mismatch() {
+    assert_error(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            let value = catch { 1 } with message { "no" };
+            0
+        }
+        "#,
+        "SAQ1004",
+    );
+}
+
+#[test]
+fn rejects_catch_early_exit_and_async_context() {
+    assert_error(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            let value = catch { return 1; } with message { 2 };
+            0
+        }
+        "#,
+        "SAQ1031",
+    );
+    assert_error(
+        r#"
+        module demo;
+        fn try_value() -> Result<i32, i32> { Result::Ok(1) }
+        fn main() -> i32 {
+            let value = catch { let inner = try_value()?; inner } with message { 2 };
+            0
+        }
+        "#,
+        "SAQ1031",
+    );
+    assert_error(
+        r#"
+        module demo;
+        async fn main() -> i32 {
+            let value = catch { 1 } with message { 2 };
+            0
+        }
+        "#,
+        "SAQ1031",
+    );
+}
+
+#[test]
 fn checks_generic_function_inference() {
     let program = assert_ok(
         r#"

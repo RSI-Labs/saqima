@@ -908,8 +908,12 @@ async fn main() -> i32 {
   inside the task. Each thread has a thread-local handler stack, so a handler
   installed by the parent is not inherited. `spawn` rejects a function whose
   declared effects are unhandled (`SAQ1027`).
-- Spawning an async method or an async block is not supported; only a direct
-  free-function call is accepted.
+- `spawn` accepts a direct async function/method call (including imported and
+  generic calls) or an `async { ... }` block. Async blocks are lowered to a
+  private synthetic async function: outer locals they reference are captured by
+  value as parameters, and the block tail expression determines the result type.
+  Explicit value `return`, reference capture modes and async blocks inside
+  generic functions are not supported yet.
 
 ### User-defined async destructors
 
@@ -1071,7 +1075,7 @@ executor_shutdown()  explicit shutdown, returns dropped states
 
 - AST, parser and interface extraction: implemented.
 - Name resolution: implemented for module-local names.
-- Type checking: implemented for primitives, structs, enums, methods on structs and enums, static
+- Type checking: implemented for primitives, structs, enums, methods on structs and enums, `catch` panic recovery, static
   traits, generics and the executable expression subset.
 - Effects: declared/inferred sets with public enforcement, handler masking,
   runtime `handle` dispatch and stackful multi-shot continuations; aggregate

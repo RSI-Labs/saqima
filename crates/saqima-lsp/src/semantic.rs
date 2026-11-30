@@ -140,6 +140,7 @@ fn classify(token: &Token, index: &SymbolIndex) -> Option<(u32, u32)> {
         | TokenKind::Await
         | TokenKind::Effect
         | TokenKind::Handle
+        | TokenKind::Catch
         | TokenKind::Defer
         | TokenKind::True
         | TokenKind::False

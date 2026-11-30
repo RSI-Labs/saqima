@@ -282,6 +282,10 @@ impl SymbolIndex {
                     self.collect_arm(arm, scope);
                 }
             }
+            Expr::Catch { body, handler, .. } => {
+                self.collect_block(body, scope);
+                self.collect_block(handler, scope);
+            }
             Expr::While { body, .. }
             | Expr::Loop { body, .. }
             | Expr::For { body, .. }

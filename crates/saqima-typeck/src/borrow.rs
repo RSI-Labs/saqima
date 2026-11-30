@@ -371,6 +371,23 @@ impl<'a> Builder<'a> {
                     self.emit_value(arg);
                 }
             }
+            TypedExprKind::Catch {
+                body,
+                param,
+                handler,
+            } => {
+                self.walk_block(body, false);
+                let checkpoint = self.block_locals.len();
+                self.block_locals.push(Vec::new());
+                self.new_stmt();
+                self.define(*param, None, true, Vec::new(), expr.span);
+                if let Some(scope) = self.block_locals.last_mut() {
+                    scope.push(*param);
+                }
+                self.end_stmt();
+                self.walk_block(handler, false);
+                self.block_locals.truncate(checkpoint);
+            }
             TypedExprKind::HandleEffect { handler, body, .. } => {
                 self.emit_value(handler);
                 self.walk_block(body, false);

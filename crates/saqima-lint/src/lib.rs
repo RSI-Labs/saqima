@@ -327,6 +327,10 @@ impl Linter<'_> {
             | Expr::For { body, .. }
             | Expr::Handle { body, .. }
             | Expr::AsyncBlock { block: body, .. } => self.lint_block_unreachable(body),
+            Expr::Catch { body, handler, .. } => {
+                self.lint_block_unreachable(body);
+                self.lint_block_unreachable(handler);
+            }
             Expr::Call { callee, args, .. } => {
                 self.lint_expr_unreachable(callee);
                 for arg in args {
@@ -436,6 +440,10 @@ fn collect_expr_lets(expr: &Expr, out: &mut Vec<(String, Span)>) {
         | Expr::Loop { body, .. }
         | Expr::For { body, .. }
         | Expr::Handle { body, .. } => collect_lets(body, out),
+        Expr::Catch { body, handler, .. } => {
+            collect_lets(body, out);
+            collect_lets(handler, out);
+        }
         Expr::AsyncBlock { block, .. }
         | Expr::Scope { block, .. }
         | Expr::Process { block, .. } => collect_lets(block, out),
@@ -581,6 +589,10 @@ fn collect_expr_uses(expr: &Expr, used: &mut BTreeSet<String>) {
         Expr::For { iter, body, .. } => {
             collect_expr_uses(iter, used);
             collect_block_uses(body, used);
+        }
+        Expr::Catch { body, handler, .. } => {
+            collect_block_uses(body, used);
+            collect_block_uses(handler, used);
         }
         Expr::Handle { handler, body, .. } => {
             collect_expr_uses(handler, used);

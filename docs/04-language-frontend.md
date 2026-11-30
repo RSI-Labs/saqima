@@ -144,6 +144,30 @@ to the language's explicit signatures. Do not attempt full global inference:
 public signatures are explicit, local inference is best-effort, and error
 messages must include the expected type.
 
+### Error recovery: `catch`
+
+`catch` installs a local panic boundary and resumes after the expression when
+the body unwinds:
+
+```sqi
+let value = catch {
+    risky()
+} with message {
+    println_str(message);
+    0
+};
+```
+
+- The body runs first; its normal value is the catch result.
+- If the body panics (including `assert`/`assert_eq_i32`) in unwind mode, the
+  handler runs with the panic message as a `String`; its value becomes the
+  catch result and execution continues after the expression.
+- Body and handler must produce the same type.
+- `catch` is not intercepted in `--panic abort` mode; SIGABRT still terminates.
+- v0 restrictions: catch bodies cannot use `return`, `break`, `continue` or
+  `?`, and `catch` is not supported inside `async fn` yet. These restrictions
+  keep the panic-frame stack balanced; the handler may return normally.
+
 ## Effects
 
 ### Syntax
@@ -229,6 +253,8 @@ let value = task.await;
 
 - `await` suspends the current task and never blocks the OS thread.
 - `spawn` returns a task handle.
+- `async { ... }` blocks capture referenced outer locals by value and use their
+  tail expression as the result type; they can be passed to `spawn`.
 - `process { ... }` is a structured process scope: children spawned by
   `spawn_process`/`process_spawn` inside the block are terminated and reaped
   when the block exits.

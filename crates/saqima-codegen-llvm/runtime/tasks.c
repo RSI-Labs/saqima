@@ -271,6 +271,32 @@ static __thread saq_process_scope *g_process_scope;
 static atomic_int g_panicked;
 static __thread jmp_buf *g_panic_jump = NULL;
 static __thread const char *g_panic_message = NULL;
+#define SAQ_PANIC_FRAME_MAX 64
+static __thread void *g_panic_frames[SAQ_PANIC_FRAME_MAX];
+static __thread int g_panic_depth;
+
+void saq_panic_push_frame(void *buffer) {
+    if (g_panic_depth < SAQ_PANIC_FRAME_MAX) {
+        g_panic_frames[g_panic_depth] = g_panic_jump;
+    }
+    g_panic_depth += 1;
+    g_panic_jump = (jmp_buf *)buffer;
+}
+
+void saq_panic_pop_frame(void) {
+    if (g_panic_depth > 0) {
+        g_panic_depth -= 1;
+        g_panic_jump = (g_panic_depth < SAQ_PANIC_FRAME_MAX)
+                           ? (jmp_buf *)g_panic_frames[g_panic_depth]
+                           : NULL;
+    } else {
+        g_panic_jump = NULL;
+    }
+}
+
+const char *saq_panic_message(void) {
+    return g_panic_message ? g_panic_message : "panic";
+}
 
 void saq_panic(const char *message) {
     g_panic_message = message;
