@@ -126,6 +126,10 @@ saq server [--bind] [--db] [--cas] [--lease-ttl] [--gc-grace]
                   [--enforce-pressure]
 saq client register [--server] [--path] [--kind] [--endpoint]
 saq client heartbeat [--server] [--client-id]
+saq client package-add --client-id ID --package NAME --version V
+                       [--source S] [--source-hash H] [--interface-hash H]
+saq client package-remove --client-id ID --package NAME --version V
+saq client package-list [--client-id ID] [--json]
 saq registry [--index registry.toml] [--bind 127.0.0.1:7879]
                   [--allow-unsigned-packages] [--no-pin-first-use]
                   [--pin PUBLISHER=KEY]... [--revoke-publisher NAME]...

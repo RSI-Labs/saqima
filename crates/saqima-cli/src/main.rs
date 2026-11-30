@@ -457,6 +457,43 @@ enum ClientCommand {
         #[arg(long)]
         client_id: String,
     },
+    /// Report a package dependency for a client.
+    PackageAdd {
+        #[arg(long, default_value = "http://127.0.0.1:7878")]
+        server: String,
+        #[arg(long)]
+        client_id: String,
+        #[arg(long)]
+        package: String,
+        #[arg(long)]
+        version: String,
+        #[arg(long, default_value = "")]
+        source: String,
+        #[arg(long)]
+        source_hash: Option<String>,
+        #[arg(long)]
+        interface_hash: Option<String>,
+    },
+    /// Remove a package dependency report.
+    PackageRemove {
+        #[arg(long, default_value = "http://127.0.0.1:7878")]
+        server: String,
+        #[arg(long)]
+        client_id: String,
+        #[arg(long)]
+        package: String,
+        #[arg(long)]
+        version: String,
+    },
+    /// List package dependency reports.
+    PackageList {
+        #[arg(long, default_value = "http://127.0.0.1:7878")]
+        server: String,
+        #[arg(long)]
+        client_id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -2282,6 +2319,75 @@ fn run_client(command: ClientCommand) -> Result<()> {
             let manager = HttpGlobalManager::new(server);
             let heartbeat = manager.heartbeat(&client_id)?;
             println!("{}", serde_json::to_string_pretty(&heartbeat)?);
+        }
+        ClientCommand::PackageAdd {
+            server,
+            client_id,
+            package,
+            version,
+            source,
+            source_hash,
+            interface_hash,
+        } => {
+            let manager = HttpGlobalManager::new(server);
+            let record = manager.add_client_package(
+                &client_id,
+                &package,
+                &version,
+                &source,
+                source_hash.as_deref(),
+                interface_hash.as_deref(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&record)?);
+        }
+        ClientCommand::PackageRemove {
+            server,
+            client_id,
+            package,
+            version,
+        } => {
+            let manager = HttpGlobalManager::new(server);
+            let removed = manager.remove_client_package(&client_id, &package, &version)?;
+            println!("removed: {removed}");
+        }
+        ClientCommand::PackageList {
+            server,
+            client_id,
+            json,
+        } => {
+            let manager = HttpGlobalManager::new(server);
+            match client_id {
+                Some(client_id) => {
+                    let packages = manager.client_packages(&client_id)?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&packages)?);
+                    } else {
+                        for package in packages {
+                            println!(
+                                "{} {} source={} source_hash={:?} interface_hash={:?}",
+                                package.name,
+                                package.version,
+                                package.source,
+                                package.source_hash,
+                                package.interface_hash
+                            );
+                        }
+                    }
+                }
+                None => {
+                    let references = manager.package_references()?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&references)?);
+                    } else {
+                        for reference in references {
+                            println!(
+                                "{} {} clients={}",
+                                reference.name, reference.version, reference.clients
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
     Ok(())

@@ -99,7 +99,7 @@ CREATE TABLE workers (
 );
 ```
 
-`schema_meta` records `schema_version = 4`; opening an earlier database adds the
+`schema_meta` records `schema_version = 5`; opening an earlier database adds the
 new worker/action columns with their conservative defaults.
 
 Indexes cover content hash, artifact state, root artifact/owner/expiry, reverse
@@ -376,6 +376,20 @@ GET /v1/blobs/{blake3-hex}
 `GET` returns `application/octet-stream` or 404. Package metadata may declare
 `artifacts[] { kind, target, abi, content_hash }`; publish requires every
 declared blob to exist.
+
+### Client package references
+
+```http
+POST   /v1/clients/{id}/packages
+GET    /v1/clients/{id}/packages
+DELETE /v1/clients/{id}/packages/{name}/{version}
+GET    /v1/package-references
+```
+
+`POST` body: `{ "name": "...", "version": "...", "source": "...",
+"source_hash": "blake3-hex", "interface_hash": "blake3-hex" }`. Hashes are
+validated; `source_hash`/`interface_hash` are optional. Deleting a client
+removes all of its package references.
 
 ### Publisher keys
 

@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 568
+total tests: 570
 ```
 
 Coverage includes:
@@ -99,8 +99,9 @@ Coverage includes:
   allowlists, OS limits and retained failure logs;
 - optional worker bearer-token authentication for the control plane;
 - Ed25519 package signing, registry publish verification, publisher key
-  pinning/revocation, registry blob transport, a persistent package metadata
-  cache and verified offline vendor bundles;
+  pinning/revocation, registry blob transport, client package reference
+  reporting, a persistent package metadata cache and verified offline vendor
+  bundles;
 - path-sensitive async drop with recursive field and generic destructor glue;
 - versioned cross-compiler ABI admission and a real old-artifact/current-module
   stable-boundary link and run;
@@ -3649,7 +3650,7 @@ running 2 tests
 test result: ok. 2 passed
 
 $ cargo test --workspace --quiet
-tests=568
+tests=570
 ```
 
 `old-trait-lib.smi.json` (producer `0.0.9`) declares `Point`, trait `Show`
@@ -3961,6 +3962,70 @@ declared artifact; selecting a single artifact for the vendor download path is
 not exposed yet. Binary artifacts without declared blobs still come from the
 Global Manager CAS.
 
+## 4ar. Client package reference reporting
+
+Clients report package dependencies to the manager:
+
+```text
+POST   /v1/clients/{id}/packages
+GET    /v1/clients/{id}/packages
+DELETE /v1/clients/{id}/packages/{name}/{version}
+GET    /v1/package-references
+```
+
+The row stores name/version/source plus optional source/interface hashes. Package
+references are separate from artifact roots: deleting a client removes its
+package rows, leases and pin roots; it never removes another client's reference.
+
+### CLI evidence
+
+```text
+$ saq client register --server http://127.0.0.1:18994 \
+    --path /tmp/refs-demo/repo --kind native
+{ "client_id": "57cdae85-...", "lease_expires_at": ... }
+
+$ saq client package-add --client-id 57cdae85-... --package math \
+    --version 1.2.0 --source registry+test --source-hash 1111...1111
+{ "client_id": "57cdae85-...", "name": "math", "version": "1.2.0",
+  "source": "registry+test", "source_hash": "1111...1111", ... }
+
+$ saq client package-list
+math 1.2.0 clients=1
+
+$ saq client package-remove --client-id 57cdae85-... \
+    --package math --version 1.2.0
+removed: true
+$ saq client package-list
+# empty
+```
+
+### Evidence
+
+```text
+$ cargo test -p saqima-db --quiet
+running 18 tests
+..................
+test result: ok. 18 passed
+
+$ cargo test -p saqima-server --quiet
+running 17 tests
+.................
+test result: ok. 17 passed
+```
+
+Coverage:
+
+- `client_package_references_are_counted_and_released`
+- `client_package_references_are_reported_and_released`
+
+The server test registers a client, adds a package, checks aggregate usage,
+rejects a bad hash, removes the reference, re-adds it, deletes the client, and
+asserts the aggregate is empty.
+
+Limitations: package references are metadata only; they do not trigger
+source/binary fetching, module-level references, package-level GC or automatic
+pin release beyond the existing client-owned roots.
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -4064,7 +4129,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 27 workspace crates
-~57,600 lines of Rust
+~58,200 lines of Rust
 ```
 
 ## 7. What this does not prove

@@ -135,6 +135,26 @@ impl WorkerRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientPackageRecord {
+    pub client_id: String,
+    pub name: String,
+    pub version: String,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_hash: Option<String>,
+    pub created_at: Timestamp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageReference {
+    pub name: String,
+    pub version: String,
+    pub clients: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionRecord {
     pub action_key: String,
     pub state: String,
@@ -301,8 +321,8 @@ impl Database {
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         self.conn.execute(
-            "INSERT INTO schema_meta(key, value) VALUES('schema_version', '4')
-             ON CONFLICT(key) DO UPDATE SET value = '4'",
+            "INSERT INTO schema_meta(key, value) VALUES('schema_version', '5')
+             ON CONFLICT(key) DO UPDATE SET value = '5'",
             [],
         )?;
         Ok(())
@@ -417,6 +437,114 @@ impl Database {
         Ok(updated)
     }
 
+    // -----------------------------------------------------------------
+    // Client package references
+    // -----------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_client_package(
+        &mut self,
+        client_id: &str,
+        name: &str,
+        version: &str,
+        source: &str,
+        source_hash: Option<&str>,
+        interface_hash: Option<&str>,
+        now: Timestamp,
+    ) -> Result<ClientPackageRecord> {
+        if name.trim().is_empty() || version.trim().is_empty() {
+            return Err(DbError::Invalid(
+                "package name and version must not be empty".to_string(),
+            ));
+        }
+        for hash in [source_hash, interface_hash].into_iter().flatten() {
+            saqima_common::ContentHash::from_hex(hash)
+                .map_err(|error| DbError::Invalid(format!("invalid hash `{hash}`: {error}")))?;
+        }
+        if self.client(client_id)?.is_none() {
+            return Err(DbError::ClientNotFound(client_id.to_string()));
+        }
+        self.conn.execute(
+            "INSERT INTO client_packages(
+                 client_id, name, version, source, source_hash, interface_hash, created_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(client_id, name, version) DO UPDATE SET
+                 source = excluded.source,
+                 source_hash = excluded.source_hash,
+                 interface_hash = excluded.interface_hash",
+            params![
+                client_id,
+                name,
+                version,
+                source,
+                source_hash,
+                interface_hash,
+                now
+            ],
+        )?;
+        self.client_package(client_id, name, version)?
+            .ok_or_else(|| DbError::Invalid("package reference was not stored".to_string()))
+    }
+
+    pub fn remove_client_package(
+        &mut self,
+        client_id: &str,
+        name: &str,
+        version: &str,
+    ) -> Result<bool> {
+        let removed = self.conn.execute(
+            "DELETE FROM client_packages
+             WHERE client_id = ?1 AND name = ?2 AND version = ?3",
+            params![client_id, name, version],
+        )?;
+        Ok(removed > 0)
+    }
+
+    pub fn client_package(
+        &self,
+        client_id: &str,
+        name: &str,
+        version: &str,
+    ) -> Result<Option<ClientPackageRecord>> {
+        self.conn
+            .query_row(
+                "SELECT client_id, name, version, source, source_hash, interface_hash, created_at
+                 FROM client_packages
+                 WHERE client_id = ?1 AND name = ?2 AND version = ?3",
+                params![client_id, name, version],
+                client_package_from_row,
+            )
+            .optional()
+            .map_err(DbError::from)
+    }
+
+    pub fn client_packages(&self, client_id: &str) -> Result<Vec<ClientPackageRecord>> {
+        let mut statement = self.conn.prepare(
+            "SELECT client_id, name, version, source, source_hash, interface_hash, created_at
+             FROM client_packages WHERE client_id = ?1
+             ORDER BY name, version",
+        )?;
+        let rows = statement.query_map(params![client_id], client_package_from_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(DbError::from)
+    }
+
+    pub fn package_references(&self) -> Result<Vec<PackageReference>> {
+        let mut statement = self.conn.prepare(
+            "SELECT name, version, COUNT(*) FROM client_packages
+             GROUP BY name, version ORDER BY name, version",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(PackageReference {
+                name: row.get(0)?,
+                version: row.get(1)?,
+                clients: row.get::<_, i64>(2)? as u64,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(DbError::from)
+    }
+
     /// Release every root owned by a client. Used when a repo is deleted or a
     /// client is explicitly removed. Client rows are retained for audit.
     pub fn release_client(&mut self, client_id: &str) -> Result<usize> {
@@ -424,6 +552,10 @@ impl Database {
         let roots = tx.execute("DELETE FROM roots WHERE owner_id = ?1", params![client_id])?;
         tx.execute(
             "DELETE FROM leases WHERE client_id = ?1",
+            params![client_id],
+        )?;
+        tx.execute(
+            "DELETE FROM client_packages WHERE client_id = ?1",
             params![client_id],
         )?;
         tx.execute(
@@ -1324,6 +1456,18 @@ fn client_from_row(row: &Row<'_>) -> rusqlite::Result<ClientRecord> {
     })
 }
 
+fn client_package_from_row(row: &Row<'_>) -> rusqlite::Result<ClientPackageRecord> {
+    Ok(ClientPackageRecord {
+        client_id: row.get(0)?,
+        name: row.get(1)?,
+        version: row.get(2)?,
+        source: row.get(3)?,
+        source_hash: row.get(4)?,
+        interface_hash: row.get(5)?,
+        created_at: row.get(6)?,
+    })
+}
+
 fn artifact_from_row(row: &Row<'_>) -> rusqlite::Result<ArtifactRecord> {
     Ok(ArtifactRecord {
         id: row.get(0)?,
@@ -1358,6 +1502,17 @@ CREATE TABLE IF NOT EXISTS leases (
     client_id TEXT PRIMARY KEY REFERENCES clients(id) ON DELETE CASCADE,
     expires_at INTEGER NOT NULL,
     last_heartbeat INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS client_packages (
+    client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    version TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT '',
+    source_hash TEXT,
+    interface_hash TEXT,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(client_id, name, version)
 );
 
 CREATE TABLE IF NOT EXISTS repos (
@@ -1588,6 +1743,70 @@ mod tests {
             .unwrap();
         assert_eq!(db.release_client(&client.id).unwrap(), 2);
         assert_eq!(db.root_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn client_package_references_are_counted_and_released() {
+        let mut db = Database::open_in_memory().unwrap();
+        let first = db
+            .register_client(ClientKind::Native, None, "/repo-a", 100, 60)
+            .unwrap();
+        let second = db
+            .register_client(ClientKind::Native, None, "/repo-b", 101, 60)
+            .unwrap();
+        let hash = "11".repeat(32);
+        db.add_client_package(
+            &first.id,
+            "math",
+            "1.2.0",
+            "registry+test",
+            Some(&hash),
+            None,
+            102,
+        )
+        .unwrap();
+        db.add_client_package(
+            &second.id,
+            "math",
+            "1.2.0",
+            "registry+test",
+            None,
+            None,
+            103,
+        )
+        .unwrap();
+        db.add_client_package(&first.id, "core", "1.0.0", "registry+test", None, None, 104)
+            .unwrap();
+
+        let references = db.package_references().unwrap();
+        let math = references
+            .iter()
+            .find(|reference| reference.name == "math")
+            .unwrap();
+        assert_eq!(math.clients, 2);
+        assert_eq!(db.client_packages(&first.id).unwrap().len(), 2);
+
+        assert!(db
+            .remove_client_package(&second.id, "math", "1.2.0")
+            .unwrap());
+        let math = db
+            .package_references()
+            .unwrap()
+            .into_iter()
+            .find(|reference| reference.name == "math")
+            .unwrap();
+        assert_eq!(math.clients, 1);
+
+        db.release_client(&second.id).unwrap();
+        db.release_client(&first.id).unwrap();
+        assert!(db.package_references().unwrap().is_empty());
+        assert!(db.client_packages(&first.id).unwrap().is_empty());
+        assert!(db
+            .add_client_package("missing", "x", "1.0.0", "", None, None, 105)
+            .is_err());
+        assert!(db
+            .add_client_package(&first.id, "x", "1.0.0", "", Some("not-hex"), None, 106)
+            .is_err());
     }
 
     #[test]

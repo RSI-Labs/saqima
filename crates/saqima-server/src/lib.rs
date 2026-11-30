@@ -16,8 +16,9 @@ use axum::{Json, Router};
 use saqima_cas::ContentAddressedStore;
 use saqima_common::{hash_bytes, ActionRequirements, ContentHash, WorkerPressure, WorkerResources};
 use saqima_db::{
-    now_unix, ActionRecord, ArtifactRecord, ClaimReport, ClientKind, ClientRecord, Database,
-    GcReport, QueueOutcome, RootKind, Stats, WorkerRecord,
+    now_unix, ActionRecord, ArtifactRecord, ClaimReport, ClientKind, ClientPackageRecord,
+    ClientRecord, Database, GcReport, PackageReference, QueueOutcome, RootKind, Stats,
+    WorkerRecord,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -96,6 +97,15 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/stats", get(stats))
         .route("/v1/clients", get(list_clients).post(register_client))
         .route("/v1/clients/{id}/heartbeat", post(heartbeat))
+        .route(
+            "/v1/clients/{id}/packages",
+            get(list_client_packages).post(add_client_package),
+        )
+        .route(
+            "/v1/clients/{id}/packages/{name}/{version}",
+            delete(remove_client_package),
+        )
+        .route("/v1/package-references", get(package_references))
         .route("/v1/clients/{id}", delete(remove_client))
         .route("/v1/artifacts/by-action/{key}", get(artifact_by_action))
         .route("/v1/artifacts/{hash}", put(put_artifact).get(get_artifact))
@@ -317,6 +327,18 @@ pub struct QueueActionRequest {
 pub struct QueueActionResponse {
     pub action_key: String,
     pub outcome: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddClientPackageRequest {
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub source_hash: Option<String>,
+    #[serde(default)]
+    pub interface_hash: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -909,6 +931,67 @@ async fn complete_action(
         request.error.as_deref(),
     )?;
     Ok(Json(action))
+}
+
+async fn add_client_package(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(request): Json<AddClientPackageRequest>,
+) -> Result<(StatusCode, Json<ClientPackageRecord>), ApiError> {
+    if request.name.trim().is_empty() || request.version.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_package",
+            "package name and version must not be empty",
+        ));
+    }
+    for hash in [&request.source_hash, &request.interface_hash]
+        .into_iter()
+        .flatten()
+    {
+        ContentHash::from_hex(hash)
+            .map_err(|error| ApiError::bad_request("invalid_hash", error.to_string()))?;
+    }
+    let mut db = lock_db(&state)?;
+    let record = db.add_client_package(
+        &id,
+        &request.name,
+        &request.version,
+        &request.source,
+        request.source_hash.as_deref(),
+        request.interface_hash.as_deref(),
+        now_unix(),
+    )?;
+    Ok((StatusCode::CREATED, Json(record)))
+}
+
+async fn list_client_packages(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<ClientPackageRecord>>, ApiError> {
+    let db = lock_db(&state)?;
+    if db.client(&id)?.is_none() {
+        return Err(ApiError::not_found(
+            "client_not_found",
+            format!("client `{id}`"),
+        ));
+    }
+    Ok(Json(db.client_packages(&id)?))
+}
+
+async fn remove_client_package(
+    State(state): State<AppState>,
+    Path((id, name, version)): Path<(String, String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let mut db = lock_db(&state)?;
+    let removed = db.remove_client_package(&id, &name, &version)?;
+    Ok(Json(serde_json::json!({ "removed": removed })))
+}
+
+async fn package_references(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<PackageReference>>, ApiError> {
+    let db = lock_db(&state)?;
+    Ok(Json(db.package_references()?))
 }
 
 fn authorize_worker(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
@@ -2005,6 +2088,139 @@ mod tests {
         let claimed = report.action.expect("matching worker claims the action");
         assert_eq!(claimed.action_key, "gpu-build");
         assert_eq!(claimed.state, "running");
+    }
+
+    #[tokio::test]
+    async fn client_package_references_are_reported_and_released() {
+        let (_dir, state) = test_state();
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/clients")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"kind":"native","root_path":"/repo"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let registered: RegisterClientResponse = body_json(response).await;
+
+        let package_body = r#"{"name":"math","version":"1.2.0","source":"registry+test","source_hash":"1111111111111111111111111111111111111111111111111111111111111111"}"#;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/clients/{}/packages", registered.client_id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(package_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let record: ClientPackageRecord = body_json(response).await;
+        assert_eq!(record.name, "math");
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/clients/{}/packages", registered.client_id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let packages: Vec<ClientPackageRecord> = body_json(response).await;
+        assert_eq!(packages.len(), 1);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/package-references")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let references: Vec<PackageReference> = body_json(response).await;
+        assert_eq!(references[0].clients, 1);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/clients/{}/packages", registered.client_id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"name":"bad","version":"1.0.0","source_hash":"not-hex"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!(
+                        "/v1/clients/{}/packages/math/1.2.0",
+                        registered.client_id
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let removed: serde_json::Value = body_json(response).await;
+        assert_eq!(removed["removed"], true);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/clients/{}/packages", registered.client_id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(package_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/v1/clients/{}", registered.client_id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/package-references")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let references: Vec<PackageReference> = body_json(response).await;
+        assert!(references.is_empty());
     }
 
     #[tokio::test]

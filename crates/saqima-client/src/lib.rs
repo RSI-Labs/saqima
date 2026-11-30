@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use saqima_cas::{CasError, ContentAddressedStore};
 use saqima_common::{ActionRequirements, ContentHash, WorkerPressure, WorkerResources};
-use saqima_db::{ActionRecord, ClaimReport, ClientKind};
+use saqima_db::{ActionRecord, ClaimReport, ClientKind, ClientPackageRecord, PackageReference};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -318,6 +318,54 @@ impl HttpGlobalManager {
             Some(token) => request.set("authorization", &format!("Bearer {token}")),
             None => request,
         }
+    }
+
+    pub fn add_client_package(
+        &self,
+        client_id: &str,
+        name: &str,
+        version: &str,
+        source: &str,
+        source_hash: Option<&str>,
+        interface_hash: Option<&str>,
+    ) -> Result<ClientPackageRecord, ClientError> {
+        let payload = serde_json::json!({
+            "name": name,
+            "version": version,
+            "source": source,
+            "source_hash": source_hash,
+            "interface_hash": interface_hash,
+        });
+        let response = ureq::post(&self.url(&format!("/v1/clients/{client_id}/packages")))
+            .send_json(payload)?;
+        Ok(response.into_json()?)
+    }
+
+    pub fn remove_client_package(
+        &self,
+        client_id: &str,
+        name: &str,
+        version: &str,
+    ) -> Result<bool, ClientError> {
+        let response = ureq::delete(&self.url(&format!(
+            "/v1/clients/{client_id}/packages/{name}/{version}"
+        )))
+        .call()?;
+        let value: serde_json::Value = response.into_json()?;
+        Ok(value["removed"].as_bool().unwrap_or(false))
+    }
+
+    pub fn client_packages(
+        &self,
+        client_id: &str,
+    ) -> Result<Vec<ClientPackageRecord>, ClientError> {
+        let response = ureq::get(&self.url(&format!("/v1/clients/{client_id}/packages"))).call()?;
+        Ok(response.into_json()?)
+    }
+
+    pub fn package_references(&self) -> Result<Vec<PackageReference>, ClientError> {
+        let response = ureq::get(&self.url("/v1/package-references")).call()?;
+        Ok(response.into_json()?)
     }
 }
 

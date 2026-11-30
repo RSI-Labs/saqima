@@ -186,6 +186,26 @@ ready -> trash -> purged
 - Purging deletes the DB row and the CAS object.
 - A pin can rescue an artifact from trash before purge.
 
+## Client package references
+
+Each client reports the packages it uses:
+
+```text
+POST   /v1/clients/{id}/packages              {name,version,source?,source_hash?,interface_hash?}
+GET    /v1/clients/{id}/packages
+DELETE /v1/clients/{id}/packages/{name}/{version}
+GET    /v1/package-references                 [{name,version,clients}]
+```
+
+- The manager stores one row per `(client, name, version)` with optional
+  content/interface hashes.
+- `package-references` aggregates the number of clients using each package.
+- Removing a reference is explicit; deleting/releasing a client removes all of
+  its package rows together with its lease and pin roots. A pin owned by that
+  client therefore disappears automatically.
+- Package references are metadata only: they do not yet trigger source/binary
+  fetching or package-level GC.
+
 ## Scheduler
 
 ### Queue
@@ -381,6 +401,7 @@ Do not pretend SQLite is HA. Document the recovery procedure instead.
 | resource-aware worker pool (CPU/RAM/capabilities/sandbox admission) | implemented |
 | worker sandbox (`saqima-worker`: isolated dirs/env/limits/logs) | implemented |
 | worker bearer-token authentication | implemented (optional; open without a token) |
+| client package reference reporting | implemented (add/list/remove/aggregate) |
 | per-host running-action quota | implemented (`--max-actions-per-host`) |
 | live load/memory-pressure admission | implemented (opt-in `--enforce-pressure`) |
 | read-only web dashboard | implemented |
