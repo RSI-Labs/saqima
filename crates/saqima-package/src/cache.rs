@@ -824,6 +824,7 @@ mod tests {
             kind: "object".to_string(),
             target: "host".to_string(),
             abi: "1.0".to_string(),
+            optimization: "release".to_string(),
             content_hash: hash,
         });
         signer().sign_package(math).unwrap();

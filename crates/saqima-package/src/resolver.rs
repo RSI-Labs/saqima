@@ -30,6 +30,10 @@ pub struct PackageSignature {
     pub signature: String,
 }
 
+fn default_optimization() -> String {
+    "default".to_string()
+}
+
 fn default_signature_algorithm() -> String {
     "ed25519".to_string()
 }
@@ -43,6 +47,9 @@ pub struct RegistryArtifact {
     pub target: String,
     /// ABI identity associated with the artifact.
     pub abi: String,
+    /// Optimization profile (`debug`, `release`, `o3`, ... or `default`).
+    #[serde(default = "default_optimization")]
+    pub optimization: String,
     /// Content digest; the registry blob endpoint serves these bytes.
     pub content_hash: ContentHash,
 }
@@ -111,9 +118,10 @@ impl RegistryIndex {
                 if artifact.kind.trim().is_empty()
                     || artifact.target.trim().is_empty()
                     || artifact.abi.trim().is_empty()
+                    || artifact.optimization.trim().is_empty()
                 {
                     return Err(PackageError::Invalid(format!(
-                        "package `{} {}` has an artifact with an empty kind/target/abi",
+                        "package `{} {}` has an artifact with an empty kind/target/abi/optimization",
                         package.name, package.version
                     )));
                 }
@@ -155,6 +163,44 @@ impl RegistryIndex {
         self.packages
             .iter()
             .find(|package| package.name == name && package.version == version)
+    }
+
+    /// Select the best declared artifact for a target and optimization profile.
+    ///
+    /// Exact target/optimization matches win; `any` and `default` are fallbacks.
+    pub fn artifact_for(
+        &self,
+        name: &str,
+        version: &str,
+        target: &str,
+        optimization: &str,
+    ) -> Option<&RegistryArtifact> {
+        let package = self.package(name, version)?;
+        let mut best: Option<(u8, &RegistryArtifact)> = None;
+        for artifact in &package.artifacts {
+            let target_score = if artifact.target == target {
+                2
+            } else if artifact.target == "any" {
+                1
+            } else {
+                continue;
+            };
+            let optimization_score = if artifact.optimization == optimization {
+                2
+            } else if artifact.optimization == "default" {
+                1
+            } else {
+                continue;
+            };
+            let score = target_score + optimization_score;
+            if best
+                .as_ref()
+                .is_none_or(|(best_score, _)| score > *best_score)
+            {
+                best = Some((score, artifact));
+            }
+        }
+        best.map(|(_, artifact)| artifact)
     }
 }
 
@@ -330,6 +376,78 @@ mod tests {
             "#
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn selects_artifacts_by_target_and_optimization() {
+        let hash = |byte: u8| ContentHash::new([byte; 32]);
+        let registry = RegistryIndex {
+            packages: vec![RegistryPackage {
+                name: "math".to_string(),
+                version: "1.2.0".to_string(),
+                source: "registry+test".to_string(),
+                checksum: None,
+                source_hash: None,
+                interface_hash: None,
+                dependencies: BTreeMap::new(),
+                source_files: BTreeMap::new(),
+                artifacts: vec![
+                    RegistryArtifact {
+                        kind: "object".to_string(),
+                        target: "any".to_string(),
+                        abi: "1.0".to_string(),
+                        optimization: "default".to_string(),
+                        content_hash: hash(1),
+                    },
+                    RegistryArtifact {
+                        kind: "object".to_string(),
+                        target: "aarch64-apple-darwin".to_string(),
+                        abi: "1.0".to_string(),
+                        optimization: "release".to_string(),
+                        content_hash: hash(2),
+                    },
+                    RegistryArtifact {
+                        kind: "object".to_string(),
+                        target: "aarch64-apple-darwin".to_string(),
+                        abi: "1.0".to_string(),
+                        optimization: "debug".to_string(),
+                        content_hash: hash(3),
+                    },
+                ],
+                signature: None,
+            }],
+        };
+        assert_eq!(
+            registry
+                .artifact_for("math", "1.2.0", "aarch64-apple-darwin", "release")
+                .unwrap()
+                .content_hash,
+            hash(2)
+        );
+        assert_eq!(
+            registry
+                .artifact_for("math", "1.2.0", "aarch64-apple-darwin", "debug")
+                .unwrap()
+                .content_hash,
+            hash(3)
+        );
+        assert_eq!(
+            registry
+                .artifact_for("math", "1.2.0", "x86_64-unknown-linux-gnu", "release")
+                .unwrap()
+                .content_hash,
+            hash(1)
+        );
+        assert_eq!(
+            registry
+                .artifact_for("math", "1.2.0", "riscv64-unknown-linux-gnu", "o3")
+                .unwrap()
+                .content_hash,
+            hash(1)
+        );
+        assert!(registry
+            .artifact_for("missing", "1.2.0", "aarch64-apple-darwin", "release")
+            .is_none());
     }
 
     #[test]

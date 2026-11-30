@@ -145,6 +145,8 @@ saq package vendor --manifest <manifest> --lockfile <lock> --registry <index>
                   --output <dir> [--cache-dir <dir>] [--allow-unsigned]
                   [--registry-url <url>]
 saq package cache-stats [--cache-dir <dir>]
+saq package artifacts --registry <index> --package <name> --version <v>
+                  [--target <triple>] [--optimization <profile>] [--json]
 saq package upload --registry-url <url> --file <path>
 saq package download --registry-url <url> --hash <blake3> --output <path>
 saq package pin --registry-url <url> --publisher <name> --public-key <hex>

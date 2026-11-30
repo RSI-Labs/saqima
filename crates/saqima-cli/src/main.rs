@@ -552,6 +552,21 @@ enum PackageCommand {
         #[arg(long)]
         registry_url: Option<String>,
     },
+    /// Select the best declared artifact for a target and optimization profile.
+    Artifacts {
+        #[arg(long)]
+        registry: PathBuf,
+        #[arg(long)]
+        package: String,
+        #[arg(long)]
+        version: String,
+        #[arg(long, default_value = "host")]
+        target: String,
+        #[arg(long, default_value = "default")]
+        optimization: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Upload a binary/object blob to a running registry.
     Upload {
         #[arg(long, default_value = "http://127.0.0.1:7879")]
@@ -2622,6 +2637,37 @@ fn run_package(command: PackageCommand) -> Result<()> {
             println!("vendor lockfile: {}", output.join("saqima.lock").display());
             println!("cache root: {}", cache.root().display());
         }
+        PackageCommand::Artifacts {
+            registry,
+            package,
+            version,
+            target,
+            optimization,
+            json,
+        } => {
+            let text = std::fs::read_to_string(&registry)
+                .with_context(|| format!("reading {}", registry.display()))?;
+            let index = RegistryIndex::parse(&text)?;
+            let artifact = index
+                .artifact_for(&package, &version, &target, &optimization)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "no artifact for `{package} {version}` target `{target}` optimization `{optimization}`"
+                    )
+                })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(artifact)?);
+            } else {
+                println!(
+                    "artifact: kind={} target={} optimization={} abi={} hash={}",
+                    artifact.kind,
+                    artifact.target,
+                    artifact.optimization,
+                    artifact.abi,
+                    artifact.content_hash
+                );
+            }
+        }
         PackageCommand::Upload { registry_url, file } => {
             let bytes =
                 std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
@@ -3534,6 +3580,55 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
         let _ = manifest;
+    }
+
+    #[test]
+    fn package_artifacts_cli_selects_target_and_optimization() {
+        let directory = tempfile::tempdir().unwrap();
+        let registry = directory.path().join("registry.toml");
+        std::fs::write(
+            &registry,
+            r#"
+            [[package]]
+            name = "math"
+            version = "1.2.0"
+            source = "registry+test"
+            checksum = "math-1"
+
+            [[package.artifacts]]
+            kind = "object"
+            target = "any"
+            abi = "1.0"
+            optimization = "default"
+            content_hash = "1111111111111111111111111111111111111111111111111111111111111111"
+
+            [[package.artifacts]]
+            kind = "object"
+            target = "aarch64-apple-darwin"
+            abi = "1.0"
+            optimization = "release"
+            content_hash = "2222222222222222222222222222222222222222222222222222222222222222"
+            "#,
+        )
+        .unwrap();
+        run_package(PackageCommand::Artifacts {
+            registry: registry.clone(),
+            package: "math".to_string(),
+            version: "1.2.0".to_string(),
+            target: "aarch64-apple-darwin".to_string(),
+            optimization: "release".to_string(),
+            json: false,
+        })
+        .unwrap();
+        assert!(run_package(PackageCommand::Artifacts {
+            registry,
+            package: "missing".to_string(),
+            version: "1.2.0".to_string(),
+            target: "aarch64-apple-darwin".to_string(),
+            optimization: "release".to_string(),
+            json: false,
+        })
+        .is_err());
     }
 
     #[test]

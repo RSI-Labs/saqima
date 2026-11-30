@@ -379,5 +379,6 @@ keys.
 | vendoring + offline resolution | implemented (signed metadata + lockfile + embedded source snapshots) |
 | registry blob transport (`PUT/GET /v1/blobs/{hash}`) | implemented |
 | binary artifact metadata + digest-verified vendoring | implemented |
-| target artifact selection across multiple artifacts | planned |
+| target/optimization artifact selection (`saq package artifacts`) | implemented |
+| configurable vendor download strategy per platform/profile | planned |
 | workspace resolution | planned |

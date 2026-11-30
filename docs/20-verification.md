@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 566
+total tests: 568
 ```
 
 Coverage includes:
@@ -3649,7 +3649,7 @@ running 2 tests
 test result: ok. 2 passed
 
 $ cargo test --workspace --quiet
-tests=566
+tests=568
 ```
 
 `old-trait-lib.smi.json` (producer `0.0.9`) declares `Point`, trait `Show`
@@ -3935,16 +3935,31 @@ running 32 tests
 test result: ok. 32 passed
 ```
 
+### Target/optimization selection
+
+`RegistryIndex::artifact_for(name, version, target, optimization)` scores exact
+target/optimization matches above `any`/`default` fallbacks. The CLI exposes it:
+
+```text
+$ saq package artifacts --registry registry.toml --package math --version 1.2.0 \
+    --target aarch64-apple-darwin --optimization release
+artifact: kind=object target=aarch64-apple-darwin optimization=release abi=1.0
+          hash=2222...
+```
+
 Coverage:
 
 - `blob_store_roundtrips_and_rejects_tampering`
 - `publish_requires_declared_artifact_blobs`
 - `vendor_writes_and_verifies_binary_artifacts`
+- `selects_artifacts_by_target_and_optimization`
+- `package_artifacts_cli_selects_target_and_optimization`
 
 Limitations: the blob store is in registry memory, has no GC/retention policy,
-capability/quota or streaming limit; cross-target artifact selection is metadata
-only. Binary artifacts without declared blobs still come from the Global Manager
-CAS.
+capability/quota or streaming limit. `package vendor` still downloads every
+declared artifact; selecting a single artifact for the vendor download path is
+not exposed yet. Binary artifacts without declared blobs still come from the
+Global Manager CAS.
 
 ## 5. Global Manager end-to-end
 
@@ -4049,7 +4064,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 27 workspace crates
-~58,200 lines of Rust
+~57,600 lines of Rust
 ```
 
 ## 7. What this does not prove
