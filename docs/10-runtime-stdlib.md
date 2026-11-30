@@ -89,8 +89,9 @@ EffectContext
 - Process spawn with piped stdin/stdout, argument splitting, nonblocking line
   I/O and cooperative wait.
 - `process { ... }` scopes terminate and reap every child spawned inside the
-  block. Handles are reference-counted between the user and the scope, so an
-  explicit `free` is safe before or after scope exit.
+  block, including on an early `return`. Handles are reference-counted between
+  the user and the scope, so an explicit `free` is safe before or after scope
+  exit.
 - Cancellation sends SIGTERM, waits up to a grace period, then SIGKILL; exit
   status distinguishes normal exit (`exit_code`) from signal termination
   (`termination_signal`, status `128 + signal`).

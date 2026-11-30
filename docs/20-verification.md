@@ -4955,7 +4955,9 @@ Those are tracked in [`14-roadmap.md`](14-roadmap.md) and
 `process { ... }` is a structured process scope. `process_spawn` registers a
 child with the runtime's thread-local current scope; block exit sends SIGTERM,
 waits up to 250 ms, then SIGKILL and reaps. Handles are reference-counted between
-the user and the scope, so `free` is safe before or after exit.
+the user and the scope, so `free` is safe before or after exit. Codegen also
+closes active process scopes before an early `return`, so the cleanup is not
+skipped by a terminated block.
 
 New builtins:
 

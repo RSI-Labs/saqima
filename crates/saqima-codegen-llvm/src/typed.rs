@@ -512,10 +512,12 @@ struct AsyncCtx {
     result_ptr: Option<String>,
     done_tag: usize,
     child_ptrs: Vec<String>,
+    scope_slots: Vec<String>,
     poll_labels: Vec<String>,
     resume_labels: Vec<String>,
     pending_labels: Vec<String>,
     next_site: usize,
+    next_scope_slot: usize,
 }
 
 struct StructInstance {
@@ -535,6 +537,12 @@ struct DropPlan {
     fields: Vec<(usize, Ty)>,
     /// Active-variant payload fields as `(byte offset into payload, type)`.
     enum_variants: Vec<Vec<(usize, Ty)>>,
+}
+
+#[derive(Clone)]
+struct ScopeRef {
+    handle: String,
+    state_slot: Option<String>,
 }
 
 struct Emitter<'a> {
@@ -566,7 +574,7 @@ struct Emitter<'a> {
     /// Current async task ownership flags while generating a poll body.
     active_drop_flags: Option<String>,
     active_drop_bits: BTreeMap<LocalId, u32>,
-    scope_stack: Vec<String>,
+    scope_stack: Vec<ScopeRef>,
     sync_drop_locals: Option<Vec<(LocalId, Ty)>>,
     sync_initialized: Option<BTreeSet<LocalId>>,
     sync_moved: Option<BTreeSet<LocalId>>,
@@ -577,6 +585,7 @@ struct Emitter<'a> {
     debug_await_cursor: usize,
     debug_locations: BTreeMap<(usize, u32), usize>,
     debug_async: bool,
+    process_scope_stack: Vec<String>,
 }
 
 impl<'a> Emitter<'a> {
@@ -620,6 +629,7 @@ impl<'a> Emitter<'a> {
             debug_await_cursor: 0,
             debug_locations: BTreeMap::new(),
             debug_async: false,
+            process_scope_stack: Vec::new(),
         }
     }
 
@@ -1242,7 +1252,8 @@ entry:
                 definition.ret.clone(),
             ));
         }
-        self.program
+        let result = self
+            .program
             .externals
             .get(function)
             .filter(|signature| signature.module == module && signature.is_async)
@@ -1252,7 +1263,18 @@ entry:
                     signature.name.clone(),
                     signature.ret.clone(),
                 )
-            })
+            });
+        if std::env::var("SAQ_DEBUG_AWAIT").is_ok() && function.contains("acquire") {
+            eprintln!(
+                "async_call_target module={module} function={function} result={result:?} resolved_names={:?}",
+                self.resolved
+                    .values()
+                    .filter(|candidate| candidate.name.contains("Semaphore"))
+                    .map(|candidate| (candidate.module.clone(), candidate.name.clone(), candidate.is_async))
+                    .collect::<Vec<_>>()
+            );
+        }
+        result
     }
 
     fn async_state_type(&self, function: &IrFunction) -> Result<String, CodegenError> {
@@ -1267,6 +1289,10 @@ entry:
         fields.push("i32".to_string());
         let sites = count_async_awaits(&function.body);
         for _ in 0..sites {
+            fields.push("ptr".to_string());
+        }
+        let scopes = count_async_scopes(&function.body);
+        for _ in 0..scopes {
             fields.push("ptr".to_string());
         }
         Ok(format!("{{ {} }}", fields.join(", ")))
@@ -1373,6 +1399,14 @@ entry:
                 "  %child{index} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {field}\n  store ptr null, ptr %child{index}\n"
             ));
         }
+        let scope_base = child_base + sites;
+        let scopes = count_async_scopes(&function.body);
+        for index in 0..scopes {
+            let field = scope_base + index;
+            self.out.push_str(&format!(
+                "  %scope{index} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {field}\n  store ptr null, ptr %scope{index}\n"
+            ));
+        }
         self.out.push_str("  ret ptr %task\n}\n\n");
         if let Some((_, entry, body)) = debug {
             self.attach_debug_to_calls(start, start, Some(entry), Some(body));
@@ -1445,6 +1479,9 @@ entry:
         }
         self.out
             .push_str("  call void @free(ptr %task)\n  ret void\n}\n\n");
+        if let Some((_, entry, body)) = debug {
+            self.attach_debug_to_calls(start, start, Some(entry), Some(body));
+        }
         Ok(())
     }
 
@@ -1798,6 +1835,9 @@ entry:
         base: &str,
         state_ty: &str,
     ) -> Result<(), CodegenError> {
+        if std::env::var("SAQ_DEBUG_IR").is_ok() {
+            eprintln!("ASYNC BODY {}: {:#?}", function.name, function.body);
+        }
         let sites = count_async_awaits(&function.body);
         let flags_index =
             1 + function.locals.len() + usize::from(!matches!(function.ret, Ty::Unit | Ty::Never));
@@ -1860,6 +1900,17 @@ entry:
             ));
             child_ptrs.push(pointer);
         }
+        let scope_base = child_base + sites;
+        let scope_count = count_async_scopes(&function.body);
+        let mut scope_slots = Vec::with_capacity(scope_count);
+        for index in 0..scope_count {
+            let pointer = self.new_temp();
+            let field = scope_base + index;
+            self.out.push_str(&format!(
+                "  {pointer} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {field}\n"
+            ));
+            scope_slots.push(pointer);
+        }
         let result_ptr = if matches!(function.ret, Ty::Unit | Ty::Never) {
             None
         } else {
@@ -1870,6 +1921,12 @@ entry:
             ));
             Some(pointer)
         };
+
+        let flags = self.new_temp();
+        self.out.push_str(&format!(
+            "  {flags} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {flags_index}\n"
+        ));
+        let (drop_bits, result_bit) = self.async_drop_layout(function);
 
         if sites == 0 {
             self.out.push_str("  br label %start\nstart:\n");
@@ -1889,11 +1946,6 @@ entry:
             ));
         }
 
-        let flags = self.new_temp();
-        self.out.push_str(&format!(
-            "  {flags} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {flags_index}\n"
-        ));
-        let (drop_bits, result_bit) = self.async_drop_layout(function);
         let mut ctx = AsyncCtx {
             state_field,
             flags,
@@ -1902,10 +1954,12 @@ entry:
             result_ptr,
             done_tag,
             child_ptrs,
+            scope_slots,
             poll_labels,
             resume_labels,
             pending_labels,
             next_site: 0,
+            next_scope_slot: 0,
         };
         let saved_flags = self.active_drop_flags.take();
         let saved_bits = std::mem::take(&mut self.active_drop_bits);
@@ -1938,116 +1992,8 @@ entry:
         function: &IrFunction,
         ctx: &mut AsyncCtx,
     ) -> Result<(), CodegenError> {
-        for stmt in &function.body.stmts {
-            if self.terminated {
-                break;
-            }
-            let debug_start = self.out.len();
-            let debug_line = self.next_async_statement_line();
-            match stmt {
-                IrStmt::Let { local, init, .. } => {
-                    if let Some(init) = init {
-                        let value = if let IrExprKind::Await { expr } = &init.kind {
-                            self.emit_async_await(expr, ctx)?
-                        } else {
-                            Some(self.gen_expr(init)?)
-                        };
-                        if let Some(value) = value {
-                            if value.ty != Ty::Unit {
-                                if let Some((slot, ty)) = self.locals.get(local).cloned() {
-                                    let llvm_ty = self.llvm_ty(&ty)?;
-                                    self.out.push_str(&format!(
-                                        "  store {llvm_ty} {}, ptr {slot}\n",
-                                        value.operand
-                                    ));
-                                    if let Some(bit) = ctx.drop_bits.get(local).copied() {
-                                        self.async_set_flag(&ctx.flags, bit, true);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                IrStmt::Expr(expr) => {
-                    if let IrExprKind::Await { expr } = &expr.kind {
-                        self.emit_async_await(expr, ctx)?;
-                    } else {
-                        // Overwriting an initialized local must destroy the old
-                        // value before the new value is stored. `x = x` is a
-                        // move, not an overwrite, so it keeps the ownership bit.
-                        if let IrExprKind::Assign { target, value } = &expr.kind {
-                            if let IrExprKind::Local(id) = &target.kind {
-                                let same_local = matches!(&value.kind, IrExprKind::Local(source) if source == id);
-                                if !same_local {
-                                    if let (Some(bit), Some((slot, ty))) = (
-                                        ctx.drop_bits.get(id).copied(),
-                                        self.locals.get(id).cloned(),
-                                    ) {
-                                        let mask = self.new_temp();
-                                        self.out.push_str(&format!(
-                                            "  {mask} = load i32, ptr {}\n",
-                                            ctx.flags
-                                        ));
-                                        self.emit_drop_plan(&slot, &ty, &ctx.flags, &mask, bit)?;
-                                    }
-                                }
-                            }
-                        }
-                        self.gen_expr(expr)?;
-                        if let IrExprKind::Assign { target, .. } = &expr.kind {
-                            if let IrExprKind::Local(id) = &target.kind {
-                                if let Some(bit) = ctx.drop_bits.get(id).copied() {
-                                    self.async_set_flag(&ctx.flags, bit, true);
-                                }
-                            }
-                        }
-                    }
-                }
-                IrStmt::While { cond, body, .. } => self.emit_while(cond, body)?,
-                IrStmt::Loop { body, .. } => self.emit_loop(body)?,
-                IrStmt::For {
-                    local, iter, body, ..
-                } => self.emit_for(*local, iter, body)?,
-                IrStmt::Return(value) => {
-                    let value = match value {
-                        Some(value) => {
-                            if let IrExprKind::Await { expr } = &value.kind {
-                                self.emit_async_await(expr, ctx)?
-                            } else {
-                                Some(self.gen_expr(value)?)
-                            }
-                        }
-                        None => None,
-                    };
-                    if let (Some(result_ptr), Some(value)) = (&ctx.result_ptr, value) {
-                        let llvm_ty = self.llvm_ty(&value.ty)?;
-                        self.out.push_str(&format!(
-                            "  store {llvm_ty} {}, ptr {result_ptr}\n",
-                            value.operand
-                        ));
-                        if let Some(bit) = ctx.result_bit {
-                            self.async_set_flag(&ctx.flags, bit, true);
-                        }
-                    }
-                    self.finish_async_poll(ctx);
-                }
-                IrStmt::Break | IrStmt::Continue => {
-                    return Err(CodegenError::Unsupported(
-                        "break/continue at the top level of an async function".into(),
-                    ));
-                }
-            }
-            self.attach_statement_debug(debug_start, debug_line);
-        }
-        if self.terminated {
-            return Ok(());
-        }
-        if let Some(tail) = &function.body.tail {
-            let value = if let IrExprKind::Await { expr } = &tail.kind {
-                self.emit_async_await(expr, ctx)?
-            } else {
-                Some(self.gen_expr(tail)?)
-            };
+        let value = self.emit_async_block_value(&function.body, ctx)?;
+        if !self.terminated {
             if let (Some(result_ptr), Some(value)) = (&ctx.result_ptr, value) {
                 let llvm_ty = self.llvm_ty(&value.ty)?;
                 self.out.push_str(&format!(
@@ -2060,6 +2006,211 @@ entry:
             }
             self.finish_async_poll(ctx);
         }
+        Ok(())
+    }
+
+    fn emit_async_expr_value(
+        &mut self,
+        expr: &IrExpr,
+        ctx: &mut AsyncCtx,
+    ) -> Result<Value, CodegenError> {
+        match &expr.kind {
+            IrExprKind::Await { expr: inner } => Ok(self
+                .emit_async_await(inner, ctx)?
+                .unwrap_or_else(Value::unit)),
+            IrExprKind::Scope { block } => self.emit_async_scope(block, ctx),
+            _ => self.gen_expr(expr),
+        }
+    }
+
+    fn emit_async_scope(
+        &mut self,
+        block: &IrBlock,
+        ctx: &mut AsyncCtx,
+    ) -> Result<Value, CodegenError> {
+        let index = ctx.next_scope_slot;
+        ctx.next_scope_slot += 1;
+        let slot = ctx
+            .scope_slots
+            .get(index)
+            .cloned()
+            .ok_or_else(|| CodegenError::Unsupported("missing async scope slot".into()))?;
+        let handle = self.new_temp();
+        self.out.push_str(&format!(
+            "  {handle} = call ptr @saq_scope_begin()\n  store ptr {handle}, ptr {slot}\n"
+        ));
+        self.scope_stack.push(ScopeRef {
+            handle: handle.clone(),
+            state_slot: Some(slot.clone()),
+        });
+        let value = self.emit_async_block_value(block, ctx)?;
+        self.scope_stack.pop();
+        if !self.terminated {
+            let loaded = self.new_temp();
+            self.out.push_str(&format!(
+                "  {loaded} = load ptr, ptr {slot}\n  call void @saq_scope_end(ptr {loaded})\n"
+            ));
+        }
+        Ok(value.unwrap_or_else(Value::unit))
+    }
+
+    fn emit_async_block_value(
+        &mut self,
+        block: &IrBlock,
+        ctx: &mut AsyncCtx,
+    ) -> Result<Option<Value>, CodegenError> {
+        for stmt in &block.stmts {
+            if self.terminated {
+                break;
+            }
+            let debug_start = self.out.len();
+            let debug_line = self.next_async_statement_line();
+            match stmt {
+                IrStmt::Let { local, init, .. } => {
+                    if let Some(init) = init {
+                        let value = self.emit_async_expr_value(init, ctx)?;
+                        if value.ty != Ty::Unit {
+                            if let Some((slot, ty)) = self.locals.get(local).cloned() {
+                                let llvm_ty = self.llvm_ty(&ty)?;
+                                self.out.push_str(&format!(
+                                    "  store {llvm_ty} {}, ptr {slot}\n",
+                                    value.operand
+                                ));
+                                if let Some(bit) = ctx.drop_bits.get(local).copied() {
+                                    self.async_set_flag(&ctx.flags, bit, true);
+                                }
+                            }
+                        }
+                    }
+                }
+                IrStmt::Expr(expr) => {
+                    if let IrExprKind::Assign { target, value } = &expr.kind {
+                        if let IrExprKind::Local(id) = &target.kind {
+                            let same_local =
+                                matches!(&value.kind, IrExprKind::Local(source) if source == id);
+                            if !same_local {
+                                if let (Some(bit), Some((slot, ty))) =
+                                    (ctx.drop_bits.get(id).copied(), self.locals.get(id).cloned())
+                                {
+                                    let mask = self.new_temp();
+                                    self.out.push_str(&format!(
+                                        "  {mask} = load i32, ptr {}\n",
+                                        ctx.flags
+                                    ));
+                                    self.emit_drop_plan(&slot, &ty, &ctx.flags, &mask, bit)?;
+                                }
+                            }
+                        }
+                    }
+                    self.emit_async_expr_value(expr, ctx)?;
+                    if let IrExprKind::Assign { target, .. } = &expr.kind {
+                        if let IrExprKind::Local(id) = &target.kind {
+                            if let Some(bit) = ctx.drop_bits.get(id).copied() {
+                                self.async_set_flag(&ctx.flags, bit, true);
+                            }
+                        }
+                    }
+                }
+                IrStmt::While { cond, body, .. } => {
+                    self.emit_async_while(cond, body, ctx)?;
+                }
+                IrStmt::Loop { body } => self.emit_async_loop(body, ctx)?,
+                IrStmt::For {
+                    local, iter, body, ..
+                } => self.emit_for(*local, iter, body)?,
+                IrStmt::Return(value) => {
+                    let value = match value {
+                        Some(value) => Some(self.emit_async_expr_value(value, ctx)?),
+                        None => None,
+                    };
+                    if let (Some(result_ptr), Some(value)) = (&ctx.result_ptr, value) {
+                        let llvm_ty = self.llvm_ty(&value.ty)?;
+                        self.out.push_str(&format!(
+                            "  store {llvm_ty} {}, ptr {result_ptr}\n",
+                            value.operand
+                        ));
+                        if let Some(bit) = ctx.result_bit {
+                            self.async_set_flag(&ctx.flags, bit, true);
+                        }
+                    }
+                    self.close_process_scopes();
+                    self.finish_async_poll(ctx);
+                }
+                IrStmt::Break => {
+                    if let Some((target, _)) = self.break_targets.last() {
+                        self.out.push_str(&format!("  br label %{target}\n"));
+                        self.terminated = true;
+                    } else {
+                        return Err(CodegenError::Unsupported("break outside of a loop".into()));
+                    }
+                }
+                IrStmt::Continue => {
+                    if let Some((_, target)) = self.break_targets.last() {
+                        self.out.push_str(&format!("  br label %{target}\n"));
+                        self.terminated = true;
+                    } else {
+                        return Err(CodegenError::Unsupported(
+                            "continue outside of a loop".into(),
+                        ));
+                    }
+                }
+            }
+            self.attach_statement_debug(debug_start, debug_line);
+        }
+        if self.terminated {
+            return Ok(None);
+        }
+        if let Some(tail) = &block.tail {
+            return Ok(Some(self.emit_async_expr_value(tail, ctx)?));
+        }
+        Ok(None)
+    }
+
+    fn emit_async_while(
+        &mut self,
+        cond: &IrExpr,
+        body: &IrBlock,
+        ctx: &mut AsyncCtx,
+    ) -> Result<(), CodegenError> {
+        let cond_label = self.new_label();
+        let body_label = self.new_label();
+        let exit_label = self.new_label();
+        self.out.push_str(&format!("  br label %{cond_label}\n"));
+        self.out.push_str(&format!("{cond_label}:\n"));
+        let condition = self.gen_expr(cond)?;
+        self.out.push_str(&format!(
+            "  br i1 {}, label %{body_label}, label %{exit_label}\n",
+            condition.operand
+        ));
+        self.out.push_str(&format!("{body_label}:\n"));
+        self.break_targets
+            .push((exit_label.clone(), cond_label.clone()));
+        self.terminated = false;
+        self.emit_async_block_value(body, ctx)?;
+        self.break_targets.pop();
+        if !self.terminated {
+            self.out.push_str(&format!("  br label %{cond_label}\n"));
+        }
+        self.out.push_str(&format!("{exit_label}:\n"));
+        self.terminated = false;
+        Ok(())
+    }
+
+    fn emit_async_loop(&mut self, body: &IrBlock, ctx: &mut AsyncCtx) -> Result<(), CodegenError> {
+        let body_label = self.new_label();
+        let exit_label = self.new_label();
+        self.out.push_str(&format!("  br label %{body_label}\n"));
+        self.out.push_str(&format!("{body_label}:\n"));
+        self.break_targets
+            .push((exit_label.clone(), body_label.clone()));
+        self.terminated = false;
+        self.emit_async_block_value(body, ctx)?;
+        self.break_targets.pop();
+        if !self.terminated {
+            self.out.push_str(&format!("  br label %{body_label}\n"));
+        }
+        self.out.push_str(&format!("{exit_label}:\n"));
+        self.terminated = false;
         Ok(())
     }
 
@@ -2214,8 +2365,9 @@ entry:
             "  {handle} = call ptr @saq_task_spawn(ptr {state}, ptr @{base}_poll, ptr {result_fn}, ptr @{base}_destroy)\n"
         ));
         if let Some(scope) = self.scope_stack.last().cloned() {
+            let scope_handle = self.scope_handle(&scope);
             self.out.push_str(&format!(
-                "  call void @saq_scope_add(ptr {scope}, ptr {handle})\n"
+                "  call void @saq_scope_add(ptr {scope_handle}, ptr {handle})\n"
             ));
         }
         Ok(Value {
@@ -2733,15 +2885,27 @@ entry:
         Ok(())
     }
 
+    fn scope_handle(&mut self, scope: &ScopeRef) -> String {
+        if let Some(slot) = &scope.state_slot {
+            let value = self.new_temp();
+            self.out
+                .push_str(&format!("  {value} = load ptr, ptr {slot}\n"));
+            value
+        } else {
+            scope.handle.clone()
+        }
+    }
+
     fn emit_scope_cleanup(&mut self, cancel: bool) -> Result<(), CodegenError> {
         let scopes = std::mem::take(&mut self.scope_stack);
         for scope in scopes.iter().rev() {
+            let handle = self.scope_handle(scope);
             if cancel {
                 self.out
-                    .push_str(&format!("  call void @saq_scope_cancel(ptr {scope})\n"));
+                    .push_str(&format!("  call void @saq_scope_cancel(ptr {handle})\n"));
             }
             self.out
-                .push_str(&format!("  call void @saq_scope_end(ptr {scope})\n"));
+                .push_str(&format!("  call void @saq_scope_end(ptr {handle})\n"));
         }
         Ok(())
     }
@@ -3015,6 +3179,14 @@ entry:
         }
     }
 
+    fn close_process_scopes(&mut self) {
+        while let Some(scope) = self.process_scope_stack.pop() {
+            self.out.push_str(&format!(
+                "  call void @saq_process_scope_end(ptr {scope})\n"
+            ));
+        }
+    }
+
     fn emit_block_value(&mut self, block: &IrBlock) -> Result<Option<Value>, CodegenError> {
         for stmt in &block.stmts {
             if self.terminated {
@@ -3056,6 +3228,7 @@ entry:
                         }
                         None => None,
                     };
+                    self.close_process_scopes();
                     self.emit_scope_cleanup(true)?;
                     self.emit_sync_drops()?;
                     match result {
@@ -3568,7 +3741,10 @@ entry:
                 let scope = self.new_temp();
                 self.out
                     .push_str(&format!("  {scope} = call ptr @saq_scope_begin()\n"));
-                self.scope_stack.push(scope.clone());
+                self.scope_stack.push(ScopeRef {
+                    handle: scope.clone(),
+                    state_slot: None,
+                });
                 let value = self.emit_block_value(block);
                 self.scope_stack.pop();
                 if !self.terminated {
@@ -3582,8 +3758,10 @@ entry:
                 self.out.push_str(&format!(
                     "  {scope} = call ptr @saq_process_scope_begin()\n"
                 ));
+                self.process_scope_stack.push(scope.clone());
                 let value = self.emit_block_value(block);
-                if !self.terminated {
+                if self.process_scope_stack.last() == Some(&scope) {
+                    self.process_scope_stack.pop();
                     self.out.push_str(&format!(
                         "  call void @saq_process_scope_end(ptr {scope})\n"
                     ));
@@ -9369,37 +9547,66 @@ fn async_await_kinds(block: &IrBlock) -> Vec<bool> {
             IrStmt::Let {
                 init: Some(expr), ..
             } => {
-                if let IrExprKind::Await { expr } = &expr.kind {
-                    if !matches!(expr.ty, Ty::Task(_)) {
-                        kinds.push(is_yield_inner(expr));
-                    }
-                }
+                async_await_expr(expr, &mut kinds);
             }
             IrStmt::Expr(expr) => {
-                if let IrExprKind::Await { expr } = &expr.kind {
-                    if !matches!(expr.ty, Ty::Task(_)) {
-                        kinds.push(is_yield_inner(expr));
-                    }
-                }
+                async_await_expr(expr, &mut kinds);
             }
             IrStmt::Return(Some(expr)) => {
-                if let IrExprKind::Await { expr } = &expr.kind {
-                    if !matches!(expr.ty, Ty::Task(_)) {
-                        kinds.push(is_yield_inner(expr));
-                    }
-                }
+                async_await_expr(expr, &mut kinds);
+            }
+            IrStmt::While { body, .. } | IrStmt::Loop { body } => {
+                kinds.extend(async_await_kinds(body));
             }
             _ => {}
         }
     }
     if let Some(tail) = &block.tail {
-        if let IrExprKind::Await { expr } = &tail.kind {
-            if !matches!(expr.ty, Ty::Task(_)) {
-                kinds.push(is_yield_inner(expr));
-            }
-        }
+        async_await_expr(tail, &mut kinds);
     }
     kinds
+}
+
+fn async_await_expr(expr: &IrExpr, kinds: &mut Vec<bool>) {
+    match &expr.kind {
+        IrExprKind::Await { expr } if !matches!(expr.ty, Ty::Task(_)) => {
+            kinds.push(is_yield_inner(expr));
+        }
+        IrExprKind::Scope { block } => kinds.extend(async_await_kinds(block)),
+        _ => {}
+    }
+}
+
+fn count_async_scopes(block: &IrBlock) -> usize {
+    let mut count = 0;
+    for stmt in &block.stmts {
+        match stmt {
+            IrStmt::Let {
+                init: Some(expr), ..
+            } => count += count_scopes_expr(expr),
+            IrStmt::Expr(expr) => count += count_scopes_expr(expr),
+            IrStmt::Return(Some(expr)) => count += count_scopes_expr(expr),
+            IrStmt::While { body, .. } | IrStmt::Loop { body } => {
+                count += count_async_scopes(body);
+            }
+            IrStmt::For { body, .. } => count += count_async_scopes(body),
+            _ => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        count += count_scopes_expr(tail);
+    }
+    count
+}
+
+fn count_scopes_expr(expr: &IrExpr) -> usize {
+    match &expr.kind {
+        IrExprKind::Scope { block } => 1 + count_async_scopes(block),
+        IrExprKind::Await { expr } | IrExprKind::Try { expr } | IrExprKind::Cast { expr } => {
+            count_scopes_expr(expr)
+        }
+        _ => 0,
+    }
 }
 
 fn is_yield_inner(expr: &IrExpr) -> bool {
@@ -9580,6 +9787,39 @@ mod tests {
         compile_to_executable(&program, &options(), &output).unwrap();
         let result = Command::new(&output).output().unwrap();
         assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_scope_cleans_up_on_early_return() {
+        let source = r#"
+            module demo;
+            fn main() -> i32 {
+                let pid = process {
+                    let child = process_spawn("/bin/sleep", "10");
+                    let pid = process_pid(child);
+                    println_i32(pid);
+                    return 42;
+                };
+                pid
+            }
+        "#;
+        let program = typed(source);
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("process-return");
+        compile_to_executable(&program, &options(), &output).unwrap();
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+        let pid: i32 = String::from_utf8_lossy(&result.stdout)
+            .trim()
+            .parse()
+            .expect("child pid");
+        let alive = Command::new("sh")
+            .arg("-c")
+            .arg(format!("kill -0 {pid}"))
+            .status()
+            .unwrap();
+        assert!(!alive.success(), "early return left child {pid} alive");
     }
 
     #[cfg(unix)]

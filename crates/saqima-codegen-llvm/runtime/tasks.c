@@ -42,6 +42,7 @@
 #define SAQ_QUEUE_CAPACITY 4096
 
 typedef struct saq_task saq_task;
+typedef struct saq_scope saq_scope;
 
 struct saq_task {
     void *state;
@@ -55,6 +56,7 @@ struct saq_task {
     pthread_mutex_t lock;
     pthread_cond_t done_cond;
     saq_task *all_next;
+    saq_scope *scopes;
 };
 
 typedef struct {
@@ -339,10 +341,15 @@ static void task_wait_done(saq_task *task) {
     pthread_mutex_unlock(&task->lock);
 }
 
+static void task_release(saq_task *task);
+static void task_cancel_scopes(saq_task *task);
+static void task_discard_scopes(saq_task *task);
+
 static void task_release(saq_task *task) {
     if (atomic_fetch_sub(&task->refs, 1) != 1) {
         return;
     }
+    task_discard_scopes(task);
     if (atomic_exchange(&task->destroyed, 1) == 0) {
         if (task->destroy) {
             task->destroy(task->state);
@@ -368,6 +375,7 @@ void saq_task_destroy(void *handle) {
         return;
     }
     atomic_store(&task->cancel, 1);
+    task_cancel_scopes(task);
     task_wait_done(task);
     task_release(task);
 }
@@ -377,15 +385,85 @@ typedef struct saq_scope_entry {
     struct saq_scope_entry *next;
 } saq_scope_entry;
 
-typedef struct {
+struct saq_scope {
     saq_scope_entry *head;
-} saq_scope;
+    saq_scope *task_next;
+    saq_task *owner;
+};
+
+static void task_scope_link(saq_scope *scope) {
+    scope->owner = g_current_task;
+    if (!scope->owner) {
+        return;
+    }
+    pthread_mutex_lock(&scope->owner->lock);
+    scope->task_next = scope->owner->scopes;
+    scope->owner->scopes = scope;
+    pthread_mutex_unlock(&scope->owner->lock);
+}
+
+static void task_scope_unlink(saq_scope *scope) {
+    if (!scope->owner) {
+        return;
+    }
+    saq_task *owner = scope->owner;
+    pthread_mutex_lock(&owner->lock);
+    saq_scope **cursor = &owner->scopes;
+    while (*cursor) {
+        if (*cursor == scope) {
+            *cursor = scope->task_next;
+            break;
+        }
+        cursor = &(*cursor)->task_next;
+    }
+    pthread_mutex_unlock(&owner->lock);
+    scope->owner = NULL;
+    scope->task_next = NULL;
+}
+
+static void task_cancel_scopes(saq_task *task) {
+    if (!task) {
+        return;
+    }
+    pthread_mutex_lock(&task->lock);
+    for (saq_scope *scope = task->scopes; scope; scope = scope->task_next) {
+        for (saq_scope_entry *entry = scope->head; entry; entry = entry->next) {
+            atomic_store(&entry->task->cancel, 1);
+        }
+    }
+    pthread_mutex_unlock(&task->lock);
+}
+
+static void task_discard_scopes(saq_task *task) {
+    if (!task) {
+        return;
+    }
+    pthread_mutex_lock(&task->lock);
+    saq_scope *scope = task->scopes;
+    task->scopes = NULL;
+    pthread_mutex_unlock(&task->lock);
+    while (scope) {
+        saq_scope *next_scope = scope->task_next;
+        saq_scope_entry *entry = scope->head;
+        while (entry) {
+            saq_scope_entry *next = entry->next;
+            atomic_store(&entry->task->cancel, 1);
+            task_wait_done(entry->task);
+            task_release(entry->task);
+            free(entry);
+            entry = next;
+        }
+        free(scope);
+        scope = next_scope;
+    }
+}
 
 void *saq_scope_begin(void) {
     saq_scope *scope = calloc(1, sizeof(saq_scope));
     if (!scope) {
         exit(106);
     }
+    task_scope_link(scope);
     return scope;
 }
 
@@ -438,6 +516,7 @@ void saq_scope_end(void *handle) {
     if (!scope) {
         return;
     }
+    task_scope_unlink(scope);
     saq_task *parent = g_current_task;
     if (parent && atomic_load(&parent->cancel)) {
         saq_scope_cancel(scope);
