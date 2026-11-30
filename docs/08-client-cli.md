@@ -92,7 +92,9 @@ saq check <path> [--json] [--query-db <db>] [--functions]
 saq ir <path> [--json] [--functions]
 saq build <path> [--optimization] [--thin-lto] [--backend llvm|stub] [--output]
                  [--emit-ir] [--run] [--server URL] [--remote] [--root DIR]
-                 [--query-db <db>] [--require-capability TAG]...
+                 [--query-db <db>] [--offline] [--lockfile <lock>]
+                 [--vendor <dir>] [--package-cache <dir>] [--require-signature]
+                 [--require-capability TAG]...
                  [--min-cpus N] [--min-memory-mb N] [--require-sandbox]
 saq worker --server URL [--kind KIND] [--endpoint URL]
                        [--capability TAG]... [--cpus N] [--memory-mb N]
@@ -126,11 +128,22 @@ saq server [--config server.toml] [--bind] [--db] [--cas] [--lease-ttl]
                   [--gc-grace] [--worker-token TOKEN] [--max-actions-per-host N]
                   [--enforce-pressure] [--no-enforce-pressure]
                   [--suspect-grace SECS] [--max-cache-bytes N]
+                  [--max-artifact-bytes N] [--maintenance-interval SECS]
+                  [--no-pins] [--no-trash]
                   [--log-file PATH] [--max-log-bytes N]
 saq client register [--server] [--path] [--kind] [--endpoint]
-saq client heartbeat [--server] [--client-id]
+                    [--same-host] [--outbound-only] [--sandbox KIND]
+                    [--mount HOST_PATH:CLIENT_PATH]...
+saq client heartbeat [--server] [--client-id] [--watch] [--interval SECS]
+saq client remove [--server] [--client-id]
 saq client package-add --client-id ID --package NAME --version V
                        [--source S] [--source-hash H] [--interface-hash H]
+                       [--binary-hash H] [--target TRIPLE]
+                       [--optimization PROFILE] [--compiler-version F]
+                       [--abi-version N] [--action-key KEY]
+saq client package-prepare --client-id ID --package NAME --version V
+                       [--payload ACTION_SPEC] [--target TRIPLE]
+                       [--optimization PROFILE] [--priority P]
 saq client package-remove --client-id ID --package NAME --version V
 saq client package-list [--client-id ID] [--json]
 saq client module-add --client-id ID --module NAME --content-hash H
@@ -195,6 +208,46 @@ directories, an environment allowlist, `RLIMIT_CPU` (and `RLIMIT_AS` on Linux),
 and a captured log. Failed sandboxes are retained under `--sandbox-root`
 (default `.saqima/worker-sandbox`). Without `--remote`, a server miss is still
 built locally and then published to the shared cache.
+
+`build --server` is best-effort for local builds: if the manager is down,
+registration/cache lookup/publish failures produce a warning and the build
+continues from the local action cache. `--remote` stays strict because the
+requested execution mode requires the manager. A successful server hit is
+verified against its digest, inserted into the local CAS, and leased. Builds
+also report the module's source/interface/binary hashes, and local builds
+publish the source and interface objects with dependency edges from the binary
+so the manager can reproduce and retain the whole build. The CLI
+also runs a background heartbeat thread for the lifetime of the build so a
+build longer than the one-hour lease is not released as suspect.
+
+`client heartbeat --watch` renews a lease in the foreground; the interval
+defaults to 30 s. `client remove` explicitly releases the registration, its
+roots, package references and module references. Package references can carry
+the exact binary target, optimization profile, compiler fingerprint and ABI
+version, and the manager exposes `/v1/packages/{name}/{version}/artifacts` to
+show which objects are present before requesting a build.
+
+`build --offline`/`run --offline` stage the project plus its locked dependency
+sources into a temporary workspace and compile with no registry access:
+
+```bash
+saq build ./app --offline --vendor vendor
+saq build ./app --offline --lockfile saqima.lock \
+  --package-cache .saqima/package-cache
+```
+
+A vendor bundle is verified (and optionally requires signatures). Without a
+vendor, every locked package must have cached metadata and embedded source
+files; otherwise the build fails with an explicit "offline and missing ..."
+error. `saq package resolve` now stores package metadata in the persistent
+cache, so a previously resolved project can be rebuilt offline.
+
+Client registration negotiates capabilities instead of relying on a single
+hard-coded mode: `same_host` means the manager may read absolute paths,
+`mounted_paths` map container paths to host paths for local-Docker clients,
+`outbound_only` forbids an inbound endpoint, and `sandbox` selects
+`none|docker|nsjail|seatbelt`. The manager scans the host side of Docker mounts
+during reconciliation.
 
 When `<path>` is a directory, `check`/`build`/`run` use the project compiler:
 modules are loaded, ordered, checked and linked together (see
@@ -315,7 +368,9 @@ shelling out to the CLI. The CLI is a thin layer over the same library.
 
 - The client never sends the full environment; only an allowlist hash.
 - Secrets are never written to the manifest or cache metadata.
-- Remote endpoints require TLS and a capability token (v1).
+- v0 expects remote deployments to terminate TLS in front of the manager and
+  uses the optional worker bearer token; built-in TLS/mutual client auth is
+  explicitly deferred.
 - The client verifies every downloaded object against its digest.
 - The client refuses to publish an object whose hash does not match the key.
 
@@ -325,11 +380,11 @@ shelling out to the CLI. The CLI is a thin layer over the same library.
 |---|---|
 | HTTP register/heartbeat | implemented |
 | shared action lookup + publish | implemented |
-| local CAS + local action cache | implemented |
-| `build --server` shared cache | implemented |
-| CLI commands | implemented |
-| offline lockfile resolution | partial (resolver and lockfile exist; build does not consume them yet) |
-| heartbeat loop | planned (manual heartbeat only) |
-| capability negotiation | planned |
-| TLS/auth | planned |
-| agent SDK | planned |
+| local CAS + local action cache | implemented (downloads verified by digest) |
+| `build --server` shared cache + local fallback | implemented |
+| CLI commands | implemented (register/heartbeat watch/remove/package/module) |
+| heartbeat loop | implemented (`client heartbeat --watch`; builds keep their lease alive) |
+| offline lockfile/vendor build | implemented (stages locked dependency sources) |
+| capability negotiation and Docker mounts | implemented |
+| TLS/auth | deferred (terminate TLS at the proxy; optional worker bearer token) |
+| agent SDK | deferred (use the JSON API or `saqima-client` library) |

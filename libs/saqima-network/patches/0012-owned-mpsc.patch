@@ -1,0 +1,238 @@
+--- a/crates/saqima-codegen-llvm/runtime/tasks.c
++++ b/crates/saqima-codegen-llvm/runtime/tasks.c
+@@ -1075,6 +1075,7 @@
+ 
+ typedef struct saq_mpsc_node {
+     size_t size;
++    void (*drop)(void *);
+     struct saq_mpsc_node *next;
+     unsigned char data[];
+ } saq_mpsc_node;
+@@ -1095,7 +1096,7 @@
+     return (uint64_t)(uintptr_t)queue;
+ }
+ 
+-int32_t saq_mpsc_send(uint64_t handle, const void *value, uint64_t size) {
++int32_t saq_mpsc_send(uint64_t handle, const void *value, uint64_t size, uint64_t drop) {
+     saq_mpsc *queue = (saq_mpsc *)(uintptr_t)handle;
+     if (!queue || !value) {
+         return -1;
+@@ -1105,11 +1106,15 @@
+         abort();
+     }
+     node->size = (size_t)size;
++    node->drop = (void (*)(void *))(uintptr_t)drop;
+     node->next = NULL;
+     memcpy(node->data, value, (size_t)size);
+     pthread_mutex_lock(&queue->lock);
+     if (queue->closed) {
+         pthread_mutex_unlock(&queue->lock);
++        if (node->drop) {
++            node->drop(node->data);
++        }
+         free(node);
+         return 1;
+     }
+@@ -1172,6 +1177,9 @@
+     pthread_mutex_unlock(&queue->lock);
+     while (node) {
+         saq_mpsc_node *next = node->next;
++        if (node->drop) {
++            node->drop(node->data);
++        }
+         free(node);
+         node = next;
+     }
+--- a/crates/saqima-typeck/src/checker.rs
++++ b/crates/saqima-typeck/src/checker.rs
+@@ -3304,6 +3304,12 @@
+                 }
+                 if name == "mpsc_send" {
+                     return self.check_mpsc_send(args, span);
++                }
++                if name == "mpsc_send_owned" {
++                    return self.check_mpsc_send_owned(args, span);
++                }
++                if name == "drop_glue_for" {
++                    return self.check_drop_glue_for(args, span);
+                 }
+                 if name == "mpsc_try_recv_into" {
+                     return self.check_mpsc_try_recv_into(args, span);
+@@ -4465,6 +4471,51 @@
+                 args: vec![channel, value],
+             },
+             Ty::I32,
++            span,
++        )
++    }
++
++    fn check_mpsc_send_owned(&mut self, args: &[Expr], span: Span) -> TypedExpr {
++        if args.len() != 3 {
++            self.error(
++                "SAQ1005",
++                format!(
++                    "`mpsc_send_owned` expects 3 arguments, found {}",
++                    args.len()
++                ),
++                span,
++            );
++            return TypedExpr::error(span);
++        }
++        let channel = self.check_expr(&args[0], Some(&Ty::U64));
++        let value = self.check_expr(&args[1], None);
++        let drop_glue = self.check_expr(&args[2], Some(&Ty::U64));
++        TypedExpr::new(
++            TypedExprKind::Builtin {
++                name: "mpsc_send_owned".to_string(),
++                args: vec![channel, value, drop_glue],
++            },
++            Ty::I32,
++            span,
++        )
++    }
++
++    fn check_drop_glue_for(&mut self, args: &[Expr], span: Span) -> TypedExpr {
++        if args.len() != 1 {
++            self.error(
++                "SAQ1005",
++                format!("`drop_glue_for` expects 1 argument, found {}", args.len()),
++                span,
++            );
++            return TypedExpr::error(span);
++        }
++        let value = self.check_expr(&args[0], None);
++        TypedExpr::new(
++            TypedExprKind::Builtin {
++                name: "drop_glue_for".to_string(),
++                args: vec![value],
++            },
++            Ty::U64,
+             span,
+         )
+     }
+--- a/crates/saqima-codegen-llvm/src/typed.rs
++++ b/crates/saqima-codegen-llvm/src/typed.rs
+@@ -500,6 +500,7 @@
+     debug_file: Option<usize>,
+     debug_cu: Option<usize>,
+     debug_types: BTreeMap<String, usize>,
++    drop_callbacks: BTreeMap<String, String>,
+     /// Current async task ownership flags while generating a poll body.
+     active_drop_flags: Option<String>,
+     active_drop_bits: BTreeMap<LocalId, u32>,
+@@ -532,6 +533,7 @@
+             debug_file: None,
+             debug_cu: None,
+             debug_types: BTreeMap::new(),
++            drop_callbacks: BTreeMap::new(),
+             active_drop_flags: None,
+             active_drop_bits: BTreeMap::new(),
+             scope_stack: Vec::new(),
+@@ -890,7 +892,7 @@
+              declare void @saq_oneshot_i32_close(i64)\n\
+              declare void @saq_oneshot_i32_free(i64)\n\
+              declare i64 @saq_mpsc_new()\n\
+-             declare i32 @saq_mpsc_send(i64, ptr, i64)\n\
++             declare i32 @saq_mpsc_send(i64, ptr, i64, i64)\n\
+              declare i32 @saq_mpsc_try_recv(i64, ptr, i64)\n\
+              declare void @saq_mpsc_close(i64)\n\
+              declare void @saq_mpsc_free(i64)\n\
+@@ -1503,6 +1505,31 @@
+                 enum_variants,
+             })
+         }
++    }
++
++    fn drop_callback(&mut self, ty: &Ty) -> Result<Option<String>, CodegenError> {
++        if self.drop_plan(ty).is_none() {
++            return Ok(None);
++        }
++        let key = ty_tag(ty);
++        if let Some(name) = self.drop_callbacks.get(&key) {
++            return Ok(Some(name.clone()));
++        }
++        let name = format!("__saq_drop_{}", sanitize(&key));
++        self.drop_callbacks.insert(key, name.clone());
++        let saved_out = std::mem::take(&mut self.out);
++        let saved_terminated = self.terminated;
++        self.terminated = false;
++        self.out.push_str(&format!(
++            "define internal void @{name}(ptr %value) {{\nentry:\n"
++        ));
++        self.emit_drop_plan("%value", ty, "null", "-1", 0)?;
++        self.out.push_str("  ret void\n}\n\n");
++        let function = std::mem::take(&mut self.out);
++        self.deferred_functions.push(function);
++        self.out = saved_out;
++        self.terminated = saved_terminated;
++        Ok(Some(name))
+     }
+ 
+     fn emit_drop_plan(
+@@ -5625,13 +5652,65 @@
+                 ));
+                 let status = self.new_temp();
+                 self.out.push_str(&format!(
+-                    "  {status} = call i32 @saq_mpsc_send(i64 {}, ptr {slot}, i64 {size})\n",
++                    "  {status} = call i32 @saq_mpsc_send(i64 {}, ptr {slot}, i64 {size}, i64 0)\n",
+                     channel.operand
+                 ));
+                 Ok(Value {
+                     operand: status,
+                     ty: Ty::I32,
+                 })
++            }
++            "mpsc_send_owned" => {
++                let channel = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing mpsc handle".into()))?;
++                let value = values
++                    .get(1)
++                    .ok_or_else(|| CodegenError::Unsupported("missing mpsc value".into()))?;
++                let drop_glue = values
++                    .get(2)
++                    .ok_or_else(|| CodegenError::Unsupported("missing mpsc drop glue".into()))?;
++                let value_ty = value.ty.clone();
++                let llvm_ty = self.llvm_ty(&value_ty)?;
++                let (size, _) = type_size_align(self.program, &value_ty)?;
++                let slot = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {slot} = alloca {llvm_ty}\n  store {llvm_ty} {}, ptr {slot}\n",
++                    value.operand
++                ));
++                let status = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {status} = call i32 @saq_mpsc_send(i64 {}, ptr {slot}, i64 {size}, i64 {})\n",
++                    channel.operand, drop_glue.operand
++                ));
++                Ok(Value {
++                    operand: status,
++                    ty: Ty::I32,
++                })
++            }
++            "drop_glue_for" => {
++                let value = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing drop value".into()))?;
++                let ty = match &value.ty {
++                    Ty::Ref { inner, .. } => inner.as_ref().clone(),
++                    other => other.clone(),
++                };
++                match self.drop_callback(&ty)? {
++                    Some(symbol) => {
++                        let bits = self.new_temp();
++                        self.out
++                            .push_str(&format!("  {bits} = ptrtoint ptr @{symbol} to i64\n"));
++                        Ok(Value {
++                            operand: bits,
++                            ty: Ty::U64,
++                        })
++                    }
++                    None => Ok(Value {
++                        operand: "0".to_string(),
++                        ty: Ty::U64,
++                    }),
++                }
+             }
+             "mpsc_try_recv_into" => {
+                 let channel = values

@@ -1,0 +1,300 @@
+--- a/crates/saqima-codegen-llvm/runtime/tasks.c
++++ b/crates/saqima-codegen-llvm/runtime/tasks.c
+@@ -34,6 +34,7 @@
+ #include <netinet/in.h>
+ #include <poll.h>
+ #include <sys/socket.h>
++#include <sys/un.h>
+ 
+ #define SAQ_MAX_WORKERS 16
+ #define SAQ_QUEUE_CAPACITY 4096
+@@ -2487,3 +2488,109 @@
+     free(set->items);
+     free(set);
+ }
++
++
++/* ------------------------------------------------------------------------- */
++/* Unix domain sockets: line-oriented listener/stream over AF_UNIX.          */
++/* ------------------------------------------------------------------------- */
++
++static int saq_unix_path_ok(const char *path, struct sockaddr_un *address) {
++    if (!path) {
++        return 0;
++    }
++    size_t length = strlen(path);
++    if (length == 0 || length >= sizeof(address->sun_path)) {
++        return 0;
++    }
++    memset(address, 0, sizeof(*address));
++    address->sun_family = AF_UNIX;
++    memcpy(address->sun_path, path, length + 1);
++    return 1;
++}
++
++uint64_t saq_unix_listener_new(const char *path) {
++    struct sockaddr_un address;
++    if (!saq_unix_path_ok(path, &address)) {
++        return 0;
++    }
++    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
++    if (fd < 0) {
++        return 0;
++    }
++    if (bind(fd, (struct sockaddr *)&address, sizeof(address)) != 0 ||
++        listen(fd, 128) != 0 ||
++        saq_tcp_set_nonblocking(fd) != 0) {
++        close(fd);
++        return 0;
++    }
++    saq_tcp_listener *listener = calloc(1, sizeof(*listener));
++    if (!listener) {
++        abort();
++    }
++    listener->fd = fd;
++    return (uint64_t)(uintptr_t)listener;
++}
++
++uint64_t saq_unix_listener_try_accept(uint64_t handle) {
++    return saq_tcp_listener_try_accept(handle);
++}
++
++void saq_unix_listener_free(uint64_t handle) {
++    saq_tcp_listener_free(handle);
++}
++
++uint64_t saq_unix_connect_start(const char *path) {
++    struct sockaddr_un address;
++    if (!saq_unix_path_ok(path, &address)) {
++        return 0;
++    }
++    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
++    if (fd < 0) {
++        return 0;
++    }
++    saq_tcp_no_sigpipe(fd);
++    if (saq_tcp_set_nonblocking(fd) != 0) {
++        close(fd);
++        return 0;
++    }
++    int state = -1;
++    if (connect(fd, (struct sockaddr *)&address, sizeof(address)) == 0) {
++        state = 1;
++    } else if (errno == EINPROGRESS) {
++        state = 0;
++    } else {
++        close(fd);
++        return 0;
++    }
++    saq_tcp_stream *stream = calloc(1, sizeof(*stream));
++    if (!stream) {
++        abort();
++    }
++    stream->fd = fd;
++    stream->state = state;
++    return (uint64_t)(uintptr_t)stream;
++}
++
++int32_t saq_unix_connect_status(uint64_t handle) {
++    return saq_tcp_connect_status(handle);
++}
++
++int32_t saq_unix_stream_try_read_line(uint64_t handle) {
++    return saq_tcp_stream_try_read_line(handle);
++}
++
++const char *saq_unix_stream_line(uint64_t handle) {
++    return saq_tcp_stream_line(handle);
++}
++
++int32_t saq_unix_stream_write_line(uint64_t handle, const char *line) {
++    return saq_tcp_stream_write_line(handle, line);
++}
++
++int32_t saq_unix_stream_flush(uint64_t handle) {
++    return saq_tcp_stream_flush(handle);
++}
++
++void saq_unix_stream_free(uint64_t handle) {
++    saq_tcp_stream_free(handle);
++}
+--- a/crates/saqima-typeck/src/checker.rs
++++ b/crates/saqima-typeck/src/checker.rs
+@@ -6667,6 +6667,16 @@
+             (vec![Ty::U64], Ty::I32)
+         }
+         "rwlock_generic_unlock" | "rwlock_generic_free" => (vec![Ty::U64], Ty::Unit),
++        "unix_listener_new" => (vec![Ty::String], Ty::U64),
++        "unix_listener_try_accept" => (vec![Ty::U64], Ty::U64),
++        "unix_listener_free" => (vec![Ty::U64], Ty::Unit),
++        "unix_connect_start" => (vec![Ty::String], Ty::U64),
++        "unix_connect_status" => (vec![Ty::U64], Ty::I32),
++        "unix_stream_try_read_line" => (vec![Ty::U64], Ty::I32),
++        "unix_stream_line" => (vec![Ty::U64], Ty::String),
++        "unix_stream_write_line" => (vec![Ty::U64, Ty::String], Ty::I32),
++        "unix_stream_flush" => (vec![Ty::U64], Ty::I32),
++        "unix_stream_free" => (vec![Ty::U64], Ty::Unit),
+         "tcp_listener_new" => (vec![Ty::String, Ty::I32], Ty::U64),
+         "tcp_listener_port" => (vec![Ty::U64], Ty::I32),
+         "tcp_listener_try_accept" => (vec![Ty::U64], Ty::U64),
+--- a/crates/saqima-codegen-llvm/src/typed.rs
++++ b/crates/saqima-codegen-llvm/src/typed.rs
+@@ -785,6 +785,16 @@
+              declare i32 @saq_executor_pending()\n\
+              declare i32 @saq_executor_dropped()\n\
+              declare i32 @saq_executor_shutdown()\ndeclare ptr @saq_scope_begin()\ndeclare void @saq_scope_add(ptr, ptr)\ndeclare void @saq_scope_end(ptr)\n\
++             declare i64 @saq_unix_listener_new(ptr)\n\
++             declare i64 @saq_unix_listener_try_accept(i64)\n\
++             declare void @saq_unix_listener_free(i64)\n\
++             declare i64 @saq_unix_connect_start(ptr)\n\
++             declare i32 @saq_unix_connect_status(i64)\n\
++             declare i32 @saq_unix_stream_try_read_line(i64)\n\
++             declare ptr @saq_unix_stream_line(i64)\n\
++             declare i32 @saq_unix_stream_write_line(i64, ptr)\n\
++             declare i32 @saq_unix_stream_flush(i64)\n\
++             declare void @saq_unix_stream_free(i64)\n\
+              declare i64 @saq_tcp_listener_new(ptr, i32)\n\
+              declare i32 @saq_tcp_listener_port(i64)\n\
+              declare i64 @saq_tcp_listener_try_accept(i64)\n\
+@@ -4051,6 +4061,141 @@
+                 ));
+                 Ok(Value::unit())
+             }
++            "unix_listener_new" => {
++                let path = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing unix path".into()))?;
++                let handle = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {handle} = call i64 @saq_unix_listener_new(ptr {})\n",
++                    path.operand
++                ));
++                Ok(Value {
++                    operand: handle,
++                    ty: Ty::U64,
++                })
++            }
++            "unix_listener_try_accept" => {
++                let listener = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing unix listener".into()))?;
++                let stream = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {stream} = call i64 @saq_unix_listener_try_accept(i64 {})\n",
++                    listener.operand
++                ));
++                Ok(Value {
++                    operand: stream,
++                    ty: Ty::U64,
++                })
++            }
++            "unix_listener_free" => {
++                let listener = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing unix listener".into()))?;
++                self.out.push_str(&format!(
++                    "  call void @saq_unix_listener_free(i64 {})\n",
++                    listener.operand
++                ));
++                Ok(Value::unit())
++            }
++            "unix_connect_start" => {
++                let path = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing unix path".into()))?;
++                let handle = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {handle} = call i64 @saq_unix_connect_start(ptr {})\n",
++                    path.operand
++                ));
++                Ok(Value {
++                    operand: handle,
++                    ty: Ty::U64,
++                })
++            }
++            "unix_connect_status" => {
++                let stream = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing unix stream".into()))?;
++                let status = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {status} = call i32 @saq_unix_connect_status(i64 {})\n",
++                    stream.operand
++                ));
++                Ok(Value {
++                    operand: status,
++                    ty: Ty::I32,
++                })
++            }
++            "unix_stream_try_read_line" => {
++                let stream = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing unix stream".into()))?;
++                let status = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {status} = call i32 @saq_unix_stream_try_read_line(i64 {})\n",
++                    stream.operand
++                ));
++                Ok(Value {
++                    operand: status,
++                    ty: Ty::I32,
++                })
++            }
++            "unix_stream_line" => {
++                let stream = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing unix stream".into()))?;
++                let line = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {line} = call ptr @saq_unix_stream_line(i64 {})\n",
++                    stream.operand
++                ));
++                Ok(Value {
++                    operand: line,
++                    ty: Ty::String,
++                })
++            }
++            "unix_stream_write_line" => {
++                let stream = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing unix stream".into()))?;
++                let line = values
++                    .get(1)
++                    .ok_or_else(|| CodegenError::Unsupported("missing unix line".into()))?;
++                let status = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {status} = call i32 @saq_unix_stream_write_line(i64 {}, ptr {})\n",
++                    stream.operand, line.operand
++                ));
++                Ok(Value {
++                    operand: status,
++                    ty: Ty::I32,
++                })
++            }
++            "unix_stream_flush" => {
++                let stream = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing unix stream".into()))?;
++                let status = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {status} = call i32 @saq_unix_stream_flush(i64 {})\n",
++                    stream.operand
++                ));
++                Ok(Value {
++                    operand: status,
++                    ty: Ty::I32,
++                })
++            }
++            "unix_stream_free" => {
++                let stream = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing unix stream".into()))?;
++                self.out.push_str(&format!(
++                    "  call void @saq_unix_stream_free(i64 {})\n",
++                    stream.operand
++                ));
++                Ok(Value::unit())
++            }
+             "tcp_listener_new" => {
+                 let host = values
+                     .first()

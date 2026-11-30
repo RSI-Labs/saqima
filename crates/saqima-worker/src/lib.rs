@@ -23,6 +23,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use saqima_common::{WorkerPressure, WorkerResources};
 use thiserror::Error;
 
+mod cancel;
+pub use cancel::{run_child_cancellable, CancellationToken, ChildOutcome};
+
 #[derive(Debug, Error)]
 pub enum SandboxError {
     #[error("invalid worker resources: {0}")]
@@ -194,20 +197,47 @@ impl Sandbox {
     /// Read the tail of the sandbox log, bounded so a hostile action cannot
     /// exhaust memory through a giant log.
     pub fn log_tail(&self, max_bytes: usize) -> String {
-        let Ok(bytes) = std::fs::read(&self.log) else {
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(mut file) = std::fs::File::open(&self.log) else {
             return String::new();
         };
-        let start = bytes.len().saturating_sub(max_bytes);
-        String::from_utf8_lossy(&bytes[start..]).into_owned()
+        let Ok(metadata) = file.metadata() else {
+            return String::new();
+        };
+        let start = metadata.len().saturating_sub(max_bytes as u64);
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return String::new();
+        }
+        let mut bytes = Vec::new();
+        if file.read_to_end(&mut bytes).is_err() {
+            return String::new();
+        }
+        // Do not lose the tail if the cut lands inside a UTF-8 code point.
+        match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+        }
     }
 
     pub fn append_log(&self, bytes: &[u8]) {
         use std::io::Write;
-        if let Ok(mut file) = std::fs::OpenOptions::new()
+        const MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
+        let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.log)
-        {
+        else {
+            return;
+        };
+        let existing = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+        if existing >= MAX_LOG_BYTES {
+            return;
+        }
+        let remaining = (MAX_LOG_BYTES - existing) as usize;
+        if bytes.len() > remaining {
+            let _ = file.write_all(&bytes[..remaining]);
+            let _ = file.write_all(b"\n[log truncated]\n");
+        } else {
             let _ = file.write_all(bytes);
         }
     }
@@ -540,6 +570,8 @@ mod tests {
         let sandbox = Sandbox::create(&config, "log-action").unwrap();
         sandbox.append_log(b"first line\nsecond line\n");
         assert_eq!(sandbox.log_tail(12), "second line\n");
+        sandbox.append_log(&vec![b'x'; 64 * 1024]);
+        assert_eq!(sandbox.log_tail(16).len(), 16);
         let path = sandbox.finish().unwrap().expect("kept sandbox path");
         assert!(path.is_dir());
         std::fs::remove_dir_all(path).unwrap();

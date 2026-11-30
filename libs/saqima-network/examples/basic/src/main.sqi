@@ -1,0 +1,432 @@
+module app.main;
+
+import network;
+
+async fn mpsc_producer(tx: SenderI32) {
+    tx.send(20);
+    tx.send(22);
+    tx.close();
+}
+
+async fn mpsc_consumer(rx: ReceiverI32) -> i32 {
+    let a = mpsc_recv(rx).await;
+    let b = mpsc_recv(rx).await;
+    a + b
+}
+
+async fn rw_increment(lock: RwLockI32, count: i32) {
+    var i = 0;
+    while i < count {
+        rwlock_write_lock(lock).await;
+        lock.set(lock.get() + 1);
+        lock.unlock();
+        i = i + 1;
+    }
+}
+
+async fn sem_worker(sem: SemaphoreI32, count: i32) {
+    var i = 0;
+    while i < count {
+        semaphore_acquire(sem).await;
+        sem.release();
+        i = i + 1;
+    }
+}
+
+async fn delayed(value: i32, ms: i32) -> i32 {
+    sleep_ms(ms).await;
+    value
+}
+
+async fn generic_sem_worker(sem: Semaphore, count: i32) {
+    var i = 0;
+    while i < count {
+        var acquired = false;
+        while !acquired {
+            if sem.try_acquire_raw() {
+                acquired = true;
+            } else {
+                yield_now().await;
+            }
+        }
+        sem.release();
+        i = i + 1;
+    }
+}
+
+async fn main() -> i32 {
+    let rt = runtime();
+    println_str("workers:");
+    println_i32(rt.workers());
+    assert(rt.workers() >= 2);
+
+    let first = spawn_double_handle(20);
+    let second = spawn_double_handle(1);
+    let a = await first.join();
+    let b = await join_task(second);
+    println_str("join total:");
+    println_i32(a + b);
+    assert_eq_i32(a + b, 42);
+
+    let pair = join2(spawn_double_handle(20), spawn_double_handle(1)).await;
+    println_str("join2 total:");
+    println_i32(pair.first + pair.second);
+    assert_eq_i32(pair.first + pair.second, 42);
+
+    let triple = join3(spawn_double_handle(20), spawn_double_handle(1), spawn_double_handle(0)).await;
+    println_str("join3 total:");
+    println_i32(triple.first + triple.second + triple.third);
+    assert_eq_i32(triple.first + triple.second + triple.third, 42);
+
+    let selected3 = select3_join_i32(
+        join_handle(spawn(delayed(42, 1))),
+        join_handle(spawn(delayed(7, 30))),
+        join_handle(spawn(delayed(9, 60)))
+    ).await;
+    println_str("select3:");
+    println_i32(selected3);
+    assert_eq_i32(selected3, 42);
+
+    let join_set = join_set_i32();
+    join_set.push(spawn_double_handle(10));
+    join_set.push(spawn_double_handle(5));
+    join_set.push(spawn_double_handle(4));
+    join_set.push(spawn_double_handle(1));
+    join_set.push(spawn_double_handle(1));
+    let join_set_total = join_set_sum(join_set).await;
+    println_str("join set total:");
+    println_i32(join_set_total);
+    assert_eq_i32(join_set_total, 42);
+    join_set.free();
+
+    let select_set = join_set_i32();
+    select_set.push(join_handle(spawn(delayed(7, 30))));
+    select_set.push(join_handle(spawn(delayed(42, 1))));
+    select_set.push(join_handle(spawn(delayed(9, 60))));
+    let select_set_first = join_set_select(select_set).await;
+    println_str("select set:");
+    println_i32(select_set_first);
+    assert_eq_i32(select_set_first, 42);
+    select_set.free();
+
+    let generic_set = join_set(0);
+    generic_set.push(join_handle(spawn(delayed(20, 1))));
+    generic_set.push(join_handle(spawn(delayed(11, 1))));
+    generic_set.push(join_handle(spawn(delayed(11, 1))));
+    var generic_total = 0;
+    var generic_index = 0;
+    while generic_index < 3 {
+        var generic_value = 0;
+        let got = join_set_next(generic_set, &mut generic_value).await;
+        if got {
+            generic_total = generic_total + generic_value;
+        }
+        generic_index = generic_index + 1;
+    }
+    println_str("join set<T> total:");
+    println_i32(generic_total);
+    assert_eq_i32(generic_total, 42);
+    generic_set.free();
+
+    let generic_select = join_set(0);
+    generic_select.push(join_handle(spawn(delayed(7, 30))));
+    generic_select.push(join_handle(spawn(delayed(42, 1))));
+    generic_select.push(join_handle(spawn(delayed(9, 60))));
+    var generic_first = 0;
+    let generic_selected = join_set_select_first(generic_select, &mut generic_first).await;
+    println_str("select set<T>:");
+    println_i32(generic_first);
+    assert(generic_selected);
+    assert_eq_i32(generic_first, 42);
+    generic_select.free();
+
+    let jt = join_timeout_i32(spawn_double_handle(21), 100).await;
+    println_str("join_timeout:");
+    println_i32(jt);
+    assert_eq_i32(jt, 42);
+
+    let ta = spawn_double_handle(20);
+    let tb = spawn_double_handle(1);
+    var both_ready = false;
+    while !both_ready {
+        both_ready = ta.is_finished() && tb.is_finished();
+        if !both_ready {
+            yield_now().await;
+        }
+    }
+    let joined = try_join2_i32(ta, tb);
+    assert(joined.is_ready());
+    println_str("try_join2:");
+    println_i32(joined.first() + joined.second());
+    assert_eq_i32(joined.first() + joined.second(), 42);
+    joined.abort();
+
+    let timeout_handle = spawn_double_handle(21);
+    var timeout_value = 0;
+    let timeout_ok = timeout_into(timeout_handle, 100, &mut timeout_value).await;
+    println_str("timeout<T>:");
+    println_i32(timeout_value);
+    assert(timeout_ok);
+    assert_eq_i32(timeout_value, 42);
+
+    let sum = spawn_sum(20, 1).await;
+    println_str("spawn_sum(20, 1):");
+    println_i32(sum);
+    assert_eq_i32(sum, 42);
+
+    let rx = oneshot(42);
+    let received = await recv(rx);
+    println_str("oneshot:");
+    println_i32(received);
+    assert_eq_i32(received, 42);
+
+    let ch = channel_i32();
+    let tx = ch.sender();
+    let rx = ch.receiver();
+    let p = spawn(mpsc_producer(tx));
+    let c = spawn(mpsc_consumer(rx));
+    let _ = await p;
+    let mpsc_sum = await c;
+    println_str("mpsc total:");
+    println_i32(mpsc_sum);
+    assert_eq_i32(mpsc_sum, 42);
+    ch.free();
+
+    let gm = mpsc(0);
+    let gtx = gm.sender();
+    let grx = gm.receiver();
+    gtx.send(42);
+    let gvalue = mpsc_generic_recv(grx).await;
+    println_str("mpsc<T>:");
+    println_i32(gvalue);
+    assert_eq_i32(gvalue, 42);
+    gm.free();
+
+    let gm2 = mpsc(Msg { a: 0, b: 0 });
+    let gtx2 = gm2.sender();
+    let grx2 = gm2.receiver();
+    gtx2.send(Msg { a: 20, b: 22 });
+    let gmsg = mpsc_generic_recv(grx2).await;
+    println_str("mpsc<Msg>:");
+    println_i32(gmsg.a + gmsg.b);
+    assert_eq_i32(gmsg.a + gmsg.b, 42);
+    gm2.free();
+
+    let m = mutex_i32(0);
+    let ma = spawn(mutex_increment(m, 100));
+    let mb = spawn(mutex_increment(m, 100));
+    let _ = await ma;
+    let _ = await mb;
+    let mutex_value = m.get();
+    println_str("mutex total:");
+    println_i32(mutex_value);
+    assert_eq_i32(mutex_value, 200);
+    m.free();
+
+    let gm = mutex(0);
+    let gma = spawn(mutex_generic_increment(gm, 100));
+    let gmb = spawn(mutex_generic_increment(gm, 100));
+    let _ = await gma;
+    let _ = await gmb;
+    let generic_mutex_value = gm.get();
+    println_str("mutex<T>:");
+    println_i32(generic_mutex_value);
+    assert_eq_i32(generic_mutex_value, 200);
+    gm.free();
+
+    let rw = rwlock_i32(0);
+    let ra = spawn(rw_increment(rw, 100));
+    let rb = spawn(rw_increment(rw, 100));
+    let _ = await ra;
+    let _ = await rb;
+    let rw_value = rw.get();
+    println_str("rwlock total:");
+    println_i32(rw_value);
+    assert_eq_i32(rw_value, 200);
+    rw.free();
+
+    let grw = rwlock(0);
+    let grwa = spawn(rwlock_generic_increment(grw, 100));
+    let grwb = spawn(rwlock_generic_increment(grw, 100));
+    let _ = await grwa;
+    let _ = await grwb;
+    let generic_rw_value = grw.get();
+    println_str("rwlock<T>:");
+    println_i32(generic_rw_value);
+    assert_eq_i32(generic_rw_value, 200);
+    grw.free();
+
+    let sem = semaphore_i32(2);
+    let sa = spawn(sem_worker(sem, 100));
+    let sb = spawn(sem_worker(sem, 100));
+    let sc = spawn(sem_worker(sem, 100));
+    let _ = await sa;
+    let _ = await sb;
+    let _ = await sc;
+    let sem_count = sem.count();
+    println_str("semaphore count:");
+    println_i32(sem_count);
+    assert_eq_i32(sem_count, 2);
+    sem.free();
+
+    let general_sem = semaphore(2);
+    let gsa = spawn(generic_sem_worker(general_sem, 100));
+    let gsb = spawn(generic_sem_worker(general_sem, 100));
+    let gsc = spawn(generic_sem_worker(general_sem, 100));
+    let _ = await gsa;
+    let _ = await gsb;
+    let _ = await gsc;
+    let general_sem_count = general_sem.available();
+    println_str("semaphore general count:");
+    println_i64(general_sem_count);
+    assert(general_sem_count == 2);
+    general_sem.free();
+
+    let timeout_ch = channel_i32();
+    let timeout_rx = timeout_ch.receiver();
+    let timed = mpsc_recv_timeout(timeout_rx, 5).await;
+    println_str("timeout:");
+    println_bool(timed.is_timeout());
+    assert(timed.is_timeout());
+    timeout_ch.free();
+
+    let bhub = broadcast_i32();
+    let btx = bhub.sender();
+    let brx = bhub.subscribe();
+    btx.send(42);
+    btx.close();
+    let bvalue = bcast_recv(brx).await;
+    println_str("broadcast:");
+    println_i32(bvalue);
+    assert_eq_i32(bvalue, 42);
+    brx.free();
+    bhub.free();
+
+    let gb = broadcast(0);
+    let gbtx = gb.sender();
+    let gbrx = gb.subscribe();
+    gbtx.send(42);
+    let gbvalue = broadcast_generic_recv(gbrx).await;
+    println_str("broadcast<T>:");
+    println_i32(gbvalue);
+    assert_eq_i32(gbvalue, 42);
+    gbrx.free();
+    gb.free();
+
+    let wh = watch_i32(1);
+    let wtx = wh.sender();
+    let wrx = wh.subscribe();
+    let w0 = watch_recv(wrx).await;
+    assert_eq_i32(w0, 1);
+    wtx.send(2);
+    let w1 = watch_recv(wrx).await;
+    println_str("watch:");
+    println_i32(w1);
+    assert_eq_i32(w1, 2);
+    wrx.free();
+    wh.free();
+
+    let gw = watch(0);
+    let gwt = gw.sender();
+    let gwr = gw.subscribe();
+    gwt.send(42);
+    let gwvalue = watch_generic_recv(gwr).await;
+    println_str("watch<T>:");
+    println_i32(gwvalue);
+    assert_eq_i32(gwvalue, 42);
+    gwr.free();
+    gw.free();
+
+    let tcp = tcp_listen("127.0.0.1", 0);
+    let tcp_port = tcp.port();
+    let tcp_client = tcp_connect("127.0.0.1", tcp_port).await;
+    let tcp_server = tcp_accept(tcp).await;
+    let tcp_sent = tcp_write_line(tcp_client, "hello").await;
+    let tcp_line = tcp_read_line(tcp_server).await;
+    let tcp_line_ok = tcp_line.is_line();
+    let tcp_text_ok = string_eq(tcp_line.line, "hello");
+    let tcp_ok = tcp_line_ok && tcp_text_ok && tcp_sent;
+    println_str("tcp line:");
+    println_bool(tcp_ok);
+    assert(tcp_ok);
+    tcp_client.free();
+    tcp_server.free();
+    tcp.free();
+
+    let udp_a = udp_bind("127.0.0.1", 0);
+    let udp_b = udp_bind("127.0.0.1", 0);
+    let udp_b_port = udp_b.port();
+    let udp_sent = udp_send_to(udp_a, "127.0.0.1", udp_b_port, "ping").await;
+    let udp_packet = udp_recv_from(udp_b).await;
+    let udp_packet_ok = udp_packet.is_packet();
+    let udp_text_ok = string_eq(udp_packet.line, "ping");
+    let udp_ok = udp_sent && udp_packet_ok && udp_text_ok;
+    println_str("udp line:");
+    println_bool(udp_ok);
+    assert(udp_ok);
+    udp_a.free();
+    udp_b.free();
+
+    let _ = remove_file("/tmp/saqima-network-example-fs.txt");
+    let fs_writer = open_file("/tmp/saqima-network-example-fs.txt", "w");
+    let fs_wrote = write_file_line(fs_writer, "hello").await;
+    fs_writer.free();
+    let echo_child = spawn_process("/bin/echo", "hello");
+    let echo_line = process_read_line(echo_child).await;
+    let echo_line_ok = echo_line.is_line();
+    let echo_text_ok = string_eq(echo_line.line, "hello");
+    let echo_status = process_wait(echo_child).await;
+    let echo_ok = echo_line_ok && echo_text_ok && echo_status == 0;
+    println_str("process line:");
+    println_bool(echo_ok);
+    assert(echo_ok);
+    echo_child.free();
+
+    let _ = remove_file("/tmp/saqima-network-example-unix.sock");
+    let unix_l = unix_listen("/tmp/saqima-network-example-unix.sock");
+    let unix_c = unix_connect("/tmp/saqima-network-example-unix.sock").await;
+    let unix_s = unix_accept(unix_l).await;
+    let unix_sent = unix_write_line(unix_c, "hello").await;
+    let unix_line = unix_read_line(unix_s).await;
+    let unix_line_ok = unix_line.is_line();
+    let unix_text_ok = string_eq(unix_line.line, "hello");
+    let unix_ok = unix_sent && unix_line_ok && unix_text_ok;
+    println_str("unix line:");
+    println_bool(unix_ok);
+    assert(unix_ok);
+    unix_c.free();
+    unix_s.free();
+    unix_l.free();
+    let _ = remove_file("/tmp/saqima-network-example-unix.sock");
+
+    let fs_reader = open_file("/tmp/saqima-network-example-fs.txt", "r");
+    let fs_line = read_file_line(fs_reader).await;
+    let fs_line_ok = fs_line.is_line();
+    let fs_text_ok = string_eq(fs_line.line, "hello");
+    let fs_ok = fs_wrote && fs_line_ok && fs_text_ok;
+    println_str("fs line:");
+    println_bool(fs_ok);
+    assert(fs_ok);
+    fs_reader.free();
+    assert(remove_file("/tmp/saqima-network-example-fs.txt"));
+
+    let ticks = interval_i32(1, 3);
+    let tick0 = mpsc_recv(ticks).await;
+    let tick1 = mpsc_recv(ticks).await;
+    let tick2 = mpsc_recv(ticks).await;
+    assert_eq_i32(tick0, 0);
+    assert_eq_i32(tick1, 1);
+    assert_eq_i32(tick2, 2);
+    println_str("interval ticks:");
+    println_i32(3);
+
+    let t0 = now_ns();
+    sleep_ms(10).await;
+    let elapsed = now_ns() - t0;
+    println_str("timer >= 8ms:");
+    println_bool(elapsed >= 8000000);
+    assert(elapsed >= 8000000);
+
+    task_yield().await;
+    0
+}

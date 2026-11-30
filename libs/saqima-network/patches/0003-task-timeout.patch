@@ -1,0 +1,34 @@
+--- a/crates/saqima-codegen-llvm/runtime/tasks.c
++++ b/crates/saqima-codegen-llvm/runtime/tasks.c
+@@ -303,6 +303,20 @@
+     return task ? (void *)task->result : NULL;
+ }
+ 
++int32_t saq_task_is_done(void *handle) {
++    saq_task *task = (saq_task *)handle;
++    return task ? (int32_t)atomic_load(&task->done) : 1;
++}
++
++int64_t saq_task_try_result_i32(void *handle) {
++    saq_task *task = (saq_task *)handle;
++    if (!task || !atomic_load(&task->done)) {
++        return -1;
++    }
++    void *value = task->result ? task->result(task->state) : NULL;
++    return (int64_t)(uint32_t)(uintptr_t)value;
++}
++
+ static void task_wait_done(saq_task *task) {
+     pthread_mutex_lock(&task->lock);
+     while (!atomic_load(&task->done)) {
+--- a/crates/saqima-codegen-llvm/src/typed.rs
++++ b/crates/saqima-codegen-llvm/src/typed.rs
+@@ -779,6 +779,8 @@
+              declare ptr @saq_task_join(ptr)\n\
+              declare ptr @saq_task_result_fn(ptr)\n\
+              declare void @saq_task_destroy(ptr)\n\
++             declare i32 @saq_task_is_done(ptr)\n\
++             declare i64 @saq_task_try_result_i32(ptr)\n\
+              declare i32 @saq_executor_workers()\n\
+              declare i32 @saq_executor_pending()\n\
+              declare i32 @saq_executor_dropped()\n\

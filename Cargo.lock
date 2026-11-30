@@ -972,6 +972,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "ureq",
 ]
 
 [[package]]
@@ -1218,6 +1219,8 @@ dependencies = [
  "saqima-client",
  "saqima-common",
  "saqima-db",
+ "saqima-package",
+ "saqima-registry",
  "serde",
  "serde_json",
  "tempfile",

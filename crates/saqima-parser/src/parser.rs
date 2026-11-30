@@ -1428,6 +1428,87 @@ impl Parser {
         )
     }
 
+    fn parse_variadic_combinator(&mut self, name: &str, start: usize) -> Result<Expr, ParseError> {
+        self.expect(&TokenKind::LParen)?;
+        let mut args = Vec::new();
+        if !self.at(&TokenKind::RParen) {
+            loop {
+                args.push(self.parse_expr()?);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+                if self.at(&TokenKind::RParen) {
+                    break;
+                }
+            }
+        }
+        let close = self.expect(&TokenKind::RParen)?;
+        let span = Span::new(start, close.span.end);
+        if args.is_empty() {
+            return Err(ParseError::new(
+                format!("`{name}!` requires at least one argument"),
+                span,
+            ));
+        }
+        if name == "join" {
+            let items = args
+                .into_iter()
+                .map(|arg| {
+                    let call = self.call_expr("join_task", vec![arg], span);
+                    Expr::Await {
+                        expr: Box::new(call),
+                        span,
+                    }
+                })
+                .collect();
+            return Ok(Expr::Array { items, span });
+        }
+        let set_name = Ident::new("__saq_select_set", span);
+        let set_expr = || {
+            Expr::Path(Path {
+                segments: vec![set_name.clone()],
+                args: Vec::new(),
+                span,
+            })
+        };
+        let set_init = self.call_expr("join_set_i32", Vec::new(), span);
+        let mut stmts = vec![Stmt::Let(LetStmt {
+            mutable: false,
+            name: set_name.clone(),
+            ty: None,
+            init: Some(set_init),
+            span,
+        })];
+        for arg in args {
+            let call = self.call_expr("join_set_push_i32", vec![set_expr(), arg], span);
+            stmts.push(Stmt::Expr {
+                expr: call,
+                semicolon: true,
+            });
+        }
+        let select_call = self.call_expr("join_set_select", vec![set_expr()], span);
+        stmts.push(Stmt::Expr {
+            expr: Expr::Await {
+                expr: Box::new(select_call),
+                span,
+            },
+            semicolon: false,
+        });
+        Ok(Expr::Block(Block { stmts, span }))
+    }
+
+    fn call_expr(&self, name: &str, args: Vec<Expr>, span: Span) -> Expr {
+        Expr::Call {
+            callee: Box::new(Expr::Path(Path {
+                segments: vec![Ident::new(name, span)],
+                args: Vec::new(),
+                span,
+            })),
+            args,
+            span,
+        }
+    }
+
     fn parse_primary(&mut self) -> Result<Expr, ParseError> {
         match self.peek_kind().clone() {
             TokenKind::Int(_) => {
@@ -1481,6 +1562,13 @@ impl Parser {
             | TokenKind::Crate
             | TokenKind::Super => {
                 let path = self.parse_path(false)?;
+                if path.segments.len() == 1 && self.at(&TokenKind::Bang) {
+                    let name = path.segments[0].name.clone();
+                    if name == "join" || name == "select" {
+                        self.bump();
+                        return self.parse_variadic_combinator(&name, path.span.start);
+                    }
+                }
                 if self.looks_like_struct_init() {
                     self.parse_struct_init(path)
                 } else {

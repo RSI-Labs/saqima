@@ -1,0 +1,4252 @@
+//! An async runtime library for Saqima (Tokio-inspired subset).
+//!
+//! Saqima already provides `async fn`, `await`, `spawn`, `cancel` and
+//! `yield_now` as language/runtime features. This module exposes the parts
+//! that can be built on top of those primitives today. See README.md and
+//! GAP.md for the supported surface and the Tokio features that are blocked
+//! by missing language/runtime support.
+module network;
+
+/// Library-level clone contract used by owned broadcast/watch payloads.
+pub trait Clone {
+ fn clone_into(&self, out: &mut Self);
+}
+
+/// Runtime information and executor control.
+pub struct Runtime {
+ workers: i32,
+}
+
+impl Runtime {
+ /// Number of worker threads in the global work-stealing executor.
+ pub fn workers(&self) -> i32 {
+  self.workers
+ }
+
+ /// Number of unfinished tasks known to the executor.
+ pub fn pending(&self) -> i32 {
+  executor_pending()
+ }
+
+ /// Number of task states destroyed by the runtime.
+ pub fn dropped(&self) -> i32 {
+  executor_dropped()
+ }
+
+ /// Stop the executor: cancel tasks, join workers and destroy states.
+ ///
+ /// This is process-wide and should only be called from a synchronous
+ /// shutdown path, never from inside a running task.
+ pub fn shutdown(&self) -> i32 {
+  executor_shutdown()
+ }
+}
+
+/// A snapshot of executor counters.
+pub struct Stats {
+ pub workers: i32,
+ pub pending: i32,
+ pub dropped: i32,
+}
+
+/// Create a view of the current global runtime.
+pub fn runtime() -> Runtime {
+ Runtime { workers: executor_workers() }
+}
+
+/// Read the executor counters once.
+pub fn stats() -> Stats {
+ Stats { workers: executor_workers(), pending: executor_pending(), dropped: executor_dropped() }
+}
+
+/// Yield once to the executor.
+pub async fn task_yield() {
+ yield_now().await;
+}
+
+/// Yield `ticks` times. This is cooperative, not wall-clock time.
+pub async fn sleep_ticks(ticks: i32) {
+ var i = 0;
+ while i < ticks {
+  yield_now().await;
+  i = i + 1;
+ }
+}
+
+#[repr(C)]
+struct Timespec {
+ tv_sec: i64,
+ tv_nsec: i64,
+}
+
+#[ffi(C)]
+extern "C" fn clock_gettime(clk_id: i32, tp: &mut Timespec) -> i32;
+
+/// Read CLOCK_REALTIME in nanoseconds.
+pub fn now_ns() -> i64 {
+ var ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+ let rc = clock_gettime(0, &mut ts);
+ assert_eq_i32(rc, 0);
+ ts.tv_sec * 1000000000 + ts.tv_nsec
+}
+
+/// Sleep for `ns` nanoseconds by polling the clock and yielding (non-negative).
+///
+/// This is a cooperative polling timer, not a timer wheel: the task wakes on
+/// executor turns and re-checks the clock.
+pub async fn sleep_ns(ns: i64) {
+ let start = now_ns();
+ var now = start;
+ while now - start < ns {
+  yield_now().await;
+  now = now_ns();
+ }
+}
+
+/// Sleep for `ms` milliseconds (non-negative).
+pub async fn sleep_ms(ms: i32) {
+ await sleep_ns((ms as i64) * 1000000);
+}
+
+/// A Tokio-style handle to a spawned task.
+pub struct JoinHandle<T> {
+ task: Task<T>,
+}
+
+impl<T> JoinHandle<T> {
+ /// Wait for the task and return its result.
+ pub async fn join(self) -> T {
+  self.task.await
+ }
+
+ /// Request cooperative cancellation and destroy the task state.
+ pub fn abort(self) {
+  cancel(self.task);
+ }
+
+ /// Abort through a shared borrow (used by aggregate handles).
+ pub fn abort_ref(&self) {
+  task_abort(&self.task);
+ }
+
+ /// Check whether the task has finished.
+ pub fn is_finished(&self) -> bool {
+  task_is_done(self.task)
+ }
+
+ /// Copy a finished task's result into `out` without consuming the handle.
+ /// Returns false while the task is still pending.
+ pub fn try_result_into(&self, out: &mut T) -> bool {
+  let ready = self.is_finished();
+  if ready {
+   task_result_into(&self.task, out);
+  }
+  ready
+ }
+}
+
+/// Wrap a `Task<T>` in a `JoinHandle<T>`.
+pub fn join_handle<T>(task: Task<T>) -> JoinHandle<T> {
+ JoinHandle { task }
+}
+
+/// Join a `JoinHandle<T>` without naming the handle method.
+pub async fn join_task<T>(h: JoinHandle<T>) -> T {
+ h.task.await
+}
+
+async fn slow(value: i32, ms: i32) -> i32 {
+ sleep_ms(ms).await;
+ value
+}
+
+/// Join an `i32` task with a millisecond timeout; returns -1 on timeout.
+pub async fn join_timeout_i32(h: JoinHandle<i32>, ms: i32) -> i32 {
+ let start = now_ns();
+ var finished = false;
+ var timed_out = false;
+ while !finished && !timed_out {
+  if h.is_finished() {
+   finished = true;
+  } else if now_ns() - start >= (ms as i64) * 1000000 {
+   timed_out = true;
+  } else {
+   await yield_now();
+  }
+ }
+ if timed_out {
+  h.abort();
+  -1
+ } else {
+  h.join().await
+ }
+}
+
+/// Wait up to `ms` milliseconds for a task and copy its result into `out`.
+///
+/// Returns `true` when the task completed and `out` was written, or `false`
+/// when the timeout expired; the task is aborted in both cases.
+pub async fn timeout_into<T>(h: JoinHandle<T>, ms: i32, out: &mut T) -> bool {
+ let start = now_ns();
+ var finished = false;
+ var timed_out = false;
+ while !finished && !timed_out {
+  if h.is_finished() {
+   finished = true;
+  } else if now_ns() - start >= (ms as i64) * 1000000 {
+   timed_out = true;
+  } else {
+   await yield_now();
+  }
+ }
+ var completed = false;
+ if timed_out {
+  h.abort();
+ } else {
+  completed = h.try_result_into(out);
+  h.abort();
+ }
+ completed
+}
+
+/// Abort a `JoinHandle<T>`.
+pub fn abort_task<T>(h: JoinHandle<T>) {
+ cancel(h.task);
+}
+
+/// Two joined task results.
+pub struct Pair<T> {
+ pub first: T,
+ pub second: T,
+}
+
+/// Join two handles after both tasks have been spawned.
+pub async fn join2<T>(a: JoinHandle<T>, b: JoinHandle<T>) -> Pair<T> {
+ let first = a.join().await;
+ let second = b.join().await;
+ Pair { first, second }
+}
+
+/// Three joined task results.
+pub struct Triple<T> {
+ pub first: T,
+ pub second: T,
+ pub third: T,
+}
+
+/// Join three handles after all tasks have been spawned.
+pub async fn join3<T>(a: JoinHandle<T>, b: JoinHandle<T>, c: JoinHandle<T>) -> Triple<T> {
+ let first = a.join().await;
+ let second = b.join().await;
+ let third = c.join().await;
+ Triple { first, second, third }
+}
+
+/// A runtime-backed set of i32 task handles.
+///
+/// This provides variadic-by-collection join/select over any number of
+/// handles. It is not macro syntax; callers push handles explicitly.
+pub struct JoinSetI32 {
+ ptr: u64,
+}
+
+/// Create an empty task set.
+pub fn join_set_i32() -> JoinSetI32 {
+ JoinSetI32 { ptr: joinset_i32_new() }
+}
+
+impl JoinSetI32 {
+ pub fn len(&self) -> i32 {
+  joinset_i32_len(self.ptr)
+ }
+
+ /// Add a task handle to the set. The set owns and destroys it.
+ pub fn push(&self, h: JoinHandle<i32>) {
+  joinset_i32_push(self.ptr, task_handle_u64(&h.task));
+ }
+
+ /// Copy the sum of all results once every task has finished.
+ pub fn try_sum_into(&self, out: &mut i32) -> bool {
+  joinset_i32_try_sum_into(self.ptr, out) == 1
+ }
+
+ /// Cooperatively wait for every task, sum the results and destroy the set's
+ /// tasks.
+ pub async fn join_sum(&self) -> i32 {
+  var sum = 0;
+  var done = false;
+  while !done {
+   let ready = joinset_i32_try_sum_into(self.ptr, &mut sum);
+   if ready == 1 {
+    done = true;
+   } else {
+    await yield_now();
+   }
+  }
+  sum
+ }
+
+ /// Copy the first finished task result and abort/destroy the other tasks.
+ pub fn try_select_into(&self, out: &mut i32) -> bool {
+  joinset_i32_try_select_into(self.ptr, out) == 1
+ }
+
+ /// Cooperatively wait for the first finished task and abort the others.
+ pub async fn select_first(&self) -> i32 {
+  var value = -1;
+  var done = false;
+  while !done {
+   let ready = joinset_i32_try_select_into(self.ptr, &mut value);
+   if ready == 1 {
+    done = true;
+   } else {
+    await yield_now();
+   }
+  }
+  value
+ }
+
+ pub fn free(self) {
+  joinset_i32_free(self.ptr);
+ }
+}
+
+/// Free-function variadic join for cross-module use.
+pub async fn join_set_sum(set: JoinSetI32) -> i32 {
+ set.join_sum().await
+}
+
+/// Free-function variadic select for cross-module use.
+pub async fn join_set_select(set: JoinSetI32) -> i32 {
+ set.select_first().await
+}
+
+/// A runtime-backed generic task set for Copy-like payloads.
+///
+/// The constructor's sample value exists only to carry `T`; results are
+/// written into caller-provided `&mut T` slots.
+pub struct JoinSet<T> {
+ ptr: u64,
+ sample: T,
+}
+
+/// Create an empty generic task set.
+pub fn join_set<T>(sample: T) -> JoinSet<T> {
+ JoinSet<T> { ptr: joinset_generic_new(), sample }
+}
+
+impl<T> JoinSet<T> {
+ pub fn len(&self) -> i32 {
+  joinset_generic_len(self.ptr)
+ }
+
+ pub fn sample_value(&self) -> T {
+  self.sample
+ }
+
+ /// Add a task handle to the set. The set owns and destroys it.
+ pub fn push(&self, h: JoinHandle<T>) {
+  joinset_generic_push(self.ptr, task_handle_u64(&h.task));
+ }
+
+ /// Copy one finished task result into `out`.
+ pub fn try_join_next_into(&self, out: &mut T) -> bool {
+  let raw = joinset_generic_take_done(self.ptr);
+  var ready = false;
+  if raw != (0 as u64) {
+   task_handle_result_into(raw, out);
+   task_handle_destroy(raw);
+   ready = true;
+  }
+  ready
+ }
+
+ /// Cooperatively join one task at a time into `out`.
+ pub async fn join_next_into(&self, out: &mut T) -> bool {
+  var ready = false;
+  var done = false;
+  while !done {
+   let raw = joinset_generic_take_done(self.ptr);
+   if raw != (0 as u64) {
+    task_handle_result_into(raw, out);
+    task_handle_destroy(raw);
+    ready = true;
+    done = true;
+   } else if self.len() == 0 {
+    done = true;
+   } else {
+    await yield_now();
+   }
+  }
+  ready
+ }
+
+ /// Copy the first finished result and abort/destroy the other tasks.
+ pub fn try_select_first_into(&self, out: &mut T) -> bool {
+  let raw = joinset_generic_select_done(self.ptr);
+  var ready = false;
+  if raw != (0 as u64) {
+   task_handle_result_into(raw, out);
+   task_handle_destroy(raw);
+   ready = true;
+  }
+  ready
+ }
+
+ /// Cooperatively wait for the first finished task and abort the others.
+ pub async fn select_first_into(&self, out: &mut T) -> bool {
+  var ready = false;
+  var done = false;
+  while !done {
+   let raw = joinset_generic_select_done(self.ptr);
+   if raw != (0 as u64) {
+    task_handle_result_into(raw, out);
+    task_handle_destroy(raw);
+    ready = true;
+    done = true;
+   } else if self.len() == 0 {
+    done = true;
+   } else {
+    await yield_now();
+   }
+  }
+  ready
+ }
+
+ pub fn free(self) {
+  joinset_generic_free(self.ptr);
+ }
+}
+
+/// Free-function generic join-next for cross-module use.
+pub async fn join_set_next<T>(set: JoinSet<T>, out: &mut T) -> bool {
+ set.join_next_into(out).await
+}
+
+/// Free-function generic select-first for cross-module use.
+pub async fn join_set_select_first<T>(set: JoinSet<T>, out: &mut T) -> bool {
+ set.select_first_into(out).await
+}
+
+async fn produce<T>(value: T) -> T {
+ value
+}
+
+/// Create a pre-filled one-shot channel.
+///
+/// The value is moved into a spawned task; `recv` awaits it. This covers the
+/// one-value handoff of `network::sync::oneshot` but not a split sender/receiver
+/// pair that can send later.
+pub fn oneshot<T: Send>(value: T) -> JoinHandle<T> {
+ join_handle(spawn(produce(value)))
+}
+
+/// Receive the value from a one-shot channel.
+pub async fn recv<T>(rx: JoinHandle<T>) -> T {
+ join_task(rx).await
+}
+
+/// A bounded-free (unbounded) mpsc channel for `i32` values.
+///
+/// Handles are opaque `u64` tokens owned by the runtime queue. They are `Send`,
+/// so sender/receiver can move into spawned tasks.
+pub struct ChannelI32 {
+ ptr: u64,
+}
+
+/// Sending half of an `i32` channel.
+pub struct SenderI32 {
+ ptr: u64,
+}
+
+/// Receiving half of an `i32` channel.
+pub struct ReceiverI32 {
+ ptr: u64,
+}
+
+/// Result of a non-blocking receive.
+///
+/// `status`: 0 = value, 1 = empty, 2 = closed, 3 = timed out.
+pub struct RecvI32 {
+ pub status: i32,
+ pub value: i32,
+}
+
+impl RecvI32 {
+ pub fn is_value(&self) -> bool {
+  self.status == 0
+ }
+
+ pub fn is_empty(&self) -> bool {
+  self.status == 1
+ }
+
+ pub fn is_closed(&self) -> bool {
+  self.status == 2
+ }
+
+ pub fn is_timeout(&self) -> bool {
+  self.status == 3
+ }
+}
+
+/// Create an unbounded mpsc channel for `i32`.
+pub fn channel_i32() -> ChannelI32 {
+ ChannelI32 { ptr: mpsc_i32_new() }
+}
+
+impl ChannelI32 {
+ pub fn sender(&self) -> SenderI32 {
+  SenderI32 { ptr: self.ptr }
+ }
+
+ pub fn receiver(&self) -> ReceiverI32 {
+  ReceiverI32 { ptr: self.ptr }
+ }
+
+ /// Mark the channel closed. Buffered values remain receivable.
+ pub fn close(&self) {
+  mpsc_i32_close(self.ptr);
+ }
+
+ /// Free the runtime queue. Only call after all sender/receiver tasks finish.
+ pub fn free(self) {
+  mpsc_i32_free(self.ptr);
+ }
+}
+
+impl SenderI32 {
+ /// Send one value. Returns 0 on success, 1 when the channel is closed.
+ pub fn send(&self, value: i32) -> i32 {
+  mpsc_i32_send(self.ptr, value)
+ }
+
+ pub fn close(&self) {
+  mpsc_i32_close(self.ptr);
+ }
+}
+
+impl ReceiverI32 {
+ /// Non-blocking receive.
+ pub fn try_recv(&self) -> RecvI32 {
+  let raw = mpsc_i32_try_recv(self.ptr);
+  if raw >= (0 as i64) {
+   RecvI32 { status: 0, value: raw as i32 }
+  } else if raw == (-2 as i64) {
+   RecvI32 { status: 2, value: 0 }
+  } else {
+   RecvI32 { status: 1, value: 0 }
+  }
+ }
+
+ /// Receive asynchronously. Yields while the queue is empty.
+ /// Returns -1 if the channel closes without a value.
+ pub async fn recv(&self) -> i32 {
+  mpsc_recv(ReceiverI32 { ptr: self.ptr }).await
+ }
+}
+
+/// Receive with a millisecond timeout.
+pub async fn mpsc_recv_timeout(rx: ReceiverI32, ms: i32) -> RecvI32 {
+ let start = now_ns();
+ var result = RecvI32 { status: 1, value: 0 };
+ var done = false;
+ while !done {
+  let r = rx.try_recv();
+  if r.status != 1 {
+   result = r;
+   done = true;
+  } else if now_ns() - start >= (ms as i64) * 1000000 {
+   result = RecvI32 { status: 3, value: 0 };
+   done = true;
+  } else {
+   await yield_now();
+  }
+ }
+ result
+}
+
+/// Free-function async receive for cross-module use.
+pub async fn mpsc_recv(rx: ReceiverI32) -> i32 {
+ var result = -1;
+ var done = false;
+ while !done {
+  let r = rx.try_recv();
+  if r.status == 0 {
+   result = r.value;
+   done = true;
+  } else if r.status == 2 {
+   done = true;
+  } else {
+   await yield_now();
+  }
+ }
+ result
+}
+
+/// Generic async-friendly mutex for Copy-like payloads.
+///
+/// The constructor takes the initial value, which is also used as the scratch
+/// value for `get`. Payloads are byte-copied by the runtime; types with
+/// `Drop`/aliased ownership are not supported yet.
+pub struct Mutex<T> {
+ ptr: u64,
+ sample: T,
+}
+
+/// Create a generic mutex with an initial payload.
+pub fn mutex<T>(initial: T) -> Mutex<T> {
+ let ptr = mutex_generic_new(&initial);
+ Mutex<T> { ptr, sample: initial }
+}
+
+impl<T> Mutex<T> {
+ /// Stable runtime handle for cross-module helpers.
+ pub fn channel_id(&self) -> u64 {
+  self.ptr
+ }
+
+ /// Scratch payload used to materialize `get` results.
+ pub fn sample_value(&self) -> T {
+  self.sample
+ }
+
+ /// Try to acquire the lock without blocking.
+ pub fn try_lock(&self) -> bool {
+  mutex_generic_try_lock(self.ptr) == 1
+ }
+
+ /// Acquire the lock, blocking the current worker thread.
+ pub fn lock_blocking(&self) {
+  let _ = mutex_generic_lock_blocking(self.ptr);
+ }
+
+ /// Acquire cooperatively: yield until `try_lock` succeeds.
+ pub async fn lock(&self) {
+  mutex_generic_lock(Mutex<T> {
+   ptr: self.channel_id(),
+   sample: self.sample_value(),
+  })
+  .await
+ }
+
+ /// Release the lock.
+ pub fn unlock(&self) {
+  mutex_generic_unlock(self.ptr);
+ }
+
+ /// Copy the payload. The caller must hold the lock.
+ pub fn get(&self) -> T {
+  let id = self.channel_id();
+  var out = self.sample_value();
+  let _ = mutex_generic_get_into(id, &mut out);
+  out
+ }
+
+ /// Replace the payload. The caller must hold the lock.
+ pub fn set(&self, value: T) {
+  mutex_generic_set(self.channel_id(), value);
+ }
+
+ /// Free the runtime mutex. Only call after all tasks finish.
+ pub fn free(self) {
+  mutex_generic_free(self.ptr);
+ }
+}
+
+/// Free-function async generic mutex lock for cross-module use.
+pub async fn mutex_generic_lock<T>(m: Mutex<T>) {
+ var locked = false;
+ while !locked {
+  if m.try_lock() {
+   locked = true;
+  } else {
+   await yield_now();
+  }
+ }
+}
+
+/// Increment a generic mutex payload `count` times.
+pub async fn mutex_generic_increment(m: Mutex<i32>, count: i32) {
+ var i = 0;
+ while i < count {
+  mutex_generic_lock(m).await;
+  m.set(m.get() + 1);
+  m.unlock();
+  i = i + 1;
+ }
+}
+
+/// Generic async-friendly readers-writer lock for Copy-like payloads.
+pub struct RwLock<T> {
+ ptr: u64,
+ sample: T,
+}
+
+/// Create a generic rwlock with an initial payload.
+pub fn rwlock<T>(initial: T) -> RwLock<T> {
+ let ptr = rwlock_generic_new(&initial);
+ RwLock<T> { ptr, sample: initial }
+}
+
+impl<T> RwLock<T> {
+ /// Stable runtime handle for cross-module helpers.
+ pub fn channel_id(&self) -> u64 {
+  self.ptr
+ }
+
+ /// Scratch payload used to materialize `get` results.
+ pub fn sample_value(&self) -> T {
+  self.sample
+ }
+
+ /// Try to acquire a read lock without blocking.
+ pub fn try_read_lock(&self) -> bool {
+  rwlock_generic_try_read_lock(self.ptr) == 1
+ }
+
+ /// Try to acquire a write lock without blocking.
+ pub fn try_write_lock(&self) -> bool {
+  rwlock_generic_try_write_lock(self.ptr) == 1
+ }
+
+ /// Acquire a read lock cooperatively.
+ pub async fn read(&self) {
+  rwlock_generic_read_lock(RwLock<T> {
+   ptr: self.channel_id(),
+   sample: self.sample_value(),
+  })
+  .await
+ }
+
+ /// Acquire a write lock cooperatively.
+ pub async fn write(&self) {
+  rwlock_generic_write_lock(RwLock<T> {
+   ptr: self.channel_id(),
+   sample: self.sample_value(),
+  })
+  .await
+ }
+
+ /// Release a read or write lock.
+ pub fn unlock(&self) {
+  rwlock_generic_unlock(self.ptr);
+ }
+
+ /// Copy the payload. The caller must hold a read or write lock.
+ pub fn get(&self) -> T {
+  let id = self.channel_id();
+  var out = self.sample_value();
+  let _ = rwlock_generic_get_into(id, &mut out);
+  out
+ }
+
+ /// Replace the payload. The caller must hold a write lock.
+ pub fn set(&self, value: T) {
+  rwlock_generic_set(self.channel_id(), value);
+ }
+
+ /// Free the runtime rwlock. Only call after all tasks finish.
+ pub fn free(self) {
+  rwlock_generic_free(self.ptr);
+ }
+}
+
+/// Free-function async generic read lock for cross-module use.
+pub async fn rwlock_generic_read_lock<T>(lock: RwLock<T>) {
+ var locked = false;
+ while !locked {
+  if lock.try_read_lock() {
+   locked = true;
+  } else {
+   await yield_now();
+  }
+ }
+}
+
+/// Free-function async generic write lock for cross-module use.
+pub async fn rwlock_generic_write_lock<T>(lock: RwLock<T>) {
+ var locked = false;
+ while !locked {
+  if lock.try_write_lock() {
+   locked = true;
+  } else {
+   await yield_now();
+  }
+ }
+}
+
+/// Increment a generic rwlock payload `count` times.
+pub async fn rwlock_generic_increment(lock: RwLock<i32>, count: i32) {
+ var i = 0;
+ while i < count {
+  rwlock_generic_write_lock(lock).await;
+  lock.set(lock.get() + 1);
+  lock.unlock();
+  i = i + 1;
+ }
+}
+
+/// An async-friendly mutex around an `i32`.
+pub struct MutexI32 {
+ ptr: u64,
+}
+
+/// Create a mutex with an initial value.
+pub fn mutex_i32(value: i32) -> MutexI32 {
+ MutexI32 { ptr: mutex_i32_new(value) }
+}
+
+impl MutexI32 {
+ /// Try to acquire the lock without blocking.
+ pub fn try_lock(&self) -> bool {
+  mutex_i32_try_lock(self.ptr) == 1
+ }
+
+ /// Acquire the lock, blocking the current worker thread.
+ pub fn lock_blocking(&self) {
+  mutex_i32_lock(self.ptr);
+ }
+
+ /// Acquire cooperatively: yield until `try_lock` succeeds.
+ pub async fn lock(&self) {
+  mutex_lock(MutexI32 { ptr: self.ptr }).await
+ }
+
+ /// Release the lock.
+ pub fn unlock(&self) {
+  mutex_i32_unlock(self.ptr);
+ }
+
+ /// Read the payload. The caller must hold the lock.
+ pub fn get(&self) -> i32 {
+  mutex_i32_get(self.ptr)
+ }
+
+ /// Write the payload. The caller must hold the lock.
+ pub fn set(&self, value: i32) {
+  mutex_i32_set(self.ptr, value);
+ }
+
+ /// Free the runtime mutex. Only call after all tasks finish.
+ pub fn free(self) {
+  mutex_i32_free(self.ptr);
+ }
+}
+
+/// Free-function async lock for cross-module use.
+pub async fn mutex_lock(m: MutexI32) {
+ var locked = false;
+ while !locked {
+  if m.try_lock() {
+   locked = true;
+  } else {
+   await yield_now();
+  }
+ }
+}
+
+/// Increment a mutex payload `count` times.
+pub async fn mutex_increment(m: MutexI32, count: i32) {
+ var i = 0;
+ while i < count {
+  mutex_lock(m).await;
+  m.set(m.get() + 1);
+  m.unlock();
+  i = i + 1;
+ }
+}
+
+async fn interval_producer(tx: SenderI32, ms: i32, ticks: i32) {
+ var i = 0;
+ while i < ticks {
+  sleep_ms(ms).await;
+  tx.send(i);
+  i = i + 1;
+ }
+ tx.close();
+}
+
+/// Create an interval-like receiver that yields `0..ticks` every `ms`.
+pub fn interval_i32(ms: i32, ticks: i32) -> ReceiverI32 {
+ let ch = channel_i32();
+ let tx = ch.sender();
+ let rx = ch.receiver();
+ let _task = spawn(interval_producer(tx, ms, ticks));
+ rx
+}
+
+/// An async-friendly readers-writer lock around an `i32`.
+pub struct RwLockI32 {
+ ptr: u64,
+}
+
+/// Create an rwlock with an initial value.
+pub fn rwlock_i32(value: i32) -> RwLockI32 {
+ RwLockI32 { ptr: rwlock_i32_new(value) }
+}
+
+impl RwLockI32 {
+ pub fn try_read_lock(&self) -> bool {
+  rwlock_i32_try_read_lock(self.ptr) == 1
+ }
+
+ pub fn try_write_lock(&self) -> bool {
+  rwlock_i32_try_write_lock(self.ptr) == 1
+ }
+
+ pub async fn read(&self) {
+  rwlock_read_lock(RwLockI32 { ptr: self.ptr }).await
+ }
+
+ pub async fn write(&self) {
+  rwlock_write_lock(RwLockI32 { ptr: self.ptr }).await
+ }
+
+ pub fn unlock(&self) {
+  rwlock_i32_unlock(self.ptr);
+ }
+
+ pub fn get(&self) -> i32 {
+  rwlock_i32_get(self.ptr)
+ }
+
+ pub fn set(&self, value: i32) {
+  rwlock_i32_set(self.ptr, value);
+ }
+
+ pub fn free(self) {
+  rwlock_i32_free(self.ptr);
+ }
+}
+
+/// Free-function async read lock for cross-module use.
+pub async fn rwlock_read_lock(lock: RwLockI32) {
+ var locked = false;
+ while !locked {
+  if lock.try_read_lock() {
+   locked = true;
+  } else {
+   await yield_now();
+  }
+ }
+}
+
+/// Free-function async write lock for cross-module use.
+pub async fn rwlock_write_lock(lock: RwLockI32) {
+ var locked = false;
+ while !locked {
+  if lock.try_write_lock() {
+   locked = true;
+  } else {
+   await yield_now();
+  }
+ }
+}
+
+async fn rwlock_increment(lock: RwLockI32, count: i32) {
+ var i = 0;
+ while i < count {
+  rwlock_write_lock(lock).await;
+  lock.set(lock.get() + 1);
+  lock.unlock();
+  i = i + 1;
+ }
+}
+
+/// A counting semaphore for `i32` workers.
+pub struct SemaphoreI32 {
+ ptr: u64,
+}
+
+/// Create a counting semaphore with `count` permits.
+pub fn semaphore_i32(count: i32) -> SemaphoreI32 {
+ SemaphoreI32 { ptr: semaphore_i32_new(count) }
+}
+
+impl SemaphoreI32 {
+ pub fn try_acquire(&self) -> bool {
+  semaphore_i32_try_acquire(self.ptr) == 1
+ }
+
+ pub async fn acquire(&self) {
+  semaphore_acquire(SemaphoreI32 { ptr: self.ptr }).await
+ }
+
+ pub fn release(&self) {
+  semaphore_i32_release(self.ptr);
+ }
+
+ pub fn count(&self) -> i32 {
+  semaphore_i32_count(self.ptr)
+ }
+
+ pub fn free(self) {
+  semaphore_i32_free(self.ptr);
+ }
+}
+
+/// Free-function async acquire for cross-module use.
+pub async fn semaphore_acquire(sem: SemaphoreI32) {
+ var acquired = false;
+ while !acquired {
+  if sem.try_acquire() {
+   acquired = true;
+  } else {
+   await yield_now();
+  }
+ }
+}
+
+async fn semaphore_worker(sem: SemaphoreI32, count: i32) {
+ var i = 0;
+ while i < count {
+  semaphore_acquire(sem).await;
+  sem.release();
+  i = i + 1;
+ }
+}
+
+/// Generic broadcast channel for Copy-like payloads.
+pub struct Broadcast<T> {
+ ptr: u64,
+ sample: T,
+}
+
+/// Sending half of a generic broadcast channel.
+pub struct BroadcastSender<T> {
+ ptr: u64,
+}
+
+/// Receiving half of a generic broadcast channel.
+pub struct BroadcastReceiver<T> {
+ ptr: u64,
+ sample: T,
+}
+
+/// Create a generic broadcast channel; `sample` is the receive scratch slot.
+pub fn broadcast<T>(sample: T) -> Broadcast<T> {
+ Broadcast<T> { ptr: bcast_generic_new(), sample }
+}
+
+impl<T> Broadcast<T> {
+ pub fn sender(&self) -> BroadcastSender<T> {
+  BroadcastSender<T> { ptr: self.ptr }
+ }
+
+ pub fn subscribe(&self) -> BroadcastReceiver<T> {
+  BroadcastReceiver<T> { ptr: bcast_generic_subscribe(self.ptr), sample: self.sample }
+ }
+
+ pub fn close(&self) {
+  bcast_generic_close(self.ptr);
+ }
+
+ pub fn free(self) {
+  bcast_generic_free_hub(self.ptr);
+ }
+}
+
+impl<T> BroadcastSender<T> {
+ pub fn send(&self, value: T) -> i32 {
+  bcast_generic_send(self.ptr, value)
+ }
+
+ pub fn close(&self) {
+  bcast_generic_close(self.ptr);
+ }
+}
+
+impl<T> BroadcastReceiver<T> {
+ pub fn channel_id(&self) -> u64 {
+  self.ptr
+ }
+
+ pub fn sample_value(&self) -> T {
+  self.sample
+ }
+
+ pub fn try_recv_into(&self, out: &mut T) -> i32 {
+  bcast_generic_try_recv_into(self.ptr, out)
+ }
+
+ pub async fn recv(&self) -> T {
+  broadcast_generic_recv(BroadcastReceiver<T> {
+   ptr: self.channel_id(),
+   sample: self.sample_value(),
+  })
+  .await
+ }
+
+ pub fn free(self) {
+  bcast_generic_free_rx(self.ptr);
+ }
+}
+
+/// Free-function async generic broadcast receive for cross-module use.
+pub async fn broadcast_generic_recv<T>(rx: BroadcastReceiver<T>) -> T {
+ let channel = rx.channel_id();
+ var out = rx.sample_value();
+ var done = false;
+ while !done {
+  let status = bcast_generic_try_recv_into(channel, &mut out);
+  if status == 1 {
+   done = true;
+  } else if status == -1 {
+   done = true;
+  } else {
+   await yield_now();
+  }
+ }
+ out
+}
+
+/// Generic watch channel for Copy-like payloads.
+pub struct Watch<T> {
+ ptr: u64,
+ sample: T,
+}
+
+/// Sending half of a generic watch channel.
+pub struct WatchSender<T> {
+ ptr: u64,
+}
+
+/// Receiving half of a generic watch channel.
+pub struct WatchReceiver<T> {
+ ptr: u64,
+ sample: T,
+}
+
+/// Create a generic watch channel with an initial value.
+pub fn watch<T>(initial: T) -> Watch<T> {
+ let ptr = watch_generic_new(&initial);
+ Watch<T> { ptr, sample: initial }
+}
+
+impl<T> Watch<T> {
+ pub fn sender(&self) -> WatchSender<T> {
+  WatchSender<T> { ptr: self.ptr }
+ }
+
+ pub fn subscribe(&self) -> WatchReceiver<T> {
+  WatchReceiver<T> { ptr: watch_generic_subscribe(self.ptr), sample: self.sample }
+ }
+
+ pub fn close(&self) {
+  watch_generic_close(self.ptr);
+ }
+
+ pub fn free(self) {
+  watch_generic_free_hub(self.ptr);
+ }
+}
+
+impl<T> WatchSender<T> {
+ pub fn send(&self, value: T) {
+  watch_generic_send(self.ptr, value);
+ }
+
+ pub fn close(&self) {
+  watch_generic_close(self.ptr);
+ }
+}
+
+impl<T> WatchReceiver<T> {
+ pub fn channel_id(&self) -> u64 {
+  self.ptr
+ }
+
+ pub fn sample_value(&self) -> T {
+  self.sample
+ }
+
+ pub fn try_recv_into(&self, out: &mut T) -> i32 {
+  watch_generic_try_recv_into(self.ptr, out)
+ }
+
+ pub async fn recv(&self) -> T {
+  watch_generic_recv(WatchReceiver<T> {
+   ptr: self.channel_id(),
+   sample: self.sample_value(),
+  })
+  .await
+ }
+
+ pub fn free(self) {
+  watch_generic_free_rx(self.ptr);
+ }
+}
+
+/// Free-function async generic watch receive for cross-module use.
+pub async fn watch_generic_recv<T>(rx: WatchReceiver<T>) -> T {
+ let channel = rx.channel_id();
+ var out = rx.sample_value();
+ var done = false;
+ while !done {
+  let status = watch_generic_try_recv_into(channel, &mut out);
+  if status == 1 {
+   done = true;
+  } else if status == -1 {
+   done = true;
+  } else {
+   await yield_now();
+  }
+ }
+ out
+}
+
+/// An owned-payload broadcast channel for Clone + Drop values.
+pub struct OwnedBroadcast<T> {
+ ptr: u64,
+ drop_glue: u64,
+ clone_glue: u64,
+}
+
+/// Sending half of an owned broadcast channel.
+pub struct OwnedBroadcastSender<T> {
+ ptr: u64,
+ drop_glue: u64,
+ clone_glue: u64,
+}
+
+/// Receiving half of an owned broadcast channel.
+pub struct OwnedBroadcastReceiver<T> {
+ ptr: u64,
+}
+
+/// Create an owned broadcast channel; `sample` supplies clone/drop metadata.
+pub fn owned_broadcast<T>(sample: &T) -> OwnedBroadcast<T> {
+ OwnedBroadcast<T> {
+  ptr: bcast_generic_new(),
+  drop_glue: drop_glue_for(sample),
+  clone_glue: clone_glue_for(sample),
+ }
+}
+
+impl<T> OwnedBroadcast<T> {
+ pub fn sender(&self) -> OwnedBroadcastSender<T> {
+  OwnedBroadcastSender<T> {
+   ptr: self.ptr,
+   drop_glue: self.drop_glue,
+   clone_glue: self.clone_glue,
+  }
+ }
+
+ pub fn subscribe(&self) -> OwnedBroadcastReceiver<T> {
+  OwnedBroadcastReceiver<T> { ptr: bcast_generic_subscribe(self.ptr) }
+ }
+
+ pub fn close(&self) {
+  bcast_generic_close(self.ptr);
+ }
+
+ pub fn free(self) {
+  bcast_generic_free_hub(self.ptr);
+ }
+}
+
+impl<T> OwnedBroadcastSender<T> {
+ pub fn send(&self, value: T) -> i32 {
+  bcast_generic_send_owned(self.ptr, value, self.drop_glue, self.clone_glue)
+ }
+
+ pub fn close(&self) {
+  bcast_generic_close(self.ptr);
+ }
+}
+
+impl<T> OwnedBroadcastReceiver<T> {
+ pub fn try_recv_into(&self, out: &mut T) -> bool {
+  bcast_generic_try_recv_into(self.ptr, out) == 1
+ }
+
+ pub async fn recv_into(&self, out: &mut T) -> bool {
+  var received = false;
+  var done = false;
+  while !done {
+   let status = bcast_generic_try_recv_into(self.ptr, out);
+   if status == 1 {
+    received = true;
+    done = true;
+   } else if status == -1 {
+    done = true;
+   } else {
+    await yield_now();
+   }
+  }
+  received
+ }
+
+ pub fn free(self) {
+  bcast_generic_free_rx(self.ptr);
+ }
+}
+
+/// Free-function owned broadcast receive for cross-module use.
+pub async fn owned_broadcast_recv<T>(rx: OwnedBroadcastReceiver<T>, out: &mut T) -> bool {
+ rx.recv_into(out).await
+}
+
+/// Free-function owned broadcast send for cross-module use.
+pub fn owned_broadcast_send<T>(tx: OwnedBroadcastSender<T>, value: T) -> i32 {
+ tx.send(value)
+}
+
+/// An owned-payload watch channel for Clone + Drop values.
+pub struct OwnedWatch<T> {
+ ptr: u64,
+ drop_glue: u64,
+ clone_glue: u64,
+}
+
+/// Sending half of an owned watch channel.
+pub struct OwnedWatchSender<T> {
+ ptr: u64,
+ drop_glue: u64,
+ clone_glue: u64,
+}
+
+/// Receiving half of an owned watch channel.
+pub struct OwnedWatchReceiver<T> {
+ ptr: u64,
+}
+
+/// Create an owned watch channel; `sample` supplies clone/drop metadata.
+pub fn owned_watch<T>(sample: &T) -> OwnedWatch<T> {
+ let drop_glue = drop_glue_for(sample);
+ let clone_glue = clone_glue_for(sample);
+ OwnedWatch<T> {
+  ptr: watch_generic_new_owned(sample, drop_glue, clone_glue),
+  drop_glue,
+  clone_glue,
+ }
+}
+
+impl<T> OwnedWatch<T> {
+ pub fn sender(&self) -> OwnedWatchSender<T> {
+  OwnedWatchSender<T> {
+   ptr: self.ptr,
+   drop_glue: self.drop_glue,
+   clone_glue: self.clone_glue,
+  }
+ }
+
+ pub fn subscribe(&self) -> OwnedWatchReceiver<T> {
+  OwnedWatchReceiver<T> { ptr: watch_generic_subscribe(self.ptr) }
+ }
+
+ pub fn close(&self) {
+  watch_generic_close(self.ptr);
+ }
+
+ pub fn free(self) {
+  watch_generic_free_hub(self.ptr);
+ }
+}
+
+impl<T> OwnedWatchSender<T> {
+ pub fn send(&self, value: T) {
+  watch_generic_send_owned(self.ptr, value, self.drop_glue, self.clone_glue);
+ }
+
+ pub fn close(&self) {
+  watch_generic_close(self.ptr);
+ }
+}
+
+impl<T> OwnedWatchReceiver<T> {
+ pub fn try_recv_into(&self, out: &mut T) -> bool {
+  watch_generic_try_recv_into(self.ptr, out) == 1
+ }
+
+ pub async fn recv_into(&self, out: &mut T) -> bool {
+  var received = false;
+  var done = false;
+  while !done {
+   let status = watch_generic_try_recv_into(self.ptr, out);
+   if status == 1 {
+    received = true;
+    done = true;
+   } else if status == -1 {
+    done = true;
+   } else {
+    await yield_now();
+   }
+  }
+  received
+ }
+
+ pub fn free(self) {
+  watch_generic_free_rx(self.ptr);
+ }
+}
+
+/// Free-function owned watch receive for cross-module use.
+pub async fn owned_watch_recv<T>(rx: OwnedWatchReceiver<T>, out: &mut T) -> bool {
+ rx.recv_into(out).await
+}
+
+/// Free-function owned watch send for cross-module use.
+pub fn owned_watch_send<T>(tx: OwnedWatchSender<T>, value: T) {
+ tx.send(value);
+}
+
+/// Generic mpsc channel for Copy-like payloads.
+///
+/// The constructor takes a sample value used as the receive scratch slot.
+/// Payloads are byte-copied by the runtime; types with `Drop`/aliased
+/// ownership are not supported yet.
+pub struct Mpsc<T> {
+ ptr: u64,
+ sample: T,
+}
+
+/// Sending half of a generic mpsc channel.
+pub struct MpscSender<T> {
+ ptr: u64,
+}
+
+/// Receiving half of a generic mpsc channel.
+pub struct MpscReceiver<T> {
+ ptr: u64,
+ sample: T,
+}
+
+/// Create a generic mpsc channel using `sample` as the receive scratch value.
+pub fn mpsc<T>(sample: T) -> Mpsc<T> {
+ Mpsc<T> { ptr: mpsc_new(), sample }
+}
+
+impl<T> Mpsc<T> {
+ pub fn sender(&self) -> MpscSender<T> {
+  MpscSender<T> { ptr: self.ptr }
+ }
+
+ pub fn receiver(&self) -> MpscReceiver<T> {
+  MpscReceiver<T> { ptr: self.ptr, sample: self.sample }
+ }
+
+ pub fn close(&self) {
+  mpsc_close(self.ptr);
+ }
+
+ pub fn free(self) {
+  mpsc_free(self.ptr);
+ }
+}
+
+impl<T> MpscSender<T> {
+ pub fn send(&self, value: T) -> i32 {
+  mpsc_send(self.ptr, value)
+ }
+
+ pub fn close(&self) {
+  mpsc_close(self.ptr);
+ }
+}
+
+impl<T> MpscReceiver<T> {
+ pub fn channel_id(&self) -> u64 {
+  self.ptr
+ }
+
+ pub fn sample_value(&self) -> T {
+  self.sample
+ }
+
+ pub fn try_recv_into(&self, out: &mut T) -> i32 {
+  mpsc_try_recv_into(self.ptr, out)
+ }
+
+ pub async fn recv(&self) -> T {
+  mpsc_generic_recv(MpscReceiver<T> { ptr: self.channel_id(), sample: self.sample_value() }).await
+ }
+}
+
+/// Free-function async generic receive for cross-module use.
+pub async fn mpsc_generic_recv<T>(rx: MpscReceiver<T>) -> T {
+ let channel = rx.channel_id();
+ var out = rx.sample_value();
+ var done = false;
+ while !done {
+  let status = mpsc_try_recv_into(channel, &mut out);
+  if status == 1 {
+   done = true;
+  } else if status == -1 {
+   done = true;
+  } else {
+   await yield_now();
+  }
+ }
+ out
+}
+
+/// An owned-payload mpsc channel for non-Copy values.
+///
+/// The constructor borrows a sample only to derive `T` and its drop glue; the
+/// sample is not stored or consumed. Queued values are dropped by the runtime
+/// when the channel is freed without receiving them.
+pub struct OwnedMpsc<T> {
+ ptr: u64,
+ drop_glue: u64,
+}
+
+/// Sending half of an owned-payload channel.
+pub struct OwnedMpscSender<T> {
+ ptr: u64,
+ drop_glue: u64,
+}
+
+/// Receiving half of an owned-payload channel.
+pub struct OwnedMpscReceiver<T> {
+ ptr: u64,
+}
+
+/// Create an owned-payload channel; `sample` only supplies type/drop metadata.
+pub fn owned_mpsc<T>(sample: &T) -> OwnedMpsc<T> {
+ OwnedMpsc<T> { ptr: mpsc_new(), drop_glue: drop_glue_for(sample) }
+}
+
+impl<T> OwnedMpsc<T> {
+ pub fn sender(&self) -> OwnedMpscSender<T> {
+  OwnedMpscSender<T> { ptr: self.ptr, drop_glue: self.drop_glue }
+ }
+
+ pub fn receiver(&self) -> OwnedMpscReceiver<T> {
+  OwnedMpscReceiver<T> { ptr: self.ptr }
+ }
+
+ pub fn close(&self) {
+  mpsc_close(self.ptr);
+ }
+
+ pub fn free(self) {
+  mpsc_free(self.ptr);
+ }
+}
+
+impl<T> OwnedMpscSender<T> {
+ pub fn send(&self, value: T) -> i32 {
+  mpsc_send_owned(self.ptr, value, self.drop_glue)
+ }
+
+ pub fn close(&self) {
+  mpsc_close(self.ptr);
+ }
+}
+
+impl<T> OwnedMpscReceiver<T> {
+ /// Copy one message into `out`; returns false when empty or closed.
+ pub fn try_recv_into(&self, out: &mut T) -> bool {
+  mpsc_try_recv_into(self.ptr, out) == 1
+ }
+
+ /// Cooperatively receive one message into `out`.
+ pub async fn recv_into(&self, out: &mut T) -> bool {
+  var received = false;
+  var done = false;
+  while !done {
+   let status = mpsc_try_recv_into(self.ptr, out);
+   if status == 1 {
+    received = true;
+    done = true;
+   } else if status == -1 {
+    done = true;
+   } else {
+    await yield_now();
+   }
+  }
+  received
+ }
+}
+
+/// Free-function async owned-channel receive for cross-module use.
+pub async fn owned_mpsc_recv<T>(rx: OwnedMpscReceiver<T>, out: &mut T) -> bool {
+ rx.recv_into(out).await
+}
+
+/// Free-function owned-channel send for cross-module use.
+pub fn owned_mpsc_send<T>(tx: OwnedMpscSender<T>, value: T) -> i32 {
+ tx.send(value)
+}
+
+/// A runtime-backed general counting semaphore.
+pub struct Semaphore {
+ ptr: u64,
+}
+
+/// A held semaphore permit that releases on drop.
+pub struct SemaphorePermit {
+ ptr: u64,
+ held: bool,
+}
+
+/// Create a semaphore with `count` permits.
+pub fn semaphore(count: i64) -> Semaphore {
+ Semaphore { ptr: semaphore_new(count) }
+}
+
+impl Semaphore {
+ pub fn available(&self) -> i64 {
+  semaphore_available(self.ptr)
+ }
+
+ pub fn try_acquire(&self) -> SemaphorePermit {
+  let acquired = semaphore_try_acquire(self.ptr) == 1;
+  SemaphorePermit { ptr: self.ptr, held: acquired }
+ }
+
+ /// Acquire without creating a permit object; caller must call `release`.
+ pub fn try_acquire_raw(&self) -> bool {
+  semaphore_try_acquire(self.ptr) == 1
+ }
+
+ pub async fn acquire(&self) -> SemaphorePermit {
+  var permit = self.try_acquire();
+  while !permit.is_acquired() {
+   await yield_now();
+   permit = self.try_acquire();
+  }
+  permit
+ }
+
+ pub fn release(&self) {
+  semaphore_release(self.ptr);
+ }
+
+ pub fn free(self) {
+  semaphore_free(self.ptr);
+ }
+}
+
+impl SemaphorePermit {
+ pub fn is_acquired(&self) -> bool {
+  self.held
+ }
+
+ pub fn release(&mut self) {
+  if self.held {
+   semaphore_release(self.ptr);
+   self.held = false;
+  }
+ }
+}
+
+/// An owned-payload mutex for Clone + Drop values.
+pub struct OwnedMutex<T> {
+ ptr: u64,
+ drop_glue: u64,
+ clone_glue: u64,
+}
+
+/// Create an owned mutex; `sample` supplies clone/drop metadata.
+pub fn owned_mutex<T>(sample: &T) -> OwnedMutex<T> {
+ let drop_glue = drop_glue_for(sample);
+ let clone_glue = clone_glue_for(sample);
+ OwnedMutex<T> {
+  ptr: mutex_generic_new_owned(sample, drop_glue, clone_glue),
+  drop_glue,
+  clone_glue,
+ }
+}
+
+impl<T> OwnedMutex<T> {
+ pub fn try_lock(&self) -> bool {
+  mutex_generic_try_lock(self.ptr) == 1
+ }
+
+ pub fn lock_blocking(&self) {
+  let _ = mutex_generic_lock_blocking(self.ptr);
+ }
+
+ pub async fn lock(&self) {
+  var locked = false;
+  while !locked {
+   if self.try_lock() {
+    locked = true;
+   } else {
+    await yield_now();
+   }
+  }
+ }
+
+ pub fn unlock(&self) {
+  mutex_generic_unlock(self.ptr);
+ }
+
+ /// Clone the payload into `out`; caller must hold the lock.
+ pub fn get_into(&self, out: &mut T) -> bool {
+  mutex_generic_get_into(self.ptr, out) == 1
+ }
+
+ /// Replace the payload, dropping the previous value.
+ pub fn set(&self, value: T) {
+  mutex_generic_set_owned(self.ptr, value, self.drop_glue);
+ }
+
+ pub fn free(self) {
+  mutex_generic_free(self.ptr);
+ }
+}
+
+/// Free-function owned mutex lock for cross-module use.
+pub async fn owned_mutex_lock<T>(m: OwnedMutex<T>) {
+ var locked = false;
+ while !locked {
+  if m.try_lock() {
+   locked = true;
+  } else {
+   await yield_now();
+  }
+ }
+}
+
+/// An owned-payload readers-writer lock for Clone + Drop values.
+pub struct OwnedRwLock<T> {
+ ptr: u64,
+ drop_glue: u64,
+ clone_glue: u64,
+}
+
+/// Create an owned rwlock; `sample` supplies clone/drop metadata.
+pub fn owned_rwlock<T>(sample: &T) -> OwnedRwLock<T> {
+ let drop_glue = drop_glue_for(sample);
+ let clone_glue = clone_glue_for(sample);
+ OwnedRwLock<T> {
+  ptr: rwlock_generic_new_owned(sample, drop_glue, clone_glue),
+  drop_glue,
+  clone_glue,
+ }
+}
+
+impl<T> OwnedRwLock<T> {
+ pub fn try_read_lock(&self) -> bool {
+  rwlock_generic_try_read_lock(self.ptr) == 1
+ }
+
+ pub fn try_write_lock(&self) -> bool {
+  rwlock_generic_try_write_lock(self.ptr) == 1
+ }
+
+ pub async fn read(&self) {
+  var locked = false;
+  while !locked {
+   if self.try_read_lock() {
+    locked = true;
+   } else {
+    await yield_now();
+   }
+  }
+ }
+
+ pub async fn write(&self) {
+  var locked = false;
+  while !locked {
+   if self.try_write_lock() {
+    locked = true;
+   } else {
+    await yield_now();
+   }
+  }
+ }
+
+ pub fn unlock(&self) {
+  rwlock_generic_unlock(self.ptr);
+ }
+
+ /// Clone the payload into `out`; caller must hold a read or write lock.
+ pub fn get_into(&self, out: &mut T) -> bool {
+  rwlock_generic_get_into(self.ptr, out) == 1
+ }
+
+ /// Replace the payload, dropping the previous value.
+ pub fn set(&self, value: T) {
+  rwlock_generic_set_owned(self.ptr, value, self.drop_glue);
+ }
+
+ pub fn free(self) {
+  rwlock_generic_free(self.ptr);
+ }
+}
+
+/// Free-function owned read lock for cross-module use.
+pub async fn owned_rwlock_read_lock<T>(lock: OwnedRwLock<T>) {
+ var locked = false;
+ while !locked {
+  if lock.try_read_lock() {
+   locked = true;
+  } else {
+   await yield_now();
+  }
+ }
+}
+
+/// Free-function owned write lock for cross-module use.
+pub async fn owned_rwlock_write_lock<T>(lock: OwnedRwLock<T>) {
+ var locked = false;
+ while !locked {
+  if lock.try_write_lock() {
+   locked = true;
+  } else {
+   await yield_now();
+  }
+ }
+}
+
+/// Split one-shot channel for a single `i32`.
+pub struct OneshotI32 {
+ ptr: u64,
+}
+
+/// Sending half of a split i32 one-shot channel.
+pub struct OneshotSenderI32 {
+ ptr: u64,
+}
+
+/// Receiving half of a split i32 one-shot channel.
+pub struct OneshotReceiverI32 {
+ ptr: u64,
+}
+
+/// Create a split one-shot channel for a single i32.
+pub fn oneshot_i32() -> OneshotI32 {
+ OneshotI32 { ptr: oneshot_i32_new() }
+}
+
+impl OneshotI32 {
+ pub fn sender(&self) -> OneshotSenderI32 {
+  OneshotSenderI32 { ptr: self.ptr }
+ }
+
+ pub fn receiver(&self) -> OneshotReceiverI32 {
+  OneshotReceiverI32 { ptr: self.ptr }
+ }
+
+ pub fn close(&self) {
+  oneshot_i32_close(self.ptr);
+ }
+
+ pub fn free(self) {
+  oneshot_i32_free(self.ptr);
+ }
+}
+
+impl OneshotSenderI32 {
+ /// Returns 0 on success, 1 if already full, 2 if closed/consumed.
+ pub fn send(&self, value: i32) -> i32 {
+  oneshot_i32_send(self.ptr, value)
+ }
+
+ pub fn close(&self) {
+  oneshot_i32_close(self.ptr);
+ }
+}
+
+impl OneshotReceiverI32 {
+ pub fn try_recv(&self) -> RecvI32 {
+  let raw = oneshot_i32_try_recv(self.ptr);
+  if raw >= (0 as i64) {
+   RecvI32 { status: 0, value: raw as i32 }
+  } else if raw == (-2 as i64) {
+   RecvI32 { status: 2, value: 0 }
+  } else {
+   RecvI32 { status: 1, value: 0 }
+  }
+ }
+
+ pub async fn recv(&self) -> i32 {
+  oneshot_recv(OneshotReceiverI32 { ptr: self.ptr }).await
+ }
+}
+
+/// Free-function async one-shot receive for cross-module use.
+pub async fn oneshot_recv(rx: OneshotReceiverI32) -> i32 {
+ var result = -1;
+ var done = false;
+ while !done {
+  let r = rx.try_recv();
+  if r.status == 0 {
+   result = r.value;
+   done = true;
+  } else if r.status == 2 {
+   done = true;
+  } else {
+   await yield_now();
+  }
+ }
+ result
+}
+
+/// Broadcast channel: every subscriber receives every value sent after it
+/// subscribes.
+pub struct BroadcastI32 {
+ ptr: u64,
+}
+
+/// Sending half of a broadcast channel.
+pub struct BroadcastSenderI32 {
+ ptr: u64,
+}
+
+/// Receiving half of a broadcast channel.
+pub struct BroadcastReceiverI32 {
+ ptr: u64,
+}
+
+/// Create a multi-subscriber broadcast channel.
+pub fn broadcast_i32() -> BroadcastI32 {
+ BroadcastI32 { ptr: bcast_i32_new() }
+}
+
+impl BroadcastI32 {
+ pub fn sender(&self) -> BroadcastSenderI32 {
+  BroadcastSenderI32 { ptr: self.ptr }
+ }
+
+ pub fn subscribe(&self) -> BroadcastReceiverI32 {
+  BroadcastReceiverI32 { ptr: bcast_i32_subscribe(self.ptr) }
+ }
+
+ pub fn close(&self) {
+  bcast_i32_close(self.ptr);
+ }
+
+ pub fn free(self) {
+  bcast_i32_free_hub(self.ptr);
+ }
+}
+
+impl BroadcastSenderI32 {
+ pub fn send(&self, value: i32) -> i32 {
+  bcast_i32_send(self.ptr, value)
+ }
+
+ pub fn close(&self) {
+  bcast_i32_close(self.ptr);
+ }
+}
+
+impl BroadcastReceiverI32 {
+ pub fn try_recv(&self) -> RecvI32 {
+  let raw = bcast_i32_try_recv(self.ptr);
+  if raw >= (0 as i64) {
+   RecvI32 { status: 0, value: raw as i32 }
+  } else if raw == (-2 as i64) {
+   RecvI32 { status: 2, value: 0 }
+  } else {
+   RecvI32 { status: 1, value: 0 }
+  }
+ }
+
+ pub async fn recv(&self) -> i32 {
+  bcast_recv(BroadcastReceiverI32 { ptr: self.ptr }).await
+ }
+
+ pub fn free(self) {
+  bcast_i32_free_rx(self.ptr);
+ }
+}
+
+/// Free-function async broadcast receive for cross-module use.
+pub async fn bcast_recv(rx: BroadcastReceiverI32) -> i32 {
+ var result = -1;
+ var done = false;
+ while !done {
+  let r = rx.try_recv();
+  if r.status == 0 {
+   result = r.value;
+   done = true;
+  } else if r.status == 2 {
+   done = true;
+  } else {
+   await yield_now();
+  }
+ }
+ result
+}
+
+/// Watch channel: subscribers observe the latest value.
+pub struct WatchI32 {
+ ptr: u64,
+}
+
+/// Sending half of a watch channel.
+pub struct WatchSenderI32 {
+ ptr: u64,
+}
+
+/// Receiving half of a watch channel.
+pub struct WatchReceiverI32 {
+ ptr: u64,
+}
+
+/// Create a watch channel with an initial value.
+pub fn watch_i32(initial: i32) -> WatchI32 {
+ WatchI32 { ptr: watch_i32_new(initial) }
+}
+
+impl WatchI32 {
+ pub fn sender(&self) -> WatchSenderI32 {
+  WatchSenderI32 { ptr: self.ptr }
+ }
+
+ pub fn subscribe(&self) -> WatchReceiverI32 {
+  WatchReceiverI32 { ptr: watch_i32_subscribe(self.ptr) }
+ }
+
+ pub fn close(&self) {
+  watch_i32_close(self.ptr);
+ }
+
+ pub fn free(self) {
+  watch_i32_free_hub(self.ptr);
+ }
+}
+
+impl WatchSenderI32 {
+ pub fn send(&self, value: i32) {
+  watch_i32_send(self.ptr, value);
+ }
+
+ pub fn close(&self) {
+  watch_i32_close(self.ptr);
+ }
+}
+
+impl WatchReceiverI32 {
+ pub fn try_recv(&self) -> RecvI32 {
+  let raw = watch_i32_try_recv(self.ptr);
+  if raw >= (0 as i64) {
+   RecvI32 { status: 0, value: raw as i32 }
+  } else if raw == (-2 as i64) {
+   RecvI32 { status: 2, value: 0 }
+  } else {
+   RecvI32 { status: 1, value: 0 }
+  }
+ }
+
+ pub async fn recv(&self) -> i32 {
+  watch_recv(WatchReceiverI32 { ptr: self.ptr }).await
+ }
+
+ pub fn free(self) {
+  watch_i32_free_rx(self.ptr);
+ }
+}
+
+/// Free-function async watch receive for cross-module use.
+pub async fn watch_recv(rx: WatchReceiverI32) -> i32 {
+ var result = -1;
+ var done = false;
+ while !done {
+  let r = rx.try_recv();
+  if r.status == 0 {
+   result = r.value;
+   done = true;
+  } else if r.status == 2 {
+   done = true;
+  } else {
+   await yield_now();
+  }
+ }
+ result
+}
+
+/// Select the first ready value from two mpsc receivers.
+pub async fn select2_recv_i32(a: ReceiverI32, b: ReceiverI32) -> RecvI32 {
+ var result = RecvI32 { status: 1, value: 0 };
+ var done = false;
+ while !done {
+  let ra = a.try_recv();
+  if ra.status != 1 {
+   result = ra;
+   done = true;
+  } else {
+   let rb = b.try_recv();
+   if rb.status != 1 {
+    result = rb;
+    done = true;
+   } else {
+    await yield_now();
+   }
+  }
+ }
+ result
+}
+
+/// Select the first finished i32 task and abort the other.
+pub async fn select2_join_i32(a: JoinHandle<i32>, b: JoinHandle<i32>) -> i32 {
+ var use_a = false;
+ var done = false;
+ while !done {
+  if a.is_finished() {
+   use_a = true;
+   done = true;
+  } else if b.is_finished() {
+   done = true;
+  } else {
+   await yield_now();
+  }
+ }
+ if use_a {
+  b.abort();
+  a.join().await
+ } else {
+  a.abort();
+  b.join().await
+ }
+}
+
+/// Select the first finished i32 task from three and abort the other two.
+pub async fn select3_join_i32(
+ a: JoinHandle<i32>,
+ b: JoinHandle<i32>,
+ c: JoinHandle<i32>
+) -> i32 {
+ var winner = 0;
+ var done = false;
+ while !done {
+  if a.is_finished() {
+   winner = 0;
+   done = true;
+  } else if b.is_finished() {
+   winner = 1;
+   done = true;
+  } else if c.is_finished() {
+   winner = 2;
+   done = true;
+  } else {
+   await yield_now();
+  }
+ }
+ if winner == 0 {
+  b.abort();
+  c.abort();
+  a.join().await
+ } else if winner == 1 {
+  a.abort();
+  c.abort();
+  b.join().await
+ } else {
+  a.abort();
+  b.abort();
+  c.join().await
+ }
+}
+
+/// Result of a non-blocking two-task join.
+pub struct TryJoin2I32 {
+ ready: bool,
+ first: i32,
+ second: i32,
+ a: JoinHandle<i32>,
+ b: JoinHandle<i32>,
+}
+
+impl TryJoin2I32 {
+ pub fn is_ready(&self) -> bool {
+  self.ready
+ }
+
+ pub fn first(&self) -> i32 {
+  self.first
+ }
+
+ pub fn second(&self) -> i32 {
+  self.second
+ }
+
+ /// Abort and destroy both task handles.
+ pub fn abort(&self) {
+  self.a.abort_ref();
+  self.b.abort_ref();
+ }
+}
+
+/// Read both task results if both have finished; otherwise return the handles
+/// unchanged with `ready == false`.
+pub fn try_join2_i32(a: JoinHandle<i32>, b: JoinHandle<i32>) -> TryJoin2I32 {
+ if a.is_finished() && b.is_finished() {
+  let first = task_try_result_i32(&a.task) as i32;
+  let second = task_try_result_i32(&b.task) as i32;
+  TryJoin2I32 {
+   ready: true,
+   first,
+   second,
+   a,
+   b,
+  }
+ } else {
+  TryJoin2I32 {
+   ready: false,
+   first: 0,
+   second: 0,
+   a,
+   b,
+  }
+ }
+}
+
+/// Result of a TCP line read.
+pub struct TcpLine {
+ /// 1 when a line is available, 2 when the stream closed or failed.
+ pub status: i32,
+ /// Line payload without the trailing newline.
+ pub line: String,
+}
+
+impl TcpLine {
+ pub fn is_line(&self) -> bool {
+  self.status == 1
+ }
+
+ pub fn is_closed(&self) -> bool {
+  self.status == 2
+ }
+}
+
+/// A nonblocking TCP listener.
+pub struct TcpListener {
+ ptr: u64,
+}
+
+/// Bind a TCP listener. Port `0` asks the OS for an ephemeral port.
+pub fn tcp_listen(host: String, port: i32) -> TcpListener {
+ TcpListener { ptr: tcp_listener_new(host, port) }
+}
+
+impl TcpListener {
+ pub fn is_valid(&self) -> bool {
+  self.ptr != (0 as u64)
+ }
+
+ pub fn port(&self) -> i32 {
+  tcp_listener_port(self.ptr)
+ }
+
+ /// Poll for one pending connection; returns an invalid stream if none.
+ pub fn try_accept(&self) -> TcpStream {
+  let accepted = tcp_listener_try_accept(self.ptr);
+  if accepted != (0 as u64) {
+   TcpStream { ptr: accepted }
+  } else {
+   TcpStream { ptr: 0 }
+  }
+ }
+
+ /// Cooperatively wait for one connection.
+ pub async fn accept(&self) -> TcpStream {
+  var stream = TcpStream { ptr: 0 };
+  if self.is_valid() {
+   while !stream.is_valid() {
+    stream = self.try_accept();
+    if !stream.is_valid() {
+     await yield_now();
+    }
+   }
+  }
+  stream
+ }
+
+ pub fn free(self) {
+  tcp_listener_free(self.ptr);
+ }
+}
+
+/// A nonblocking TCP stream with line-oriented helpers.
+pub struct TcpStream {
+ ptr: u64,
+}
+
+/// Connect cooperatively to `host:port`.
+pub async fn tcp_connect(host: String, port: i32) -> TcpStream {
+ let ptr = tcp_connect_start(host, port);
+ var stream = TcpStream { ptr: 0 };
+ if ptr != (0 as u64) {
+  stream = TcpStream { ptr };
+  var status = tcp_connect_status(ptr);
+  while status == 0 {
+   await yield_now();
+   status = tcp_connect_status(ptr);
+  }
+  if status < 0 {
+   stream.free();
+   stream = TcpStream { ptr: 0 };
+  }
+ }
+ stream
+}
+
+impl TcpStream {
+ pub fn is_valid(&self) -> bool {
+  self.ptr != (0 as u64)
+ }
+
+ /// Poll for one line without waiting.
+ pub fn try_read_line(&self) -> TcpLine {
+  let status = tcp_stream_try_read_line(self.ptr);
+  if status == 1 {
+   TcpLine { status: 1, line: tcp_stream_line(self.ptr) }
+  } else if status == -1 {
+   TcpLine { status: 2, line: "" }
+  } else {
+   TcpLine { status: 0, line: "" }
+  }
+ }
+
+ /// Cooperatively wait for one line. Status 2 means EOF or failure.
+ pub async fn read_line(&self) -> TcpLine {
+  var result = TcpLine { status: 0, line: "" };
+  var done = false;
+  while !done {
+   let status = tcp_stream_try_read_line(self.ptr);
+   if status == 1 {
+    result = TcpLine { status: 1, line: tcp_stream_line(self.ptr) };
+    done = true;
+   } else if status == -1 {
+    result = TcpLine { status: 2, line: "" };
+    done = true;
+   } else {
+    await yield_now();
+   }
+  }
+  result
+ }
+
+ /// Try to queue one newline-terminated line.
+ pub fn try_write_line(&self, line: String) -> i32 {
+  tcp_stream_write_line(self.ptr, line)
+ }
+
+ /// Cooperatively write one newline-terminated line.
+ pub async fn write_line(&self, line: String) -> bool {
+  var ok = false;
+  let first = tcp_stream_write_line(self.ptr, line);
+  if first == 1 {
+   ok = true;
+  } else if first != -1 {
+   var done = false;
+   while !done {
+    let status = tcp_stream_flush(self.ptr);
+    if status == 1 {
+     ok = true;
+     done = true;
+    } else if status == -1 {
+     done = true;
+    } else {
+     await yield_now();
+    }
+   }
+  }
+  ok
+ }
+
+ pub fn free(self) {
+  tcp_stream_free(self.ptr);
+ }
+}
+
+/// Free-function async accept for cross-module use.
+pub async fn tcp_accept(listener: TcpListener) -> TcpStream {
+ listener.accept().await
+}
+
+/// Free-function async line read for cross-module use.
+pub async fn tcp_read_line(stream: TcpStream) -> TcpLine {
+ stream.read_line().await
+}
+
+/// Free-function async line write for cross-module use.
+pub async fn tcp_write_line(stream: TcpStream, line: String) -> bool {
+ stream.write_line(line).await
+}
+
+/// Result of a UDP datagram receive.
+pub struct UdpPacket {
+ /// 1 when a datagram is available, 2 on socket failure.
+ pub status: i32,
+ /// Datagram payload without a trailing newline.
+ pub line: String,
+ /// Numeric peer host.
+ pub host: String,
+ /// Peer port.
+ pub port: i32,
+}
+
+impl UdpPacket {
+ pub fn is_packet(&self) -> bool {
+  self.status == 1
+ }
+
+ pub fn is_pending(&self) -> bool {
+  self.status == 0
+ }
+
+ pub fn is_error(&self) -> bool {
+  self.status == 2
+ }
+}
+
+/// A nonblocking UDP socket.
+pub struct UdpSocket {
+ ptr: u64,
+}
+
+/// Bind a UDP socket. Port `0` asks the OS for an ephemeral port.
+pub fn udp_bind(host: String, port: i32) -> UdpSocket {
+ UdpSocket { ptr: udp_socket_new(host, port) }
+}
+
+impl UdpSocket {
+ pub fn is_valid(&self) -> bool {
+  self.ptr != (0 as u64)
+ }
+
+ pub fn port(&self) -> i32 {
+  udp_socket_port(self.ptr)
+ }
+
+ /// Poll for one datagram without waiting.
+ pub fn try_recv_from(&self) -> UdpPacket {
+  let status = udp_socket_try_recv(self.ptr);
+  if status == 1 {
+   UdpPacket {
+    status: 1,
+    line: udp_socket_line(self.ptr),
+    host: udp_socket_peer_host(self.ptr),
+    port: udp_socket_peer_port(self.ptr),
+   }
+  } else if status == -1 {
+   UdpPacket { status: 2, line: "", host: "", port: 0 }
+  } else {
+   UdpPacket { status: 0, line: "", host: "", port: 0 }
+  }
+ }
+
+ /// Cooperatively wait for one datagram.
+ pub async fn recv_from(&self) -> UdpPacket {
+  var packet = UdpPacket { status: 0, line: "", host: "", port: 0 };
+  var done = false;
+  while !done {
+   let status = udp_socket_try_recv(self.ptr);
+   if status == 1 {
+    packet = UdpPacket {
+     status: 1,
+     line: udp_socket_line(self.ptr),
+     host: udp_socket_peer_host(self.ptr),
+     port: udp_socket_peer_port(self.ptr),
+    };
+    done = true;
+   } else if status == -1 {
+    packet = UdpPacket { status: 2, line: "", host: "", port: 0 };
+    done = true;
+   } else {
+    await yield_now();
+   }
+  }
+  packet
+ }
+
+ /// Try to send one datagram.
+ pub fn try_send_to(&self, host: String, port: i32, line: String) -> i32 {
+  udp_socket_send_to(self.ptr, host, port, line)
+ }
+
+ /// Cooperatively send one datagram.
+ pub async fn send_to(&self, host: String, port: i32, line: String) -> bool {
+  var ok = false;
+  let first = udp_socket_send_to(self.ptr, host, port, line);
+  if first == 1 {
+   ok = true;
+  } else if first != -1 {
+   var done = false;
+   while !done {
+    let status = udp_socket_flush(self.ptr);
+    if status == 1 {
+     ok = true;
+     done = true;
+    } else if status == -1 {
+     done = true;
+    } else {
+     await yield_now();
+    }
+   }
+  }
+  ok
+ }
+
+ pub fn free(self) {
+  udp_socket_free(self.ptr);
+ }
+}
+
+/// Free-function async UDP receive for cross-module use.
+pub async fn udp_recv_from(socket: UdpSocket) -> UdpPacket {
+ socket.recv_from().await
+}
+
+/// Free-function async UDP send for cross-module use.
+pub async fn udp_send_to(socket: UdpSocket, host: String, port: i32, line: String) -> bool {
+ socket.send_to(host, port, line).await
+}
+
+/// Result of a file line read.
+pub struct FileLine {
+ /// 1 when a line is available, 2 at EOF/socket failure, 0 while pending.
+ pub status: i32,
+ /// Line payload without the trailing newline.
+ pub line: String,
+}
+
+impl FileLine {
+ pub fn is_line(&self) -> bool {
+  self.status == 1
+ }
+
+ pub fn is_pending(&self) -> bool {
+  self.status == 0
+ }
+
+ pub fn is_eof(&self) -> bool {
+  self.status == 2
+ }
+}
+
+/// A line-oriented async file handle.
+pub struct File {
+ ptr: u64,
+}
+
+/// Open a file. Mode is `"r"`, `"w"` or `"a"`.
+pub fn open_file(path: String, mode: String) -> File {
+ File { ptr: file_open(path, mode) }
+}
+
+impl File {
+ pub fn is_valid(&self) -> bool {
+  self.ptr != (0 as u64)
+ }
+
+ /// Poll for one line; status 0 means try again, 2 means EOF/error.
+ pub fn try_read_line(&self) -> FileLine {
+  let status = file_try_read_line(self.ptr);
+  if status == 1 {
+   FileLine { status: 1, line: file_line(self.ptr) }
+  } else if status == 2 {
+   FileLine { status: 2, line: "" }
+  } else {
+   FileLine { status: 0, line: "" }
+  }
+ }
+
+ /// Cooperatively read one line.
+ pub async fn read_line(&self) -> FileLine {
+  var result = FileLine { status: 0, line: "" };
+  var done = false;
+  while !done {
+   let status = file_try_read_line(self.ptr);
+   if status == 1 {
+    result = FileLine { status: 1, line: file_line(self.ptr) };
+    done = true;
+   } else if status == 2 {
+    result = FileLine { status: 2, line: "" };
+    done = true;
+   } else {
+    await yield_now();
+   }
+  }
+  result
+ }
+
+ /// Try to queue and write one newline-terminated line.
+ pub fn try_write_line(&self, line: String) -> i32 {
+  file_write_line(self.ptr, line)
+ }
+
+ /// Cooperatively write one newline-terminated line.
+ pub async fn write_line(&self, line: String) -> bool {
+  var ok = false;
+  let first = file_write_line(self.ptr, line);
+  if first == 1 {
+   ok = true;
+  } else if first != -1 {
+   var done = false;
+   while !done {
+    let status = file_flush(self.ptr);
+    if status == 1 {
+     ok = true;
+     done = true;
+    } else if status == -1 {
+     done = true;
+    } else {
+     await yield_now();
+    }
+   }
+  }
+  ok
+ }
+
+ pub fn flush(&self) -> i32 {
+  file_flush(self.ptr)
+ }
+
+ pub fn free(self) {
+  file_free(self.ptr);
+ }
+}
+
+/// Free-function async file line read for cross-module use.
+pub async fn read_file_line(file: File) -> FileLine {
+ file.read_line().await
+}
+
+/// Free-function async file line write for cross-module use.
+pub async fn write_file_line(file: File, line: String) -> bool {
+ file.write_line(line).await
+}
+
+/// Remove a filesystem path.
+pub fn remove_file(path: String) -> bool {
+ fs_remove(path)
+}
+
+/// Check whether a filesystem path exists.
+pub fn file_exists(path: String) -> bool {
+ fs_exists(path)
+}
+
+/// Result of a Unix-domain line read.
+pub struct UnixLine {
+ /// 1 when a line is available, 2 when the stream closed or failed.
+ pub status: i32,
+ /// Line payload without the trailing newline.
+ pub line: String,
+}
+
+impl UnixLine {
+ pub fn is_line(&self) -> bool {
+  self.status == 1
+ }
+
+ pub fn is_closed(&self) -> bool {
+  self.status == 2
+ }
+}
+
+/// A nonblocking Unix-domain listener.
+pub struct UnixListener {
+ ptr: u64,
+}
+
+/// Bind a Unix-domain socket path.
+pub fn unix_listen(path: String) -> UnixListener {
+ UnixListener { ptr: unix_listener_new(path) }
+}
+
+impl UnixListener {
+ pub fn is_valid(&self) -> bool {
+  self.ptr != (0 as u64)
+ }
+
+ /// Poll for one pending connection; returns an invalid stream if none.
+ pub fn try_accept(&self) -> UnixStream {
+  let accepted = unix_listener_try_accept(self.ptr);
+  if accepted != (0 as u64) {
+   UnixStream { ptr: accepted }
+  } else {
+   UnixStream { ptr: 0 }
+  }
+ }
+
+ /// Cooperatively wait for one connection.
+ pub async fn accept(&self) -> UnixStream {
+  var stream = UnixStream { ptr: 0 };
+  if self.is_valid() {
+   while !stream.is_valid() {
+    stream = self.try_accept();
+    if !stream.is_valid() {
+     await yield_now();
+    }
+   }
+  }
+  stream
+ }
+
+ pub fn free(self) {
+  unix_listener_free(self.ptr);
+ }
+}
+
+/// A nonblocking Unix-domain stream with line-oriented helpers.
+pub struct UnixStream {
+ ptr: u64,
+}
+
+/// Connect cooperatively to a Unix-domain socket path.
+pub async fn unix_connect(path: String) -> UnixStream {
+ let ptr = unix_connect_start(path);
+ var stream = UnixStream { ptr: 0 };
+ if ptr != (0 as u64) {
+  stream = UnixStream { ptr };
+  var status = unix_connect_status(ptr);
+  while status == 0 {
+   await yield_now();
+   status = unix_connect_status(ptr);
+  }
+  if status < 0 {
+   stream.free();
+   stream = UnixStream { ptr: 0 };
+  }
+ }
+ stream
+}
+
+impl UnixStream {
+ pub fn is_valid(&self) -> bool {
+  self.ptr != (0 as u64)
+ }
+
+ /// Poll for one line without waiting.
+ pub fn try_read_line(&self) -> UnixLine {
+  let status = unix_stream_try_read_line(self.ptr);
+  if status == 1 {
+   UnixLine { status: 1, line: unix_stream_line(self.ptr) }
+  } else if status == -1 {
+   UnixLine { status: 2, line: "" }
+  } else {
+   UnixLine { status: 0, line: "" }
+  }
+ }
+
+ /// Cooperatively wait for one line.
+ pub async fn read_line(&self) -> UnixLine {
+  var result = UnixLine { status: 0, line: "" };
+  var done = false;
+  while !done {
+   let status = unix_stream_try_read_line(self.ptr);
+   if status == 1 {
+    result = UnixLine { status: 1, line: unix_stream_line(self.ptr) };
+    done = true;
+   } else if status == -1 {
+    result = UnixLine { status: 2, line: "" };
+    done = true;
+   } else {
+    await yield_now();
+   }
+  }
+  result
+ }
+
+ /// Try to queue one newline-terminated line.
+ pub fn try_write_line(&self, line: String) -> i32 {
+  unix_stream_write_line(self.ptr, line)
+ }
+
+ /// Cooperatively write one newline-terminated line.
+ pub async fn write_line(&self, line: String) -> bool {
+  var ok = false;
+  let first = unix_stream_write_line(self.ptr, line);
+  if first == 1 {
+   ok = true;
+  } else if first != -1 {
+   var done = false;
+   while !done {
+    let status = unix_stream_flush(self.ptr);
+    if status == 1 {
+     ok = true;
+     done = true;
+    } else if status == -1 {
+     done = true;
+    } else {
+     await yield_now();
+    }
+   }
+  }
+  ok
+ }
+
+ pub fn free(self) {
+  unix_stream_free(self.ptr);
+ }
+}
+
+/// Free-function async Unix accept for cross-module use.
+pub async fn unix_accept(listener: UnixListener) -> UnixStream {
+ listener.accept().await
+}
+
+/// Free-function async Unix line read for cross-module use.
+pub async fn unix_read_line(stream: UnixStream) -> UnixLine {
+ stream.read_line().await
+}
+
+/// Free-function async Unix line write for cross-module use.
+pub async fn unix_write_line(stream: UnixStream, line: String) -> bool {
+ stream.write_line(line).await
+}
+
+/// Result of a child-process line read.
+pub struct ProcessLine {
+ /// 1 when a line is available, 2 at EOF/failure.
+ pub status: i32,
+ /// Line payload without the trailing newline.
+ pub line: String,
+}
+
+impl ProcessLine {
+ pub fn is_line(&self) -> bool {
+  self.status == 1
+ }
+
+ pub fn is_closed(&self) -> bool {
+  self.status == 2
+ }
+}
+
+/// A spawned child process with piped stdio.
+pub struct Child {
+ ptr: u64,
+}
+
+/// Spawn `program` with a whitespace-separated argument string.
+pub fn spawn_process(program: String, args: String) -> Child {
+ Child { ptr: process_spawn(program, args) }
+}
+
+impl Child {
+ pub fn is_valid(&self) -> bool {
+  self.ptr != (0 as u64)
+ }
+
+ pub fn pid(&self) -> i32 {
+  process_pid(self.ptr)
+ }
+
+ /// Poll for one stdout line.
+ pub fn try_read_line(&self) -> ProcessLine {
+  let status = process_try_read_line(self.ptr);
+  if status == 1 {
+   ProcessLine { status: 1, line: process_line(self.ptr) }
+  } else if status == 2 {
+   ProcessLine { status: 2, line: "" }
+  } else {
+   ProcessLine { status: 0, line: "" }
+  }
+ }
+
+ /// Cooperatively wait for one stdout line.
+ pub async fn read_line(&self) -> ProcessLine {
+  var result = ProcessLine { status: 0, line: "" };
+  var done = false;
+  while !done {
+   let status = process_try_read_line(self.ptr);
+   if status == 1 {
+    result = ProcessLine { status: 1, line: process_line(self.ptr) };
+    done = true;
+   } else if status == 2 {
+    result = ProcessLine { status: 2, line: "" };
+    done = true;
+   } else {
+    await yield_now();
+   }
+  }
+  result
+ }
+
+ /// Try to queue one stdin line.
+ pub fn try_write_line(&self, line: String) -> i32 {
+  process_write(self.ptr, line)
+ }
+
+ /// Cooperatively write one stdin line.
+ pub async fn write_line(&self, line: String) -> bool {
+  var ok = false;
+  let first = process_write(self.ptr, line);
+  if first == 1 {
+   ok = true;
+  } else if first != -1 {
+   var done = false;
+   while !done {
+    let status = process_flush(self.ptr);
+    if status == 1 {
+     ok = true;
+     done = true;
+    } else if status == -1 {
+     done = true;
+    } else {
+     await yield_now();
+    }
+   }
+  }
+  ok
+ }
+
+ pub fn close_stdin(&self) {
+  process_close_stdin(self.ptr);
+ }
+
+ /// Copy the exit status once the child has exited.
+ pub fn try_wait_into(&self, out: &mut i32) -> bool {
+  process_try_wait_into(self.ptr, out) == 1
+ }
+
+ /// Cooperatively wait for the child and return its exit status.
+ pub async fn wait(&self) -> i32 {
+  var status = -1;
+  var done = false;
+  while !done {
+   let ready = process_try_wait_into(self.ptr, &mut status);
+   if ready == 1 {
+    done = true;
+   } else if ready == -1 {
+    done = true;
+   } else {
+    await yield_now();
+   }
+  }
+  status
+ }
+
+ pub fn free(self) {
+  process_free(self.ptr);
+ }
+}
+
+/// Free-function async process line read for cross-module use.
+pub async fn process_read_line(child: Child) -> ProcessLine {
+ child.read_line().await
+}
+
+/// Free-function async process line write for cross-module use.
+pub async fn process_write_line(child: Child, line: String) -> bool {
+ child.write_line(line).await
+}
+
+/// Free-function async process wait for cross-module use.
+pub async fn process_wait(child: Child) -> i32 {
+ child.wait().await
+}
+
+/// String length helper for line-oriented protocols and tests.
+pub fn string_len(value: String) -> i32 {
+ str_len(value)
+}
+
+/// String equality helper for line-oriented protocols and tests.
+pub fn string_eq(left: String, right: String) -> bool {
+ str_eq(left, right)
+}
+
+/// A reusable async task: yield once, then double the input.
+pub async fn double(value: i32) -> i32 {
+ yield_now().await;
+ value * 2
+}
+
+/// Spawn one task and wrap it in a `JoinHandle`.
+pub fn spawn_double_handle(value: i32) -> JoinHandle<i32> {
+ join_handle(spawn(double(value)))
+}
+
+/// Spawn one concrete task and join it.
+pub async fn spawn_double(value: i32) -> i32 {
+ let task = spawn(double(value));
+ task.await
+}
+
+/// Spawn two tasks, let them run concurrently and join both.
+pub async fn spawn_sum(a: i32, b: i32) -> i32 {
+ let first = spawn(double(a));
+ let second = spawn(double(b));
+ let x = first.await;
+ let y = second.await;
+ x + y
+}
+
+/// Spawn a concrete task and request cancellation.
+pub async fn cancel_double(value: i32) {
+ let task = spawn(double(value));
+ cancel(task);
+}
+
+effect Gate {
+ fn open() -> i32;
+}
+
+struct Fixed {
+ value: i32,
+}
+
+impl Gate for Fixed {
+ fn open(&self) -> i32 {
+  self.value
+ }
+}
+
+async fn effect_task(value: i32) -> i32 {
+ handle Gate with Fixed { value: value } {
+  Gate.open()
+ }
+}
+
+#[test]
+fn runtime_workers_at_least_two() {
+ let rt = runtime();
+ assert(rt.workers() >= 2);
+}
+
+#[test]
+fn runtime_counters_are_non_negative() {
+ let rt = runtime();
+ assert(rt.pending() >= 0);
+ assert(rt.dropped() >= 0);
+}
+
+#[test]
+fn shutdown_returns_count() {
+ let rt = runtime();
+ let dropped = rt.shutdown();
+ assert(dropped >= 0);
+}
+
+#[test]
+fn stats_are_non_negative() {
+ let s = stats();
+ assert(s.workers >= 2);
+ assert(s.pending >= 0);
+ assert(s.dropped >= 0);
+}
+
+#[test]
+async fn task_yield_completes() {
+ task_yield().await;
+ assert(true);
+}
+
+#[test]
+async fn sleep_ticks_completes() {
+ sleep_ticks(3).await;
+ assert(true);
+}
+
+#[test]
+async fn spawn_double_returns_42() {
+ assert_eq_i32(spawn_double(21).await, 42);
+}
+
+#[test]
+async fn spawn_sum_runs_concurrently() {
+ assert_eq_i32(spawn_sum(20, 1).await, 42);
+}
+
+#[test]
+async fn cancel_double_completes() {
+ cancel_double(21).await;
+ assert(true);
+}
+
+#[test]
+async fn effects_inside_tasks_work() {
+ let task = spawn(effect_task(42));
+ assert_eq_i32(task.await, 42);
+}
+
+#[test]
+fn clock_advances() {
+ let a = now_ns();
+ let b = now_ns();
+ assert(b >= a);
+}
+
+#[test]
+async fn sleep_ms_waits() {
+ let a = now_ns();
+ sleep_ms(20).await;
+ let b = now_ns();
+ assert(b - a >= 15000000);
+}
+
+async fn mpsc_producer(tx: SenderI32) {
+ tx.send(20);
+ tx.send(22);
+ tx.close();
+}
+
+async fn mpsc_consumer(rx: ReceiverI32) -> i32 {
+ let a = rx.recv().await;
+ let b = rx.recv().await;
+ a + b
+}
+
+#[test]
+async fn mpsc_i32_single_thread() {
+ let ch = channel_i32();
+ let tx = ch.sender();
+ let rx = ch.receiver();
+ assert_eq_i32(tx.send(20), 0);
+ assert_eq_i32(tx.send(22), 0);
+ let a = rx.recv().await;
+ let b = rx.recv().await;
+ assert_eq_i32(a + b, 42);
+ ch.free();
+}
+
+#[test]
+async fn mpsc_i32_concurrent() {
+ let ch = channel_i32();
+ let tx = ch.sender();
+ let rx = ch.receiver();
+ let p = spawn(mpsc_producer(tx));
+ let c = spawn(mpsc_consumer(rx));
+ let _ = await p;
+ let sum = await c;
+ assert_eq_i32(sum, 42);
+ ch.free();
+}
+
+#[test]
+async fn mpsc_i32_closed() {
+ let ch = channel_i32();
+ let tx = ch.sender();
+ let rx = ch.receiver();
+ tx.close();
+ assert_eq_i32(rx.recv().await, -1);
+ ch.free();
+}
+
+#[test]
+async fn mpsc_i32_negative_value() {
+ let ch = channel_i32();
+ let tx = ch.sender();
+ let rx = ch.receiver();
+ assert_eq_i32(tx.send(-7), 0);
+ assert_eq_i32(rx.recv().await, -7);
+ ch.free();
+}
+
+#[test]
+async fn mpsc_i32_try_recv_empty() {
+ let ch = channel_i32();
+ let rx = ch.receiver();
+ let r = rx.try_recv();
+ assert(r.is_empty());
+ ch.free();
+}
+
+#[test]
+async fn join_timeout_returns_value() {
+ let h = join_handle(spawn(slow(42, 1)));
+ assert_eq_i32(join_timeout_i32(h, 100).await, 42);
+}
+
+#[test]
+async fn join_timeout_expires() {
+ let h = join_handle(spawn(slow(42, 50)));
+ assert_eq_i32(join_timeout_i32(h, 5).await, -1);
+}
+
+#[test]
+async fn task_is_finished_eventually() {
+ let h = join_handle(spawn(slow(7, 1)));
+ var done = false;
+ while !done {
+  if h.is_finished() {
+   done = true;
+  } else {
+   await yield_now();
+  }
+ }
+ assert_eq_i32(h.join().await, 7);
+}
+
+#[test]
+async fn interval_i32_ticks() {
+ let rx = interval_i32(1, 3);
+ let a = mpsc_recv(rx).await;
+ let b = mpsc_recv(rx).await;
+ let c = mpsc_recv(rx).await;
+ assert_eq_i32(a, 0);
+ assert_eq_i32(b, 1);
+ assert_eq_i32(c, 2);
+ assert_eq_i32(mpsc_recv(rx).await, -1);
+}
+
+#[test]
+async fn mpsc_i32_timeout() {
+ let ch = channel_i32();
+ let rx = ch.receiver();
+ let r = mpsc_recv_timeout(rx, 10).await;
+ assert(r.is_timeout());
+ ch.free();
+}
+
+#[test]
+async fn mpsc_i32_timeout_gets_value() {
+ let ch = channel_i32();
+ let tx = ch.sender();
+ let rx = ch.receiver();
+ tx.send(42);
+ let r = mpsc_recv_timeout(rx, 100).await;
+ assert(r.is_value());
+ assert_eq_i32(r.value, 42);
+ ch.free();
+}
+
+/// Copy payload used to exercise generic mpsc instantiations.
+pub struct Msg {
+ pub a: i32,
+ pub b: i32,
+}
+
+struct DropProbe {
+ value: i32,
+}
+
+impl Drop for DropProbe {
+ fn drop(&mut self) {
+  if self.value != 0 {
+   let file = open_file("/tmp/saqima-network-owned-drop.txt", "a");
+   let _ = file.try_write_line("dropped");
+   file.free();
+  }
+ }
+}
+
+impl Clone for DropProbe {
+ fn clone_into(&self, out: &mut DropProbe) {
+  *out = DropProbe { value: self.value };
+ }
+}
+
+#[test]
+async fn broadcast_generic_i32() {
+ let hub = broadcast(0);
+ let tx = hub.sender();
+ let a = hub.subscribe();
+ let b = hub.subscribe();
+ tx.send(20);
+ tx.send(22);
+ tx.close();
+ assert_eq_i32(broadcast_generic_recv(a).await, 20);
+ assert_eq_i32(broadcast_generic_recv(a).await, 22);
+ assert_eq_i32(broadcast_generic_recv(b).await, 20);
+ assert_eq_i32(broadcast_generic_recv(b).await, 22);
+ a.free();
+ b.free();
+ hub.free();
+}
+
+#[test]
+async fn broadcast_generic_struct() {
+ let hub = broadcast(Msg { a: 0, b: 0 });
+ let tx = hub.sender();
+ let rx = hub.subscribe();
+ tx.send(Msg { a: 20, b: 22 });
+ let msg = broadcast_generic_recv(rx).await;
+ assert_eq_i32(msg.a + msg.b, 42);
+ rx.free();
+ hub.free();
+}
+
+#[test]
+async fn watch_generic_i32() {
+ let watch = watch(0);
+ let tx = watch.sender();
+ let rx = watch.subscribe();
+ assert_eq_i32(watch_generic_recv(rx).await, 0);
+ tx.send(42);
+ assert_eq_i32(watch_generic_recv(rx).await, 42);
+ rx.free();
+ watch.free();
+}
+
+#[test]
+async fn watch_generic_struct() {
+ let watch = watch(Msg { a: 0, b: 0 });
+ let tx = watch.sender();
+ let rx = watch.subscribe();
+ let initial = watch_generic_recv(rx).await;
+ assert_eq_i32(initial.a + initial.b, 0);
+ tx.send(Msg { a: 20, b: 22 });
+ let msg = watch_generic_recv(rx).await;
+ assert_eq_i32(msg.a + msg.b, 42);
+ rx.free();
+ watch.free();
+}
+
+#[test]
+async fn mpsc_generic_i32() {
+ let m = mpsc(0);
+ let tx = m.sender();
+ let rx = m.receiver();
+ assert_eq_i32(tx.send(42), 0);
+ assert_eq_i32(mpsc_generic_recv(rx).await, 42);
+ m.free();
+}
+
+#[test]
+async fn mpsc_generic_struct() {
+ let m = mpsc(Msg { a: 0, b: 0 });
+ let tx = m.sender();
+ let rx = m.receiver();
+ assert_eq_i32(tx.send(Msg { a: 20, b: 22 }), 0);
+ let value = mpsc_generic_recv(rx).await;
+ assert_eq_i32(value.a + value.b, 42);
+ m.free();
+}
+
+#[test]
+async fn oneshot_i32_split() {
+ let hub = oneshot_i32();
+ let tx = hub.sender();
+ let rx = hub.receiver();
+ assert_eq_i32(tx.send(42), 0);
+ assert_eq_i32(rx.recv().await, 42);
+ assert_eq_i32(rx.recv().await, -1);
+ hub.free();
+}
+
+#[test]
+async fn oneshot_i32_waits_for_sender() {
+ let hub = oneshot_i32();
+ let tx = hub.sender();
+ let rx = hub.receiver();
+ let task = spawn(oneshot_producer(tx));
+ assert_eq_i32(rx.recv().await, 42);
+ let _ = await task;
+ hub.free();
+}
+
+#[test]
+async fn oneshot_i32_full_and_closed() {
+ let hub = oneshot_i32();
+ let tx = hub.sender();
+ let rx = hub.receiver();
+ assert_eq_i32(tx.send(1), 0);
+ assert_eq_i32(tx.send(2), 1);
+ assert_eq_i32(rx.recv().await, 1);
+ tx.close();
+ assert_eq_i32(rx.recv().await, -1);
+ hub.free();
+}
+
+async fn oneshot_producer(tx: OneshotSenderI32) {
+ sleep_ms(1).await;
+ tx.send(42);
+}
+
+#[test]
+async fn owned_mutex_set_drop() {
+ let _ = remove_file("/tmp/saqima-network-owned-drop.txt");
+ let sample = DropProbe { value: 0 };
+ let mutex = owned_mutex(&sample);
+ mutex.lock().await;
+ mutex.set(DropProbe { value: 7 });
+ mutex.unlock();
+ mutex.free();
+ assert(file_exists("/tmp/saqima-network-owned-drop.txt"));
+ let _ = remove_file("/tmp/saqima-network-owned-drop.txt");
+}
+
+#[test]
+fn owned_mutex_get_into_sync() {
+ let sample = DropProbe { value: 0 };
+ let mutex = owned_mutex(&sample);
+ assert(mutex.try_lock());
+ var out = DropProbe { value: 0 };
+ assert(mutex.get_into(&mut out));
+ assert_eq_i32(out.value, 0);
+ out.value = 0;
+ mutex.unlock();
+ mutex.free();
+}
+
+#[test]
+async fn owned_rwlock_set_drop() {
+ let _ = remove_file("/tmp/saqima-network-owned-drop.txt");
+ let sample = DropProbe { value: 0 };
+ let lock = owned_rwlock(&sample);
+ lock.write().await;
+ lock.set(DropProbe { value: 9 });
+ lock.unlock();
+ lock.free();
+ assert(file_exists("/tmp/saqima-network-owned-drop.txt"));
+ let _ = remove_file("/tmp/saqima-network-owned-drop.txt");
+}
+
+#[test]
+async fn owned_broadcast_clone_drop() {
+ let _ = remove_file("/tmp/saqima-network-owned-drop.txt");
+ let sample = DropProbe { value: 0 };
+ let hub = owned_broadcast(&sample);
+ let tx = hub.sender();
+ let rx = hub.subscribe();
+ assert_eq_i32(tx.send(DropProbe { value: 7 }), 0);
+ var out = DropProbe { value: 0 };
+ assert(rx.recv_into(&mut out).await);
+ assert_eq_i32(out.value, 7);
+ out.value = 0;
+ rx.free();
+ hub.free();
+ assert(file_exists("/tmp/saqima-network-owned-drop.txt"));
+ let _ = remove_file("/tmp/saqima-network-owned-drop.txt");
+}
+
+#[test]
+async fn owned_broadcast_two_receivers() {
+ let sample = DropProbe { value: 0 };
+ let hub = owned_broadcast(&sample);
+ let tx = hub.sender();
+ let a = hub.subscribe();
+ let b = hub.subscribe();
+ assert_eq_i32(tx.send(DropProbe { value: 7 }), 0);
+ var first = DropProbe { value: 0 };
+ var second = DropProbe { value: 0 };
+ assert(a.recv_into(&mut first).await);
+ assert(b.recv_into(&mut second).await);
+ assert_eq_i32(first.value, 7);
+ assert_eq_i32(second.value, 7);
+ first.value = 0;
+ second.value = 0;
+ a.free();
+ b.free();
+ hub.free();
+}
+
+#[test]
+async fn owned_watch_clone_drop() {
+ let _ = remove_file("/tmp/saqima-network-owned-drop.txt");
+ let sample = DropProbe { value: 0 };
+ let hub = owned_watch(&sample);
+ let tx = hub.sender();
+ let rx = hub.subscribe();
+ var initial = DropProbe { value: 0 };
+ assert(rx.recv_into(&mut initial).await);
+ assert_eq_i32(initial.value, 0);
+ initial.value = 0;
+ tx.send(DropProbe { value: 9 });
+ var out = DropProbe { value: 0 };
+ assert(rx.recv_into(&mut out).await);
+ assert_eq_i32(out.value, 9);
+ out.value = 0;
+ rx.free();
+ hub.free();
+ assert(file_exists("/tmp/saqima-network-owned-drop.txt"));
+ let _ = remove_file("/tmp/saqima-network-owned-drop.txt");
+}
+
+#[test]
+async fn owned_mpsc_drop_on_free() {
+ let _ = remove_file("/tmp/saqima-network-owned-drop.txt");
+ let sample = DropProbe { value: 0 };
+ let channel = owned_mpsc(&sample);
+ let tx = channel.sender();
+ assert_eq_i32(tx.send(DropProbe { value: 7 }), 0);
+ channel.free();
+ assert(file_exists("/tmp/saqima-network-owned-drop.txt"));
+ let _ = remove_file("/tmp/saqima-network-owned-drop.txt");
+}
+
+#[test]
+async fn owned_mpsc_recv_noncopy() {
+ let sample = DropProbe { value: 0 };
+ let channel = owned_mpsc(&sample);
+ let tx = channel.sender();
+ let rx = channel.receiver();
+ assert_eq_i32(tx.send(DropProbe { value: 42 }), 0);
+ var out = DropProbe { value: 0 };
+ assert(rx.recv_into(&mut out).await);
+ assert_eq_i32(out.value, 42);
+ out.value = 0;
+ channel.free();
+}
+
+#[test]
+async fn owned_mpsc_closed_send_drops() {
+ let _ = remove_file("/tmp/saqima-network-owned-drop.txt");
+ let sample = DropProbe { value: 0 };
+ let channel = owned_mpsc(&sample);
+ let tx = channel.sender();
+ channel.close();
+ assert_eq_i32(tx.send(DropProbe { value: 9 }), 1);
+ assert(file_exists("/tmp/saqima-network-owned-drop.txt"));
+ channel.free();
+ let _ = remove_file("/tmp/saqima-network-owned-drop.txt");
+}
+
+#[test]
+async fn broadcast_i32_two_receivers() {
+ let hub = broadcast_i32();
+ let tx = hub.sender();
+ let a = hub.subscribe();
+ let b = hub.subscribe();
+ tx.send(20);
+ tx.send(22);
+ tx.close();
+ assert_eq_i32(bcast_recv(a).await, 20);
+ assert_eq_i32(bcast_recv(a).await, 22);
+ assert_eq_i32(bcast_recv(a).await, -1);
+ assert_eq_i32(bcast_recv(b).await, 20);
+ assert_eq_i32(bcast_recv(b).await, 22);
+ assert_eq_i32(bcast_recv(b).await, -1);
+ a.free();
+ b.free();
+ hub.free();
+}
+
+#[test]
+async fn broadcast_i32_late_subscriber() {
+ let hub = broadcast_i32();
+ let tx = hub.sender();
+ tx.send(1);
+ let late = hub.subscribe();
+ tx.send(2);
+ assert_eq_i32(bcast_recv(late).await, 2);
+ late.free();
+ tx.close();
+ hub.free();
+}
+
+#[test]
+async fn watch_i32_latest() {
+ let watch = watch_i32(1);
+ let tx = watch.sender();
+ let rx = watch.subscribe();
+ assert_eq_i32(watch_recv(rx).await, 1);
+ tx.send(2);
+ tx.send(3);
+ assert_eq_i32(watch_recv(rx).await, 3);
+ tx.close();
+ assert_eq_i32(watch_recv(rx).await, -1);
+ rx.free();
+ watch.free();
+}
+
+#[test]
+async fn select2_recv_i32_picks_ready() {
+ let a = channel_i32();
+ let b = channel_i32();
+ let ra = a.receiver();
+ let rb = b.receiver();
+ let tb = b.sender();
+ tb.send(42);
+ let result = select2_recv_i32(ra, rb).await;
+ assert(result.is_value());
+ assert_eq_i32(result.value, 42);
+ a.free();
+ b.free();
+}
+
+#[test]
+async fn select2_join_i32_picks_first() {
+ let fast = join_handle(spawn(slow(42, 1)));
+ let slow_task = join_handle(spawn(slow(7, 50)));
+ assert_eq_i32(select2_join_i32(fast, slow_task).await, 42);
+}
+
+#[test]
+async fn try_join2_i32_becomes_ready() {
+ let a = spawn_double_handle(20);
+ let b = spawn_double_handle(1);
+ var ready = false;
+ while !ready {
+  ready = a.is_finished() && b.is_finished();
+  if !ready {
+   await yield_now();
+  }
+ }
+ let joined = try_join2_i32(a, b);
+ assert(joined.is_ready());
+ assert_eq_i32(joined.first() + joined.second(), 42);
+ joined.abort();
+}
+
+#[test]
+fn rwlock_i32_basic() {
+ let lock = rwlock_i32(1);
+ assert(lock.try_write_lock());
+ lock.set(2);
+ lock.unlock();
+ assert(lock.try_read_lock());
+ assert_eq_i32(lock.get(), 2);
+ lock.unlock();
+ lock.free();
+}
+
+#[test]
+async fn rwlock_i32_concurrent() {
+ let lock = rwlock_i32(0);
+ let a = spawn(rwlock_increment(lock, 100));
+ let b = spawn(rwlock_increment(lock, 100));
+ let _ = await a;
+ let _ = await b;
+ assert_eq_i32(lock.get(), 200);
+ lock.free();
+}
+
+async fn semaphore_generic_worker(sem: Semaphore, count: i32) {
+ var i = 0;
+ while i < count {
+  var acquired = false;
+  while !acquired {
+   if sem.try_acquire_raw() {
+    acquired = true;
+   } else {
+    await yield_now();
+   }
+  }
+  sem.release();
+  i = i + 1;
+ }
+}
+
+#[test]
+fn semaphore_generic_basic() {
+ let sem = semaphore(2);
+ var first = sem.try_acquire();
+ var second = sem.try_acquire();
+ assert(first.is_acquired());
+ assert(second.is_acquired());
+ let third = sem.try_acquire();
+ assert(!third.is_acquired());
+ assert(sem.available() == 0);
+ first.release();
+ assert(sem.available() == 1);
+ second.release();
+ assert(sem.available() == 2);
+ sem.free();
+}
+
+#[test]
+async fn semaphore_generic_async() {
+ let sem = semaphore(1);
+ var acquired = false;
+ while !acquired {
+  acquired = sem.try_acquire_raw();
+  if !acquired {
+   await yield_now();
+  }
+ }
+ assert(sem.available() == 0);
+ sem.release();
+ assert(sem.available() == 1);
+ sem.free();
+}
+
+#[test]
+async fn semaphore_generic_concurrent() {
+ let sem = semaphore(2);
+ let a = spawn(semaphore_generic_worker(sem, 100));
+ let b = spawn(semaphore_generic_worker(sem, 100));
+ let c = spawn(semaphore_generic_worker(sem, 100));
+ let _ = await a;
+ let _ = await b;
+ let _ = await c;
+ assert(sem.available() == 2);
+ sem.free();
+}
+
+#[test]
+fn semaphore_i32_basic() {
+ let sem = semaphore_i32(1);
+ assert(sem.try_acquire());
+ assert(!sem.try_acquire());
+ sem.release();
+ assert_eq_i32(sem.count(), 1);
+ sem.free();
+}
+
+#[test]
+async fn semaphore_i32_async_acquire() {
+ let sem = semaphore_i32(1);
+ sem.acquire().await;
+ assert_eq_i32(sem.count(), 0);
+ sem.release();
+ assert_eq_i32(sem.count(), 1);
+ sem.free();
+}
+
+#[test]
+async fn semaphore_i32_concurrent() {
+ let sem = semaphore_i32(2);
+ let a = spawn(semaphore_worker(sem, 100));
+ let b = spawn(semaphore_worker(sem, 100));
+ let c = spawn(semaphore_worker(sem, 100));
+ let _ = await a;
+ let _ = await b;
+ let _ = await c;
+ assert_eq_i32(sem.count(), 2);
+ sem.free();
+}
+
+async fn tcp_client_line(port: i32) -> i32 {
+ var result = 0;
+ let stream = tcp_connect("127.0.0.1", port).await;
+ if stream.is_valid() {
+  let ok = stream.write_line("hello").await;
+  stream.free();
+  if ok {
+   result = 1;
+  }
+ }
+ result
+}
+
+#[test]
+fn string_helpers_work() {
+ assert_eq_i32(string_len("hello"), 5);
+ assert(string_eq("hello", "hello"));
+ assert(!string_eq("hello", "world"));
+}
+
+#[test]
+fn tcp_try_accept_empty() {
+ let listener = tcp_listen("127.0.0.1", 0);
+ assert(listener.is_valid());
+ assert(listener.port() >= 1);
+ let pending = listener.try_accept();
+ assert(!pending.is_valid());
+ listener.free();
+}
+
+#[test]
+async fn tcp_loopback_line() {
+ let listener = tcp_listen("127.0.0.1", 0);
+ assert(listener.is_valid());
+ let port = listener.port();
+ assert(port >= 1);
+ let client = spawn(tcp_client_line(port));
+ let server = listener.accept().await;
+ assert(server.is_valid());
+ let line = server.read_line().await;
+ assert(line.is_line());
+ assert(string_eq(line.line, "hello"));
+ let closed = server.read_line().await;
+ assert(closed.is_closed());
+ assert_eq_i32(await client, 1);
+ server.free();
+ listener.free();
+}
+
+#[test]
+async fn process_echo_line() {
+ let child = spawn_process("/bin/echo", "hello");
+ assert(child.is_valid());
+ assert(child.pid() > 0);
+ let line = child.read_line().await;
+ let line_ok = line.is_line();
+ let text_ok = string_eq(line.line, "hello");
+ assert(line_ok);
+ assert(text_ok);
+ assert_eq_i32(child.wait().await, 0);
+ child.free();
+}
+
+#[test]
+async fn process_cat_stdin_line() {
+ let child = spawn_process("/bin/cat", "");
+ assert(child.is_valid());
+ assert(child.write_line("hello").await);
+ child.close_stdin();
+ let line = child.read_line().await;
+ let line_ok = line.is_line();
+ let text_ok = string_eq(line.line, "hello");
+ assert(line_ok);
+ assert(text_ok);
+ assert_eq_i32(child.wait().await, 0);
+ child.free();
+}
+
+#[test]
+async fn process_missing_program() {
+ let child = spawn_process("/tmp/saqima-network-no-such-binary", "");
+ assert(child.is_valid());
+ let line = child.read_line().await;
+ assert(line.is_closed());
+ assert_eq_i32(child.wait().await, 127);
+ child.free();
+}
+
+#[test]
+fn unix_try_accept_empty() {
+ let _ = remove_file("/tmp/saqima-network-unix-empty.sock");
+ let listener = unix_listen("/tmp/saqima-network-unix-empty.sock");
+ assert(listener.is_valid());
+ let pending = listener.try_accept();
+ assert(!pending.is_valid());
+ listener.free();
+ let _ = remove_file("/tmp/saqima-network-unix-empty.sock");
+}
+
+#[test]
+async fn unix_loopback_line() {
+ let _ = remove_file("/tmp/saqima-network-unix-basic.sock");
+ let listener = unix_listen("/tmp/saqima-network-unix-basic.sock");
+ assert(listener.is_valid());
+ let client = unix_connect("/tmp/saqima-network-unix-basic.sock").await;
+ assert(client.is_valid());
+ let server = unix_accept(listener).await;
+ assert(server.is_valid());
+ let sent = unix_write_line(client, "hello").await;
+ assert(sent);
+ let line = unix_read_line(server).await;
+ let line_ok = line.is_line();
+ let text_ok = string_eq(line.line, "hello");
+ assert(line_ok);
+ assert(text_ok);
+ client.free();
+ server.free();
+ listener.free();
+ let _ = remove_file("/tmp/saqima-network-unix-basic.sock");
+}
+
+#[test]
+async fn unix_missing_connect() {
+ let stream = unix_connect("/tmp/saqima-network-unix-missing.sock").await;
+ assert(!stream.is_valid());
+ stream.free();
+}
+
+#[test]
+async fn fs_write_read_lines() {
+ let _ = remove_file("/tmp/saqima-network-fs-basic.txt");
+ let file = open_file("/tmp/saqima-network-fs-basic.txt", "w");
+ assert(file.is_valid());
+ assert(file.write_line("hello").await);
+ assert(file.write_line("world").await);
+ file.free();
+ assert(file_exists("/tmp/saqima-network-fs-basic.txt"));
+ let reader = open_file("/tmp/saqima-network-fs-basic.txt", "r");
+ assert(reader.is_valid());
+ let first = reader.read_line().await;
+ let first_ok = first.is_line();
+ let first_text = string_eq(first.line, "hello");
+ assert(first_ok);
+ assert(first_text);
+ let second = reader.read_line().await;
+ let second_ok = second.is_line();
+ let second_text = string_eq(second.line, "world");
+ assert(second_ok);
+ assert(second_text);
+ let eof = reader.read_line().await;
+ assert(eof.is_eof());
+ reader.free();
+ assert(remove_file("/tmp/saqima-network-fs-basic.txt"));
+ assert(!file_exists("/tmp/saqima-network-fs-basic.txt"));
+}
+
+#[test]
+fn fs_exists_and_remove() {
+ let _ = remove_file("/tmp/saqima-network-fs-exists.txt");
+ assert(!file_exists("/tmp/saqima-network-fs-exists.txt"));
+ let file = open_file("/tmp/saqima-network-fs-exists.txt", "w");
+ assert(file.is_valid());
+ file.free();
+ assert(file_exists("/tmp/saqima-network-fs-exists.txt"));
+ assert(remove_file("/tmp/saqima-network-fs-exists.txt"));
+ assert(!file_exists("/tmp/saqima-network-fs-exists.txt"));
+}
+
+#[test]
+fn fs_open_missing() {
+ let file = open_file("/tmp/saqima-network-fs-missing-xyz.txt", "r");
+ assert(!file.is_valid());
+ file.free();
+}
+
+#[test]
+fn udp_try_recv_empty() {
+ let socket = udp_bind("127.0.0.1", 0);
+ assert(socket.is_valid());
+ assert(socket.port() >= 1);
+ let packet = socket.try_recv_from();
+ assert(packet.is_pending());
+ socket.free();
+}
+
+#[test]
+async fn udp_loopback_line() {
+ let a = udp_bind("127.0.0.1", 0);
+ let b = udp_bind("127.0.0.1", 0);
+ assert(a.is_valid());
+ assert(b.is_valid());
+ let a_port = a.port();
+ let b_port = b.port();
+ let sent = udp_send_to(a, "127.0.0.1", b_port, "ping").await;
+ assert(sent);
+ let packet = udp_recv_from(b).await;
+ let packet_ok = packet.is_packet();
+ let peer_port = packet.port;
+ let text_ok = string_eq(packet.line, "ping");
+ assert(packet_ok);
+ assert(text_ok);
+ assert_eq_i32(peer_port, a_port);
+ a.free();
+ b.free();
+}
+
+#[test]
+async fn udp_reply_line() {
+ let a = udp_bind("127.0.0.1", 0);
+ let b = udp_bind("127.0.0.1", 0);
+ let a_port = a.port();
+ let b_port = b.port();
+ assert(udp_send_to(a, "127.0.0.1", b_port, "ping").await);
+ let request = udp_recv_from(b).await;
+ let request_ok = request.is_packet();
+ let request_text = string_eq(request.line, "ping");
+ assert(request_ok);
+ assert(request_text);
+ assert(udp_send_to(b, "127.0.0.1", a_port, "pong").await);
+ let reply = udp_recv_from(a).await;
+ let reply_ok = reply.is_packet();
+ let reply_text = string_eq(reply.line, "pong");
+ assert(reply_ok);
+ assert(reply_text);
+ a.free();
+ b.free();
+}
+
+async fn slow_msg(ms: i32) -> Msg {
+ sleep_ms(ms).await;
+ Msg { a: 20, b: 22 }
+}
+
+#[test]
+async fn timeout_into_struct() {
+ let h = join_handle(spawn(slow_msg(1)));
+ var msg = Msg { a: 0, b: 0 };
+ let completed = timeout_into(h, 100, &mut msg).await;
+ assert(completed);
+ assert_eq_i32(msg.a + msg.b, 42);
+}
+
+#[test]
+async fn task_result_into_works() {
+ let h = join_handle(spawn(slow(42, 1)));
+ while !h.is_finished() {
+  await yield_now();
+ }
+ var out = 0;
+ assert(h.try_result_into(&mut out));
+ assert_eq_i32(out, 42);
+ h.abort();
+}
+
+#[test]
+async fn timeout_completes() {
+ let h = join_handle(spawn(slow(42, 1)));
+ var value = 0;
+ let completed = timeout_into(h, 100, &mut value).await;
+ assert(completed);
+ assert_eq_i32(value, 42);
+}
+
+#[test]
+async fn timeout_expires() {
+ let h = join_handle(spawn(slow(42, 50)));
+ var value = -1;
+ let completed = timeout_into(h, 5, &mut value).await;
+ assert(!completed);
+ assert_eq_i32(value, -1);
+}
+
+#[test]
+fn mutex_generic_i32() {
+ let m = mutex(1);
+ assert(m.try_lock());
+ assert_eq_i32(m.get(), 1);
+ m.set(2);
+ m.unlock();
+ assert_eq_i32(m.get(), 2);
+ m.free();
+}
+
+#[test]
+fn mutex_generic_blocking() {
+ let m = mutex(1);
+ m.lock_blocking();
+ assert_eq_i32(m.get(), 1);
+ m.set(2);
+ m.unlock();
+ assert_eq_i32(m.get(), 2);
+ m.free();
+}
+
+#[test]
+async fn mutex_generic_async_lock() {
+ let m = mutex(0);
+ m.lock().await;
+ m.set(m.get() + 1);
+ m.unlock();
+ assert_eq_i32(m.get(), 1);
+ m.free();
+}
+
+#[test]
+async fn mutex_generic_concurrent() {
+ let m = mutex(0);
+ let a = spawn(mutex_generic_increment(m, 100));
+ let b = spawn(mutex_generic_increment(m, 100));
+ let _ = await a;
+ let _ = await b;
+ assert_eq_i32(m.get(), 200);
+ m.free();
+}
+
+#[test]
+fn mutex_generic_struct() {
+ let m = mutex(Msg { a: 0, b: 0 });
+ assert(m.try_lock());
+ let before = m.get();
+ assert_eq_i32(before.a + before.b, 0);
+ m.set(Msg { a: 20, b: 22 });
+ let after = m.get();
+ m.unlock();
+ assert_eq_i32(after.a + after.b, 42);
+ m.free();
+}
+
+#[test]
+fn rwlock_generic_i32() {
+ let lock = rwlock(1);
+ assert(lock.try_write_lock());
+ lock.set(2);
+ lock.unlock();
+ assert(lock.try_read_lock());
+ assert_eq_i32(lock.get(), 2);
+ lock.unlock();
+ lock.free();
+}
+
+#[test]
+async fn rwlock_generic_async() {
+ let lock = rwlock(0);
+ lock.write().await;
+ lock.set(42);
+ lock.unlock();
+ lock.read().await;
+ let value = lock.get();
+ lock.unlock();
+ assert_eq_i32(value, 42);
+ lock.free();
+}
+
+#[test]
+async fn rwlock_generic_concurrent() {
+ let lock = rwlock(0);
+ let a = spawn(rwlock_generic_increment(lock, 100));
+ let b = spawn(rwlock_generic_increment(lock, 100));
+ let _ = await a;
+ let _ = await b;
+ assert_eq_i32(lock.get(), 200);
+ lock.free();
+}
+
+#[test]
+async fn rwlock_generic_struct() {
+ let lock = rwlock(Msg { a: 0, b: 0 });
+ lock.write().await;
+ lock.set(Msg { a: 20, b: 22 });
+ lock.unlock();
+ lock.read().await;
+ let value = lock.get();
+ lock.unlock();
+ assert_eq_i32(value.a + value.b, 42);
+ lock.free();
+}
+
+#[test]
+fn mutex_i32_blocking() {
+ let m = mutex_i32(1);
+ m.lock_blocking();
+ assert_eq_i32(m.get(), 1);
+ m.set(2);
+ m.unlock();
+ assert_eq_i32(m.get(), 2);
+ m.free();
+}
+
+#[test]
+async fn mutex_i32_async_lock() {
+ let m = mutex_i32(0);
+ m.lock().await;
+ m.set(m.get() + 1);
+ m.unlock();
+ assert_eq_i32(m.get(), 1);
+ m.free();
+}
+
+#[test]
+async fn mutex_i32_concurrent() {
+ let m = mutex_i32(0);
+ let a = spawn(mutex_increment(m, 100));
+ let b = spawn(mutex_increment(m, 100));
+ let _ = await a;
+ let _ = await b;
+ assert_eq_i32(m.get(), 200);
+ m.free();
+}
+
+#[test]
+fn mutex_i32_try_lock() {
+ let m = mutex_i32(0);
+ assert(m.try_lock());
+ assert(!m.try_lock());
+ m.unlock();
+ assert(m.try_lock());
+ m.unlock();
+ m.free();
+}
+
+#[test]
+async fn join2_works() {
+ let a = spawn_double_handle(20);
+ let b = spawn_double_handle(1);
+ let pair = join2(a, b).await;
+ assert_eq_i32(pair.first + pair.second, 42);
+}
+
+#[test]
+async fn join3_works() {
+ let a = spawn_double_handle(20);
+ let b = spawn_double_handle(1);
+ let c = spawn_double_handle(0);
+ let triple = join3(a, b, c).await;
+ assert_eq_i32(triple.first + triple.second + triple.third, 42);
+}
+
+async fn msg_pair(a: i32, b: i32) -> Msg {
+ Msg { a, b }
+}
+
+async fn slow_msg_pair(a: i32, b: i32, ms: i32) -> Msg {
+ sleep_ms(ms).await;
+ Msg { a, b }
+}
+
+#[test]
+async fn join_set_generic_variadic() {
+ let set = join_set(Msg { a: 0, b: 0 });
+ set.push(join_handle(spawn(msg_pair(10, 11))));
+ set.push(join_handle(spawn(msg_pair(5, 11))));
+ set.push(join_handle(spawn(msg_pair(2, 3))));
+ set.push(join_handle(spawn(msg_pair(0, 0))));
+ set.push(join_handle(spawn(msg_pair(0, 0))));
+ var total = 0;
+ var i = 0;
+ while i < 5 {
+  var msg = Msg { a: 0, b: 0 };
+  let got = set.join_next_into(&mut msg).await;
+  if got {
+   total = total + msg.a + msg.b;
+  }
+  i = i + 1;
+ }
+ assert_eq_i32(total, 42);
+ var none = Msg { a: 0, b: 0 };
+ assert(!set.join_next_into(&mut none).await);
+ set.free();
+}
+
+#[test]
+async fn select_set_generic_variadic() {
+ let set = join_set(Msg { a: 0, b: 0 });
+ set.push(join_handle(spawn(slow_msg_pair(7, 0, 30))));
+ set.push(join_handle(spawn(slow_msg_pair(20, 22, 1))));
+ set.push(join_handle(spawn(slow_msg_pair(9, 0, 60))));
+ set.push(join_handle(spawn(slow_msg_pair(11, 0, 45))));
+ var msg = Msg { a: 0, b: 0 };
+ let got = set.select_first_into(&mut msg).await;
+ assert(got);
+ assert_eq_i32(msg.a + msg.b, 42);
+ set.free();
+}
+
+#[test]
+async fn join_set_generic_empty() {
+ let set = join_set(Msg { a: 0, b: 0 });
+ var msg = Msg { a: 0, b: 0 };
+ assert(!set.join_next_into(&mut msg).await);
+ assert(!set.select_first_into(&mut msg).await);
+ set.free();
+}
+
+#[test]
+async fn join_set_i32_variadic() {
+ let set = join_set_i32();
+ set.push(spawn_double_handle(10));
+ set.push(spawn_double_handle(5));
+ set.push(spawn_double_handle(4));
+ set.push(spawn_double_handle(1));
+ set.push(spawn_double_handle(1));
+ assert_eq_i32(set.len(), 5);
+ assert_eq_i32(set.join_sum().await, 42);
+ set.free();
+}
+
+#[test]
+async fn select_set_i32_variadic() {
+ let set = join_set_i32();
+ set.push(join_handle(spawn(slow(7, 30))));
+ set.push(join_handle(spawn(slow(42, 1))));
+ set.push(join_handle(spawn(slow(9, 60))));
+ set.push(join_handle(spawn(slow(11, 45))));
+ assert_eq_i32(set.select_first().await, 42);
+ set.free();
+}
+
+#[test]
+async fn join_set_i32_empty() {
+ let set = join_set_i32();
+ assert_eq_i32(set.join_sum().await, 0);
+ let empty = join_set_i32();
+ assert_eq_i32(empty.select_first().await, -1);
+ set.free();
+ empty.free();
+}
+
+#[test]
+async fn select3_join_i32_picks_first() {
+ let fast = join_handle(spawn(slow(42, 1)));
+ let middle = join_handle(spawn(slow(7, 30)));
+ let late = join_handle(spawn(slow(9, 60)));
+ assert_eq_i32(select3_join_i32(fast, middle, late).await, 42);
+}
+
+#[test]
+async fn oneshot_i32_works() {
+ let rx = oneshot(42);
+ assert_eq_i32(recv(rx).await, 42);
+}
+
+#[test]
+async fn oneshot_bool_works() {
+ let rx = oneshot(true);
+ assert(recv(rx).await);
+}
+
+#[test]
+async fn join_handle_method_works() {
+ let h = join_handle(spawn(double(21)));
+ assert_eq_i32(h.join().await, 42);
+}
+
+#[test]
+async fn join_task_works() {
+ let h = join_handle(spawn(double(21)));
+ assert_eq_i32(join_task(h).await, 42);
+}
+
+#[test]
+async fn abort_handle_works() {
+ let h = join_handle(spawn(double(21)));
+ h.abort();
+}
+
+#[test]
+async fn spawn_double_handle_works() {
+ let h = spawn_double_handle(21);
+ assert_eq_i32(join_task(h).await, 42);
+}

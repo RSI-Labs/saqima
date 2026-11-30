@@ -1,0 +1,314 @@
+# saqima-network — Tokio feature gap
+
+This document records what a Tokio-style library can and cannot do on Saqima
+v0.1 + the compiler/runtime patches. P0/P1, i32 mpsc/mutex/rwlock/semaphore,
+split oneshot, Copy-payload mpsc/broadcast/watch/mutex/rwlock, polling timers,
+bounded interval, fixed-arity/collection join/select, generic task timeouts,
+line-oriented TCP/UDP/Unix layers, filesystem handles, child processes,
+non-Copy mpsc/broadcast/watch/mutex/rwlock and a general i64 semaphore are
+implemented; macro variadic combinators and sync-drop permit RAII are still
+blocked.
+
+## What Saqima already provides
+
+Saqima's async is a language/runtime feature, not a library abstraction:
+
+- `async fn`, `await` (prefix and `.await`), `async fn main`;
+- `spawn(async_fn_call(...))`, `cancel(task)`, `yield_now()`;
+- work-stealing executor, `SAQ_WORKERS` (2–16), global shutdown;
+- state-machine lowering (`create`/`poll`/`destroy`/`result`);
+- task/parameter/local/result async drop;
+- effectful async functions (`async fn f() -> i32 !{Network}`);
+- an opaque async ABI at stable module boundaries (`poll`/`cancel`/`destroy`).
+
+## P1 additions in this package
+
+The compiler patch `patches/0001-task-handles.patch` adds:
+
+- `Task<T>` as a nameable surface type;
+- type inference/substitution through `Task<T>`;
+- cross-module generic async symbol resolution, fixing the old `%bb0`
+  undefined-label failure;
+- generic `JoinHandle<T>` with `join()` / `abort()`;
+- free functions `join_handle<T>`, `join_task<T>`, `abort_task<T>`.
+
+## Feature matrix
+
+| Tokio feature | Status | Why |
+|---|---|---|
+| Multi-thread runtime | ✅ built in | Global work-stealing pool, `SAQ_WORKERS` |
+| Runtime builder / `Runtime::new` | ⚠️ facade only | One global executor; no builder; static methods are not supported |
+| `Runtime::block_on` | ⚠️ bridge only | Sync `main` can call async code through the inline poll bridge; no generic `block_on` API |
+| `spawn` | ⚠️ built in, not generic | `spawn` requires a direct async function call |
+| `JoinHandle` / task handle | ✅ with patch | `JoinHandle<T>` + generic `join_task` / `abort_task` + `is_finished` |
+| Cross-module generic async | ✅ with patch | `async_call_target` resolves imported monomorphized symbols |
+| `yield_now` | ✅ | Language builtin |
+| `sleep_ms` / `sleep_ns` | ⚠️ polling timer | CLOCK_REALTIME + `yield_now`; no timer wheel |
+| `mpsc_recv_timeout` | ⚠️ channel timeout | Polls `try_recv` + clock; not a general future timeout |
+| `join_timeout_i32` | ⚠️ task timeout | Polls task-done + clock; i32 result only |
+| `interval_i32` | ⚠️ bounded stream | Producer task + mpsc; fixed tick count, no repeatable stream type |
+| `timeout_into<T>(h, ms, &mut out)` | ✅ generic task timeout | Polls task-done; copies result into caller storage; aborts on expiry |
+| `timeout(future)` | ❌ blocked | No arbitrary `Future` trait or timer queue |
+| `join2` / `join3` | ✅ fixed arity | Join two / three handles after tasks are spawned |
+| `select2_recv_i32` / `select2_join_i32` | ✅ fixed arity | Poll two receivers / task-done flags |
+| `select3_join_i32` | ✅ fixed arity | Poll three task-done flags and abort the losers |
+| `JoinSetI32` | ✅ variadic by collection | Runtime list of i32 task handles; `join_sum` / `select_first` accept any count |
+| `JoinSet<T>` | ✅ generic by collection | Runtime task list + codegen result copy; arbitrary-count `join_next_into` / `select_first_into` for Copy payloads |
+| `try_join2_i32` | ✅ fixed arity | Non-blocking result read; returns handles when pending |
+| `select!`, `join!`, `try_join!` macro syntax | ❌ blocked | No macro system; dynamic `JoinSetI32` covers arbitrary counts without macro syntax |
+| `oneshot_i32` (split) | ✅ runtime-backed | Sender/receiver handles over a single runtime slot |
+| `oneshot<T>` (pre-filled) | ⚠️ partial | Task-backed one-value handoff |
+| `mpsc_i32` | ✅ runtime-backed | Unbounded queue in `tasks.c` (pthread mutex + linked list), opaque `u64` handles |
+| `mpsc<T>` (Copy payload) | ⚠️ partial | Byte-copy queue + sample scratch slot |
+| `OwnedMpsc<T>` (non-Copy) | ✅ runtime-backed | Per-message drop callback + `recv_into(&mut T)`; non-Copy mpsc only |
+| `broadcast_i32` | ✅ runtime-backed | Per-subscriber cursors over a retained message list |
+| `watch_i32` | ✅ runtime-backed | Latest value + versions, per-receiver seen version |
+| `broadcast<T>` / `watch<T>` | ⚠️ Copy payload only | Byte-copy storage + sample scratch slot |
+| `OwnedBroadcast<T>` / `OwnedWatch<T>` | ✅ Clone+Drop runtime-backed | `clone_into` callback per message/value; drop callbacks on overwrite/free |
+| `MutexI32` | ✅ runtime-backed | pthread mutex + `i32` payload; cooperative `lock()` |
+| `Mutex<T>` (Copy payload) | ⚠️ partial | Byte-copy payload + sample scratch |
+| `OwnedMutex<T>` | ✅ Clone+Drop runtime-backed | `clone_into` get, drop on set/free |
+| `RwLockI32` | ✅ runtime-backed | pthread rwlock + `i32` payload; cooperative read/write acquire |
+| `RwLock<T>` (Copy payload) | ⚠️ partial | Byte-copy payload + sample scratch |
+| `OwnedRwLock<T>` | ✅ Clone+Drop runtime-backed | `clone_into` get, drop on set/free |
+| `SemaphoreI32` | ✅ runtime-backed | i32 counting semaphore + cooperative acquire/release |
+| `Semaphore` | ✅ runtime-backed | i64 permits, runtime mutex, explicit permit release |
+| TCP listener / stream (line-oriented) | ⚠️ partial | Nonblocking sockets + cooperative accept/connect/read/write; 4 KiB lines, no byte buffers/timeouts |
+| UDP datagram (line-oriented) | ⚠️ partial | Nonblocking `send_to`/`recv_from`; 4 KiB payloads, no byte buffers/timeouts |
+| Unix-domain sockets | ⚠️ partial | Nonblocking listener/stream + cooperative accept/connect/read/write; no byte buffers/timeouts |
+| Filesystem (line-oriented) | ⚠️ partial | Cooperative open/read-line/write-line/close; 4 KiB buffers, no byte APIs |
+| Process spawn / stdio | ⚠️ partial | fork/exec + nonblocking piped stdin/stdout + waitpid; no stderr/PTY/signals |
+| `spawn_blocking` | ❌ blocked | First-class function values fail in codegen |
+| Task-local storage | ❌ blocked | No per-task map/heap storage |
+| `tracing` / instrumentation | ❌ blocked | No macro system or subscriber layer |
+| Stable cross-module async ABI | ✅ partially | Opaque handle protocol exists; library-level handles now work |
+
+## Evidence
+
+### Task handles work
+
+`libs/saqima-network/src/network.sqi` has 102 passing tests, including:
+
+```text
+test network::join2_works ... ok
+test network::join3_works ... ok
+test network::select3_join_i32_picks_first ... ok
+test network::join_set_i32_variadic ... ok
+test network::select_set_i32_variadic ... ok
+test network::join_set_i32_empty ... ok
+test network::join_set_generic_variadic ... ok
+test network::select_set_generic_variadic ... ok
+test network::join_set_generic_empty ... ok
+test network::join_handle_method_works ... ok
+test network::join_task_works ... ok
+test network::join_timeout_expires ... ok
+test network::join_timeout_returns_value ... ok
+test network::mpsc_i32_concurrent ... ok
+test network::mpsc_i32_timeout ... ok
+test network::mpsc_generic_i32 ... ok
+test network::mpsc_generic_struct ... ok
+test network::owned_mpsc_drop_on_free ... ok
+test network::owned_mpsc_recv_noncopy ... ok
+test network::owned_mpsc_closed_send_drops ... ok
+test network::owned_broadcast_clone_drop ... ok
+test network::owned_broadcast_two_receivers ... ok
+test network::owned_watch_clone_drop ... ok
+test network::owned_mutex_set_drop ... ok
+test network::owned_mutex_get_into_sync ... ok
+test network::owned_rwlock_set_drop ... ok
+test network::oneshot_i32_split ... ok
+test network::interval_i32_ticks ... ok
+test network::mutex_i32_concurrent ... ok
+test network::mutex_generic_i32 ... ok
+test network::mutex_generic_blocking ... ok
+test network::mutex_generic_struct ... ok
+test network::mutex_generic_concurrent ... ok
+test network::rwlock_i32_concurrent ... ok
+test network::rwlock_generic_i32 ... ok
+test network::rwlock_generic_struct ... ok
+test network::rwlock_generic_concurrent ... ok
+test network::semaphore_i32_concurrent ... ok
+test network::semaphore_generic_basic ... ok
+test network::semaphore_generic_async ... ok
+test network::semaphore_generic_concurrent ... ok
+test network::broadcast_i32_two_receivers ... ok
+test network::broadcast_generic_i32 ... ok
+test network::broadcast_generic_struct ... ok
+test network::watch_i32_latest ... ok
+test network::watch_generic_i32 ... ok
+test network::tcp_loopback_line ... ok
+test network::tcp_try_accept_empty ... ok
+test network::udp_try_recv_empty ... ok
+test network::udp_loopback_line ... ok
+test network::udp_reply_line ... ok
+test network::fs_write_read_lines ... ok
+test network::fs_exists_and_remove ... ok
+test network::fs_open_missing ... ok
+test network::unix_try_accept_empty ... ok
+test network::unix_loopback_line ... ok
+test network::unix_missing_connect ... ok
+test network::process_echo_line ... ok
+test network::process_cat_stdin_line ... ok
+test network::process_missing_program ... ok
+test network::string_helpers_work ... ok
+test network::watch_generic_struct ... ok
+test network::select2_recv_i32_picks_ready ... ok
+test network::select2_join_i32_picks_first ... ok
+test network::try_join2_i32_becomes_ready ... ok
+test network::task_result_into_works ... ok
+test network::timeout_completes ... ok
+test network::timeout_expires ... ok
+test network::timeout_into_struct ... ok
+test network::task_is_finished_eventually ... ok
+test network::abort_handle_works ... ok
+test network::spawn_double_handle_works ... ok
+test result: ok. 102 passed; 0 failed; 0 cached
+```
+
+### Cross-module channels, broadcast/watch and select work
+
+The example project spawns a producer/consumer pair over `channel_i32`, two
+tasks incrementing a shared `mutex_i32`, two writers on `rwlock_i32`, three
+workers sharing a `semaphore_i32`, exercises broadcast/watch/select, runs
+join3/select3, dynamic `JoinSetI32` and generic `JoinSet<T>` join/select, a
+generic task timeout, loopback TCP/UDP/Unix line round-trips, a child-process
+stdio round-trip and writes/reads a temporary file:
+
+```text
+mpsc total:
+42
+mpsc<T>:
+42
+mpsc<Msg>:
+42
+mutex total:
+200
+mutex<T>:
+200
+rwlock total:
+200
+rwlock<T>:
+200
+semaphore count:
+2
+try_join2:
+42
+timeout<T>:
+42
+broadcast:
+42
+broadcast<T>:
+42
+watch:
+2
+watch<T>:
+42
+tcp line:
+1
+udp line:
+1
+unix line:
+1
+process line:
+1
+fs line:
+1
+exit code: 0
+```
+
+### Cross-module generic async works
+
+A two-module project with `JoinHandle<T>` in `network_lib` and the application in
+`app.main` builds and runs:
+
+```text
+$ saq build . --run --output ./app_method
+...
+42
+exit code: 0
+```
+
+The same works with the free function form:
+
+```text
+$ saq build . --run --output ./app_generic
+...
+42
+exit code: 0
+```
+
+The old failure was:
+
+```text
+error: use of undefined value '%bb0'
+```
+
+Root cause: imported generic async functions are monomorphized as
+`imported_<module>_<function>__<types>` under the defining module, while the IR
+call recorded the calling module. `async_call_info` therefore did not find the
+async definition and emitted a direct call instead of the `_create/_poll/
+_result/_destroy` state-machine protocol. `async_call_target` now resolves the
+real module/name and the correct symbols are used.
+
+## Remaining blockers
+
+### 1. Mutable arrays / heap collections
+
+```text
+Error[SAQ1009]: cannot assign to an immutable or non-place expression
+```
+
+Without array element assignment there is no user-owned channel queue, ring
+buffer or byte buffer. The runtime now owns i32/Copy and callback-managed
+non-Copy queues, but there is no user-facing `Box`/`Vec`. This still blocks
+user-owned buffers, task-local maps and generic collections.
+
+### 2. Synchronization
+
+No user-facing atomics. The runtime provides pthread-backed i32 primitives,
+Copy-payload channels/sync, Clone+Drop owned channels/sync and a general i64
+`Semaphore`; user-defined shared state still needs a heap/interior-mutability
+layer.
+
+### 3. Timer and reactor
+
+`sleep_ms`/`sleep_ns` now poll CLOCK_REALTIME and yield, so a wall-clock sleep
+exists. There is still no timer wheel or reactor, and `interval`/`timeout` need
+a timer queue plus task racing. epoll/kqueue/IOCP is still absent.
+
+### 4. Async I/O surface
+
+The runtime has line-oriented TCP, UDP, Unix-domain socket, filesystem and child
+process stdio layers, but no user-facing byte buffers or pointer arithmetic.
+Network I/O has no timeout or half-close support, and child processes have no
+stderr capture, PTY or signal API.
+
+### 5. Combinators and safety
+
+No `Future` trait or user-defined futures; only fixed `select2_*`/`join2`/
+`try_join2_i32`. `Send` checking exists, but `Sync` checking, structured
+concurrency and variadic `select!`/`join!` are still missing. `spawn` requires a
+direct async function call.
+
+## Roadmap
+
+| Phase | Deliverable | Status |
+|---|---|---|
+| P0 | Runtime facade, yield/sleep_ticks, concrete spawn patterns, tests, docs | done |
+| P1 | Surface `Task<T>`, `JoinHandle<T>`, generic join/abort, cross-module generic async | done |
+| P2 | Runtime-backed i32 mpsc/mutex/rwlock/semaphore/broadcast/watch; generic channels/sync | partial: i32 primitives + split oneshot + Copy mpsc<T>/broadcast<T>/watch<T>/Mutex<T>/RwLock<T> |
+| P3 | Timer wheel + reactor + async TCP/UDP/Unix/fs/process | partial: polling `sleep_ms`, channel timeout, bounded `interval_i32`, line TCP/UDP/Unix/fs and piped child stdio; reactor/PTY/signals blocked |
+| P4 | `Future`/variadic `select!`/`join!`, `Sync`, structured concurrency | partial: fixed select/join + generic `JoinSet<T>` arbitrary-count collection + generic task timeout; macros/arbitrary futures blocked |
+
+## Bottom line
+
+P0, P1, split/oneshot channels, Copy-payload `mpsc<T>`/`broadcast<T>`/
+`watch<T>`/`Mutex<T>`/`RwLock<T>`, i32 mpsc/mutex/rwlock/semaphore/broadcast/
+watch, fixed select/join (two and three tasks), dynamic `JoinSetI32` and generic
+`JoinSet<T>` arbitrary-count collections, generic task timeouts, polling timers,
+bounded interval, line-oriented TCP/UDP/Unix layers, line-oriented filesystem
+handles, piped child processes, non-Copy mpsc/broadcast/watch/mutex/rwlock and a
+general i64 `Semaphore` are implemented, tested and documented. A feature-complete
+Tokio port is still not possible in Saqima v0.1 alone: permit Drop RAII, a timer
+wheel, arbitrary-future timeout, macro `join!`/`select!` and process
+PTY/signals/stderr require P2–P4 compiler/runtime work.

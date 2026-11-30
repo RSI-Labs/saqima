@@ -10,11 +10,11 @@ use std::time::{Duration, Instant};
 
 use saqima_cas::{CasError, ContentAddressedStore};
 use saqima_common::{
-    ActionPriority, ActionRequirements, ContentHash, WorkerPressure, WorkerResources,
+    hash_bytes, ActionPriority, ActionRequirements, ContentHash, WorkerPressure, WorkerResources,
 };
 use saqima_db::{
-    ActionRecord, ClaimReport, ClientKind, ClientModuleRecord, ClientPackageRecord,
-    ModuleReference, PackageReference,
+    ActionRecord, ArtifactRecord, ArtifactVariantRecord, ClaimReport, ClientKind,
+    ClientModuleRecord, ClientPackageRecord, ModuleReference, PackageReference,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -37,6 +37,8 @@ pub enum ClientError {
     Timeout(String),
     #[error("remote action `{0}` finished without an artifact")]
     RemoteArtifactMissing(String),
+    #[error("artifact digest mismatch: expected {expected}, computed {actual}")]
+    DigestMismatch { expected: String, actual: String },
 }
 
 impl From<ureq::Error> for ClientError {
@@ -57,6 +59,10 @@ pub struct ClientConfig {
     pub kind: ClientKind,
     pub root_path: PathBuf,
     pub endpoint: Option<String>,
+    pub same_host: bool,
+    pub outbound_only: bool,
+    pub sandbox: String,
+    pub mounted_paths: Vec<saqima_db::ClientPathMapping>,
 }
 
 impl ClientConfig {
@@ -66,16 +72,48 @@ impl ClientConfig {
             kind: ClientKind::Native,
             root_path: root_path.into(),
             endpoint: None,
+            same_host: true,
+            outbound_only: false,
+            sandbox: "none".to_string(),
+            mounted_paths: Vec::new(),
         }
     }
 
     pub fn with_kind(mut self, kind: ClientKind) -> Self {
         self.kind = kind;
+        self.same_host = kind != ClientKind::Remote;
         self
     }
 
     pub fn with_endpoint(mut self, endpoint: impl Into<String>) -> Self {
         self.endpoint = Some(endpoint.into());
+        self
+    }
+
+    pub fn with_same_host(mut self, same_host: bool) -> Self {
+        self.same_host = same_host;
+        self
+    }
+
+    pub fn with_outbound_only(mut self, outbound_only: bool) -> Self {
+        self.outbound_only = outbound_only;
+        self
+    }
+
+    pub fn with_sandbox(mut self, sandbox: impl Into<String>) -> Self {
+        self.sandbox = sandbox.into();
+        self
+    }
+
+    pub fn with_mount(
+        mut self,
+        host_path: impl Into<String>,
+        client_path: impl Into<String>,
+    ) -> Self {
+        self.mounted_paths.push(saqima_db::ClientPathMapping {
+            host_path: host_path.into(),
+            client_path: client_path.into(),
+        });
         self
     }
 }
@@ -102,6 +140,78 @@ pub struct ArtifactMetadata {
     pub created_at: i64,
     pub last_used: i64,
     pub recompute_cost_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactAvailability {
+    pub content_hash: String,
+    pub available: bool,
+    #[serde(default)]
+    pub artifact: Option<ArtifactRecord>,
+    #[serde(default)]
+    pub variants: Vec<ArtifactVariantRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageAvailability {
+    pub name: String,
+    pub version: String,
+    pub clients: u64,
+    pub ready: bool,
+    #[serde(default)]
+    pub missing: Vec<String>,
+    #[serde(default)]
+    pub source: Option<ArtifactAvailability>,
+    #[serde(default)]
+    pub interface: Option<ArtifactAvailability>,
+    #[serde(default)]
+    pub binary: Option<ArtifactAvailability>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PackagePrepareOptions {
+    #[serde(default)]
+    pub registry_url: Option<String>,
+    #[serde(default)]
+    pub download_strategy: Option<String>,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub optimization: Option<String>,
+    #[serde(default)]
+    pub compiler_version: Option<String>,
+    #[serde(default)]
+    pub abi_version: Option<u32>,
+    #[serde(default)]
+    pub action_key: Option<String>,
+    /// Worker `ActionSpec` JSON. Required when the binary is missing.
+    #[serde(default)]
+    pub payload: Option<String>,
+    #[serde(default)]
+    pub requirements: ActionRequirements,
+    #[serde(default)]
+    pub priority: Option<String>,
+    #[serde(default)]
+    pub callback_url: Option<String>,
+    #[serde(default)]
+    pub callback_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackagePrepareResult {
+    pub state: String,
+    #[serde(default)]
+    pub action_key: Option<String>,
+    #[serde(default)]
+    pub outcome: Option<String>,
+    #[serde(default)]
+    pub availability: Option<PackageAvailability>,
+    #[serde(default)]
+    pub downloaded: usize,
+    #[serde(default)]
+    pub selected: usize,
+    #[serde(default)]
+    pub fetch_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +269,70 @@ pub trait GlobalManager {
         _kind: &str,
     ) -> Result<Option<ArtifactMetadata>, ClientError> {
         Ok(None)
+    }
+
+    /// Publish an artifact with target/optimization/compiler metadata.
+    fn put_artifact_with_variant(
+        &self,
+        hash: &ContentHash,
+        bytes: &[u8],
+        kind: &str,
+        recompute_cost_ms: u64,
+        action_key: Option<&str>,
+        _variant: &ArtifactVariantRecord,
+    ) -> Result<(), ClientError> {
+        self.put_artifact_with_key(hash, bytes, kind, recompute_cost_ms, action_key)
+    }
+
+    /// Select a variant by action key and platform/profile metadata.
+    fn find_artifact_variant_by_action_key(
+        &self,
+        _action_key: &str,
+        _kind: &str,
+        _target: Option<&str>,
+        _optimization: Option<&str>,
+        _compiler_version: Option<&str>,
+        _abi_version: Option<u32>,
+    ) -> Result<Option<ArtifactVariantRecord>, ClientError> {
+        Ok(None)
+    }
+
+    /// Metadata variants recorded for an object digest.
+    fn artifact_variants(
+        &self,
+        _content_hash: &str,
+    ) -> Result<Vec<ArtifactVariantRecord>, ClientError> {
+        Ok(Vec::new())
+    }
+
+    /// Record that `from_artifact` was built from `to_artifact`.
+    fn add_artifact_dependency(
+        &self,
+        _from_artifact: &str,
+        _to_artifact: &str,
+    ) -> Result<(), ClientError> {
+        Err(ClientError::Transport(
+            "artifact dependencies are not supported by this manager".to_string(),
+        ))
+    }
+
+    fn artifact_dependencies(&self, _artifact_id: &str) -> Result<Vec<String>, ClientError> {
+        Ok(Vec::new())
+    }
+
+    fn artifact_dependents(&self, _artifact_id: &str) -> Result<Vec<String>, ClientError> {
+        Ok(Vec::new())
+    }
+
+    fn list_artifacts(&self, _limit: u32) -> Result<Vec<ArtifactRecord>, ClientError> {
+        Ok(Vec::new())
+    }
+
+    /// Explicitly release a client registration and all of its roots.
+    fn remove_client(&self, _client_id: &str) -> Result<bool, ClientError> {
+        Err(ClientError::Transport(
+            "client removal is not supported by this manager".to_string(),
+        ))
     }
 
     /// Add a lease root for an artifact.
@@ -295,6 +469,16 @@ pub trait GlobalManager {
         ))
     }
 
+    fn preempt_action(
+        &self,
+        _action_key: &str,
+        _worker_id: &str,
+    ) -> Result<ActionRecord, ClientError> {
+        Err(ClientError::Transport(
+            "action preemption is not supported by this manager".to_string(),
+        ))
+    }
+
     fn complete_action(
         &self,
         _action_key: &str,
@@ -311,10 +495,20 @@ pub trait GlobalManager {
 }
 
 /// HTTP implementation backed by the global manager REST API.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HttpGlobalManager {
     base_url: String,
     token: Option<String>,
+}
+
+impl std::fmt::Debug for HttpGlobalManager {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HttpGlobalManager")
+            .field("base_url", &self.base_url)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 impl HttpGlobalManager {
@@ -366,6 +560,66 @@ impl HttpGlobalManager {
         });
         let response = ureq::post(&self.url(&format!("/v1/clients/{client_id}/packages")))
             .send_json(payload)?;
+        Ok(response.into_json()?)
+    }
+
+    /// Report a package reference including the exact binary variant requested
+    /// by the client.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_client_package_with_artifacts(
+        &self,
+        client_id: &str,
+        name: &str,
+        version: &str,
+        source: &str,
+        source_hash: Option<&str>,
+        interface_hash: Option<&str>,
+        binary_hash: Option<&str>,
+        target: &str,
+        optimization: &str,
+        compiler_version: &str,
+        abi_version: u32,
+        action_key: Option<&str>,
+    ) -> Result<ClientPackageRecord, ClientError> {
+        let payload = serde_json::json!({
+            "name": name,
+            "version": version,
+            "source": source,
+            "source_hash": source_hash,
+            "interface_hash": interface_hash,
+            "binary_hash": binary_hash,
+            "target": target,
+            "optimization": optimization,
+            "compiler_version": compiler_version,
+            "abi_version": abi_version,
+            "action_key": action_key,
+        });
+        let response = ureq::post(&self.url(&format!("/v1/clients/{client_id}/packages")))
+            .send_json(payload)?;
+        Ok(response.into_json()?)
+    }
+
+    pub fn package_artifacts(
+        &self,
+        name: &str,
+        version: &str,
+    ) -> Result<PackageAvailability, ClientError> {
+        let response =
+            ureq::get(&self.url(&format!("/v1/packages/{name}/{version}/artifacts"))).call()?;
+        Ok(response.into_json()?)
+    }
+
+    pub fn prepare_package(
+        &self,
+        client_id: &str,
+        name: &str,
+        version: &str,
+        options: &PackagePrepareOptions,
+    ) -> Result<PackagePrepareResult, ClientError> {
+        let response = ureq::post(&self.url(&format!(
+            "/v1/clients/{client_id}/packages/{name}/{version}/prepare"
+        )))
+        .send_json(options)?;
         Ok(response.into_json()?)
     }
 
@@ -439,6 +693,10 @@ impl GlobalManager for HttpGlobalManager {
             "kind": config.kind,
             "endpoint": config.endpoint,
             "root_path": config.root_path.to_string_lossy(),
+            "same_host": config.same_host,
+            "outbound_only": config.outbound_only,
+            "sandbox": config.sandbox,
+            "mounted_paths": config.mounted_paths,
         });
         let response = ureq::post(&self.url("/v1/clients")).send_json(payload)?;
         Ok(response.into_json()?)
@@ -469,6 +727,13 @@ impl GlobalManager for HttpGlobalManager {
         let response = ureq::get(&self.url(&format!("/v1/artifacts/{}", hash.to_hex()))).call()?;
         let mut bytes = Vec::new();
         response.into_reader().read_to_end(&mut bytes)?;
+        let actual = ContentHash::new(hash_bytes(&bytes));
+        if actual != *hash {
+            return Err(ClientError::DigestMismatch {
+                expected: hash.to_hex(),
+                actual: actual.to_hex(),
+            });
+        }
         Ok(bytes)
     }
 
@@ -519,6 +784,140 @@ impl GlobalManager for HttpGlobalManager {
             Err(ureq::Error::Status(404, _)) => Ok(None),
             Err(error) => Err(error.into()),
         }
+    }
+
+    fn put_artifact_with_variant(
+        &self,
+        hash: &ContentHash,
+        bytes: &[u8],
+        kind: &str,
+        recompute_cost_ms: u64,
+        action_key: Option<&str>,
+        variant: &ArtifactVariantRecord,
+    ) -> Result<(), ClientError> {
+        let url = self.url(&format!("/v1/artifacts/{}", hash.to_hex()));
+        let mut request = ureq::put(&url)
+            .query("kind", kind)
+            .query("recompute_cost_ms", &recompute_cost_ms.to_string());
+        if let Some(action_key) = action_key {
+            request = request.query("action_key", action_key);
+        }
+        if !variant.target.is_empty() {
+            request = request.query("target", &variant.target);
+        }
+        if !variant.optimization.is_empty() {
+            request = request.query("optimization", &variant.optimization);
+        }
+        if !variant.compiler_version.is_empty() {
+            request = request.query("compiler_version", &variant.compiler_version);
+        }
+        if variant.abi_version != 0 {
+            request = request.query("abi_version", &variant.abi_version.to_string());
+        }
+        if let Some(interface_hash) = &variant.interface_hash {
+            request = request.query("interface_hash", interface_hash);
+        }
+        if let Some(source_hash) = &variant.source_hash {
+            request = request.query("source_hash", source_hash);
+        }
+        request.send_bytes(bytes)?;
+        Ok(())
+    }
+
+    fn find_artifact_variant_by_action_key(
+        &self,
+        action_key: &str,
+        kind: &str,
+        target: Option<&str>,
+        optimization: Option<&str>,
+        compiler_version: Option<&str>,
+        abi_version: Option<u32>,
+    ) -> Result<Option<ArtifactVariantRecord>, ClientError> {
+        let mut request =
+            ureq::get(&self.url(&format!("/v1/artifact-variants/by-action/{action_key}")))
+                .query("kind", kind);
+        if let Some(target) = target {
+            request = request.query("target", target);
+        }
+        if let Some(optimization) = optimization {
+            request = request.query("optimization", optimization);
+        }
+        if let Some(compiler_version) = compiler_version {
+            request = request.query("compiler_version", compiler_version);
+        }
+        if let Some(abi_version) = abi_version {
+            request = request.query("abi_version", &abi_version.to_string());
+        }
+        match request.call() {
+            Ok(response) => Ok(Some(response.into_json()?)),
+            Err(ureq::Error::Status(404, _)) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn artifact_variants(
+        &self,
+        content_hash: &str,
+    ) -> Result<Vec<ArtifactVariantRecord>, ClientError> {
+        let response =
+            ureq::get(&self.url(&format!("/v1/artifacts/{content_hash}/variants"))).call()?;
+        Ok(response.into_json()?)
+    }
+
+    fn add_artifact_dependency(
+        &self,
+        from_artifact: &str,
+        to_artifact: &str,
+    ) -> Result<(), ClientError> {
+        let payload = serde_json::json!({
+            "from_artifact": from_artifact,
+            "to_artifact": to_artifact,
+        });
+        ureq::post(&self.url("/v1/artifact-deps")).send_json(payload)?;
+        Ok(())
+    }
+
+    fn artifact_dependencies(&self, artifact_id: &str) -> Result<Vec<String>, ClientError> {
+        let response =
+            ureq::get(&self.url(&format!("/v1/artifact-deps/{artifact_id}/deps"))).call()?;
+        let value: serde_json::Value = response.into_json()?;
+        Ok(value["deps"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    fn artifact_dependents(&self, artifact_id: &str) -> Result<Vec<String>, ClientError> {
+        let response =
+            ureq::get(&self.url(&format!("/v1/artifact-deps/{artifact_id}/dependents"))).call()?;
+        let value: serde_json::Value = response.into_json()?;
+        Ok(value["dependents"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    fn list_artifacts(&self, limit: u32) -> Result<Vec<ArtifactRecord>, ClientError> {
+        let response = ureq::get(&self.url("/v1/artifacts"))
+            .query("limit", &limit.to_string())
+            .call()?;
+        Ok(response.into_json()?)
+    }
+
+    fn remove_client(&self, client_id: &str) -> Result<bool, ClientError> {
+        let response = ureq::delete(&self.url(&format!("/v1/clients/{client_id}"))).call()?;
+        let value: serde_json::Value = response.into_json()?;
+        Ok(value["roots_released"].is_number())
     }
 
     fn add_lease(
@@ -727,6 +1126,20 @@ impl GlobalManager for HttpGlobalManager {
         Ok(response.into_json()?)
     }
 
+    fn preempt_action(
+        &self,
+        action_key: &str,
+        worker_id: &str,
+    ) -> Result<ActionRecord, ClientError> {
+        let payload = serde_json::json!({ "worker_id": worker_id });
+        let response = self
+            .authorize(ureq::post(
+                &self.url(&format!("/v1/actions/{action_key}/preempt")),
+            ))
+            .send_json(payload)?;
+        Ok(response.into_json()?)
+    }
+
     fn complete_action(
         &self,
         action_key: &str,
@@ -810,7 +1223,7 @@ impl LocalCache {
     }
 
     pub fn get(&self, hash: &ContentHash) -> Result<Vec<u8>, ClientError> {
-        Ok(self.store.get(hash)?)
+        Ok(self.store.get_verified(hash)?)
     }
 
     pub fn contains(&self, hash: &ContentHash) -> bool {
@@ -899,5 +1312,38 @@ mod tests {
     fn url_joining_is_stable() {
         let manager = HttpGlobalManager::new("http://localhost:7878/");
         assert_eq!(manager.url("/v1/stats"), "http://localhost:7878/v1/stats");
+    }
+
+    #[test]
+    fn debug_output_redacts_the_bearer_token() {
+        let manager = HttpGlobalManager::with_token("http://localhost:7878", "secret");
+        let debug = format!("{manager:?}");
+        assert!(!debug.contains("secret"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+    }
+
+    #[test]
+    fn downloaded_artifacts_are_verified_against_their_digest() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let expected = ContentHash::new(hash_bytes(b"good bytes"));
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad")
+                .unwrap();
+        });
+        let manager = HttpGlobalManager::new(format!("http://{address}"));
+        let error = manager.get_artifact(&expected).unwrap_err();
+        server.join().unwrap();
+        assert!(
+            matches!(error, ClientError::DigestMismatch { .. }),
+            "{error}"
+        );
     }
 }

@@ -1,0 +1,481 @@
+--- a/crates/saqima-codegen-llvm/runtime/tasks.c
++++ b/crates/saqima-codegen-llvm/runtime/tasks.c
+@@ -35,6 +35,8 @@
+ #include <poll.h>
+ #include <sys/socket.h>
+ #include <sys/un.h>
++#include <sys/wait.h>
++#include <signal.h>
+ 
+ #define SAQ_MAX_WORKERS 16
+ #define SAQ_QUEUE_CAPACITY 4096
+@@ -2594,3 +2596,290 @@
+ void saq_unix_stream_free(uint64_t handle) {
+     saq_tcp_stream_free(handle);
+ }
++
++
++/* ------------------------------------------------------------------------- */
++/* Child processes: pipes + nonblocking stdio + waitpid.                     */
++/* ------------------------------------------------------------------------- */
++
++typedef struct {
++    pid_t pid;
++    int stdin_fd;
++    int stdout_fd;
++    int reaped;
++    int status;
++    size_t line_len;
++    char line[SAQ_TCP_BUFFER];
++    size_t out_off;
++    size_t out_len;
++    char out[SAQ_TCP_BUFFER];
++} saq_process;
++
++static char **saq_process_argv(const char *program, const char *args) {
++    size_t cap = 16;
++    size_t count = 0;
++    char **argv = malloc(cap * sizeof(char *));
++    if (!argv) {
++        abort();
++    }
++    size_t program_len = strlen(program);
++    argv[count] = malloc(program_len + 1);
++    if (!argv[count]) {
++        abort();
++    }
++    memcpy(argv[count], program, program_len + 1);
++    count += 1;
++    const char *cursor = args ? args : "";
++    while (*cursor) {
++        while (*cursor == ' ' || *cursor == '\t' || *cursor == '\n') {
++            cursor += 1;
++        }
++        if (!*cursor) {
++            break;
++        }
++        const char *start = cursor;
++        while (*cursor && *cursor != ' ' && *cursor != '\t' && *cursor != '\n') {
++            cursor += 1;
++        }
++        size_t length = (size_t)(cursor - start);
++        if (count + 1 >= cap) {
++            cap *= 2;
++            char **resized = realloc(argv, cap * sizeof(char *));
++            if (!resized) {
++                abort();
++            }
++            argv = resized;
++        }
++        argv[count] = malloc(length + 1);
++        if (!argv[count]) {
++            abort();
++        }
++        memcpy(argv[count], start, length);
++        argv[count][length] = '\0';
++        count += 1;
++    }
++    argv[count] = NULL;
++    return argv;
++}
++
++static void saq_process_argv_free(char **argv) {
++    if (!argv) {
++        return;
++    }
++    for (size_t i = 0; argv[i]; i++) {
++        free(argv[i]);
++    }
++    free(argv);
++}
++
++uint64_t saq_process_spawn(const char *program, const char *args) {
++    if (!program || !program[0]) {
++        return 0;
++    }
++    int stdin_pipe[2];
++    int stdout_pipe[2];
++    if (pipe(stdin_pipe) != 0) {
++        return 0;
++    }
++    if (pipe(stdout_pipe) != 0) {
++        close(stdin_pipe[0]);
++        close(stdin_pipe[1]);
++        return 0;
++    }
++    char **argv = saq_process_argv(program, args);
++    pid_t pid = fork();
++    if (pid < 0) {
++        close(stdin_pipe[0]);
++        close(stdin_pipe[1]);
++        close(stdout_pipe[0]);
++        close(stdout_pipe[1]);
++        saq_process_argv_free(argv);
++        return 0;
++    }
++    if (pid == 0) {
++        close(stdin_pipe[1]);
++        close(stdout_pipe[0]);
++        dup2(stdin_pipe[0], STDIN_FILENO);
++        dup2(stdout_pipe[1], STDOUT_FILENO);
++        close(stdin_pipe[0]);
++        close(stdout_pipe[1]);
++        execvp(program, argv);
++        _exit(127);
++    }
++    saq_process_argv_free(argv);
++    close(stdin_pipe[0]);
++    close(stdout_pipe[1]);
++    saq_tcp_set_nonblocking(stdin_pipe[1]);
++    saq_tcp_set_nonblocking(stdout_pipe[0]);
++    saq_process *process = calloc(1, sizeof(*process));
++    if (!process) {
++        abort();
++    }
++    process->pid = pid;
++    process->stdin_fd = stdin_pipe[1];
++    process->stdout_fd = stdout_pipe[0];
++    return (uint64_t)(uintptr_t)process;
++}
++
++int32_t saq_process_pid(uint64_t handle) {
++    saq_process *process = (saq_process *)(uintptr_t)handle;
++    return process ? (int32_t)process->pid : 0;
++}
++
++int32_t saq_process_try_read_line(uint64_t handle) {
++    saq_process *process = (saq_process *)(uintptr_t)handle;
++    if (!process || process->stdout_fd < 0) {
++        return 2;
++    }
++    size_t budget = 256;
++    while (budget-- > 0 && process->line_len < sizeof(process->line) - 1) {
++        char byte = 0;
++        ssize_t read_count = read(process->stdout_fd, &byte, 1);
++        if (read_count == 1) {
++            if (byte == '\n') {
++                process->line[process->line_len] = '\0';
++                process->line_len = 0;
++                return 1;
++            }
++            if (byte != '\r') {
++                process->line[process->line_len++] = byte;
++            }
++            continue;
++        }
++        if (read_count == 0) {
++            if (process->line_len > 0) {
++                process->line[process->line_len] = '\0';
++                process->line_len = 0;
++                return 1;
++            }
++            return 2;
++        }
++        if (errno == EINTR) {
++            continue;
++        }
++        if (errno == EAGAIN || errno == EWOULDBLOCK) {
++            if (process->line_len > 0) {
++                process->line[process->line_len] = '\0';
++                process->line_len = 0;
++                return 1;
++            }
++            return 0;
++        }
++        return 2;
++    }
++    if (process->line_len >= sizeof(process->line) - 1) {
++        process->line[process->line_len] = '\0';
++        process->line_len = 0;
++        return 1;
++    }
++    return 0;
++}
++
++const char *saq_process_line(uint64_t handle) {
++    saq_process *process = (saq_process *)(uintptr_t)handle;
++    return process ? process->line : "";
++}
++
++int32_t saq_process_flush(uint64_t handle) {
++    saq_process *process = (saq_process *)(uintptr_t)handle;
++    if (!process || process->stdin_fd < 0) {
++        return -1;
++    }
++    while (process->out_off < process->out_len) {
++        ssize_t written = write(process->stdin_fd, process->out + process->out_off,
++                                process->out_len - process->out_off);
++        if (written > 0) {
++            process->out_off += (size_t)written;
++            continue;
++        }
++        if (written < 0 && errno == EINTR) {
++            continue;
++        }
++        if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
++            return 0;
++        }
++        return -1;
++    }
++    process->out_off = 0;
++    process->out_len = 0;
++    return 1;
++}
++
++int32_t saq_process_write_line(uint64_t handle, const char *line) {
++    saq_process *process = (saq_process *)(uintptr_t)handle;
++    if (!process || process->stdin_fd < 0) {
++        return -1;
++    }
++    if (process->out_off < process->out_len) {
++        return saq_process_flush(handle);
++    }
++    size_t length = line ? strlen(line) : 0;
++    if (length > sizeof(process->out) - 1) {
++        length = sizeof(process->out) - 1;
++    }
++    if (length > 0) {
++        memcpy(process->out, line, length);
++    }
++    process->out[length] = '\n';
++    process->out_len = length + 1;
++    process->out_off = 0;
++    return saq_process_flush(handle);
++}
++
++void saq_process_close_stdin(uint64_t handle) {
++    saq_process *process = (saq_process *)(uintptr_t)handle;
++    if (!process) {
++        return;
++    }
++    if (process->stdin_fd >= 0) {
++        close(process->stdin_fd);
++        process->stdin_fd = -1;
++    }
++}
++
++int32_t saq_process_try_wait_into(uint64_t handle, int32_t *out) {
++    saq_process *process = (saq_process *)(uintptr_t)handle;
++    if (!process || !out) {
++        return 0;
++    }
++    if (process->reaped) {
++        *out = process->status;
++        return 1;
++    }
++    int status = 0;
++    pid_t result = waitpid(process->pid, &status, WNOHANG);
++    if (result == 0) {
++        return 0;
++    }
++    if (result < 0) {
++        return -1;
++    }
++    process->reaped = 1;
++    if (WIFEXITED(status)) {
++        process->status = WEXITSTATUS(status);
++    } else if (WIFSIGNALED(status)) {
++        process->status = 128 + WTERMSIG(status);
++    } else {
++        process->status = -1;
++    }
++    *out = process->status;
++    return 1;
++}
++
++void saq_process_free(uint64_t handle) {
++    saq_process *process = (saq_process *)(uintptr_t)handle;
++    if (!process) {
++        return;
++    }
++    if (process->stdin_fd >= 0) {
++        close(process->stdin_fd);
++    }
++    if (process->stdout_fd >= 0) {
++        close(process->stdout_fd);
++    }
++    if (!process->reaped) {
++        kill(process->pid, SIGTERM);
++        waitpid(process->pid, NULL, 0);
++    }
++    free(process);
++}
+--- a/crates/saqima-typeck/src/checker.rs
++++ b/crates/saqima-typeck/src/checker.rs
+@@ -3295,6 +3295,9 @@
+                 }
+                 if name == "joinset_i32_try_select_into" {
+                     return self.check_generic_recv_into("joinset_i32_try_select_into", args, span);
++                }
++                if name == "process_try_wait_into" {
++                    return self.check_generic_recv_into("process_try_wait_into", args, span);
+                 }
+                 if name == "task_abort" {
+                     return self.check_task_abort(args, span);
+@@ -6667,6 +6670,14 @@
+             (vec![Ty::U64], Ty::I32)
+         }
+         "rwlock_generic_unlock" | "rwlock_generic_free" => (vec![Ty::U64], Ty::Unit),
++        "process_spawn" => (vec![Ty::String, Ty::String], Ty::U64),
++        "process_pid" => (vec![Ty::U64], Ty::I32),
++        "process_try_read_line" => (vec![Ty::U64], Ty::I32),
++        "process_line" => (vec![Ty::U64], Ty::String),
++        "process_write" => (vec![Ty::U64, Ty::String], Ty::I32),
++        "process_flush" => (vec![Ty::U64], Ty::I32),
++        "process_close_stdin" => (vec![Ty::U64], Ty::Unit),
++        "process_free" => (vec![Ty::U64], Ty::Unit),
+         "unix_listener_new" => (vec![Ty::String], Ty::U64),
+         "unix_listener_try_accept" => (vec![Ty::U64], Ty::U64),
+         "unix_listener_free" => (vec![Ty::U64], Ty::Unit),
+--- a/crates/saqima-codegen-llvm/src/typed.rs
++++ b/crates/saqima-codegen-llvm/src/typed.rs
+@@ -785,6 +785,15 @@
+              declare i32 @saq_executor_pending()\n\
+              declare i32 @saq_executor_dropped()\n\
+              declare i32 @saq_executor_shutdown()\ndeclare ptr @saq_scope_begin()\ndeclare void @saq_scope_add(ptr, ptr)\ndeclare void @saq_scope_end(ptr)\n\
++             declare i64 @saq_process_spawn(ptr, ptr)\n\
++             declare i32 @saq_process_pid(i64)\n\
++             declare i32 @saq_process_try_read_line(i64)\n\
++             declare ptr @saq_process_line(i64)\n\
++             declare i32 @saq_process_write_line(i64, ptr)\n\
++             declare i32 @saq_process_flush(i64)\n\
++             declare void @saq_process_close_stdin(i64)\n\
++             declare i32 @saq_process_try_wait_into(i64, ptr)\n\
++             declare void @saq_process_free(i64)\n\
+              declare i64 @saq_unix_listener_new(ptr)\n\
+              declare i64 @saq_unix_listener_try_accept(i64)\n\
+              declare void @saq_unix_listener_free(i64)\n\
+@@ -4061,6 +4070,133 @@
+                 ));
+                 Ok(Value::unit())
+             }
++            "process_spawn" => {
++                let program = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing process program".into()))?;
++                let args = values
++                    .get(1)
++                    .ok_or_else(|| CodegenError::Unsupported("missing process args".into()))?;
++                let handle = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {handle} = call i64 @saq_process_spawn(ptr {}, ptr {})\n",
++                    program.operand, args.operand
++                ));
++                Ok(Value {
++                    operand: handle,
++                    ty: Ty::U64,
++                })
++            }
++            "process_pid" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing process handle".into()))?;
++                let pid = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {pid} = call i32 @saq_process_pid(i64 {})\n",
++                    handle.operand
++                ));
++                Ok(Value {
++                    operand: pid,
++                    ty: Ty::I32,
++                })
++            }
++            "process_try_read_line" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing process handle".into()))?;
++                let status = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {status} = call i32 @saq_process_try_read_line(i64 {})\n",
++                    handle.operand
++                ));
++                Ok(Value {
++                    operand: status,
++                    ty: Ty::I32,
++                })
++            }
++            "process_line" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing process handle".into()))?;
++                let line = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {line} = call ptr @saq_process_line(i64 {})\n",
++                    handle.operand
++                ));
++                Ok(Value {
++                    operand: line,
++                    ty: Ty::String,
++                })
++            }
++            "process_write" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing process handle".into()))?;
++                let line = values
++                    .get(1)
++                    .ok_or_else(|| CodegenError::Unsupported("missing process line".into()))?;
++                let status = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {status} = call i32 @saq_process_write_line(i64 {}, ptr {})\n",
++                    handle.operand, line.operand
++                ));
++                Ok(Value {
++                    operand: status,
++                    ty: Ty::I32,
++                })
++            }
++            "process_flush" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing process handle".into()))?;
++                let status = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {status} = call i32 @saq_process_flush(i64 {})\n",
++                    handle.operand
++                ));
++                Ok(Value {
++                    operand: status,
++                    ty: Ty::I32,
++                })
++            }
++            "process_close_stdin" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing process handle".into()))?;
++                self.out.push_str(&format!(
++                    "  call void @saq_process_close_stdin(i64 {})\n",
++                    handle.operand
++                ));
++                Ok(Value::unit())
++            }
++            "process_try_wait_into" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing process handle".into()))?;
++                let out = values.get(1).ok_or_else(|| {
++                    CodegenError::Unsupported("missing process status destination".into())
++                })?;
++                let status = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {status} = call i32 @saq_process_try_wait_into(i64 {}, ptr {})\n",
++                    handle.operand, out.operand
++                ));
++                Ok(Value {
++                    operand: status,
++                    ty: Ty::I32,
++                })
++            }
++            "process_free" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing process handle".into()))?;
++                self.out.push_str(&format!(
++                    "  call void @saq_process_free(i64 {})\n",
++                    handle.operand
++                ));
++                Ok(Value::unit())
++            }
+             "unix_listener_new" => {
+                 let path = values
+                     .first()

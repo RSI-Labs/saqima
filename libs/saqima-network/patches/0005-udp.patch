@@ -1,0 +1,395 @@
+--- a/crates/saqima-codegen-llvm/runtime/tasks.c
++++ b/crates/saqima-codegen-llvm/runtime/tasks.c
+@@ -1906,3 +1906,215 @@
+     }
+     return strcmp(left, right) == 0 ? 1 : 0;
+ }
++
++/* ------------------------------------------------------------------------- */
++/* UDP: opaque nonblocking datagram handles with line payloads.              */
++/* ------------------------------------------------------------------------- */
++
++typedef struct {
++    int fd;
++    int port;
++    char line[SAQ_TCP_BUFFER];
++    char host[64];
++    int peer_port;
++    char out[SAQ_TCP_BUFFER];
++    size_t out_len;
++    struct sockaddr_storage out_addr;
++    socklen_t out_addr_len;
++    int pending;
++} saq_udp_socket;
++
++uint64_t saq_udp_socket_new(const char *host, int32_t port) {
++    struct addrinfo hints;
++    memset(&hints, 0, sizeof(hints));
++    hints.ai_family = AF_UNSPEC;
++    hints.ai_socktype = SOCK_DGRAM;
++    hints.ai_flags = AI_PASSIVE;
++    char service[16];
++    snprintf(service, sizeof(service), "%d", (int)port);
++    const char *node = (host && host[0]) ? host : NULL;
++    struct addrinfo *addresses = NULL;
++    if (getaddrinfo(node, service, &hints, &addresses) != 0) {
++        return 0;
++    }
++    int fd = -1;
++    for (struct addrinfo *address = addresses; address; address = address->ai_next) {
++        fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
++        if (fd < 0) {
++            continue;
++        }
++        int one = 1;
++        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
++        if (bind(fd, address->ai_addr, address->ai_addrlen) == 0) {
++            break;
++        }
++        close(fd);
++        fd = -1;
++    }
++    freeaddrinfo(addresses);
++    if (fd < 0 || saq_tcp_set_nonblocking(fd) != 0) {
++        if (fd >= 0) {
++            close(fd);
++        }
++        return 0;
++    }
++    saq_udp_socket *socket_handle = calloc(1, sizeof(*socket_handle));
++    if (!socket_handle) {
++        abort();
++    }
++    socket_handle->fd = fd;
++    struct sockaddr_storage local;
++    socklen_t local_len = sizeof(local);
++    if (getsockname(fd, (struct sockaddr *)&local, &local_len) == 0) {
++        if (local.ss_family == AF_INET) {
++            socket_handle->port = ntohs(((struct sockaddr_in *)&local)->sin_port);
++        } else if (local.ss_family == AF_INET6) {
++            socket_handle->port = ntohs(((struct sockaddr_in6 *)&local)->sin6_port);
++        }
++    }
++    return (uint64_t)(uintptr_t)socket_handle;
++}
++
++int32_t saq_udp_socket_port(uint64_t handle) {
++    saq_udp_socket *socket_handle = (saq_udp_socket *)(uintptr_t)handle;
++    return socket_handle ? socket_handle->port : 0;
++}
++
++int32_t saq_udp_socket_try_recv(uint64_t handle) {
++    saq_udp_socket *socket_handle = (saq_udp_socket *)(uintptr_t)handle;
++    if (!socket_handle || socket_handle->fd < 0) {
++        return -1;
++    }
++    for (;;) {
++        struct sockaddr_storage peer;
++        socklen_t peer_len = sizeof(peer);
++        ssize_t received = recvfrom(socket_handle->fd, socket_handle->line,
++                                    sizeof(socket_handle->line) - 1, 0,
++                                    (struct sockaddr *)&peer, &peer_len);
++        if (received >= 0) {
++            socket_handle->line[received] = '\0';
++            while (received > 0 &&
++                   (socket_handle->line[received - 1] == '\n' ||
++                    socket_handle->line[received - 1] == '\r')) {
++                socket_handle->line[--received] = '\0';
++            }
++            socket_handle->host[0] = '\0';
++            socket_handle->peer_port = 0;
++            if (getnameinfo((struct sockaddr *)&peer, peer_len,
++                            socket_handle->host, sizeof(socket_handle->host),
++                            NULL, 0, NI_NUMERICHOST) == 0) {
++                if (peer.ss_family == AF_INET) {
++                    socket_handle->peer_port = ntohs(((struct sockaddr_in *)&peer)->sin_port);
++                } else if (peer.ss_family == AF_INET6) {
++                    socket_handle->peer_port = ntohs(((struct sockaddr_in6 *)&peer)->sin6_port);
++                }
++            }
++            return 1;
++        }
++        if (errno == EINTR) {
++            continue;
++        }
++        if (errno == EAGAIN || errno == EWOULDBLOCK) {
++            return 0;
++        }
++        return -1;
++    }
++}
++
++const char *saq_udp_socket_line(uint64_t handle) {
++    saq_udp_socket *socket_handle = (saq_udp_socket *)(uintptr_t)handle;
++    return socket_handle ? socket_handle->line : "";
++}
++
++const char *saq_udp_socket_peer_host(uint64_t handle) {
++    saq_udp_socket *socket_handle = (saq_udp_socket *)(uintptr_t)handle;
++    return socket_handle ? socket_handle->host : "";
++}
++
++int32_t saq_udp_socket_peer_port(uint64_t handle) {
++    saq_udp_socket *socket_handle = (saq_udp_socket *)(uintptr_t)handle;
++    return socket_handle ? socket_handle->peer_port : 0;
++}
++
++int32_t saq_udp_socket_flush(uint64_t handle) {
++    saq_udp_socket *socket_handle = (saq_udp_socket *)(uintptr_t)handle;
++    if (!socket_handle || socket_handle->fd < 0) {
++        return -1;
++    }
++    if (!socket_handle->pending) {
++        return 1;
++    }
++    for (;;) {
++        ssize_t sent = sendto(socket_handle->fd, socket_handle->out,
++                              socket_handle->out_len, 0,
++                              (struct sockaddr *)&socket_handle->out_addr,
++                              socket_handle->out_addr_len);
++        if (sent == (ssize_t)socket_handle->out_len) {
++            socket_handle->pending = 0;
++            socket_handle->out_len = 0;
++            return 1;
++        }
++        if (sent < 0 && errno == EINTR) {
++            continue;
++        }
++        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
++            return 0;
++        }
++        socket_handle->pending = 0;
++        socket_handle->out_len = 0;
++        return -1;
++    }
++}
++
++int32_t saq_udp_socket_send_to(uint64_t handle, const char *host, int32_t port, const char *line) {
++    saq_udp_socket *socket_handle = (saq_udp_socket *)(uintptr_t)handle;
++    if (!socket_handle || socket_handle->fd < 0) {
++        return -1;
++    }
++    if (socket_handle->pending) {
++        return saq_udp_socket_flush(handle);
++    }
++    struct addrinfo hints;
++    memset(&hints, 0, sizeof(hints));
++    hints.ai_family = AF_UNSPEC;
++    hints.ai_socktype = SOCK_DGRAM;
++    char service[16];
++    snprintf(service, sizeof(service), "%d", (int)port);
++    struct addrinfo *addresses = NULL;
++    if (getaddrinfo(host && host[0] ? host : "127.0.0.1", service, &hints, &addresses) != 0) {
++        return -1;
++    }
++    int32_t status = -1;
++    for (struct addrinfo *address = addresses; address; address = address->ai_next) {
++        if (address->ai_addrlen > sizeof(socket_handle->out_addr)) {
++            continue;
++        }
++        size_t length = line ? strlen(line) : 0;
++        if (length >= sizeof(socket_handle->out)) {
++            length = sizeof(socket_handle->out) - 1;
++        }
++        if (length > 0) {
++            memcpy(socket_handle->out, line, length);
++        }
++        socket_handle->out_len = length;
++        memcpy(&socket_handle->out_addr, address->ai_addr, address->ai_addrlen);
++        socket_handle->out_addr_len = address->ai_addrlen;
++        socket_handle->pending = 1;
++        status = saq_udp_socket_flush(handle);
++        break;
++    }
++    freeaddrinfo(addresses);
++    return status;
++}
++
++
++void saq_udp_socket_free(uint64_t handle) {
++    saq_udp_socket *socket_handle = (saq_udp_socket *)(uintptr_t)handle;
++    if (!socket_handle) {
++        return;
++    }
++    if (socket_handle->fd >= 0) {
++        close(socket_handle->fd);
++    }
++    free(socket_handle);
++}
+--- a/crates/saqima-typeck/src/checker.rs
++++ b/crates/saqima-typeck/src/checker.rs
+@@ -6551,6 +6551,15 @@
+         "tcp_stream_write_line" => (vec![Ty::U64, Ty::String], Ty::I32),
+         "tcp_stream_flush" => (vec![Ty::U64], Ty::I32),
+         "tcp_stream_free" => (vec![Ty::U64], Ty::Unit),
++        "udp_socket_new" => (vec![Ty::String, Ty::I32], Ty::U64),
++        "udp_socket_port" => (vec![Ty::U64], Ty::I32),
++        "udp_socket_try_recv" => (vec![Ty::U64], Ty::I32),
++        "udp_socket_line" => (vec![Ty::U64], Ty::String),
++        "udp_socket_peer_host" => (vec![Ty::U64], Ty::String),
++        "udp_socket_peer_port" => (vec![Ty::U64], Ty::I32),
++        "udp_socket_send_to" => (vec![Ty::U64, Ty::String, Ty::I32, Ty::String], Ty::I32),
++        "udp_socket_flush" => (vec![Ty::U64], Ty::I32),
++        "udp_socket_free" => (vec![Ty::U64], Ty::Unit),
+         "str_len" => (vec![Ty::String], Ty::I32),
+         "str_eq" => (vec![Ty::String, Ty::String], Ty::Bool),
+         "assert_eq_i32" => (vec![Ty::I32, Ty::I32], Ty::Unit),
+--- a/crates/saqima-codegen-llvm/src/typed.rs
++++ b/crates/saqima-codegen-llvm/src/typed.rs
+@@ -798,6 +798,15 @@
+              declare void @saq_tcp_stream_free(i64)\n\
+              declare i32 @saq_str_len(ptr)\n\
+              declare i32 @saq_str_eq(ptr, ptr)\n\
++             declare i64 @saq_udp_socket_new(ptr, i32)\n\
++             declare i32 @saq_udp_socket_port(i64)\n\
++             declare i32 @saq_udp_socket_try_recv(i64)\n\
++             declare ptr @saq_udp_socket_line(i64)\n\
++             declare ptr @saq_udp_socket_peer_host(i64)\n\
++             declare i32 @saq_udp_socket_peer_port(i64)\n\
++             declare i32 @saq_udp_socket_send_to(i64, ptr, i32, ptr)\n\
++             declare i32 @saq_udp_socket_flush(i64)\n\
++             declare void @saq_udp_socket_free(i64)\n\
+              declare i64 @saq_mpsc_i32_new()\n\
+              declare i32 @saq_mpsc_i32_send(i64, i32)\n\
+              declare i64 @saq_mpsc_i32_try_recv(i64)\n\
+@@ -4210,6 +4219,140 @@
+                     operand: value,
+                     ty: Ty::Bool,
+                 })
++            }
++            "udp_socket_new" => {
++                let host = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing udp host".into()))?;
++                let port = values
++                    .get(1)
++                    .ok_or_else(|| CodegenError::Unsupported("missing udp port".into()))?;
++                let handle = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {handle} = call i64 @saq_udp_socket_new(ptr {}, i32 {})\n",
++                    host.operand, port.operand
++                ));
++                Ok(Value {
++                    operand: handle,
++                    ty: Ty::U64,
++                })
++            }
++            "udp_socket_port" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing udp socket".into()))?;
++                let port = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {port} = call i32 @saq_udp_socket_port(i64 {})\n",
++                    handle.operand
++                ));
++                Ok(Value {
++                    operand: port,
++                    ty: Ty::I32,
++                })
++            }
++            "udp_socket_try_recv" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing udp socket".into()))?;
++                let status = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {status} = call i32 @saq_udp_socket_try_recv(i64 {})\n",
++                    handle.operand
++                ));
++                Ok(Value {
++                    operand: status,
++                    ty: Ty::I32,
++                })
++            }
++            "udp_socket_line" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing udp socket".into()))?;
++                let line = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {line} = call ptr @saq_udp_socket_line(i64 {})\n",
++                    handle.operand
++                ));
++                Ok(Value {
++                    operand: line,
++                    ty: Ty::String,
++                })
++            }
++            "udp_socket_peer_host" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing udp socket".into()))?;
++                let host = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {host} = call ptr @saq_udp_socket_peer_host(i64 {})\n",
++                    handle.operand
++                ));
++                Ok(Value {
++                    operand: host,
++                    ty: Ty::String,
++                })
++            }
++            "udp_socket_peer_port" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing udp socket".into()))?;
++                let port = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {port} = call i32 @saq_udp_socket_peer_port(i64 {})\n",
++                    handle.operand
++                ));
++                Ok(Value {
++                    operand: port,
++                    ty: Ty::I32,
++                })
++            }
++            "udp_socket_send_to" => {
++                let socket = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing udp socket".into()))?;
++                let host = values
++                    .get(1)
++                    .ok_or_else(|| CodegenError::Unsupported("missing udp host".into()))?;
++                let port = values
++                    .get(2)
++                    .ok_or_else(|| CodegenError::Unsupported("missing udp port".into()))?;
++                let line = values
++                    .get(3)
++                    .ok_or_else(|| CodegenError::Unsupported("missing udp line".into()))?;
++                let status = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {status} = call i32 @saq_udp_socket_send_to(i64 {}, ptr {}, i32 {}, ptr {})\n",
++                    socket.operand, host.operand, port.operand, line.operand
++                ));
++                Ok(Value {
++                    operand: status,
++                    ty: Ty::I32,
++                })
++            }
++            "udp_socket_flush" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing udp socket".into()))?;
++                let status = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {status} = call i32 @saq_udp_socket_flush(i64 {})\n",
++                    handle.operand
++                ));
++                Ok(Value {
++                    operand: status,
++                    ty: Ty::I32,
++                })
++            }
++            "udp_socket_free" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing udp socket".into()))?;
++                self.out.push_str(&format!(
++                    "  call void @saq_udp_socket_free(i64 {})\n",
++                    handle.operand
++                ));
++                Ok(Value::unit())
+             }
+             "print_str" | "println_str" => {
+                 let value = values

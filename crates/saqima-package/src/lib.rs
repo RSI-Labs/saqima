@@ -13,7 +13,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 pub use cache::{
-    vendor_packages, vendor_packages_with_blobs, PackageCache, VendorBundle, VendorReport,
+    vendor_packages, vendor_packages_with_blobs, vendor_packages_with_blobs_filtered, PackageCache,
+    VendorArtifactPolicy, VendorBundle, VendorReport,
 };
 pub use graph::{PackageGraph, PackageInvalidation, PackageNode};
 pub use publisher::{

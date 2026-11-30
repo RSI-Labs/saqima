@@ -1,0 +1,311 @@
+# Compiler/runtime patches for saqima-network
+
+These patches are the enabling work for the library. They are **applied in this
+working tree**; the patches are snapshots for reproducing the changes on a clean
+checkout.
+
+## `0001-task-handles.patch`
+
+- Makes `Task<T>` a nameable surface type.
+- Recurses through `Task<T>` in typeck inference/substitution and codegen
+  monomorphization.
+- Uses `async_call_target` at async call sites so imported monomorphized
+  async functions are resolved to their defining module/name.
+- Fixes the old `%bb0` undefined-label failure and the `_create` symbol
+  mismatch for cross-module generic async.
+- Handles both free functions and `Type::method` async calls.
+
+## `0002-runtime-sync.patch`
+
+- Adds runtime i32 synchronization primitives to `runtime/tasks.c`:
+  - unbounded `mpsc_i32` queue (pthread mutex + linked list);
+  - `mutex_i32` (pthread mutex + payload);
+  - `rwlock_i32` (pthread rwlock + payload);
+  - `semaphore_i32` (counting semaphore);
+  - `broadcast_i32` (retained messages + per-subscriber cursors);
+  - `watch_i32` (latest value + per-receiver version);
+  - split `oneshot_i32` (single sender/receiver slot);
+  - generic `mpsc<T>` byte queue (size supplied per send);
+  - generic `broadcast<T>` (retained byte messages + per-subscriber cursors);
+  - generic `watch<T>` (latest byte value + per-receiver version);
+  - generic `Mutex<T>` (pthread mutex + byte payload);
+  - generic `RwLock<T>` (pthread rwlock + byte payload).
+- All handles are opaque `u64` tokens, keeping the Saqima wrappers `Send`.
+- Wires typeck builtins and LLVM codegen for the `mpsc_i32_*`, `mutex_i32_*`,
+  `rwlock_i32_*`, `semaphore_i32_*`, `bcast_i32_*`, `watch_i32_*`,
+  `oneshot_i32_*`, generic `mpsc_*`, `bcast_generic_*`, `watch_generic_*`,
+  `mutex_generic_*` and `rwlock_generic_*` families.
+- Teaches `check_bounds` that `Send` is an auto trait: `T: Send` accepts
+  primitive/concrete types for which `is_send` is true.
+- Also carries the typeck dispatch/helper hunks shared by the task and
+  channel/sync builtins; those hunks could not be split cleanly, so
+  `0003-task-timeout.patch` only adds the remaining task runtime/LLVM code.
+
+Opaque `u64` handles are deliberate: raw pointers are not `Send`, so pointer
+handles could not move into spawned tasks now that `spawn` enforces `Send`.
+
+## `0003-task-timeout.patch`
+
+- Adds `saq_task_is_done` and `saq_task_try_result_i32` to the C runtime.
+- Adds LLVM lowering for the `task_is_done`, `task_try_result_i32` and
+  `task_abort` builtins.
+- Enables `JoinHandle::is_finished`, `join_timeout_i32`, `try_join2_i32` and
+  shared-borrow `abort_ref`.
+
+## `0004-tcp.patch`
+
+- Adds nonblocking TCP listener/stream handles to `runtime/tasks.c`:
+  - `tcp_listener_new` / `try_accept` / `port` / `free`;
+  - `tcp_connect_start` / `tcp_connect_status`;
+  - `tcp_stream_try_read_line` / `line` / `write_line` / `flush` / `free`;
+  - 4 KiB line buffers with `\n` framing and partial-write retry.
+- Adds `saq_str_len` and `saq_str_eq` for line-oriented protocols/tests.
+- Wires typeck signatures and LLVM declarations/lowering for the TCP and string
+  builtins.
+- The cooperative `TcpListener` / `TcpStream` wrappers live in
+  `libs/saqima-network/src/network.sqi`.
+
+## `0005-udp.patch`
+
+- Adds nonblocking UDP datagram handles to `runtime/tasks.c`:
+  - `udp_socket_new` / `port` / `try_recv` / `line` / `peer_host` / `peer_port`;
+  - `udp_socket_send_to` / `flush` / `free`;
+  - 4 KiB datagram/line buffers and pending-datagram retry.
+- Wires typeck signatures and LLVM declarations/lowering for the UDP builtins.
+- The cooperative `UdpSocket` / `UdpPacket` wrappers live in
+  `libs/saqima-network/src/network.sqi`.
+
+## `0006-fs.patch`
+
+- Adds line-oriented file handles to `runtime/tasks.c`:
+  - `file_open` / `file_try_read_line` / `file_line`;
+  - `file_write_line` / `file_flush` / `file_free`;
+  - `fs_remove` / `fs_exists`;
+  - 4 KiB line/write buffers and partial-read/write progress.
+- Wires typeck signatures and LLVM declarations/lowering for the file and
+  filesystem builtins.
+- The cooperative `File` / `FileLine` wrappers live in
+  `libs/saqima-network/src/network.sqi`.
+
+## `0007-timeout.patch`
+
+- Adds the generic `task_result_into` builtin:
+  - typeck accepts `Task<T>`/`&Task<T>` plus `&mut T`;
+  - LLVM lowering calls `saq_task_join`/`saq_task_result_fn` and stores the
+    concrete result type into the destination.
+- Enables `JoinHandle::try_result_into` and the library-level
+  `timeout_into<T>(h, ms, &mut out)` task timeout.
+
+## `0008-joinset.patch`
+
+- Adds `task_handle_u64` so a generic `Task<T>` can be stored as an opaque
+  handle.
+- Adds the runtime `JoinSetI32` primitives:
+  - `joinset_i32_new` / `push` / `len` / `free`;
+  - `joinset_i32_try_sum_into` / `try_select_into`.
+- Wires typeck and LLVM lowering for the new builtins.
+- The `JoinSetI32` / `join_set_i32()` library wrapper provides arbitrary-count
+  variadic-by-collection join/select.
+
+## `0009-joinset-generic.patch`
+
+- Adds `task_handle_result_into` and `task_handle_destroy` builtins so a raw
+  `u64` task handle can be decoded, read into `&mut T`, and destroyed.
+- Adds the generic `JoinSet` runtime:
+  - `joinset_generic_new` / `push` / `len` / `free`;
+  - `joinset_generic_take_done` / `select_done`.
+- Wires typeck and LLVM lowering for the generic task-set builtins.
+- The `JoinSet<T>` library wrapper supports arbitrary-count Copy-payload
+  `join_next_into` / `select_first_into`.
+
+## `0010-unix.patch`
+
+- Adds AF_UNIX line-oriented socket primitives to `runtime/tasks.c`:
+  - `unix_listener_new` / `try_accept` / `free`;
+  - `unix_connect_start` / `connect_status`;
+  - `unix_stream_try_read_line` / `line` / `write_line` / `flush` / `free`;
+  - reuses the nonblocking 4 KiB line-buffer machinery from TCP.
+- Wires typeck signatures and LLVM declarations/lowering for the Unix builtins.
+- The cooperative `UnixListener` / `UnixStream` wrappers live in
+  `libs/saqima-network/src/network.sqi`.
+
+## `0011-process.patch`
+
+- Adds piped child-process primitives to `runtime/tasks.c`:
+  - `process_spawn` with fork/exec and whitespace-separated argv;
+  - nonblocking `stdin`/`stdout` line buffers;
+  - `process_pid` / `try_read_line` / `line` / `write_line` / `flush`;
+  - `process_close_stdin` / `try_wait_into` / `free`.
+- Wires typeck signatures and LLVM declarations/lowering for the process
+  builtins.
+- The `Child` / `spawn_process` wrappers live in
+  `libs/saqima-network/src/network.sqi`.
+
+## `0012-owned-mpsc.patch`
+
+- Adds `drop_glue_for<T>(&T)` codegen: synthesizes a per-concrete-type drop
+  callback from the existing drop plan and returns it as an opaque `u64`.
+- Adds `mpsc_send_owned` builtin and extends `saq_mpsc_send` with a per-message
+  drop callback.
+- Runtime queue nodes now carry a drop function pointer and invoke it when the
+  queue is freed or a send is rejected.
+- The `OwnedMpsc<T>` / `owned_mpsc(&sample)` wrapper provides non-Copy mpsc with
+  `recv_into(&mut T)`.
+
+## `0013-owned-bcast-watch.patch`
+
+- Adds `clone_glue_for<T>(&T)` codegen using the library `Clone` trait's
+  `clone_into(&mut Self)` method.
+- Extends generic broadcast/watch runtime storage with per-message/value clone
+  and drop callbacks.
+- Adds owned broadcast/watch send/new builtins and callback-aware receive.
+- The `OwnedBroadcast<T>` / `OwnedWatch<T>` wrappers provide non-Copy
+  broadcast/watch with `recv_into(&mut T)`.
+
+## `0014-owned-sync.patch`
+
+- Extends generic mutex/rwlock runtime storage with clone/drop callbacks.
+- Adds owned constructor/set builtins:
+  - `mutex_generic_new_owned` / `mutex_generic_set_owned`;
+  - `rwlock_generic_new_owned` / `rwlock_generic_set_owned`.
+- `get_into` now clones the stored value when a clone callback is present;
+  `set`/`free` drop the previous/stored value.
+- The `OwnedMutex<T>` / `OwnedRwLock<T>` wrappers provide non-Copy sync
+  primitives with clone/drop ownership.
+
+## `0015-semaphore.patch`
+
+- Adds a runtime-backed general `Semaphore` with `i64` permits:
+  - `semaphore_new` / `try_acquire` / `release` / `available` / `free`.
+- Wires typeck signatures and LLVM declarations/lowering.
+- The `Semaphore` / `SemaphorePermit` wrappers live in
+  `libs/saqima-network/src/network.sqi`; permits use explicit `release()`.
+
+## Apply
+
+```text
+git apply libs/saqima-network/patches/0001-task-handles.patch
+git apply libs/saqima-network/patches/0002-runtime-sync.patch
+git apply libs/saqima-network/patches/0003-task-timeout.patch
+git apply libs/saqima-network/patches/0004-tcp.patch
+git apply libs/saqima-network/patches/0005-udp.patch
+git apply libs/saqima-network/patches/0006-fs.patch
+git apply libs/saqima-network/patches/0007-timeout.patch
+git apply libs/saqima-network/patches/0008-joinset.patch
+git apply libs/saqima-network/patches/0009-joinset-generic.patch
+git apply libs/saqima-network/patches/0010-unix.patch
+git apply libs/saqima-network/patches/0011-process.patch
+git apply libs/saqima-network/patches/0012-owned-mpsc.patch
+git apply libs/saqima-network/patches/0013-owned-bcast-watch.patch
+git apply libs/saqima-network/patches/0014-owned-sync.patch
+git apply libs/saqima-network/patches/0015-semaphore.patch
+cargo build -p saqima-cli --release
+```
+
+The working tree also contains the `saqima-network` tests and the driver
+regression tests. The three patches were verified to apply sequentially to a
+clean `HEAD` export and reproduce the current compiler/runtime files exactly.
+If later work changes the same regions, treat the current source as
+authoritative and regenerate the snapshots with `git diff HEAD`.
+
+## Verified
+
+```text
+test network::join_handle_method_works ... ok
+test network::join_task_works ... ok
+test network::mpsc_i32_concurrent ... ok
+test network::mpsc_i32_timeout ... ok
+test network::mpsc_generic_i32 ... ok
+test network::mpsc_generic_struct ... ok
+test network::oneshot_i32_split ... ok
+test network::mutex_i32_concurrent ... ok
+test network::mutex_generic_i32 ... ok
+test network::mutex_generic_blocking ... ok
+test network::mutex_generic_struct ... ok
+test network::mutex_generic_concurrent ... ok
+test network::rwlock_i32_concurrent ... ok
+test network::rwlock_generic_i32 ... ok
+test network::rwlock_generic_struct ... ok
+test network::rwlock_generic_concurrent ... ok
+test network::semaphore_i32_concurrent ... ok
+test network::semaphore_generic_basic ... ok
+test network::semaphore_generic_async ... ok
+test network::semaphore_generic_concurrent ... ok
+test network::broadcast_i32_two_receivers ... ok
+test network::broadcast_generic_i32 ... ok
+test network::broadcast_generic_struct ... ok
+test network::watch_i32_latest ... ok
+test network::watch_generic_i32 ... ok
+test network::watch_generic_struct ... ok
+test network::tcp_loopback_line ... ok
+test network::tcp_try_accept_empty ... ok
+test network::udp_try_recv_empty ... ok
+test network::udp_loopback_line ... ok
+test network::udp_reply_line ... ok
+test network::fs_write_read_lines ... ok
+test network::fs_exists_and_remove ... ok
+test network::fs_open_missing ... ok
+test network::unix_try_accept_empty ... ok
+test network::unix_loopback_line ... ok
+test network::unix_missing_connect ... ok
+test network::process_echo_line ... ok
+test network::process_cat_stdin_line ... ok
+test network::process_missing_program ... ok
+test network::owned_mpsc_drop_on_free ... ok
+test network::owned_mpsc_recv_noncopy ... ok
+test network::owned_mpsc_closed_send_drops ... ok
+test network::owned_broadcast_clone_drop ... ok
+test network::owned_broadcast_two_receivers ... ok
+test network::owned_watch_clone_drop ... ok
+test network::owned_mutex_set_drop ... ok
+test network::owned_mutex_get_into_sync ... ok
+test network::owned_rwlock_set_drop ... ok
+test network::task_result_into_works ... ok
+test network::timeout_completes ... ok
+test network::timeout_expires ... ok
+test network::timeout_into_struct ... ok
+test network::string_helpers_work ... ok
+test network::select2_recv_i32_picks_ready ... ok
+test network::select2_join_i32_picks_first ... ok
+test network::join3_works ... ok
+test network::select3_join_i32_picks_first ... ok
+test network::join_set_i32_variadic ... ok
+test network::select_set_i32_variadic ... ok
+test network::join_set_i32_empty ... ok
+test network::join_set_generic_variadic ... ok
+test network::select_set_generic_variadic ... ok
+test network::join_set_generic_empty ... ok
+test network::try_join2_i32_becomes_ready ... ok
+test network::oneshot_i32_works ... ok
+test network::sleep_ms_waits ... ok
+...
+test result: ok. 102 passed; 0 failed; 0 cached
+```
+
+Cross-module driver tests:
+
+```text
+test project::tests::builds_and_runs_cross_module_generic_join_handle ... ok
+test project::tests::builds_and_runs_cross_module_mpsc_i32 ... ok
+test project::tests::builds_and_runs_cross_module_mutex_i32 ... ok
+test project::tests::builds_and_runs_cross_module_rwlock_semaphore ... ok
+test project::tests::builds_and_runs_network_library_integration ... ok
+test project::tests::builds_and_runs_cross_module_udp ... ok
+test project::tests::builds_and_runs_cross_module_fs ... ok
+test project::tests::builds_and_runs_cross_module_timeout ... ok
+test project::tests::builds_and_runs_cross_module_join3_select3 ... ok
+test project::tests::builds_and_runs_cross_module_join_set ... ok
+test project::tests::builds_and_runs_cross_module_join_set_generic ... ok
+test project::tests::builds_and_runs_cross_module_unix ... ok
+test project::tests::builds_and_runs_cross_module_process ... ok
+test project::tests::builds_and_runs_cross_module_owned_mpsc ... ok
+test project::tests::builds_and_runs_cross_module_owned_broadcast_watch ... ok
+test project::tests::builds_and_runs_cross_module_owned_sync ... ok
+test project::tests::builds_and_runs_cross_module_semaphore ... ok
+```
+
+The integration test now also runs a loopback TCP line round-trip through the
+real library; the dedicated UDP driver test exercises cross-module bind,
+`send_to`, `recv_from` and reply traffic; the FS driver test exercises
+cross-module open/write/read/remove; the timeout driver test covers both
+completion and expiry.

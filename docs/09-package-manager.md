@@ -367,12 +367,22 @@ Offline resolution:
 
 The v0 vendor payload is package **metadata**, optional source snapshots
 embedded in that signed metadata, declared registry artifacts, and the lockfile.
-`saq package vendor --registry-url URL` downloads every declared artifact blob,
-verifies its digest, and writes it to
-`packages/<name>-<version>/artifacts/<hash>`. The Global Manager CAS remains an
-alternative artifact source for packages that do not declare registry blobs.
-The verifier and cache are content-addressed, so both sources share the same
-keys.
+`saq package vendor --registry-url URL` downloads declared artifact blobs,
+verifies their digests, and writes them to
+`packages/<name>-<version>/artifacts/<hash>`. `--download-strategy` selects
+`all` (default), `host_platform`, or `source_only`; `--target` overrides the
+host triple for `host_platform`, and `--optimization` narrows the profile.
+Source/interface/metadata artifacts are always retained, while unmatched
+platform/profile binaries are skipped without fetching their blobs. The Global
+Manager CAS remains an alternative artifact source for packages that do not
+declare registry blobs. The verifier and cache are content-addressed, so both
+sources share the same keys.
+
+`saq build <project> --offline` consumes this data: a vendor bundle is loaded
+and verified, or the persistent package cache is read from the lockfile, and
+the locked dependency source snapshots are staged with the project before the
+normal project compiler runs. Missing metadata or source produces an explicit
+offline error instead of a network request.
 
 ## Workspaces and monorepos
 
@@ -406,11 +416,12 @@ keys.
 | Ed25519 package signing/verification | implemented (`keygen`/`sign`/`verify`) |
 | registry publish signature enforcement | implemented (dev bypass flag) |
 | publisher key pinning/revocation | implemented (startup pins, live admin endpoints) |
-| durable publisher account/rotation log | planned |
+| durable publisher account/rotation log | implemented (`PublisherStore`, rotation/revocation chain) |
 | persistent package cache (locks/graphs/packages/indexes) | implemented |
 | vendoring + offline resolution | implemented (signed metadata + lockfile + embedded source snapshots) |
 | registry blob transport (`PUT/GET /v1/blobs/{hash}`) | implemented |
 | binary artifact metadata + digest-verified vendoring | implemented |
 | target/optimization artifact selection (`saq package artifacts`) | implemented |
-| configurable vendor download strategy per platform/profile | planned |
-| workspace resolution | planned |
+| server package download strategy (`source_only` / `host_platform` / `all`) | implemented |
+| vendor command platform/profile filtering | implemented (`--download-strategy`, `--target`, `--optimization`) |
+| workspace resolution | deferred (v0 resolves one manifest/lockfile per repository) |

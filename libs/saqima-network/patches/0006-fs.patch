@@ -1,0 +1,327 @@
+--- a/crates/saqima-codegen-llvm/runtime/tasks.c
++++ b/crates/saqima-codegen-llvm/runtime/tasks.c
+@@ -2118,3 +2118,163 @@
+     }
+     free(socket_handle);
+ }
++
++/* ------------------------------------------------------------------------- */
++/* Files: opaque handles with cooperative line reads/writes.                 */
++/* ------------------------------------------------------------------------- */
++
++typedef struct {
++    int fd;
++    int eof;
++    size_t line_len;
++    char line[SAQ_TCP_BUFFER];
++    size_t out_off;
++    size_t out_len;
++    char out[SAQ_TCP_BUFFER];
++} saq_file;
++
++uint64_t saq_file_open(const char *path, const char *mode) {
++    if (!path || !mode) {
++        return 0;
++    }
++    int flags = -1;
++    if (strcmp(mode, "r") == 0) {
++        flags = O_RDONLY;
++    } else if (strcmp(mode, "w") == 0) {
++        flags = O_WRONLY | O_CREAT | O_TRUNC;
++    } else if (strcmp(mode, "a") == 0) {
++        flags = O_WRONLY | O_CREAT | O_APPEND;
++    }
++    if (flags < 0) {
++        return 0;
++    }
++    int fd = open(path, flags, 0644);
++    if (fd < 0) {
++        return 0;
++    }
++    saq_file *file = calloc(1, sizeof(*file));
++    if (!file) {
++        abort();
++    }
++    file->fd = fd;
++    return (uint64_t)(uintptr_t)file;
++}
++
++int32_t saq_file_try_read_line(uint64_t handle) {
++    saq_file *file = (saq_file *)(uintptr_t)handle;
++    if (!file || file->fd < 0) {
++        return 2;
++    }
++    if (file->eof && file->line_len == 0) {
++        return 2;
++    }
++    size_t budget = 256;
++    while (budget-- > 0 && file->line_len < sizeof(file->line) - 1) {
++        char byte = 0;
++        ssize_t read_count = read(file->fd, &byte, 1);
++        if (read_count == 1) {
++            if (byte == '\n') {
++                file->line[file->line_len] = '\0';
++                file->line_len = 0;
++                return 1;
++            }
++            if (byte != '\r') {
++                file->line[file->line_len++] = byte;
++            }
++            continue;
++        }
++        if (read_count == 0) {
++            file->eof = 1;
++            if (file->line_len > 0) {
++                file->line[file->line_len] = '\0';
++                file->line_len = 0;
++                return 1;
++            }
++            return 2;
++        }
++        if (errno == EINTR) {
++            continue;
++        }
++        return 2;
++    }
++    if (file->line_len >= sizeof(file->line) - 1) {
++        file->line[file->line_len] = '\0';
++        file->line_len = 0;
++        return 1;
++    }
++    return 0;
++}
++
++const char *saq_file_line(uint64_t handle) {
++    saq_file *file = (saq_file *)(uintptr_t)handle;
++    return file ? file->line : "";
++}
++
++int32_t saq_file_flush(uint64_t handle) {
++    saq_file *file = (saq_file *)(uintptr_t)handle;
++    if (!file || file->fd < 0) {
++        return -1;
++    }
++    while (file->out_off < file->out_len) {
++        ssize_t written = write(file->fd, file->out + file->out_off,
++                                file->out_len - file->out_off);
++        if (written > 0) {
++            file->out_off += (size_t)written;
++            continue;
++        }
++        if (written < 0 && errno == EINTR) {
++            continue;
++        }
++        return -1;
++    }
++    file->out_off = 0;
++    file->out_len = 0;
++    return 1;
++}
++
++int32_t saq_file_write_line(uint64_t handle, const char *line) {
++    saq_file *file = (saq_file *)(uintptr_t)handle;
++    if (!file || file->fd < 0) {
++        return -1;
++    }
++    if (file->out_off < file->out_len) {
++        return saq_file_flush(handle);
++    }
++    size_t length = line ? strlen(line) : 0;
++    if (length > sizeof(file->out) - 1) {
++        length = sizeof(file->out) - 1;
++    }
++    if (length > 0) {
++        memcpy(file->out, line, length);
++    }
++    file->out[length] = '\n';
++    file->out_len = length + 1;
++    file->out_off = 0;
++    return saq_file_flush(handle);
++}
++
++void saq_file_free(uint64_t handle) {
++    saq_file *file = (saq_file *)(uintptr_t)handle;
++    if (!file) {
++        return;
++    }
++    if (file->fd >= 0) {
++        saq_file_flush(handle);
++        close(file->fd);
++    }
++    free(file);
++}
++
++int32_t saq_fs_remove(const char *path) {
++    if (!path) {
++        return 0;
++    }
++    return unlink(path) == 0 ? 1 : 0;
++}
++
++int32_t saq_fs_exists(const char *path) {
++    if (!path) {
++        return 0;
++    }
++    return access(path, F_OK) == 0 ? 1 : 0;
++}
+--- a/crates/saqima-typeck/src/checker.rs
++++ b/crates/saqima-typeck/src/checker.rs
+@@ -6560,6 +6560,14 @@
+         "udp_socket_send_to" => (vec![Ty::U64, Ty::String, Ty::I32, Ty::String], Ty::I32),
+         "udp_socket_flush" => (vec![Ty::U64], Ty::I32),
+         "udp_socket_free" => (vec![Ty::U64], Ty::Unit),
++        "file_open" => (vec![Ty::String, Ty::String], Ty::U64),
++        "file_try_read_line" => (vec![Ty::U64], Ty::I32),
++        "file_line" => (vec![Ty::U64], Ty::String),
++        "file_write_line" => (vec![Ty::U64, Ty::String], Ty::I32),
++        "file_flush" => (vec![Ty::U64], Ty::I32),
++        "file_free" => (vec![Ty::U64], Ty::Unit),
++        "fs_remove" => (vec![Ty::String], Ty::Bool),
++        "fs_exists" => (vec![Ty::String], Ty::Bool),
+         "str_len" => (vec![Ty::String], Ty::I32),
+         "str_eq" => (vec![Ty::String, Ty::String], Ty::Bool),
+         "assert_eq_i32" => (vec![Ty::I32, Ty::I32], Ty::Unit),
+--- a/crates/saqima-codegen-llvm/src/typed.rs
++++ b/crates/saqima-codegen-llvm/src/typed.rs
+@@ -807,6 +807,14 @@
+              declare i32 @saq_udp_socket_send_to(i64, ptr, i32, ptr)\n\
+              declare i32 @saq_udp_socket_flush(i64)\n\
+              declare void @saq_udp_socket_free(i64)\n\
++             declare i64 @saq_file_open(ptr, ptr)\n\
++             declare i32 @saq_file_try_read_line(i64)\n\
++             declare ptr @saq_file_line(i64)\n\
++             declare i32 @saq_file_write_line(i64, ptr)\n\
++             declare i32 @saq_file_flush(i64)\n\
++             declare void @saq_file_free(i64)\n\
++             declare i32 @saq_fs_remove(ptr)\n\
++             declare i32 @saq_fs_exists(ptr)\n\
+              declare i64 @saq_mpsc_i32_new()\n\
+              declare i32 @saq_mpsc_i32_send(i64, i32)\n\
+              declare i64 @saq_mpsc_i32_try_recv(i64)\n\
+@@ -4353,6 +4361,126 @@
+                     handle.operand
+                 ));
+                 Ok(Value::unit())
++            }
++            "file_open" => {
++                let path = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing file path".into()))?;
++                let mode = values
++                    .get(1)
++                    .ok_or_else(|| CodegenError::Unsupported("missing file mode".into()))?;
++                let handle = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {handle} = call i64 @saq_file_open(ptr {}, ptr {})\n",
++                    path.operand, mode.operand
++                ));
++                Ok(Value {
++                    operand: handle,
++                    ty: Ty::U64,
++                })
++            }
++            "file_try_read_line" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing file handle".into()))?;
++                let status = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {status} = call i32 @saq_file_try_read_line(i64 {})\n",
++                    handle.operand
++                ));
++                Ok(Value {
++                    operand: status,
++                    ty: Ty::I32,
++                })
++            }
++            "file_line" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing file handle".into()))?;
++                let line = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {line} = call ptr @saq_file_line(i64 {})\n",
++                    handle.operand
++                ));
++                Ok(Value {
++                    operand: line,
++                    ty: Ty::String,
++                })
++            }
++            "file_write_line" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing file handle".into()))?;
++                let line = values
++                    .get(1)
++                    .ok_or_else(|| CodegenError::Unsupported("missing file line".into()))?;
++                let status = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {status} = call i32 @saq_file_write_line(i64 {}, ptr {})\n",
++                    handle.operand, line.operand
++                ));
++                Ok(Value {
++                    operand: status,
++                    ty: Ty::I32,
++                })
++            }
++            "file_flush" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing file handle".into()))?;
++                let status = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {status} = call i32 @saq_file_flush(i64 {})\n",
++                    handle.operand
++                ));
++                Ok(Value {
++                    operand: status,
++                    ty: Ty::I32,
++                })
++            }
++            "file_free" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing file handle".into()))?;
++                self.out.push_str(&format!(
++                    "  call void @saq_file_free(i64 {})\n",
++                    handle.operand
++                ));
++                Ok(Value::unit())
++            }
++            "fs_remove" => {
++                let path = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing filesystem path".into()))?;
++                let status = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {status} = call i32 @saq_fs_remove(ptr {})\n",
++                    path.operand
++                ));
++                let value = self.new_temp();
++                self.out
++                    .push_str(&format!("  {value} = icmp ne i32 {status}, 0\n"));
++                Ok(Value {
++                    operand: value,
++                    ty: Ty::Bool,
++                })
++            }
++            "fs_exists" => {
++                let path = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing filesystem path".into()))?;
++                let status = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {status} = call i32 @saq_fs_exists(ptr {})\n",
++                    path.operand
++                ));
++                let value = self.new_temp();
++                self.out
++                    .push_str(&format!("  {value} = icmp ne i32 {status}, 0\n"));
++                Ok(Value {
++                    operand: value,
++                    ty: Ty::Bool,
++                })
+             }
+             "print_str" | "println_str" => {
+                 let value = values

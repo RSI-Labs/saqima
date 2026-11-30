@@ -27,6 +27,16 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <signal.h>
 
 #define SAQ_MAX_WORKERS 16
 #define SAQ_QUEUE_CAPACITY 4096
@@ -301,6 +311,20 @@ void *saq_task_join(void *handle) {
 void *saq_task_result_fn(void *handle) {
     saq_task *task = (saq_task *)handle;
     return task ? (void *)task->result : NULL;
+}
+
+int32_t saq_task_is_done(void *handle) {
+    saq_task *task = (saq_task *)handle;
+    return task ? (int32_t)atomic_load(&task->done) : 1;
+}
+
+int64_t saq_task_try_result_i32(void *handle) {
+    saq_task *task = (saq_task *)handle;
+    if (!task || !atomic_load(&task->done)) {
+        return -1;
+    }
+    void *value = task->result ? task->result(task->state) : NULL;
+    return (int64_t)(uint32_t)(uintptr_t)value;
 }
 
 static void task_wait_done(saq_task *task) {
@@ -616,4 +640,2422 @@ void saq_mutex_i32_free(uint64_t handle) {
     }
     pthread_mutex_destroy(&mutex->lock);
     free(mutex);
+}
+
+/* ------------------------------------------------------------------------- */
+/* rwlock_i32: opaque pthread rwlock + i32 payload for the Saqima wrapper.   */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    pthread_rwlock_t lock;
+    int32_t value;
+} saq_rwlock_i32;
+
+uint64_t saq_rwlock_i32_new(int32_t value) {
+    saq_rwlock_i32 *rwlock = calloc(1, sizeof(*rwlock));
+    if (!rwlock) {
+        abort();
+    }
+    pthread_rwlock_init(&rwlock->lock, NULL);
+    rwlock->value = value;
+    return (uint64_t)(uintptr_t)rwlock;
+}
+
+int32_t saq_rwlock_i32_try_read_lock(uint64_t handle) {
+    saq_rwlock_i32 *rwlock = (saq_rwlock_i32 *)(uintptr_t)handle;
+    if (!rwlock) {
+        return 0;
+    }
+    return pthread_rwlock_tryrdlock(&rwlock->lock) == 0 ? 1 : 0;
+}
+
+int32_t saq_rwlock_i32_try_write_lock(uint64_t handle) {
+    saq_rwlock_i32 *rwlock = (saq_rwlock_i32 *)(uintptr_t)handle;
+    if (!rwlock) {
+        return 0;
+    }
+    return pthread_rwlock_trywrlock(&rwlock->lock) == 0 ? 1 : 0;
+}
+
+void saq_rwlock_i32_unlock(uint64_t handle) {
+    saq_rwlock_i32 *rwlock = (saq_rwlock_i32 *)(uintptr_t)handle;
+    if (rwlock) {
+        pthread_rwlock_unlock(&rwlock->lock);
+    }
+}
+
+int32_t saq_rwlock_i32_get(uint64_t handle) {
+    saq_rwlock_i32 *rwlock = (saq_rwlock_i32 *)(uintptr_t)handle;
+    return rwlock ? rwlock->value : 0;
+}
+
+void saq_rwlock_i32_set(uint64_t handle, int32_t value) {
+    saq_rwlock_i32 *rwlock = (saq_rwlock_i32 *)(uintptr_t)handle;
+    if (rwlock) {
+        rwlock->value = value;
+    }
+}
+
+void saq_rwlock_i32_free(uint64_t handle) {
+    saq_rwlock_i32 *rwlock = (saq_rwlock_i32 *)(uintptr_t)handle;
+    if (!rwlock) {
+        return;
+    }
+    pthread_rwlock_destroy(&rwlock->lock);
+    free(rwlock);
+}
+
+/* ------------------------------------------------------------------------- */
+/* semaphore_i32: opaque counting semaphore for the Saqima wrapper.          */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    pthread_mutex_t lock;
+    int32_t count;
+} saq_semaphore_i32;
+
+uint64_t saq_semaphore_i32_new(int32_t count) {
+    saq_semaphore_i32 *sem = calloc(1, sizeof(*sem));
+    if (!sem) {
+        abort();
+    }
+    pthread_mutex_init(&sem->lock, NULL);
+    sem->count = count < 0 ? 0 : count;
+    return (uint64_t)(uintptr_t)sem;
+}
+
+int32_t saq_semaphore_i32_try_acquire(uint64_t handle) {
+    saq_semaphore_i32 *sem = (saq_semaphore_i32 *)(uintptr_t)handle;
+    if (!sem) {
+        return 0;
+    }
+    pthread_mutex_lock(&sem->lock);
+    int32_t acquired = 0;
+    if (sem->count > 0) {
+        sem->count -= 1;
+        acquired = 1;
+    }
+    pthread_mutex_unlock(&sem->lock);
+    return acquired;
+}
+
+void saq_semaphore_i32_release(uint64_t handle) {
+    saq_semaphore_i32 *sem = (saq_semaphore_i32 *)(uintptr_t)handle;
+    if (!sem) {
+        return;
+    }
+    pthread_mutex_lock(&sem->lock);
+    sem->count += 1;
+    pthread_mutex_unlock(&sem->lock);
+}
+
+int32_t saq_semaphore_i32_count(uint64_t handle) {
+    saq_semaphore_i32 *sem = (saq_semaphore_i32 *)(uintptr_t)handle;
+    if (!sem) {
+        return 0;
+    }
+    pthread_mutex_lock(&sem->lock);
+    int32_t count = sem->count;
+    pthread_mutex_unlock(&sem->lock);
+    return count;
+}
+
+void saq_semaphore_i32_free(uint64_t handle) {
+    saq_semaphore_i32 *sem = (saq_semaphore_i32 *)(uintptr_t)handle;
+    if (!sem) {
+        return;
+    }
+    pthread_mutex_destroy(&sem->lock);
+    free(sem);
+}
+
+/* ------------------------------------------------------------------------- */
+/* broadcast_i32: every subscriber receives every value sent after subscribe. */
+/* ------------------------------------------------------------------------- */
+
+typedef struct saq_bcast_msg {
+    int32_t value;
+    uint64_t seq;
+    struct saq_bcast_msg *next;
+} saq_bcast_msg;
+
+typedef struct {
+    pthread_mutex_t lock;
+    saq_bcast_msg *head;
+    saq_bcast_msg *tail;
+    uint64_t seq;
+    int closed;
+} saq_bcast_hub;
+
+typedef struct {
+    saq_bcast_hub *hub;
+    uint64_t cursor;
+} saq_bcast_rx;
+
+uint64_t saq_bcast_i32_new(void) {
+    saq_bcast_hub *hub = calloc(1, sizeof(*hub));
+    if (!hub) {
+        abort();
+    }
+    pthread_mutex_init(&hub->lock, NULL);
+    return (uint64_t)(uintptr_t)hub;
+}
+
+uint64_t saq_bcast_i32_subscribe(uint64_t handle) {
+    saq_bcast_hub *hub = (saq_bcast_hub *)(uintptr_t)handle;
+    saq_bcast_rx *rx = calloc(1, sizeof(*rx));
+    if (!rx) {
+        abort();
+    }
+    rx->hub = hub;
+    pthread_mutex_lock(&hub->lock);
+    rx->cursor = hub->seq;
+    pthread_mutex_unlock(&hub->lock);
+    return (uint64_t)(uintptr_t)rx;
+}
+
+int32_t saq_bcast_i32_send(uint64_t handle, int32_t value) {
+    saq_bcast_hub *hub = (saq_bcast_hub *)(uintptr_t)handle;
+    if (!hub) {
+        return -1;
+    }
+    saq_bcast_msg *msg = malloc(sizeof(*msg));
+    if (!msg) {
+        abort();
+    }
+    pthread_mutex_lock(&hub->lock);
+    if (hub->closed) {
+        pthread_mutex_unlock(&hub->lock);
+        free(msg);
+        return 1;
+    }
+    hub->seq += 1;
+    msg->value = value;
+    msg->seq = hub->seq;
+    msg->next = NULL;
+    if (hub->tail) {
+        hub->tail->next = msg;
+    } else {
+        hub->head = msg;
+    }
+    hub->tail = msg;
+    pthread_mutex_unlock(&hub->lock);
+    return 0;
+}
+
+int64_t saq_bcast_i32_try_recv(uint64_t handle) {
+    saq_bcast_rx *rx = (saq_bcast_rx *)(uintptr_t)handle;
+    if (!rx || !rx->hub) {
+        return -2;
+    }
+    saq_bcast_hub *hub = rx->hub;
+    pthread_mutex_lock(&hub->lock);
+    uint64_t want = rx->cursor + 1;
+    saq_bcast_msg *msg = hub->head;
+    while (msg && msg->seq < want) {
+        msg = msg->next;
+    }
+    if (msg && msg->seq == want) {
+        int32_t value = msg->value;
+        rx->cursor = want;
+        pthread_mutex_unlock(&hub->lock);
+        return (int64_t)(uint32_t)value;
+    }
+    int closed = hub->closed;
+    pthread_mutex_unlock(&hub->lock);
+    return closed ? -2 : -1;
+}
+
+void saq_bcast_i32_close(uint64_t handle) {
+    saq_bcast_hub *hub = (saq_bcast_hub *)(uintptr_t)handle;
+    if (!hub) {
+        return;
+    }
+    pthread_mutex_lock(&hub->lock);
+    hub->closed = 1;
+    pthread_mutex_unlock(&hub->lock);
+}
+
+void saq_bcast_i32_free_rx(uint64_t handle) {
+    saq_bcast_rx *rx = (saq_bcast_rx *)(uintptr_t)handle;
+    free(rx);
+}
+
+void saq_bcast_i32_free_hub(uint64_t handle) {
+    saq_bcast_hub *hub = (saq_bcast_hub *)(uintptr_t)handle;
+    if (!hub) {
+        return;
+    }
+    pthread_mutex_lock(&hub->lock);
+    saq_bcast_msg *msg = hub->head;
+    hub->head = NULL;
+    hub->tail = NULL;
+    pthread_mutex_unlock(&hub->lock);
+    while (msg) {
+        saq_bcast_msg *next = msg->next;
+        free(msg);
+        msg = next;
+    }
+    pthread_mutex_destroy(&hub->lock);
+    free(hub);
+}
+
+/* ------------------------------------------------------------------------- */
+/* watch_i32: latest-value broadcast with per-receiver versions.             */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    pthread_mutex_t lock;
+    int32_t value;
+    uint64_t version;
+    int closed;
+} saq_watch_hub;
+
+typedef struct {
+    saq_watch_hub *hub;
+    uint64_t seen;
+} saq_watch_rx;
+
+uint64_t saq_watch_i32_new(int32_t value) {
+    saq_watch_hub *hub = calloc(1, sizeof(*hub));
+    if (!hub) {
+        abort();
+    }
+    pthread_mutex_init(&hub->lock, NULL);
+    hub->value = value;
+    hub->version = 1;
+    return (uint64_t)(uintptr_t)hub;
+}
+
+uint64_t saq_watch_i32_subscribe(uint64_t handle) {
+    saq_watch_hub *hub = (saq_watch_hub *)(uintptr_t)handle;
+    saq_watch_rx *rx = calloc(1, sizeof(*rx));
+    if (!rx) {
+        abort();
+    }
+    rx->hub = hub;
+    rx->seen = 0;
+    return (uint64_t)(uintptr_t)rx;
+}
+
+void saq_watch_i32_send(uint64_t handle, int32_t value) {
+    saq_watch_hub *hub = (saq_watch_hub *)(uintptr_t)handle;
+    if (!hub) {
+        return;
+    }
+    pthread_mutex_lock(&hub->lock);
+    if (!hub->closed) {
+        hub->value = value;
+        hub->version += 1;
+    }
+    pthread_mutex_unlock(&hub->lock);
+}
+
+int64_t saq_watch_i32_try_recv(uint64_t handle) {
+    saq_watch_rx *rx = (saq_watch_rx *)(uintptr_t)handle;
+    if (!rx || !rx->hub) {
+        return -2;
+    }
+    saq_watch_hub *hub = rx->hub;
+    pthread_mutex_lock(&hub->lock);
+    if (rx->seen < hub->version) {
+        int32_t value = hub->value;
+        rx->seen = hub->version;
+        pthread_mutex_unlock(&hub->lock);
+        return (int64_t)(uint32_t)value;
+    }
+    int closed = hub->closed;
+    pthread_mutex_unlock(&hub->lock);
+    return closed ? -2 : -1;
+}
+
+void saq_watch_i32_close(uint64_t handle) {
+    saq_watch_hub *hub = (saq_watch_hub *)(uintptr_t)handle;
+    if (!hub) {
+        return;
+    }
+    pthread_mutex_lock(&hub->lock);
+    hub->closed = 1;
+    pthread_mutex_unlock(&hub->lock);
+}
+
+void saq_watch_i32_free_rx(uint64_t handle) {
+    saq_watch_rx *rx = (saq_watch_rx *)(uintptr_t)handle;
+    free(rx);
+}
+
+void saq_watch_i32_free_hub(uint64_t handle) {
+    saq_watch_hub *hub = (saq_watch_hub *)(uintptr_t)handle;
+    if (!hub) {
+        return;
+    }
+    pthread_mutex_destroy(&hub->lock);
+    free(hub);
+}
+
+/* ------------------------------------------------------------------------- */
+/* oneshot_i32: a single split sender/receiver slot.                         */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    pthread_mutex_t lock;
+    int32_t value;
+    int ready;
+    int closed;
+    int consumed;
+} saq_oneshot_i32;
+
+uint64_t saq_oneshot_i32_new(void) {
+    saq_oneshot_i32 *slot = calloc(1, sizeof(*slot));
+    if (!slot) {
+        abort();
+    }
+    pthread_mutex_init(&slot->lock, NULL);
+    return (uint64_t)(uintptr_t)slot;
+}
+
+int32_t saq_oneshot_i32_send(uint64_t handle, int32_t value) {
+    saq_oneshot_i32 *slot = (saq_oneshot_i32 *)(uintptr_t)handle;
+    if (!slot) {
+        return 2;
+    }
+    pthread_mutex_lock(&slot->lock);
+    int32_t status = 0;
+    if (slot->closed || slot->consumed) {
+        status = 2;
+    } else if (slot->ready) {
+        status = 1;
+    } else {
+        slot->value = value;
+        slot->ready = 1;
+    }
+    pthread_mutex_unlock(&slot->lock);
+    return status;
+}
+
+int64_t saq_oneshot_i32_try_recv(uint64_t handle) {
+    saq_oneshot_i32 *slot = (saq_oneshot_i32 *)(uintptr_t)handle;
+    if (!slot) {
+        return -2;
+    }
+    pthread_mutex_lock(&slot->lock);
+    if (slot->ready && !slot->consumed) {
+        int32_t value = slot->value;
+        slot->consumed = 1;
+        pthread_mutex_unlock(&slot->lock);
+        return (int64_t)(uint32_t)value;
+    }
+    int closed = slot->closed || slot->consumed;
+    pthread_mutex_unlock(&slot->lock);
+    return closed ? -2 : -1;
+}
+
+void saq_oneshot_i32_close(uint64_t handle) {
+    saq_oneshot_i32 *slot = (saq_oneshot_i32 *)(uintptr_t)handle;
+    if (!slot) {
+        return;
+    }
+    pthread_mutex_lock(&slot->lock);
+    slot->closed = 1;
+    pthread_mutex_unlock(&slot->lock);
+}
+
+void saq_oneshot_i32_free(uint64_t handle) {
+    saq_oneshot_i32 *slot = (saq_oneshot_i32 *)(uintptr_t)handle;
+    if (!slot) {
+        return;
+    }
+    pthread_mutex_destroy(&slot->lock);
+    free(slot);
+}
+
+/* ------------------------------------------------------------------------- */
+/* mpsc<T>: byte-copy queue for Copy-like payloads (size supplied per send).  */
+/* ------------------------------------------------------------------------- */
+
+typedef struct saq_mpsc_node {
+    size_t size;
+    void (*drop)(void *);
+    struct saq_mpsc_node *next;
+    unsigned char data[];
+} saq_mpsc_node;
+
+typedef struct {
+    pthread_mutex_t lock;
+    saq_mpsc_node *head;
+    saq_mpsc_node *tail;
+    int closed;
+} saq_mpsc;
+
+uint64_t saq_mpsc_new(void) {
+    saq_mpsc *queue = calloc(1, sizeof(*queue));
+    if (!queue) {
+        abort();
+    }
+    pthread_mutex_init(&queue->lock, NULL);
+    return (uint64_t)(uintptr_t)queue;
+}
+
+int32_t saq_mpsc_send(uint64_t handle, const void *value, uint64_t size, uint64_t drop) {
+    saq_mpsc *queue = (saq_mpsc *)(uintptr_t)handle;
+    if (!queue || !value) {
+        return -1;
+    }
+    saq_mpsc_node *node = malloc(sizeof(*node) + (size_t)size);
+    if (!node) {
+        abort();
+    }
+    node->size = (size_t)size;
+    node->drop = (void (*)(void *))(uintptr_t)drop;
+    node->next = NULL;
+    memcpy(node->data, value, (size_t)size);
+    pthread_mutex_lock(&queue->lock);
+    if (queue->closed) {
+        pthread_mutex_unlock(&queue->lock);
+        if (node->drop) {
+            node->drop(node->data);
+        }
+        free(node);
+        return 1;
+    }
+    if (queue->tail) {
+        queue->tail->next = node;
+    } else {
+        queue->head = node;
+    }
+    queue->tail = node;
+    pthread_mutex_unlock(&queue->lock);
+    return 0;
+}
+
+int32_t saq_mpsc_try_recv(uint64_t handle, void *out, uint64_t size) {
+    saq_mpsc *queue = (saq_mpsc *)(uintptr_t)handle;
+    if (!queue || !out) {
+        return -1;
+    }
+    pthread_mutex_lock(&queue->lock);
+    saq_mpsc_node *node = queue->head;
+    if (!node) {
+        int closed = queue->closed;
+        pthread_mutex_unlock(&queue->lock);
+        return closed ? -1 : 0;
+    }
+    if (node->size != (size_t)size) {
+        pthread_mutex_unlock(&queue->lock);
+        return -1;
+    }
+    queue->head = node->next;
+    if (!queue->head) {
+        queue->tail = NULL;
+    }
+    pthread_mutex_unlock(&queue->lock);
+    memcpy(out, node->data, (size_t)size);
+    free(node);
+    return 1;
+}
+
+void saq_mpsc_close(uint64_t handle) {
+    saq_mpsc *queue = (saq_mpsc *)(uintptr_t)handle;
+    if (!queue) {
+        return;
+    }
+    pthread_mutex_lock(&queue->lock);
+    queue->closed = 1;
+    pthread_mutex_unlock(&queue->lock);
+}
+
+void saq_mpsc_free(uint64_t handle) {
+    saq_mpsc *queue = (saq_mpsc *)(uintptr_t)handle;
+    if (!queue) {
+        return;
+    }
+    pthread_mutex_lock(&queue->lock);
+    saq_mpsc_node *node = queue->head;
+    queue->head = NULL;
+    queue->tail = NULL;
+    queue->closed = 1;
+    pthread_mutex_unlock(&queue->lock);
+    while (node) {
+        saq_mpsc_node *next = node->next;
+        if (node->drop) {
+            node->drop(node->data);
+        }
+        free(node);
+        node = next;
+    }
+    pthread_mutex_destroy(&queue->lock);
+    free(queue);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Generic broadcast<T>/watch<T>: byte-copy payloads with size per send.     */
+/* ------------------------------------------------------------------------- */
+
+typedef struct saq_gbcast_msg {
+    uint64_t seq;
+    size_t size;
+    void (*drop)(void *);
+    void (*clone)(void *, const void *);
+    struct saq_gbcast_msg *next;
+    unsigned char data[];
+} saq_gbcast_msg;
+
+typedef struct {
+    pthread_mutex_t lock;
+    saq_gbcast_msg *head;
+    saq_gbcast_msg *tail;
+    uint64_t seq;
+    int closed;
+} saq_gbcast_hub;
+
+typedef struct {
+    saq_gbcast_hub *hub;
+    uint64_t cursor;
+} saq_gbcast_rx;
+
+uint64_t saq_bcast_generic_new(void) {
+    saq_gbcast_hub *hub = calloc(1, sizeof(*hub));
+    if (!hub) {
+        abort();
+    }
+    pthread_mutex_init(&hub->lock, NULL);
+    return (uint64_t)(uintptr_t)hub;
+}
+
+uint64_t saq_bcast_generic_subscribe(uint64_t handle) {
+    saq_gbcast_hub *hub = (saq_gbcast_hub *)(uintptr_t)handle;
+    saq_gbcast_rx *rx = calloc(1, sizeof(*rx));
+    if (!rx) {
+        abort();
+    }
+    rx->hub = hub;
+    pthread_mutex_lock(&hub->lock);
+    rx->cursor = hub->seq;
+    pthread_mutex_unlock(&hub->lock);
+    return (uint64_t)(uintptr_t)rx;
+}
+
+int32_t saq_bcast_generic_send_owned(uint64_t handle, const void *value, uint64_t size,
+                                     uint64_t drop, uint64_t clone) {
+    saq_gbcast_hub *hub = (saq_gbcast_hub *)(uintptr_t)handle;
+    if (!hub || !value) {
+        return -1;
+    }
+    saq_gbcast_msg *msg = malloc(sizeof(*msg) + (size_t)size);
+    if (!msg) {
+        abort();
+    }
+    pthread_mutex_lock(&hub->lock);
+    if (hub->closed) {
+        pthread_mutex_unlock(&hub->lock);
+        free(msg);
+        return 1;
+    }
+    hub->seq += 1;
+    msg->seq = hub->seq;
+    msg->size = (size_t)size;
+    msg->drop = (void (*)(void *))(uintptr_t)drop;
+    msg->clone = (void (*)(void *, const void *))(uintptr_t)clone;
+    msg->next = NULL;
+    memcpy(msg->data, value, (size_t)size);
+    if (hub->tail) {
+        hub->tail->next = msg;
+    } else {
+        hub->head = msg;
+    }
+    hub->tail = msg;
+    pthread_mutex_unlock(&hub->lock);
+    return 0;
+}
+
+int32_t saq_bcast_generic_send(uint64_t handle, const void *value, uint64_t size) {
+    return saq_bcast_generic_send_owned(handle, value, size, 0, 0);
+}
+
+int32_t saq_bcast_generic_try_recv(uint64_t handle, void *out, uint64_t size) {
+    saq_gbcast_rx *rx = (saq_gbcast_rx *)(uintptr_t)handle;
+    if (!rx || !rx->hub || !out) {
+        return -1;
+    }
+    saq_gbcast_hub *hub = rx->hub;
+    pthread_mutex_lock(&hub->lock);
+    uint64_t want = rx->cursor + 1;
+    saq_gbcast_msg *msg = hub->head;
+    while (msg && msg->seq < want) {
+        msg = msg->next;
+    }
+    if (msg && msg->seq == want) {
+        if (msg->size != (size_t)size) {
+            pthread_mutex_unlock(&hub->lock);
+            return -1;
+        }
+        if (msg->clone) {
+            msg->clone(out, msg->data);
+        } else {
+            memcpy(out, msg->data, (size_t)size);
+        }
+        rx->cursor = want;
+        pthread_mutex_unlock(&hub->lock);
+        return 1;
+    }
+    int closed = hub->closed;
+    pthread_mutex_unlock(&hub->lock);
+    return closed ? -1 : 0;
+}
+
+void saq_bcast_generic_close(uint64_t handle) {
+    saq_gbcast_hub *hub = (saq_gbcast_hub *)(uintptr_t)handle;
+    if (!hub) {
+        return;
+    }
+    pthread_mutex_lock(&hub->lock);
+    hub->closed = 1;
+    pthread_mutex_unlock(&hub->lock);
+}
+
+void saq_bcast_generic_free_rx(uint64_t handle) {
+    free((saq_gbcast_rx *)(uintptr_t)handle);
+}
+
+void saq_bcast_generic_free_hub(uint64_t handle) {
+    saq_gbcast_hub *hub = (saq_gbcast_hub *)(uintptr_t)handle;
+    if (!hub) {
+        return;
+    }
+    pthread_mutex_lock(&hub->lock);
+    saq_gbcast_msg *msg = hub->head;
+    hub->head = NULL;
+    hub->tail = NULL;
+    pthread_mutex_unlock(&hub->lock);
+    while (msg) {
+        saq_gbcast_msg *next = msg->next;
+        if (msg->drop) {
+            msg->drop(msg->data);
+        }
+        free(msg);
+        msg = next;
+    }
+    pthread_mutex_destroy(&hub->lock);
+    free(hub);
+}
+
+typedef struct {
+    pthread_mutex_t lock;
+    unsigned char *value;
+    size_t size;
+    void (*drop)(void *);
+    void (*clone)(void *, const void *);
+    uint64_t version;
+    int closed;
+} saq_gwatch_hub;
+
+typedef struct {
+    saq_gwatch_hub *hub;
+    uint64_t seen;
+} saq_gwatch_rx;
+
+uint64_t saq_watch_generic_new_owned(const void *value, uint64_t size,
+                                     uint64_t drop, uint64_t clone) {
+    saq_gwatch_hub *hub = calloc(1, sizeof(*hub));
+    if (!hub) {
+        abort();
+    }
+    pthread_mutex_init(&hub->lock, NULL);
+    hub->value = malloc((size_t)size);
+    if (!hub->value) {
+        abort();
+    }
+    hub->drop = (void (*)(void *))(uintptr_t)drop;
+    hub->clone = (void (*)(void *, const void *))(uintptr_t)clone;
+    if (hub->clone) {
+        hub->clone(hub->value, value);
+    } else {
+        memcpy(hub->value, value, (size_t)size);
+    }
+    hub->size = (size_t)size;
+    hub->version = 1;
+    return (uint64_t)(uintptr_t)hub;
+}
+
+uint64_t saq_watch_generic_new(const void *value, uint64_t size) {
+    return saq_watch_generic_new_owned(value, size, 0, 0);
+}
+
+uint64_t saq_watch_generic_subscribe(uint64_t handle) {
+    saq_gwatch_hub *hub = (saq_gwatch_hub *)(uintptr_t)handle;
+    saq_gwatch_rx *rx = calloc(1, sizeof(*rx));
+    if (!rx) {
+        abort();
+    }
+    rx->hub = hub;
+    rx->seen = 0;
+    return (uint64_t)(uintptr_t)rx;
+}
+
+void saq_watch_generic_send_owned(uint64_t handle, const void *value, uint64_t size,
+                                  uint64_t drop, uint64_t clone) {
+    saq_gwatch_hub *hub = (saq_gwatch_hub *)(uintptr_t)handle;
+    if (!hub || !value) {
+        return;
+    }
+    pthread_mutex_lock(&hub->lock);
+    if (!hub->closed && hub->size == (size_t)size) {
+        if (hub->drop) {
+            hub->drop(hub->value);
+        }
+        memcpy(hub->value, value, (size_t)size);
+        hub->drop = (void (*)(void *))(uintptr_t)drop;
+        hub->clone = (void (*)(void *, const void *))(uintptr_t)clone;
+        hub->version += 1;
+    }
+    pthread_mutex_unlock(&hub->lock);
+}
+
+void saq_watch_generic_send(uint64_t handle, const void *value, uint64_t size) {
+    saq_watch_generic_send_owned(handle, value, size, 0, 0);
+}
+
+int32_t saq_watch_generic_try_recv(uint64_t handle, void *out, uint64_t size) {
+    saq_gwatch_rx *rx = (saq_gwatch_rx *)(uintptr_t)handle;
+    if (!rx || !rx->hub || !out) {
+        return -1;
+    }
+    saq_gwatch_hub *hub = rx->hub;
+    pthread_mutex_lock(&hub->lock);
+    if (rx->seen < hub->version) {
+        if (hub->size != (size_t)size) {
+            pthread_mutex_unlock(&hub->lock);
+            return -1;
+        }
+        if (hub->clone) {
+            hub->clone(out, hub->value);
+        } else {
+            memcpy(out, hub->value, (size_t)size);
+        }
+        rx->seen = hub->version;
+        pthread_mutex_unlock(&hub->lock);
+        return 1;
+    }
+    int closed = hub->closed;
+    pthread_mutex_unlock(&hub->lock);
+    return closed ? -1 : 0;
+}
+
+void saq_watch_generic_close(uint64_t handle) {
+    saq_gwatch_hub *hub = (saq_gwatch_hub *)(uintptr_t)handle;
+    if (!hub) {
+        return;
+    }
+    pthread_mutex_lock(&hub->lock);
+    hub->closed = 1;
+    pthread_mutex_unlock(&hub->lock);
+}
+
+void saq_watch_generic_free_rx(uint64_t handle) {
+    free((saq_gwatch_rx *)(uintptr_t)handle);
+}
+
+void saq_watch_generic_free_hub(uint64_t handle) {
+    saq_gwatch_hub *hub = (saq_gwatch_hub *)(uintptr_t)handle;
+    if (!hub) {
+        return;
+    }
+    if (hub->drop) {
+        hub->drop(hub->value);
+    }
+    free(hub->value);
+    pthread_mutex_destroy(&hub->lock);
+    free(hub);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Generic mutex<T>/rwlock<T>: byte-copy payloads with size per operation.   */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    pthread_mutex_t lock;
+    size_t size;
+    void (*drop)(void *);
+    void (*clone)(void *, const void *);
+    unsigned char value[];
+} saq_generic_mutex;
+
+uint64_t saq_mutex_generic_new_owned(const void *value, uint64_t size,
+                                     uint64_t drop, uint64_t clone) {
+    saq_generic_mutex *mutex = calloc(1, sizeof(*mutex) + (size_t)size);
+    if (!mutex) {
+        abort();
+    }
+    pthread_mutex_init(&mutex->lock, NULL);
+    mutex->size = (size_t)size;
+    mutex->drop = (void (*)(void *))(uintptr_t)drop;
+    mutex->clone = (void (*)(void *, const void *))(uintptr_t)clone;
+    if (value && size > 0) {
+        if (mutex->clone) {
+            mutex->clone(mutex->value, value);
+        } else {
+            memcpy(mutex->value, value, (size_t)size);
+        }
+    }
+    return (uint64_t)(uintptr_t)mutex;
+}
+
+uint64_t saq_mutex_generic_new(const void *value, uint64_t size) {
+    return saq_mutex_generic_new_owned(value, size, 0, 0);
+}
+
+int32_t saq_mutex_generic_try_lock(uint64_t handle) {
+    saq_generic_mutex *mutex = (saq_generic_mutex *)(uintptr_t)handle;
+    if (!mutex) {
+        return 0;
+    }
+    return pthread_mutex_trylock(&mutex->lock) == 0 ? 1 : 0;
+}
+
+int32_t saq_mutex_generic_lock(uint64_t handle) {
+    saq_generic_mutex *mutex = (saq_generic_mutex *)(uintptr_t)handle;
+    if (!mutex) {
+        return 0;
+    }
+    return pthread_mutex_lock(&mutex->lock) == 0 ? 1 : 0;
+}
+
+void saq_mutex_generic_unlock(uint64_t handle) {
+    saq_generic_mutex *mutex = (saq_generic_mutex *)(uintptr_t)handle;
+    if (mutex) {
+        pthread_mutex_unlock(&mutex->lock);
+    }
+}
+
+int32_t saq_mutex_generic_get_into(uint64_t handle, void *out, uint64_t size) {
+    saq_generic_mutex *mutex = (saq_generic_mutex *)(uintptr_t)handle;
+    if (!mutex || !out || mutex->size != (size_t)size) {
+        return 0;
+    }
+    if (size > 0) {
+        if (mutex->clone) {
+            mutex->clone(out, mutex->value);
+        } else {
+            memcpy(out, mutex->value, (size_t)size);
+        }
+    }
+    return 1;
+}
+
+int32_t saq_mutex_generic_set_owned(uint64_t handle, const void *value, uint64_t size,
+                                    uint64_t drop) {
+    saq_generic_mutex *mutex = (saq_generic_mutex *)(uintptr_t)handle;
+    if (!mutex || !value || mutex->size != (size_t)size) {
+        return 0;
+    }
+    if (mutex->drop) {
+        mutex->drop(mutex->value);
+    }
+    if (size > 0) {
+        memcpy(mutex->value, value, (size_t)size);
+    }
+    mutex->drop = (void (*)(void *))(uintptr_t)drop;
+    return 1;
+}
+
+int32_t saq_mutex_generic_set(uint64_t handle, const void *value, uint64_t size) {
+    return saq_mutex_generic_set_owned(handle, value, size, 0);
+}
+
+void saq_mutex_generic_free(uint64_t handle) {
+    saq_generic_mutex *mutex = (saq_generic_mutex *)(uintptr_t)handle;
+    if (!mutex) {
+        return;
+    }
+    if (mutex->drop) {
+        mutex->drop(mutex->value);
+    }
+    pthread_mutex_destroy(&mutex->lock);
+    free(mutex);
+}
+
+typedef struct {
+    pthread_rwlock_t lock;
+    size_t size;
+    void (*drop)(void *);
+    void (*clone)(void *, const void *);
+    unsigned char value[];
+} saq_generic_rwlock;
+
+uint64_t saq_rwlock_generic_new_owned(const void *value, uint64_t size,
+                                      uint64_t drop, uint64_t clone) {
+    saq_generic_rwlock *rwlock = calloc(1, sizeof(*rwlock) + (size_t)size);
+    if (!rwlock) {
+        abort();
+    }
+    pthread_rwlock_init(&rwlock->lock, NULL);
+    rwlock->size = (size_t)size;
+    rwlock->drop = (void (*)(void *))(uintptr_t)drop;
+    rwlock->clone = (void (*)(void *, const void *))(uintptr_t)clone;
+    if (value && size > 0) {
+        if (rwlock->clone) {
+            rwlock->clone(rwlock->value, value);
+        } else {
+            memcpy(rwlock->value, value, (size_t)size);
+        }
+    }
+    return (uint64_t)(uintptr_t)rwlock;
+}
+
+uint64_t saq_rwlock_generic_new(const void *value, uint64_t size) {
+    return saq_rwlock_generic_new_owned(value, size, 0, 0);
+}
+
+int32_t saq_rwlock_generic_try_read_lock(uint64_t handle) {
+    saq_generic_rwlock *rwlock = (saq_generic_rwlock *)(uintptr_t)handle;
+    if (!rwlock) {
+        return 0;
+    }
+    return pthread_rwlock_tryrdlock(&rwlock->lock) == 0 ? 1 : 0;
+}
+
+int32_t saq_rwlock_generic_try_write_lock(uint64_t handle) {
+    saq_generic_rwlock *rwlock = (saq_generic_rwlock *)(uintptr_t)handle;
+    if (!rwlock) {
+        return 0;
+    }
+    return pthread_rwlock_trywrlock(&rwlock->lock) == 0 ? 1 : 0;
+}
+
+void saq_rwlock_generic_unlock(uint64_t handle) {
+    saq_generic_rwlock *rwlock = (saq_generic_rwlock *)(uintptr_t)handle;
+    if (rwlock) {
+        pthread_rwlock_unlock(&rwlock->lock);
+    }
+}
+
+int32_t saq_rwlock_generic_get_into(uint64_t handle, void *out, uint64_t size) {
+    saq_generic_rwlock *rwlock = (saq_generic_rwlock *)(uintptr_t)handle;
+    if (!rwlock || !out || rwlock->size != (size_t)size) {
+        return 0;
+    }
+    if (size > 0) {
+        if (rwlock->clone) {
+            rwlock->clone(out, rwlock->value);
+        } else {
+            memcpy(out, rwlock->value, (size_t)size);
+        }
+    }
+    return 1;
+}
+
+int32_t saq_rwlock_generic_set_owned(uint64_t handle, const void *value, uint64_t size,
+                                     uint64_t drop) {
+    saq_generic_rwlock *rwlock = (saq_generic_rwlock *)(uintptr_t)handle;
+    if (!rwlock || !value || rwlock->size != (size_t)size) {
+        return 0;
+    }
+    if (rwlock->drop) {
+        rwlock->drop(rwlock->value);
+    }
+    if (size > 0) {
+        memcpy(rwlock->value, value, (size_t)size);
+    }
+    rwlock->drop = (void (*)(void *))(uintptr_t)drop;
+    return 1;
+}
+
+int32_t saq_rwlock_generic_set(uint64_t handle, const void *value, uint64_t size) {
+    return saq_rwlock_generic_set_owned(handle, value, size, 0);
+}
+
+void saq_rwlock_generic_free(uint64_t handle) {
+    saq_generic_rwlock *rwlock = (saq_generic_rwlock *)(uintptr_t)handle;
+    if (!rwlock) {
+        return;
+    }
+    if (rwlock->drop) {
+        rwlock->drop(rwlock->value);
+    }
+    pthread_rwlock_destroy(&rwlock->lock);
+    free(rwlock);
+}
+
+
+/* ------------------------------------------------------------------------- */
+/* TCP: opaque nonblocking listener/stream handles for cooperative I/O.      */
+/* ------------------------------------------------------------------------- */
+
+#define SAQ_TCP_BUFFER 4096
+
+typedef struct {
+    int fd;
+    int port;
+} saq_tcp_listener;
+
+typedef struct {
+    int fd;
+    int state; /* 0 connecting, 1 connected, -1 failed */
+    size_t line_len;
+    char line[SAQ_TCP_BUFFER];
+    size_t out_off;
+    size_t out_len;
+    char out[SAQ_TCP_BUFFER];
+    int eof;
+} saq_tcp_stream;
+
+static int saq_tcp_set_nonblocking(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) {
+        return -1;
+    }
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+static void saq_tcp_no_sigpipe(int fd) {
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#else
+    (void)fd;
+#endif
+}
+
+uint64_t saq_tcp_listener_new(const char *host, int32_t port) {
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    char service[16];
+    snprintf(service, sizeof(service), "%d", (int)port);
+    const char *node = (host && host[0]) ? host : NULL;
+    struct addrinfo *addresses = NULL;
+    if (getaddrinfo(node, service, &hints, &addresses) != 0) {
+        return 0;
+    }
+    int fd = -1;
+    for (struct addrinfo *address = addresses; address; address = address->ai_next) {
+        fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+        if (fd < 0) {
+            continue;
+        }
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (bind(fd, address->ai_addr, address->ai_addrlen) == 0 && listen(fd, 128) == 0) {
+            break;
+        }
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(addresses);
+    if (fd < 0 || saq_tcp_set_nonblocking(fd) != 0) {
+        if (fd >= 0) {
+            close(fd);
+        }
+        return 0;
+    }
+    saq_tcp_listener *listener = calloc(1, sizeof(*listener));
+    if (!listener) {
+        abort();
+    }
+    listener->fd = fd;
+    struct sockaddr_storage local;
+    socklen_t local_len = sizeof(local);
+    if (getsockname(fd, (struct sockaddr *)&local, &local_len) == 0) {
+        if (local.ss_family == AF_INET) {
+            listener->port = ntohs(((struct sockaddr_in *)&local)->sin_port);
+        } else if (local.ss_family == AF_INET6) {
+            listener->port = ntohs(((struct sockaddr_in6 *)&local)->sin6_port);
+        }
+    }
+    return (uint64_t)(uintptr_t)listener;
+}
+
+int32_t saq_tcp_listener_port(uint64_t handle) {
+    saq_tcp_listener *listener = (saq_tcp_listener *)(uintptr_t)handle;
+    return listener ? listener->port : 0;
+}
+
+uint64_t saq_tcp_listener_try_accept(uint64_t handle) {
+    saq_tcp_listener *listener = (saq_tcp_listener *)(uintptr_t)handle;
+    if (!listener || listener->fd < 0) {
+        return 0;
+    }
+    for (;;) {
+        int fd = accept(listener->fd, NULL, NULL);
+        if (fd >= 0) {
+            if (saq_tcp_set_nonblocking(fd) != 0) {
+                close(fd);
+                return 0;
+            }
+            saq_tcp_no_sigpipe(fd);
+            saq_tcp_stream *stream = calloc(1, sizeof(*stream));
+            if (!stream) {
+                abort();
+            }
+            stream->fd = fd;
+            stream->state = 1;
+            return (uint64_t)(uintptr_t)stream;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return 0;
+        }
+        return 0;
+    }
+}
+
+void saq_tcp_listener_free(uint64_t handle) {
+    saq_tcp_listener *listener = (saq_tcp_listener *)(uintptr_t)handle;
+    if (!listener) {
+        return;
+    }
+    if (listener->fd >= 0) {
+        close(listener->fd);
+    }
+    free(listener);
+}
+
+uint64_t saq_tcp_connect_start(const char *host, int32_t port) {
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    char service[16];
+    snprintf(service, sizeof(service), "%d", (int)port);
+    struct addrinfo *addresses = NULL;
+    if (getaddrinfo(host && host[0] ? host : "127.0.0.1", service, &hints, &addresses) != 0) {
+        return 0;
+    }
+    int fd = -1;
+    int state = -1;
+    for (struct addrinfo *address = addresses; address; address = address->ai_next) {
+        fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+        if (fd < 0) {
+            continue;
+        }
+        saq_tcp_no_sigpipe(fd);
+        if (saq_tcp_set_nonblocking(fd) != 0) {
+            close(fd);
+            fd = -1;
+            continue;
+        }
+        if (connect(fd, address->ai_addr, address->ai_addrlen) == 0) {
+            state = 1;
+            break;
+        }
+        if (errno == EINPROGRESS) {
+            state = 0;
+            break;
+        }
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(addresses);
+    if (fd < 0) {
+        return 0;
+    }
+    saq_tcp_stream *stream = calloc(1, sizeof(*stream));
+    if (!stream) {
+        abort();
+    }
+    stream->fd = fd;
+    stream->state = state;
+    return (uint64_t)(uintptr_t)stream;
+}
+
+int32_t saq_tcp_connect_status(uint64_t handle) {
+    saq_tcp_stream *stream = (saq_tcp_stream *)(uintptr_t)handle;
+    if (!stream) {
+        return -1;
+    }
+    if (stream->state == 1) {
+        return 1;
+    }
+    if (stream->state < 0) {
+        return -1;
+    }
+    struct pollfd poll_fd;
+    poll_fd.fd = stream->fd;
+    poll_fd.events = POLLOUT;
+    poll_fd.revents = 0;
+    int ready = poll(&poll_fd, 1, 0);
+    if (ready == 0) {
+        return 0;
+    }
+    if (ready < 0) {
+        if (errno == EINTR) {
+            return 0;
+        }
+        stream->state = -1;
+        return -1;
+    }
+    int error = 0;
+    socklen_t error_len = sizeof(error);
+    if (getsockopt(stream->fd, SOL_SOCKET, SO_ERROR, &error, &error_len) != 0 || error != 0) {
+        stream->state = -1;
+        return -1;
+    }
+    stream->state = 1;
+    return 1;
+}
+
+int32_t saq_tcp_stream_try_read_line(uint64_t handle) {
+    saq_tcp_stream *stream = (saq_tcp_stream *)(uintptr_t)handle;
+    if (!stream || stream->fd < 0 || stream->state < 0) {
+        return -1;
+    }
+    if (stream->eof) {
+        return -1;
+    }
+    while (stream->line_len < sizeof(stream->line) - 1) {
+        char byte = 0;
+        ssize_t read_count = recv(stream->fd, &byte, 1, 0);
+        if (read_count == 1) {
+            if (byte == '\n') {
+                stream->line[stream->line_len] = '\0';
+                stream->line_len = 0;
+                return 1;
+            }
+            if (byte != '\r') {
+                stream->line[stream->line_len++] = byte;
+            }
+            continue;
+        }
+        if (read_count == 0) {
+            stream->eof = 1;
+            if (stream->line_len > 0) {
+                stream->line[stream->line_len] = '\0';
+                stream->line_len = 0;
+                return 1;
+            }
+            return -1;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (stream->line_len > 0) {
+                stream->line[stream->line_len] = '\0';
+                stream->line_len = 0;
+                return 1;
+            }
+            return 0;
+        }
+        return -1;
+    }
+    stream->line[stream->line_len] = '\0';
+    stream->line_len = 0;
+    return 1;
+}
+
+const char *saq_tcp_stream_line(uint64_t handle) {
+    saq_tcp_stream *stream = (saq_tcp_stream *)(uintptr_t)handle;
+    return stream ? stream->line : "";
+}
+
+int32_t saq_tcp_stream_flush(uint64_t handle) {
+    saq_tcp_stream *stream = (saq_tcp_stream *)(uintptr_t)handle;
+    if (!stream || stream->fd < 0 || stream->state < 0) {
+        return -1;
+    }
+    while (stream->out_off < stream->out_len) {
+        ssize_t sent = send(stream->fd, stream->out + stream->out_off, stream->out_len - stream->out_off, 0);
+        if (sent > 0) {
+            stream->out_off += (size_t)sent;
+            continue;
+        }
+        if (sent == 0) {
+            return -1;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return 0;
+        }
+        return -1;
+    }
+    stream->out_off = 0;
+    stream->out_len = 0;
+    return 1;
+}
+
+int32_t saq_tcp_stream_write_line(uint64_t handle, const char *line) {
+    saq_tcp_stream *stream = (saq_tcp_stream *)(uintptr_t)handle;
+    if (!stream || stream->fd < 0 || stream->state < 0) {
+        return -1;
+    }
+    if (stream->out_off < stream->out_len) {
+        return saq_tcp_stream_flush(handle);
+    }
+    size_t length = line ? strlen(line) : 0;
+    if (length > sizeof(stream->out) - 1) {
+        length = sizeof(stream->out) - 1;
+    }
+    if (length > 0) {
+        memcpy(stream->out, line, length);
+    }
+    stream->out[length] = '\n';
+    stream->out_len = length + 1;
+    stream->out_off = 0;
+    return saq_tcp_stream_flush(handle);
+}
+
+void saq_tcp_stream_free(uint64_t handle) {
+    saq_tcp_stream *stream = (saq_tcp_stream *)(uintptr_t)handle;
+    if (!stream) {
+        return;
+    }
+    if (stream->fd >= 0) {
+        close(stream->fd);
+    }
+    free(stream);
+}
+
+int32_t saq_str_len(const char *value) {
+    return value ? (int32_t)strlen(value) : 0;
+}
+
+int32_t saq_str_eq(const char *left, const char *right) {
+    if (!left || !right) {
+        return left == right ? 1 : 0;
+    }
+    return strcmp(left, right) == 0 ? 1 : 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* UDP: opaque nonblocking datagram handles with line payloads.              */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    int fd;
+    int port;
+    char line[SAQ_TCP_BUFFER];
+    char host[64];
+    int peer_port;
+    char out[SAQ_TCP_BUFFER];
+    size_t out_len;
+    struct sockaddr_storage out_addr;
+    socklen_t out_addr_len;
+    int pending;
+} saq_udp_socket;
+
+uint64_t saq_udp_socket_new(const char *host, int32_t port) {
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_flags = AI_PASSIVE;
+    char service[16];
+    snprintf(service, sizeof(service), "%d", (int)port);
+    const char *node = (host && host[0]) ? host : NULL;
+    struct addrinfo *addresses = NULL;
+    if (getaddrinfo(node, service, &hints, &addresses) != 0) {
+        return 0;
+    }
+    int fd = -1;
+    for (struct addrinfo *address = addresses; address; address = address->ai_next) {
+        fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+        if (fd < 0) {
+            continue;
+        }
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (bind(fd, address->ai_addr, address->ai_addrlen) == 0) {
+            break;
+        }
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(addresses);
+    if (fd < 0 || saq_tcp_set_nonblocking(fd) != 0) {
+        if (fd >= 0) {
+            close(fd);
+        }
+        return 0;
+    }
+    saq_udp_socket *socket_handle = calloc(1, sizeof(*socket_handle));
+    if (!socket_handle) {
+        abort();
+    }
+    socket_handle->fd = fd;
+    struct sockaddr_storage local;
+    socklen_t local_len = sizeof(local);
+    if (getsockname(fd, (struct sockaddr *)&local, &local_len) == 0) {
+        if (local.ss_family == AF_INET) {
+            socket_handle->port = ntohs(((struct sockaddr_in *)&local)->sin_port);
+        } else if (local.ss_family == AF_INET6) {
+            socket_handle->port = ntohs(((struct sockaddr_in6 *)&local)->sin6_port);
+        }
+    }
+    return (uint64_t)(uintptr_t)socket_handle;
+}
+
+int32_t saq_udp_socket_port(uint64_t handle) {
+    saq_udp_socket *socket_handle = (saq_udp_socket *)(uintptr_t)handle;
+    return socket_handle ? socket_handle->port : 0;
+}
+
+int32_t saq_udp_socket_try_recv(uint64_t handle) {
+    saq_udp_socket *socket_handle = (saq_udp_socket *)(uintptr_t)handle;
+    if (!socket_handle || socket_handle->fd < 0) {
+        return -1;
+    }
+    for (;;) {
+        struct sockaddr_storage peer;
+        socklen_t peer_len = sizeof(peer);
+        ssize_t received = recvfrom(socket_handle->fd, socket_handle->line,
+                                    sizeof(socket_handle->line) - 1, 0,
+                                    (struct sockaddr *)&peer, &peer_len);
+        if (received >= 0) {
+            socket_handle->line[received] = '\0';
+            while (received > 0 &&
+                   (socket_handle->line[received - 1] == '\n' ||
+                    socket_handle->line[received - 1] == '\r')) {
+                socket_handle->line[--received] = '\0';
+            }
+            socket_handle->host[0] = '\0';
+            socket_handle->peer_port = 0;
+            if (getnameinfo((struct sockaddr *)&peer, peer_len,
+                            socket_handle->host, sizeof(socket_handle->host),
+                            NULL, 0, NI_NUMERICHOST) == 0) {
+                if (peer.ss_family == AF_INET) {
+                    socket_handle->peer_port = ntohs(((struct sockaddr_in *)&peer)->sin_port);
+                } else if (peer.ss_family == AF_INET6) {
+                    socket_handle->peer_port = ntohs(((struct sockaddr_in6 *)&peer)->sin6_port);
+                }
+            }
+            return 1;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return 0;
+        }
+        return -1;
+    }
+}
+
+const char *saq_udp_socket_line(uint64_t handle) {
+    saq_udp_socket *socket_handle = (saq_udp_socket *)(uintptr_t)handle;
+    return socket_handle ? socket_handle->line : "";
+}
+
+const char *saq_udp_socket_peer_host(uint64_t handle) {
+    saq_udp_socket *socket_handle = (saq_udp_socket *)(uintptr_t)handle;
+    return socket_handle ? socket_handle->host : "";
+}
+
+int32_t saq_udp_socket_peer_port(uint64_t handle) {
+    saq_udp_socket *socket_handle = (saq_udp_socket *)(uintptr_t)handle;
+    return socket_handle ? socket_handle->peer_port : 0;
+}
+
+int32_t saq_udp_socket_flush(uint64_t handle) {
+    saq_udp_socket *socket_handle = (saq_udp_socket *)(uintptr_t)handle;
+    if (!socket_handle || socket_handle->fd < 0) {
+        return -1;
+    }
+    if (!socket_handle->pending) {
+        return 1;
+    }
+    for (;;) {
+        ssize_t sent = sendto(socket_handle->fd, socket_handle->out,
+                              socket_handle->out_len, 0,
+                              (struct sockaddr *)&socket_handle->out_addr,
+                              socket_handle->out_addr_len);
+        if (sent == (ssize_t)socket_handle->out_len) {
+            socket_handle->pending = 0;
+            socket_handle->out_len = 0;
+            return 1;
+        }
+        if (sent < 0 && errno == EINTR) {
+            continue;
+        }
+        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return 0;
+        }
+        socket_handle->pending = 0;
+        socket_handle->out_len = 0;
+        return -1;
+    }
+}
+
+int32_t saq_udp_socket_send_to(uint64_t handle, const char *host, int32_t port, const char *line) {
+    saq_udp_socket *socket_handle = (saq_udp_socket *)(uintptr_t)handle;
+    if (!socket_handle || socket_handle->fd < 0) {
+        return -1;
+    }
+    if (socket_handle->pending) {
+        return saq_udp_socket_flush(handle);
+    }
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+    char service[16];
+    snprintf(service, sizeof(service), "%d", (int)port);
+    struct addrinfo *addresses = NULL;
+    if (getaddrinfo(host && host[0] ? host : "127.0.0.1", service, &hints, &addresses) != 0) {
+        return -1;
+    }
+    int32_t status = -1;
+    for (struct addrinfo *address = addresses; address; address = address->ai_next) {
+        if (address->ai_addrlen > sizeof(socket_handle->out_addr)) {
+            continue;
+        }
+        size_t length = line ? strlen(line) : 0;
+        if (length >= sizeof(socket_handle->out)) {
+            length = sizeof(socket_handle->out) - 1;
+        }
+        if (length > 0) {
+            memcpy(socket_handle->out, line, length);
+        }
+        socket_handle->out_len = length;
+        memcpy(&socket_handle->out_addr, address->ai_addr, address->ai_addrlen);
+        socket_handle->out_addr_len = address->ai_addrlen;
+        socket_handle->pending = 1;
+        status = saq_udp_socket_flush(handle);
+        break;
+    }
+    freeaddrinfo(addresses);
+    return status;
+}
+
+
+void saq_udp_socket_free(uint64_t handle) {
+    saq_udp_socket *socket_handle = (saq_udp_socket *)(uintptr_t)handle;
+    if (!socket_handle) {
+        return;
+    }
+    if (socket_handle->fd >= 0) {
+        close(socket_handle->fd);
+    }
+    free(socket_handle);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Files: opaque handles with cooperative line reads/writes.                 */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    int fd;
+    int eof;
+    size_t line_len;
+    char line[SAQ_TCP_BUFFER];
+    size_t out_off;
+    size_t out_len;
+    char out[SAQ_TCP_BUFFER];
+} saq_file;
+
+uint64_t saq_file_open(const char *path, const char *mode) {
+    if (!path || !mode) {
+        return 0;
+    }
+    int flags = -1;
+    if (strcmp(mode, "r") == 0) {
+        flags = O_RDONLY;
+    } else if (strcmp(mode, "w") == 0) {
+        flags = O_WRONLY | O_CREAT | O_TRUNC;
+    } else if (strcmp(mode, "a") == 0) {
+        flags = O_WRONLY | O_CREAT | O_APPEND;
+    }
+    if (flags < 0) {
+        return 0;
+    }
+    int fd = open(path, flags, 0644);
+    if (fd < 0) {
+        return 0;
+    }
+    saq_file *file = calloc(1, sizeof(*file));
+    if (!file) {
+        abort();
+    }
+    file->fd = fd;
+    return (uint64_t)(uintptr_t)file;
+}
+
+int32_t saq_file_try_read_line(uint64_t handle) {
+    saq_file *file = (saq_file *)(uintptr_t)handle;
+    if (!file || file->fd < 0) {
+        return 2;
+    }
+    if (file->eof && file->line_len == 0) {
+        return 2;
+    }
+    size_t budget = 256;
+    while (budget-- > 0 && file->line_len < sizeof(file->line) - 1) {
+        char byte = 0;
+        ssize_t read_count = read(file->fd, &byte, 1);
+        if (read_count == 1) {
+            if (byte == '\n') {
+                file->line[file->line_len] = '\0';
+                file->line_len = 0;
+                return 1;
+            }
+            if (byte != '\r') {
+                file->line[file->line_len++] = byte;
+            }
+            continue;
+        }
+        if (read_count == 0) {
+            file->eof = 1;
+            if (file->line_len > 0) {
+                file->line[file->line_len] = '\0';
+                file->line_len = 0;
+                return 1;
+            }
+            return 2;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        return 2;
+    }
+    if (file->line_len >= sizeof(file->line) - 1) {
+        file->line[file->line_len] = '\0';
+        file->line_len = 0;
+        return 1;
+    }
+    return 0;
+}
+
+const char *saq_file_line(uint64_t handle) {
+    saq_file *file = (saq_file *)(uintptr_t)handle;
+    return file ? file->line : "";
+}
+
+int32_t saq_file_flush(uint64_t handle) {
+    saq_file *file = (saq_file *)(uintptr_t)handle;
+    if (!file || file->fd < 0) {
+        return -1;
+    }
+    while (file->out_off < file->out_len) {
+        ssize_t written = write(file->fd, file->out + file->out_off,
+                                file->out_len - file->out_off);
+        if (written > 0) {
+            file->out_off += (size_t)written;
+            continue;
+        }
+        if (written < 0 && errno == EINTR) {
+            continue;
+        }
+        return -1;
+    }
+    file->out_off = 0;
+    file->out_len = 0;
+    return 1;
+}
+
+int32_t saq_file_write_line(uint64_t handle, const char *line) {
+    saq_file *file = (saq_file *)(uintptr_t)handle;
+    if (!file || file->fd < 0) {
+        return -1;
+    }
+    if (file->out_off < file->out_len) {
+        return saq_file_flush(handle);
+    }
+    size_t length = line ? strlen(line) : 0;
+    if (length > sizeof(file->out) - 1) {
+        length = sizeof(file->out) - 1;
+    }
+    if (length > 0) {
+        memcpy(file->out, line, length);
+    }
+    file->out[length] = '\n';
+    file->out_len = length + 1;
+    file->out_off = 0;
+    return saq_file_flush(handle);
+}
+
+void saq_file_free(uint64_t handle) {
+    saq_file *file = (saq_file *)(uintptr_t)handle;
+    if (!file) {
+        return;
+    }
+    if (file->fd >= 0) {
+        saq_file_flush(handle);
+        close(file->fd);
+    }
+    free(file);
+}
+
+int32_t saq_fs_remove(const char *path) {
+    if (!path) {
+        return 0;
+    }
+    return unlink(path) == 0 ? 1 : 0;
+}
+
+int32_t saq_fs_exists(const char *path) {
+    if (!path) {
+        return 0;
+    }
+    return access(path, F_OK) == 0 ? 1 : 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* JoinSetI32: dynamic task sets for variadic-by-collection join/select.     */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    uint64_t *items;
+    size_t len;
+    size_t cap;
+    int joined;
+    int selected;
+} saq_joinset_i32;
+
+uint64_t saq_joinset_i32_new(void) {
+    saq_joinset_i32 *set = calloc(1, sizeof(*set));
+    if (!set) {
+        abort();
+    }
+    return (uint64_t)(uintptr_t)set;
+}
+
+void saq_joinset_i32_push(uint64_t handle, uint64_t task) {
+    saq_joinset_i32 *set = (saq_joinset_i32 *)(uintptr_t)handle;
+    if (!set || set->joined || set->selected) {
+        return;
+    }
+    if (set->len == set->cap) {
+        size_t cap = set->cap == 0 ? 4 : set->cap * 2;
+        uint64_t *items = realloc(set->items, cap * sizeof(uint64_t));
+        if (!items) {
+            abort();
+        }
+        set->items = items;
+        set->cap = cap;
+    }
+    set->items[set->len++] = task;
+}
+
+int32_t saq_joinset_i32_len(uint64_t handle) {
+    saq_joinset_i32 *set = (saq_joinset_i32 *)(uintptr_t)handle;
+    return set ? (int32_t)set->len : 0;
+}
+
+static void saq_joinset_i32_destroy_all(saq_joinset_i32 *set) {
+    if (!set) {
+        return;
+    }
+    for (size_t i = 0; i < set->len; i++) {
+        if (set->items[i]) {
+            saq_task_destroy((void *)(uintptr_t)set->items[i]);
+            set->items[i] = 0;
+        }
+    }
+    set->len = 0;
+}
+
+int32_t saq_joinset_i32_try_sum_into(uint64_t handle, int32_t *out) {
+    saq_joinset_i32 *set = (saq_joinset_i32 *)(uintptr_t)handle;
+    if (!set || !out) {
+        return 0;
+    }
+    if (set->joined) {
+        return 1;
+    }
+    for (size_t i = 0; i < set->len; i++) {
+        if (!saq_task_is_done((void *)(uintptr_t)set->items[i])) {
+            return 0;
+        }
+    }
+    int32_t sum = 0;
+    for (size_t i = 0; i < set->len; i++) {
+        sum += (int32_t)saq_task_try_result_i32((void *)(uintptr_t)set->items[i]);
+    }
+    saq_joinset_i32_destroy_all(set);
+    set->joined = 1;
+    *out = sum;
+    return 1;
+}
+
+int32_t saq_joinset_i32_try_select_into(uint64_t handle, int32_t *out) {
+    saq_joinset_i32 *set = (saq_joinset_i32 *)(uintptr_t)handle;
+    if (!set || !out) {
+        return 0;
+    }
+    if (set->selected) {
+        return 0;
+    }
+    if (set->len == 0) {
+        set->selected = 1;
+        *out = -1;
+        return 1;
+    }
+    for (size_t i = 0; i < set->len; i++) {
+        if (saq_task_is_done((void *)(uintptr_t)set->items[i])) {
+            int32_t value = (int32_t)saq_task_try_result_i32((void *)(uintptr_t)set->items[i]);
+            saq_joinset_i32_destroy_all(set);
+            set->selected = 1;
+            *out = value;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void saq_joinset_i32_free(uint64_t handle) {
+    saq_joinset_i32 *set = (saq_joinset_i32 *)(uintptr_t)handle;
+    if (!set) {
+        return;
+    }
+    if (!set->joined && !set->selected) {
+        saq_joinset_i32_destroy_all(set);
+    }
+    free(set->items);
+    free(set);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Generic JoinSet: dynamic handles, result copying is codegen-driven.       */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    uint64_t *items;
+    size_t len;
+    size_t cap;
+    int selected;
+} saq_generic_joinset;
+
+uint64_t saq_joinset_generic_new(void) {
+    saq_generic_joinset *set = calloc(1, sizeof(*set));
+    if (!set) {
+        abort();
+    }
+    return (uint64_t)(uintptr_t)set;
+}
+
+void saq_joinset_generic_push(uint64_t handle, uint64_t task) {
+    saq_generic_joinset *set = (saq_generic_joinset *)(uintptr_t)handle;
+    if (!set || set->selected) {
+        return;
+    }
+    if (set->len == set->cap) {
+        size_t cap = set->cap == 0 ? 4 : set->cap * 2;
+        uint64_t *items = realloc(set->items, cap * sizeof(uint64_t));
+        if (!items) {
+            abort();
+        }
+        set->items = items;
+        set->cap = cap;
+    }
+    set->items[set->len++] = task;
+}
+
+int32_t saq_joinset_generic_len(uint64_t handle) {
+    saq_generic_joinset *set = (saq_generic_joinset *)(uintptr_t)handle;
+    return set ? (int32_t)set->len : 0;
+}
+
+uint64_t saq_joinset_generic_take_done(uint64_t handle) {
+    saq_generic_joinset *set = (saq_generic_joinset *)(uintptr_t)handle;
+    if (!set || set->selected) {
+        return 0;
+    }
+    for (size_t i = 0; i < set->len; i++) {
+        if (saq_task_is_done((void *)(uintptr_t)set->items[i])) {
+            uint64_t task = set->items[i];
+            set->items[i] = set->items[set->len - 1];
+            set->len -= 1;
+            return task;
+        }
+    }
+    return 0;
+}
+
+uint64_t saq_joinset_generic_select_done(uint64_t handle) {
+    saq_generic_joinset *set = (saq_generic_joinset *)(uintptr_t)handle;
+    if (!set || set->selected) {
+        return 0;
+    }
+    for (size_t i = 0; i < set->len; i++) {
+        if (saq_task_is_done((void *)(uintptr_t)set->items[i])) {
+            uint64_t winner = set->items[i];
+            for (size_t j = 0; j < set->len; j++) {
+                if (j != i) {
+                    saq_task_destroy((void *)(uintptr_t)set->items[j]);
+                }
+            }
+            set->len = 0;
+            set->selected = 1;
+            return winner;
+        }
+    }
+    return 0;
+}
+
+void saq_joinset_generic_free(uint64_t handle) {
+    saq_generic_joinset *set = (saq_generic_joinset *)(uintptr_t)handle;
+    if (!set) {
+        return;
+    }
+    if (!set->selected) {
+        for (size_t i = 0; i < set->len; i++) {
+            if (set->items[i]) {
+                saq_task_destroy((void *)(uintptr_t)set->items[i]);
+            }
+        }
+    }
+    free(set->items);
+    free(set);
+}
+
+
+/* ------------------------------------------------------------------------- */
+/* Unix domain sockets: line-oriented listener/stream over AF_UNIX.          */
+/* ------------------------------------------------------------------------- */
+
+static int saq_unix_path_ok(const char *path, struct sockaddr_un *address) {
+    if (!path) {
+        return 0;
+    }
+    size_t length = strlen(path);
+    if (length == 0 || length >= sizeof(address->sun_path)) {
+        return 0;
+    }
+    memset(address, 0, sizeof(*address));
+    address->sun_family = AF_UNIX;
+    memcpy(address->sun_path, path, length + 1);
+    return 1;
+}
+
+uint64_t saq_unix_listener_new(const char *path) {
+    struct sockaddr_un address;
+    if (!saq_unix_path_ok(path, &address)) {
+        return 0;
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return 0;
+    }
+    if (bind(fd, (struct sockaddr *)&address, sizeof(address)) != 0 ||
+        listen(fd, 128) != 0 ||
+        saq_tcp_set_nonblocking(fd) != 0) {
+        close(fd);
+        return 0;
+    }
+    saq_tcp_listener *listener = calloc(1, sizeof(*listener));
+    if (!listener) {
+        abort();
+    }
+    listener->fd = fd;
+    return (uint64_t)(uintptr_t)listener;
+}
+
+uint64_t saq_unix_listener_try_accept(uint64_t handle) {
+    return saq_tcp_listener_try_accept(handle);
+}
+
+void saq_unix_listener_free(uint64_t handle) {
+    saq_tcp_listener_free(handle);
+}
+
+uint64_t saq_unix_connect_start(const char *path) {
+    struct sockaddr_un address;
+    if (!saq_unix_path_ok(path, &address)) {
+        return 0;
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return 0;
+    }
+    saq_tcp_no_sigpipe(fd);
+    if (saq_tcp_set_nonblocking(fd) != 0) {
+        close(fd);
+        return 0;
+    }
+    int state = -1;
+    if (connect(fd, (struct sockaddr *)&address, sizeof(address)) == 0) {
+        state = 1;
+    } else if (errno == EINPROGRESS) {
+        state = 0;
+    } else {
+        close(fd);
+        return 0;
+    }
+    saq_tcp_stream *stream = calloc(1, sizeof(*stream));
+    if (!stream) {
+        abort();
+    }
+    stream->fd = fd;
+    stream->state = state;
+    return (uint64_t)(uintptr_t)stream;
+}
+
+int32_t saq_unix_connect_status(uint64_t handle) {
+    return saq_tcp_connect_status(handle);
+}
+
+int32_t saq_unix_stream_try_read_line(uint64_t handle) {
+    return saq_tcp_stream_try_read_line(handle);
+}
+
+const char *saq_unix_stream_line(uint64_t handle) {
+    return saq_tcp_stream_line(handle);
+}
+
+int32_t saq_unix_stream_write_line(uint64_t handle, const char *line) {
+    return saq_tcp_stream_write_line(handle, line);
+}
+
+int32_t saq_unix_stream_flush(uint64_t handle) {
+    return saq_tcp_stream_flush(handle);
+}
+
+void saq_unix_stream_free(uint64_t handle) {
+    saq_tcp_stream_free(handle);
+}
+
+
+/* ------------------------------------------------------------------------- */
+/* Child processes: pipes + nonblocking stdio + waitpid.                     */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    pid_t pid;
+    int stdin_fd;
+    int stdout_fd;
+    int reaped;
+    int status;
+    size_t line_len;
+    char line[SAQ_TCP_BUFFER];
+    size_t out_off;
+    size_t out_len;
+    char out[SAQ_TCP_BUFFER];
+} saq_process;
+
+static char **saq_process_argv(const char *program, const char *args) {
+    size_t cap = 16;
+    size_t count = 0;
+    char **argv = malloc(cap * sizeof(char *));
+    if (!argv) {
+        abort();
+    }
+    size_t program_len = strlen(program);
+    argv[count] = malloc(program_len + 1);
+    if (!argv[count]) {
+        abort();
+    }
+    memcpy(argv[count], program, program_len + 1);
+    count += 1;
+    const char *cursor = args ? args : "";
+    while (*cursor) {
+        while (*cursor == ' ' || *cursor == '\t' || *cursor == '\n') {
+            cursor += 1;
+        }
+        if (!*cursor) {
+            break;
+        }
+        const char *start = cursor;
+        while (*cursor && *cursor != ' ' && *cursor != '\t' && *cursor != '\n') {
+            cursor += 1;
+        }
+        size_t length = (size_t)(cursor - start);
+        if (count + 1 >= cap) {
+            cap *= 2;
+            char **resized = realloc(argv, cap * sizeof(char *));
+            if (!resized) {
+                abort();
+            }
+            argv = resized;
+        }
+        argv[count] = malloc(length + 1);
+        if (!argv[count]) {
+            abort();
+        }
+        memcpy(argv[count], start, length);
+        argv[count][length] = '\0';
+        count += 1;
+    }
+    argv[count] = NULL;
+    return argv;
+}
+
+static void saq_process_argv_free(char **argv) {
+    if (!argv) {
+        return;
+    }
+    for (size_t i = 0; argv[i]; i++) {
+        free(argv[i]);
+    }
+    free(argv);
+}
+
+uint64_t saq_process_spawn(const char *program, const char *args) {
+    if (!program || !program[0]) {
+        return 0;
+    }
+    int stdin_pipe[2];
+    int stdout_pipe[2];
+    if (pipe(stdin_pipe) != 0) {
+        return 0;
+    }
+    if (pipe(stdout_pipe) != 0) {
+        close(stdin_pipe[0]);
+        close(stdin_pipe[1]);
+        return 0;
+    }
+    char **argv = saq_process_argv(program, args);
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(stdin_pipe[0]);
+        close(stdin_pipe[1]);
+        close(stdout_pipe[0]);
+        close(stdout_pipe[1]);
+        saq_process_argv_free(argv);
+        return 0;
+    }
+    if (pid == 0) {
+        close(stdin_pipe[1]);
+        close(stdout_pipe[0]);
+        dup2(stdin_pipe[0], STDIN_FILENO);
+        dup2(stdout_pipe[1], STDOUT_FILENO);
+        close(stdin_pipe[0]);
+        close(stdout_pipe[1]);
+        execvp(program, argv);
+        _exit(127);
+    }
+    saq_process_argv_free(argv);
+    close(stdin_pipe[0]);
+    close(stdout_pipe[1]);
+    saq_tcp_set_nonblocking(stdin_pipe[1]);
+    saq_tcp_set_nonblocking(stdout_pipe[0]);
+    saq_process *process = calloc(1, sizeof(*process));
+    if (!process) {
+        abort();
+    }
+    process->pid = pid;
+    process->stdin_fd = stdin_pipe[1];
+    process->stdout_fd = stdout_pipe[0];
+    return (uint64_t)(uintptr_t)process;
+}
+
+int32_t saq_process_pid(uint64_t handle) {
+    saq_process *process = (saq_process *)(uintptr_t)handle;
+    return process ? (int32_t)process->pid : 0;
+}
+
+int32_t saq_process_try_read_line(uint64_t handle) {
+    saq_process *process = (saq_process *)(uintptr_t)handle;
+    if (!process || process->stdout_fd < 0) {
+        return 2;
+    }
+    size_t budget = 256;
+    while (budget-- > 0 && process->line_len < sizeof(process->line) - 1) {
+        char byte = 0;
+        ssize_t read_count = read(process->stdout_fd, &byte, 1);
+        if (read_count == 1) {
+            if (byte == '\n') {
+                process->line[process->line_len] = '\0';
+                process->line_len = 0;
+                return 1;
+            }
+            if (byte != '\r') {
+                process->line[process->line_len++] = byte;
+            }
+            continue;
+        }
+        if (read_count == 0) {
+            if (process->line_len > 0) {
+                process->line[process->line_len] = '\0';
+                process->line_len = 0;
+                return 1;
+            }
+            return 2;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (process->line_len > 0) {
+                process->line[process->line_len] = '\0';
+                process->line_len = 0;
+                return 1;
+            }
+            return 0;
+        }
+        return 2;
+    }
+    if (process->line_len >= sizeof(process->line) - 1) {
+        process->line[process->line_len] = '\0';
+        process->line_len = 0;
+        return 1;
+    }
+    return 0;
+}
+
+const char *saq_process_line(uint64_t handle) {
+    saq_process *process = (saq_process *)(uintptr_t)handle;
+    return process ? process->line : "";
+}
+
+int32_t saq_process_flush(uint64_t handle) {
+    saq_process *process = (saq_process *)(uintptr_t)handle;
+    if (!process || process->stdin_fd < 0) {
+        return -1;
+    }
+    while (process->out_off < process->out_len) {
+        ssize_t written = write(process->stdin_fd, process->out + process->out_off,
+                                process->out_len - process->out_off);
+        if (written > 0) {
+            process->out_off += (size_t)written;
+            continue;
+        }
+        if (written < 0 && errno == EINTR) {
+            continue;
+        }
+        if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return 0;
+        }
+        return -1;
+    }
+    process->out_off = 0;
+    process->out_len = 0;
+    return 1;
+}
+
+int32_t saq_process_write_line(uint64_t handle, const char *line) {
+    saq_process *process = (saq_process *)(uintptr_t)handle;
+    if (!process || process->stdin_fd < 0) {
+        return -1;
+    }
+    if (process->out_off < process->out_len) {
+        return saq_process_flush(handle);
+    }
+    size_t length = line ? strlen(line) : 0;
+    if (length > sizeof(process->out) - 1) {
+        length = sizeof(process->out) - 1;
+    }
+    if (length > 0) {
+        memcpy(process->out, line, length);
+    }
+    process->out[length] = '\n';
+    process->out_len = length + 1;
+    process->out_off = 0;
+    return saq_process_flush(handle);
+}
+
+void saq_process_close_stdin(uint64_t handle) {
+    saq_process *process = (saq_process *)(uintptr_t)handle;
+    if (!process) {
+        return;
+    }
+    if (process->stdin_fd >= 0) {
+        close(process->stdin_fd);
+        process->stdin_fd = -1;
+    }
+}
+
+int32_t saq_process_try_wait_into(uint64_t handle, int32_t *out) {
+    saq_process *process = (saq_process *)(uintptr_t)handle;
+    if (!process || !out) {
+        return 0;
+    }
+    if (process->reaped) {
+        *out = process->status;
+        return 1;
+    }
+    int status = 0;
+    pid_t result = waitpid(process->pid, &status, WNOHANG);
+    if (result == 0) {
+        return 0;
+    }
+    if (result < 0) {
+        return -1;
+    }
+    process->reaped = 1;
+    if (WIFEXITED(status)) {
+        process->status = WEXITSTATUS(status);
+    } else if (WIFSIGNALED(status)) {
+        process->status = 128 + WTERMSIG(status);
+    } else {
+        process->status = -1;
+    }
+    *out = process->status;
+    return 1;
+}
+
+void saq_process_free(uint64_t handle) {
+    saq_process *process = (saq_process *)(uintptr_t)handle;
+    if (!process) {
+        return;
+    }
+    if (process->stdin_fd >= 0) {
+        close(process->stdin_fd);
+    }
+    if (process->stdout_fd >= 0) {
+        close(process->stdout_fd);
+    }
+    if (!process->reaped) {
+        kill(process->pid, SIGTERM);
+        waitpid(process->pid, NULL, 0);
+    }
+    free(process);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Semaphore: runtime-backed i64 counting semaphore with permit handles.     */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    pthread_mutex_t lock;
+    int64_t count;
+} saq_semaphore;
+
+uint64_t saq_semaphore_new(int64_t count) {
+    saq_semaphore *sem = calloc(1, sizeof(*sem));
+    if (!sem) {
+        abort();
+    }
+    pthread_mutex_init(&sem->lock, NULL);
+    sem->count = count < 0 ? 0 : count;
+    return (uint64_t)(uintptr_t)sem;
+}
+
+int32_t saq_semaphore_try_acquire(uint64_t handle) {
+    saq_semaphore *sem = (saq_semaphore *)(uintptr_t)handle;
+    if (!sem) {
+        return 0;
+    }
+    pthread_mutex_lock(&sem->lock);
+    int32_t acquired = 0;
+    if (sem->count > 0) {
+        sem->count -= 1;
+        acquired = 1;
+    }
+    pthread_mutex_unlock(&sem->lock);
+    return acquired;
+}
+
+void saq_semaphore_release(uint64_t handle) {
+    saq_semaphore *sem = (saq_semaphore *)(uintptr_t)handle;
+    if (!sem) {
+        return;
+    }
+    pthread_mutex_lock(&sem->lock);
+    sem->count += 1;
+    pthread_mutex_unlock(&sem->lock);
+}
+
+int64_t saq_semaphore_available(uint64_t handle) {
+    saq_semaphore *sem = (saq_semaphore *)(uintptr_t)handle;
+    if (!sem) {
+        return 0;
+    }
+    pthread_mutex_lock(&sem->lock);
+    int64_t count = sem->count;
+    pthread_mutex_unlock(&sem->lock);
+    return count;
+}
+
+void saq_semaphore_free(uint64_t handle) {
+    saq_semaphore *sem = (saq_semaphore *)(uintptr_t)handle;
+    if (!sem) {
+        return;
+    }
+    pthread_mutex_destroy(&sem->lock);
+    free(sem);
 }

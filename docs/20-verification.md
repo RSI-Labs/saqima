@@ -1,7 +1,7 @@
 # 20 — Verification Log
 
-**Recorded:** 2026-11-28  
-**Host:** macOS 26.5, arm64  
+**Recorded:** 2026-11-30 (server/client audit pass)<br>
+**Host:** macOS 26.5, arm64<br>
 **Toolchain:** rustc 1.94.0 (stable), cargo 1.94.0
 
 This is a reproducible snapshot of the v0 workspace. It is not a substitute for
@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 589
+total tests: 666
 ```
 
 Coverage includes:
@@ -4236,8 +4236,54 @@ test result: ok. 1 passed
 The test queues background, foreground and interactive actions in that order and
 asserts claims return interactive, foreground, background.
 
-Limitations: priority changes ordering only; it does not preempt a running
-lower-priority action. Worker push/callback notifications are also pending.
+### Priority preemption
+
+When no worker is idle and a queued action outranks a running one, the manager
+sets `preempt_requested`; the worker heartbeat returns it, the worker kills the
+`worker-exec` process group, and `POST /v1/actions/{key}/preempt` requeues the
+action. Retried work keeps its original priority, so foreground work is claimed
+before the lower-priority action resumes.
+
+```text
+$ cargo test -p saqima-db --quiet preemption_flags
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-server --quiet preemption_endpoint
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-worker --quiet cancel
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-cli --test remote_preemption --quiet
+running 1 test
+.
+test result: ok. 1 passed; finished in 20.28s
+```
+
+The CLI integration test runs a real manager, worker and two `saq build`
+processes. The background build is executing when the foreground build queues;
+the worker reports `worker preempted:`, the background action has
+`attempts >= 2` and ends `done`, and both binaries run and return 42. The child
+primitive kills the whole process group and captures up to 1 MiB of partial
+stdout/stderr.
+
+Coverage:
+
+- `preemption_flags_and_requeues_lower_priority_work`
+- `preemption_endpoint_requeues_lower_priority_work`
+- `captures_output_without_preemption`
+- `cancellation_kills_a_long_child_and_keeps_partial_output`
+- `priority_preemption_kills_and_requeues_a_running_background_build`
+
+Limitations: preemption is cooperative at the worker heartbeat interval
+(~500 ms), actions that never claim (pure clients) cannot be preempted, and a
+killed build's partial work is discarded rather than resumed.
 
 ## 4at. Worker completion callbacks
 
@@ -4396,6 +4442,287 @@ Limitations: scope exit waits rather than canceling siblings on error; parent
 cancellation does not automatically cancel all scope members; `Send` is a
 conservative syntactic/field check, not a full auto-trait/negative-impl system;
 process spawning remains unimplemented.
+
+## 4ax. Server/client audit and hardening
+
+This pass reviewed every server/client path in `draft/goal.md` and fixed the
+lifecycle and reference-graph defects found by the audit.
+
+Regression coverage added for:
+
+- suspect grace measured from `suspect_at` rather than the last heartbeat;
+- repo roots never expiring and pin-disable GC policy;
+- artifact upsert preserving the action key/recompute cost and read tracking;
+- WAL-safe `restore_artifact_hash` and shared-hash CAS retention;
+- artifact target/optimization/compiler variants, dependency edges and reverse
+  lookup;
+- package artifact availability and `prepare` queueing;
+- module reconciliation removing files deleted from a native repository;
+- worker heartbeats extending action leases and expired leases rejecting
+  completion;
+- duplicate actions not adopting a callback token without a callback URL;
+- body-size/config validation, monitor/metrics/dashboard fields and client
+  digest verification;
+- bounded sandbox log tails and log growth.
+
+Evidence:
+
+```text
+$ cargo test -p saqima-db -p saqima-client -p saqima-server -p saqima-worker --lib
+saqima-db:     37 passed
+saqima-client:  5 passed
+saqima-server: 39 passed
+saqima-worker:  6 passed
+
+$ cargo clippy -p saqima-db -p saqima-client -p saqima-server -p saqima-cli \
+      -p saqima-worker --all-targets -- -D warnings
+Finished `dev` profile ... (no warnings)
+```
+
+Offline fallback:
+
+```text
+$ saq build examples/hello.sqi --server http://127.0.0.1:1 ...
+server unavailable (transport error: ... Connection refused); building locally
+without shared cache
+backend: llvm (clang)
+cache: miss
+$ ./hello; echo $?
+42
+```
+
+Shared cache and variant metadata:
+
+```text
+$ saq build examples/hello.sqi --server http://127.0.0.1:18791 --root root-a
+server cache: miss
+server artifact: binary:aed975...
+server root: 5dcc...
+$ saq build examples/hello.sqi --server http://127.0.0.1:18791 --root root-b
+server cache: hit (aed975...)
+$ ./root-b-output; echo $?
+42
+$ curl /v1/artifacts/<binary>/variants
+[{"target":"aarch64-apple-darwin","optimization":"release",
+  "compiler_version":"saqc 0.1.0 (aarch64-apple-darwin)","abi_version":1,
+  "interface_hash":"96ade0...","source_hash":"05d47d...","action_key":"49b637..."}]
+```
+
+Remote worker path:
+
+```text
+$ saq build ... --remote --server http://127.0.0.1:18792 \
+      --require-capability sched --min-cpus 2 --min-memory-mb 1024 \
+      --require-sandbox
+remote action: queued (49b637...)
+$ saq worker ... --capability sched --cpus 4 --memory-mb 4096 --sandbox --once
+worker claim: 49b637... (attempt 1)
+worker complete: 49b637... (bdd721...) state=done
+$ ./remote-bin; echo $?
+42
+```
+
+Client protocol:
+
+```text
+$ saq client register --server http://127.0.0.1:18790 --path .
+{"client_id":"85a973ed-...","lease_expires_at":1796037314}
+$ saq client heartbeat ... -> {"lease_expires_at":1796037314}
+$ saq client package-add --package math --version 1.0.0 --target ...
+$ saq client package-list ... -> "math 1.0.0 ... target=aarch64-apple-darwin"
+$ saq client module-add --module demo.math --content-hash aaaa...
+$ saq client module-list -> "demo.math clients=1"
+$ curl /v1/monitor -> {"status":"ok","cas_bytes":0,"warnings":[], ...}
+$ saq client remove ... -> removed: true
+```
+
+## 4ay. Download strategy, client capabilities and offline builds
+
+The remaining draft-facing server/client gaps were implemented and covered:
+
+```text
+$ cargo test -p saqima-server --lib download_strategy
+test tests::download_strategy_selects_the_expected_registry_artifacts ... ok
+$ cargo test -p saqima-server --lib package_prepare_fetches_registry_artifacts_by_strategy
+test tests::package_prepare_fetches_registry_artifacts_by_strategy ... ok
+$ cargo test -p saqima-server --lib local_docker_mounts_are_scanned_by_the_manager
+test tests::local_docker_mounts_are_scanned_by_the_manager ... ok
+$ cargo test -p saqima-server --lib alert_webhook_receives_warning_and_recovery_once
+test tests::alert_webhook_receives_warning_and_recovery_once ... ok
+$ cargo test -p saqima-db --lib client_capabilities_and_mounts_roundtrip_and_release
+test tests::client_capabilities_and_mounts_roundtrip_and_release ... ok
+$ cargo test -p saqima-cli --bin saq offline_
+test tests::offline_lockfile_build_uses_cached_package_sources ... ok
+test tests::offline_vendor_project_build_stages_dependency_sources ... ok
+```
+
+Server download strategy:
+
+```text
+download_strategy = "host_platform"   # source_only | host_platform | all
+POST /v1/clients/{id}/packages/math/1.0.0/prepare
+  {"download_strategy":"host_platform","optimization":"release"}
+-> {"state":"ready","downloaded":1,"selected":1,...}
+```
+
+The manager fetches declared registry artifacts into the CAS, records their
+target/optimization/ABI variants and links binaries to source/interface
+objects. `source_only` and `all` are selected in unit tests; the manual fetch
+path is exercised against an in-process registry HTTP server.
+
+Client capabilities and Docker mounts:
+
+```text
+$ saq client register --kind local-docker --sandbox docker \
+    --mount /Users/me/project:/workspace --outbound-only
+-> client registered; manager scans the host side of the mount
+```
+
+Offline project build from a signed vendor bundle or cached lockfile metadata:
+
+```text
+$ saq build ./offline-app --offline --vendor vendor
+offline vendor: ... (packages=1, signed=0, artifacts=0)
+offline dependencies: 1 package(s), 1 source file(s)
+module codegen: ir reused=0 emitted=2 objects reused=0 compiled=2
+$ ./offline-bin; echo $?
+42
+
+$ saq build ./offline-lock-app --offline --lockfile saqima.lock \
+    --package-cache .saqima/package-cache
+offline lockfile: ... (packages=1)
+offline dependencies: 1 package(s), 1 source file(s)
+```
+
+Runtime logs and alerting:
+
+```text
+GET /v1/logs?limit=5&q=metrics&level=info -> request entries
+alert_webhook <- {"status":"warning","warnings":["cache is over ..."]}
+alert_webhook <- {"status":"ok","warnings":[]}
+```
+
+## 4az. Cost-aware GC, watermarks and 100-agent quotas
+
+Cost-aware scoring and tenant enforcement are covered by:
+
+```text
+$ cargo test -p saqima-db --lib cost_aware_score
+test tests::cost_aware_score_uses_reuse_network_and_rarity ... ok
+$ cargo test -p saqima-db --lib client_usage
+test tests::client_usage_counts_roots_references_and_projected_artifacts ... ok
+$ cargo test -p saqima-server --lib watermark
+test tests::watermark_targets_follow_soft_high_and_hard_limits ... ok
+test tests::maintenance_applies_the_hard_cache_watermark ... ok
+$ cargo test -p saqima-server --lib per_client_quotas
+test tests::per_client_quotas_reject_excess_roots_and_report_usage ... ok
+```
+
+The score is `reuse_probability * (recompute + network_fetch + rarity) / bytes`;
+recent access, recorded registry fetch cost, reverse dependency fan-in and
+kind rarity all affect eviction order. Watermarks select the soft/high/hard
+GC target from `max_cache_bytes`; maintenance measured a 1,200-byte CAS and
+reduced it to at most 900 bytes with the hard watermark at 90%.
+
+The 100-agent simulation is a single end-to-end server test:
+
+```text
+$ cargo test -p saqima-server --lib hundred_agents
+test tests::hundred_agents_deduplicate_build_and_hit_shared_cache_with_quotas ... ok
+```
+
+It verifies:
+
+- 100 clients concurrently queue the same ActionKey;
+- exactly one action record exists with `waiters == 100`;
+- one worker claim → one binary publication → one completion;
+- all 100 clients hit `/v1/artifacts/by-action` successfully;
+- all 100 tenants can root the shared artifact within quota;
+- one tenant adding a second artifact receives `507 client_quota_exceeded`;
+- final stats: `clients=100`, `artifacts=2`, `roots=100`,
+  `pending_actions=0`.
+
+## 4ba. Runtime cache and log limits
+
+The web UI/API requirement is covered by a server test that changes both
+limits without restarting the manager:
+
+```text
+$ cargo test -p saqima-server --lib runtime_config
+test tests::runtime_config_updates_cache_and_log_limits ... ok
+```
+
+The test:
+
+- reads `GET /v1/config` with both limits unset;
+- applies `PUT /v1/config {"max_cache_bytes":10,"max_log_bytes":2048}`;
+- confirms `GET /v1/monitor` and `GET /v1/config` expose the new values;
+- publishes two 8-byte objects and runs `POST /v1/gc`, which reduces the CAS
+  to at most 10 bytes using the runtime limit;
+- clears both limits with `0`, restoring the unlimited state.
+
+The same controls are present in the dashboard's **Runtime limits** form. The
+CLI rotating writer reads the runtime log limit on every write, so a changed
+`max_log_bytes` rotates the live file without a restart.
+
+## 4bb. Vendor artifact filtering
+
+`saq package vendor` now selects declared artifacts before downloading blobs:
+
+```text
+$ cargo test -p saqima-package --lib vendor_policy
+test cache::tests::vendor_policy_filters_artifacts_by_platform_and_kind ... ok
+```
+
+The test builds a signed registry with host, foreign-platform and interface
+artifacts. A `host_platform` policy vendors the host object plus the interface
+and skips the foreign blob; a `source_only` policy vendors only the interface
+artifact. CLI flags map to the same policy: `--download-strategy
+source_only|host_platform|all`, `--target TRIPLE`, and `--optimization PROFILE`.
+
+## 4bc. Default optimization and package target defaults
+
+The manager now applies item 6/7 defaults when a package request omits them:
+
+```text
+$ cargo test -p saqima-server --lib default_optimization
+test tests::default_optimization_applies_when_package_omits_profile ... ok
+```
+
+The test sets `default_optimization = "o3"`, posts a package reference with no
+target or optimization, and verifies the stored record uses the manager host
+triple and `o3`; `GET /v1/config` reports the same default. Package prepare
+falls back in the same order: request, package reference, manager default.
+
+## 4bd. Per-action maximum compiler threads
+
+`ActionRequirements` now carries `max_threads` through the API, SQLite schema
+14, scheduler admission and the worker child environment:
+
+```text
+$ cargo test -p saqima-common scheduling
+test scheduling::tests::max_threads_is_a_worker_capacity_requirement ... ok
+$ cargo test -p saqima-db --lib max_threads
+test tests::max_threads_limits_claiming_workers_and_survives_roundtrip ... ok
+$ cargo test -p saqima-server --lib worker_resources_gate
+test tests::worker_resources_gate_action_admission_and_report_blocked_actions ... ok
+$ cargo test -p saqima-cli --bin saq compiler_thread_limit
+test tests::compiler_thread_limit_is_propagated_to_child_env ... ok
+```
+
+A non-zero `max_threads` requires a worker with at least that many CPUs; the
+claim report explains the rejection. The DB merge keeps the largest requested
+value, and the worker exports `SAQ_MAX_THREADS`, `RAYON_NUM_THREADS` and
+`OMP_NUM_THREADS` to the compiler subprocess.
+
+## 4be. Draft item 11 and deferred surfaces
+
+Remote clients may expose an optional HTTP(S) endpoint; the manager health
+probes it during reconciliation and renews the lease when it answers.
+Outbound-only clients remain lease-driven. Full server-initiated module/path
+inventory is explicitly deferred in docs/17 section F, together with TLS
+termination/mutual client auth, a packaged agent SDK and multi-package
+workspace resolution.
 
 ## 5. Global Manager end-to-end
 

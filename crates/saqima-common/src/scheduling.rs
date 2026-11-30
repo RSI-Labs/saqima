@@ -157,6 +157,11 @@ pub struct ActionRequirements {
     pub min_memory_mb: u64,
     #[serde(default, skip_serializing_if = "is_false")]
     pub sandbox: bool,
+    /// Maximum compiler threads the action may use. `0` leaves the worker
+    /// default in place. A non-zero value also requires a worker with at least
+    /// that many declared CPUs.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub max_threads: u32,
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -195,11 +200,17 @@ impl ActionRequirements {
         self
     }
 
+    pub fn with_max_threads(mut self, max_threads: u32) -> Self {
+        self.max_threads = max_threads;
+        self
+    }
+
     pub fn is_empty(&self) -> bool {
         self.capabilities.is_empty()
             && self.min_cpus == 0
             && self.min_memory_mb == 0
             && !self.sandbox
+            && self.max_threads == 0
     }
 
     /// Normalize tags and sort them so requirements have a canonical shape.
@@ -230,6 +241,13 @@ impl ActionRequirements {
                 "min_memory_mb must not exceed {}, got {}",
                 WorkerResources::MAX_MEMORY_MB,
                 self.min_memory_mb
+            ));
+        }
+        if self.max_threads > WorkerResources::MAX_CPUS {
+            return Err(format!(
+                "max_threads must not exceed {}, got {}",
+                WorkerResources::MAX_CPUS,
+                self.max_threads
             ));
         }
         if self.sandbox && self.min_memory_mb == 0 {
@@ -275,6 +293,12 @@ impl ActionRequirements {
                 self.min_memory_mb, resources.memory_mb
             ));
         }
+        if self.max_threads > resources.cpus {
+            return Some(format!(
+                "action requests up to {} compiler threads, worker has {} CPUs",
+                self.max_threads, resources.cpus
+            ));
+        }
         if self.sandbox && !resources.sandbox {
             return Some("action requires a sandboxed worker".to_string());
         }
@@ -294,6 +318,7 @@ impl ActionRequirements {
         self.min_cpus = self.min_cpus.max(other.min_cpus);
         self.min_memory_mb = self.min_memory_mb.max(other.min_memory_mb);
         self.sandbox |= other.sandbox;
+        self.max_threads = self.max_threads.max(other.max_threads);
     }
 }
 
@@ -372,6 +397,7 @@ mod tests {
             min_cpus: 4,
             min_memory_mb: 4096,
             sandbox: true,
+            max_threads: 0,
         };
         let reason = requirements
             .admission_failure(&[], &worker(2, 8192, true))
@@ -393,17 +419,34 @@ mod tests {
         let mut left = ActionRequirements::default()
             .with_capability("arm64")
             .with_cpus(2)
-            .with_memory_mb(1024);
+            .with_memory_mb(1024)
+            .with_max_threads(2);
         let right = ActionRequirements::default()
             .with_capability("gpu")
             .with_cpus(4)
             .with_memory_mb(2048)
-            .with_sandbox(true);
+            .with_sandbox(true)
+            .with_max_threads(8);
         left.merge(&right);
         assert_eq!(left.capabilities, vec!["arm64", "gpu"]);
         assert_eq!(left.min_cpus, 4);
         assert_eq!(left.min_memory_mb, 2048);
+        assert_eq!(left.max_threads, 8);
         assert!(left.sandbox);
+    }
+
+    #[test]
+    fn max_threads_is_a_worker_capacity_requirement() {
+        let requirements = ActionRequirements::default().with_max_threads(4);
+        assert!(requirements.matches(&[], &worker(4, 1024, false)));
+        let reason = requirements
+            .admission_failure(&[], &worker(2, 1024, false))
+            .unwrap();
+        assert!(reason.contains("4 compiler threads"), "{reason}");
+        assert!(ActionRequirements::default()
+            .with_max_threads(WorkerResources::MAX_CPUS + 1)
+            .validate()
+            .is_err());
     }
 
     #[test]

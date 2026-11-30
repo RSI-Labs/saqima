@@ -1679,6 +1679,13 @@ impl TypeChecker {
                     }
                     return primitive;
                 }
+                if name == "Task" {
+                    if args.len() != 1 {
+                        self.error("SAQ1004", "`Task` expects one type argument", path.span);
+                        return Ty::Error;
+                    }
+                    return Ty::Task(Box::new(args[0].clone()));
+                }
                 if name == "Self" {
                     if !args.is_empty() {
                         self.error("SAQ1004", "`Self` cannot take type arguments", path.span);
@@ -3268,6 +3275,102 @@ impl TypeChecker {
                 if name == "cancel" {
                     return self.check_cancel(args, span);
                 }
+                if name == "task_is_done" {
+                    return self.check_task_is_done(args, span);
+                }
+                if name == "task_try_result_i32" {
+                    return self.check_task_try_result_i32(args, span);
+                }
+                if name == "task_result_into" {
+                    return self.check_task_result_into(args, span);
+                }
+                if name == "task_handle_u64" {
+                    return self.check_task_handle_u64(args, span);
+                }
+                if name == "task_handle_result_into" {
+                    return self.check_task_handle_result_into(args, span);
+                }
+                if name == "joinset_i32_try_sum_into" {
+                    return self.check_generic_recv_into("joinset_i32_try_sum_into", args, span);
+                }
+                if name == "joinset_i32_try_select_into" {
+                    return self.check_generic_recv_into("joinset_i32_try_select_into", args, span);
+                }
+                if name == "process_try_wait_into" {
+                    return self.check_generic_recv_into("process_try_wait_into", args, span);
+                }
+                if name == "task_abort" {
+                    return self.check_task_abort(args, span);
+                }
+                if name == "mpsc_send" {
+                    return self.check_mpsc_send(args, span);
+                }
+                if name == "mpsc_send_owned" {
+                    return self.check_mpsc_send_owned(args, span);
+                }
+                if name == "drop_glue_for" {
+                    return self.check_drop_glue_for(args, span);
+                }
+                if name == "clone_glue_for" {
+                    return self.check_clone_glue_for(args, span);
+                }
+                if name == "bcast_generic_send_owned" {
+                    return self.check_bcast_send_owned(args, span);
+                }
+                if name == "watch_generic_new_owned" {
+                    return self.check_watch_new_owned(args, span);
+                }
+                if name == "watch_generic_send_owned" {
+                    return self.check_watch_send_owned(args, span);
+                }
+                if name == "mutex_generic_new_owned" {
+                    return self.check_owned_new("mutex_generic_new_owned", args, span);
+                }
+                if name == "mutex_generic_set_owned" {
+                    return self.check_owned_set("mutex_generic_set_owned", args, span);
+                }
+                if name == "rwlock_generic_new_owned" {
+                    return self.check_owned_new("rwlock_generic_new_owned", args, span);
+                }
+                if name == "rwlock_generic_set_owned" {
+                    return self.check_owned_set("rwlock_generic_set_owned", args, span);
+                }
+                if name == "mpsc_try_recv_into" {
+                    return self.check_mpsc_try_recv_into(args, span);
+                }
+                if name == "bcast_generic_send" {
+                    return self.check_generic_send("bcast_generic_send", args, span, Ty::I32);
+                }
+                if name == "bcast_generic_try_recv_into" {
+                    return self.check_generic_recv_into("bcast_generic_try_recv_into", args, span);
+                }
+                if name == "watch_generic_new" {
+                    return self.check_generic_new("watch_generic_new", args, span);
+                }
+                if name == "watch_generic_send" {
+                    return self.check_generic_send("watch_generic_send", args, span, Ty::Unit);
+                }
+                if name == "watch_generic_try_recv_into" {
+                    return self.check_generic_recv_into("watch_generic_try_recv_into", args, span);
+                }
+                if name == "mutex_generic_new" {
+                    return self.check_generic_new("mutex_generic_new", args, span);
+                }
+                if name == "mutex_generic_get_into" {
+                    return self.check_generic_recv_into("mutex_generic_get_into", args, span);
+                }
+                if name == "mutex_generic_set" {
+                    return self.check_generic_send("mutex_generic_set", args, span, Ty::Unit);
+                }
+                if name == "rwlock_generic_new" {
+                    return self.check_generic_new("rwlock_generic_new", args, span);
+                }
+                if name == "rwlock_generic_get_into" {
+                    return self.check_generic_recv_into("rwlock_generic_get_into", args, span);
+                }
+                if name == "rwlock_generic_set" {
+                    return self.check_generic_send("rwlock_generic_set", args, span, Ty::Unit);
+                }
                 if name == "resume" {
                     return self.check_resume(args, span);
                 }
@@ -4162,6 +4265,525 @@ impl TypeChecker {
                 task: Box::new(task),
             },
             Ty::Unit,
+            span,
+        )
+    }
+
+    fn check_task_is_done(&mut self, args: &[Expr], span: Span) -> TypedExpr {
+        if args.len() != 1 {
+            self.error(
+                "SAQ1005",
+                format!("`task_is_done` expects 1 argument, found {}", args.len()),
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        let value = self.check_expr(&args[0], None);
+        if !matches!(value.ty, Ty::Task(_)) {
+            self.error(
+                "SAQ1027",
+                format!(
+                    "`task_is_done` expects `Task<T>`, found `{}`",
+                    value.ty.display()
+                ),
+                value.span,
+            );
+        }
+        TypedExpr::new(
+            TypedExprKind::Builtin {
+                name: "task_is_done".to_string(),
+                args: vec![value],
+            },
+            Ty::Bool,
+            span,
+        )
+    }
+
+    fn check_task_try_result_i32(&mut self, args: &[Expr], span: Span) -> TypedExpr {
+        if args.len() != 1 {
+            self.error(
+                "SAQ1005",
+                format!(
+                    "`task_try_result_i32` expects 1 argument, found {}",
+                    args.len()
+                ),
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        let value = self.check_expr(&args[0], None);
+        let is_task = matches!(value.ty, Ty::Task(_))
+            || matches!(&value.ty, Ty::Ref { inner, .. } if matches!(inner.as_ref(), Ty::Task(_)));
+        if !is_task {
+            self.error(
+                "SAQ1027",
+                format!(
+                    "`task_try_result_i32` expects `Task<T>` or `&Task<T>`, found `{}`",
+                    value.ty.display()
+                ),
+                value.span,
+            );
+        }
+        TypedExpr::new(
+            TypedExprKind::Builtin {
+                name: "task_try_result_i32".to_string(),
+                args: vec![value],
+            },
+            Ty::I64,
+            span,
+        )
+    }
+
+    fn check_task_result_into(&mut self, args: &[Expr], span: Span) -> TypedExpr {
+        if args.len() != 2 {
+            self.error(
+                "SAQ1005",
+                format!(
+                    "`task_result_into` expects 2 arguments, found {}",
+                    args.len()
+                ),
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        let value = self.check_expr(&args[0], None);
+        let is_task = matches!(value.ty, Ty::Task(_))
+            || matches!(&value.ty, Ty::Ref { inner, .. } if matches!(inner.as_ref(), Ty::Task(_)));
+        if !is_task {
+            self.error(
+                "SAQ1027",
+                format!(
+                    "`task_result_into` expects `Task<T>` or `&Task<T>`, found `{}`",
+                    value.ty.display()
+                ),
+                value.span,
+            );
+        }
+        let out = self.check_expr(&args[1], None);
+        if !matches!(&out.ty, Ty::Ref { mutable: true, .. }) {
+            self.error(
+                "SAQ1027",
+                format!(
+                    "`task_result_into` expects `&mut T`, found `{}`",
+                    out.ty.display()
+                ),
+                out.span,
+            );
+        }
+        TypedExpr::new(
+            TypedExprKind::Builtin {
+                name: "task_result_into".to_string(),
+                args: vec![value, out],
+            },
+            Ty::Unit,
+            span,
+        )
+    }
+
+    fn check_task_handle_u64(&mut self, args: &[Expr], span: Span) -> TypedExpr {
+        if args.len() != 1 {
+            self.error(
+                "SAQ1005",
+                format!("`task_handle_u64` expects 1 argument, found {}", args.len()),
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        let value = self.check_expr(&args[0], None);
+        let is_task = matches!(value.ty, Ty::Task(_))
+            || matches!(&value.ty, Ty::Ref { inner, .. } if matches!(inner.as_ref(), Ty::Task(_)));
+        if !is_task {
+            self.error(
+                "SAQ1027",
+                format!(
+                    "`task_handle_u64` expects `Task<T>` or `&Task<T>`, found `{}`",
+                    value.ty.display()
+                ),
+                value.span,
+            );
+        }
+        TypedExpr::new(
+            TypedExprKind::Builtin {
+                name: "task_handle_u64".to_string(),
+                args: vec![value],
+            },
+            Ty::U64,
+            span,
+        )
+    }
+
+    fn check_task_handle_result_into(&mut self, args: &[Expr], span: Span) -> TypedExpr {
+        if args.len() != 2 {
+            self.error(
+                "SAQ1005",
+                format!(
+                    "`task_handle_result_into` expects 2 arguments, found {}",
+                    args.len()
+                ),
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        let handle = self.check_expr(&args[0], Some(&Ty::U64));
+        let out = self.check_expr(&args[1], None);
+        if !matches!(&out.ty, Ty::Ref { mutable: true, .. }) {
+            self.error(
+                "SAQ1027",
+                format!(
+                    "`task_handle_result_into` expects `&mut T`, found `{}`",
+                    out.ty.display()
+                ),
+                out.span,
+            );
+        }
+        TypedExpr::new(
+            TypedExprKind::Builtin {
+                name: "task_handle_result_into".to_string(),
+                args: vec![handle, out],
+            },
+            Ty::Unit,
+            span,
+        )
+    }
+
+    fn check_task_abort(&mut self, args: &[Expr], span: Span) -> TypedExpr {
+        if args.len() != 1 {
+            self.error(
+                "SAQ1005",
+                format!("`task_abort` expects 1 argument, found {}", args.len()),
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        let value = self.check_expr(&args[0], None);
+        let is_task = matches!(value.ty, Ty::Task(_))
+            || matches!(&value.ty, Ty::Ref { inner, .. } if matches!(inner.as_ref(), Ty::Task(_)));
+        if !is_task {
+            self.error(
+                "SAQ1027",
+                format!(
+                    "`task_abort` expects `Task<T>` or `&Task<T>`, found `{}`",
+                    value.ty.display()
+                ),
+                value.span,
+            );
+        }
+        TypedExpr::new(
+            TypedExprKind::Builtin {
+                name: "task_abort".to_string(),
+                args: vec![value],
+            },
+            Ty::Unit,
+            span,
+        )
+    }
+
+    fn check_mpsc_send(&mut self, args: &[Expr], span: Span) -> TypedExpr {
+        if args.len() != 2 {
+            self.error(
+                "SAQ1005",
+                format!("`mpsc_send` expects 2 arguments, found {}", args.len()),
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        let channel = self.check_expr(&args[0], Some(&Ty::U64));
+        let value = self.check_expr(&args[1], None);
+        TypedExpr::new(
+            TypedExprKind::Builtin {
+                name: "mpsc_send".to_string(),
+                args: vec![channel, value],
+            },
+            Ty::I32,
+            span,
+        )
+    }
+
+    fn check_mpsc_send_owned(&mut self, args: &[Expr], span: Span) -> TypedExpr {
+        if args.len() != 3 {
+            self.error(
+                "SAQ1005",
+                format!(
+                    "`mpsc_send_owned` expects 3 arguments, found {}",
+                    args.len()
+                ),
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        let channel = self.check_expr(&args[0], Some(&Ty::U64));
+        let value = self.check_expr(&args[1], None);
+        let drop_glue = self.check_expr(&args[2], Some(&Ty::U64));
+        TypedExpr::new(
+            TypedExprKind::Builtin {
+                name: "mpsc_send_owned".to_string(),
+                args: vec![channel, value, drop_glue],
+            },
+            Ty::I32,
+            span,
+        )
+    }
+
+    fn check_drop_glue_for(&mut self, args: &[Expr], span: Span) -> TypedExpr {
+        if args.len() != 1 {
+            self.error(
+                "SAQ1005",
+                format!("`drop_glue_for` expects 1 argument, found {}", args.len()),
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        let value = self.check_expr(&args[0], None);
+        TypedExpr::new(
+            TypedExprKind::Builtin {
+                name: "drop_glue_for".to_string(),
+                args: vec![value],
+            },
+            Ty::U64,
+            span,
+        )
+    }
+
+    fn check_clone_glue_for(&mut self, args: &[Expr], span: Span) -> TypedExpr {
+        if args.len() != 1 {
+            self.error(
+                "SAQ1005",
+                format!("`clone_glue_for` expects 1 argument, found {}", args.len()),
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        let value = self.check_expr(&args[0], None);
+        TypedExpr::new(
+            TypedExprKind::Builtin {
+                name: "clone_glue_for".to_string(),
+                args: vec![value],
+            },
+            Ty::U64,
+            span,
+        )
+    }
+
+    fn check_bcast_send_owned(&mut self, args: &[Expr], span: Span) -> TypedExpr {
+        if args.len() != 4 {
+            self.error(
+                "SAQ1005",
+                format!(
+                    "`bcast_generic_send_owned` expects 4 arguments, found {}",
+                    args.len()
+                ),
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        let channel = self.check_expr(&args[0], Some(&Ty::U64));
+        let value = self.check_expr(&args[1], None);
+        let drop_glue = self.check_expr(&args[2], Some(&Ty::U64));
+        let clone_glue = self.check_expr(&args[3], Some(&Ty::U64));
+        TypedExpr::new(
+            TypedExprKind::Builtin {
+                name: "bcast_generic_send_owned".to_string(),
+                args: vec![channel, value, drop_glue, clone_glue],
+            },
+            Ty::I32,
+            span,
+        )
+    }
+
+    fn check_watch_new_owned(&mut self, args: &[Expr], span: Span) -> TypedExpr {
+        if args.len() != 3 {
+            self.error(
+                "SAQ1005",
+                format!(
+                    "`watch_generic_new_owned` expects 3 arguments, found {}",
+                    args.len()
+                ),
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        let value = self.check_expr(&args[0], None);
+        let drop_glue = self.check_expr(&args[1], Some(&Ty::U64));
+        let clone_glue = self.check_expr(&args[2], Some(&Ty::U64));
+        TypedExpr::new(
+            TypedExprKind::Builtin {
+                name: "watch_generic_new_owned".to_string(),
+                args: vec![value, drop_glue, clone_glue],
+            },
+            Ty::U64,
+            span,
+        )
+    }
+
+    fn check_watch_send_owned(&mut self, args: &[Expr], span: Span) -> TypedExpr {
+        if args.len() != 4 {
+            self.error(
+                "SAQ1005",
+                format!(
+                    "`watch_generic_send_owned` expects 4 arguments, found {}",
+                    args.len()
+                ),
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        let channel = self.check_expr(&args[0], Some(&Ty::U64));
+        let value = self.check_expr(&args[1], None);
+        let drop_glue = self.check_expr(&args[2], Some(&Ty::U64));
+        let clone_glue = self.check_expr(&args[3], Some(&Ty::U64));
+        TypedExpr::new(
+            TypedExprKind::Builtin {
+                name: "watch_generic_send_owned".to_string(),
+                args: vec![channel, value, drop_glue, clone_glue],
+            },
+            Ty::Unit,
+            span,
+        )
+    }
+
+    fn check_owned_new(&mut self, name: &str, args: &[Expr], span: Span) -> TypedExpr {
+        if args.len() != 3 {
+            self.error(
+                "SAQ1005",
+                format!("`{name}` expects 3 arguments, found {}", args.len()),
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        let value = self.check_expr(&args[0], None);
+        let drop_glue = self.check_expr(&args[1], Some(&Ty::U64));
+        let clone_glue = self.check_expr(&args[2], Some(&Ty::U64));
+        TypedExpr::new(
+            TypedExprKind::Builtin {
+                name: name.to_string(),
+                args: vec![value, drop_glue, clone_glue],
+            },
+            Ty::U64,
+            span,
+        )
+    }
+
+    fn check_owned_set(&mut self, name: &str, args: &[Expr], span: Span) -> TypedExpr {
+        if args.len() != 3 {
+            self.error(
+                "SAQ1005",
+                format!("`{name}` expects 3 arguments, found {}", args.len()),
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        let channel = self.check_expr(&args[0], Some(&Ty::U64));
+        let value = self.check_expr(&args[1], None);
+        let drop_glue = self.check_expr(&args[2], Some(&Ty::U64));
+        TypedExpr::new(
+            TypedExprKind::Builtin {
+                name: name.to_string(),
+                args: vec![channel, value, drop_glue],
+            },
+            Ty::Unit,
+            span,
+        )
+    }
+
+    fn check_mpsc_try_recv_into(&mut self, args: &[Expr], span: Span) -> TypedExpr {
+        if args.len() != 2 {
+            self.error(
+                "SAQ1005",
+                format!(
+                    "`mpsc_try_recv_into` expects 2 arguments, found {}",
+                    args.len()
+                ),
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        let channel = self.check_expr(&args[0], Some(&Ty::U64));
+        let out = self.check_expr(&args[1], None);
+        if !matches!(&out.ty, Ty::Ref { mutable: true, .. }) {
+            self.error(
+                "SAQ1027",
+                format!(
+                    "`mpsc_try_recv_into` expects `&mut T`, found `{}`",
+                    out.ty.display()
+                ),
+                out.span,
+            );
+        }
+        TypedExpr::new(
+            TypedExprKind::Builtin {
+                name: "mpsc_try_recv_into".to_string(),
+                args: vec![channel, out],
+            },
+            Ty::I32,
+            span,
+        )
+    }
+
+    fn check_generic_send(&mut self, name: &str, args: &[Expr], span: Span, ret: Ty) -> TypedExpr {
+        if args.len() != 2 {
+            self.error(
+                "SAQ1005",
+                format!("`{name}` expects 2 arguments, found {}", args.len()),
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        let channel = self.check_expr(&args[0], Some(&Ty::U64));
+        let value = self.check_expr(&args[1], None);
+        TypedExpr::new(
+            TypedExprKind::Builtin {
+                name: name.to_string(),
+                args: vec![channel, value],
+            },
+            ret,
+            span,
+        )
+    }
+
+    fn check_generic_recv_into(&mut self, name: &str, args: &[Expr], span: Span) -> TypedExpr {
+        if args.len() != 2 {
+            self.error(
+                "SAQ1005",
+                format!("`{name}` expects 2 arguments, found {}", args.len()),
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        let channel = self.check_expr(&args[0], Some(&Ty::U64));
+        let out = self.check_expr(&args[1], None);
+        if !matches!(&out.ty, Ty::Ref { mutable: true, .. }) {
+            self.error(
+                "SAQ1027",
+                format!("`{name}` expects `&mut T`, found `{}`", out.ty.display()),
+                out.span,
+            );
+        }
+        TypedExpr::new(
+            TypedExprKind::Builtin {
+                name: name.to_string(),
+                args: vec![channel, out],
+            },
+            Ty::I32,
+            span,
+        )
+    }
+
+    fn check_generic_new(&mut self, name: &str, args: &[Expr], span: Span) -> TypedExpr {
+        if args.len() != 1 {
+            self.error(
+                "SAQ1005",
+                format!("`{name}` expects 1 argument, found {}", args.len()),
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        let value = self.check_expr(&args[0], None);
+        TypedExpr::new(
+            TypedExprKind::Builtin {
+                name: name.to_string(),
+                args: vec![value],
+            },
+            Ty::U64,
             span,
         )
     }
@@ -6109,6 +6731,7 @@ pub(crate) fn substitute(ty: &Ty, substitution: &BTreeMap<String, Ty>) -> Ty {
             mutable: *mutable,
             inner: Box::new(substitute(inner, substitution)),
         },
+        Ty::Task(inner) => Ty::Task(Box::new(substitute(inner, substitution))),
         Ty::Fn { params, ret } => Ty::Fn {
             params: params
                 .iter()
@@ -6151,6 +6774,7 @@ fn unify_pattern(param: &Ty, arg: &Ty, substitution: &mut BTreeMap<String, Ty>) 
                 inner: b_inner,
             },
         ) if a == b => unify_pattern(a_inner, b_inner, substitution),
+        (Ty::Task(a_inner), Ty::Task(b_inner)) => unify_pattern(a_inner, b_inner, substitution),
         (
             Ty::Fn {
                 params: a_params,
@@ -6213,6 +6837,118 @@ fn builtin_signature(name: &str) -> Option<FnSig> {
         "executor_workers" | "executor_pending" | "executor_dropped" | "executor_shutdown" => {
             (Vec::new(), Ty::I32)
         }
+        "mpsc_i32_new" => (Vec::new(), Ty::U64),
+        "mpsc_i32_send" => (vec![Ty::U64, Ty::I32], Ty::I32),
+        "mpsc_i32_try_recv" => (vec![Ty::U64], Ty::I64),
+        "mpsc_i32_close" | "mpsc_i32_free" => (vec![Ty::U64], Ty::Unit),
+        "mutex_i32_new" => (vec![Ty::I32], Ty::U64),
+        "mutex_i32_try_lock" | "mutex_i32_lock" => (vec![Ty::U64], Ty::I32),
+        "mutex_i32_unlock" | "mutex_i32_free" => (vec![Ty::U64], Ty::Unit),
+        "mutex_i32_get" => (vec![Ty::U64], Ty::I32),
+        "mutex_i32_set" => (vec![Ty::U64, Ty::I32], Ty::Unit),
+        "rwlock_i32_new" => (vec![Ty::I32], Ty::U64),
+        "rwlock_i32_try_read_lock" | "rwlock_i32_try_write_lock" => (vec![Ty::U64], Ty::I32),
+        "rwlock_i32_unlock" | "rwlock_i32_free" => (vec![Ty::U64], Ty::Unit),
+        "rwlock_i32_get" => (vec![Ty::U64], Ty::I32),
+        "rwlock_i32_set" => (vec![Ty::U64, Ty::I32], Ty::Unit),
+        "semaphore_new" => (vec![Ty::I64], Ty::U64),
+        "semaphore_try_acquire" => (vec![Ty::U64], Ty::I32),
+        "semaphore_release" | "semaphore_free" => (vec![Ty::U64], Ty::Unit),
+        "semaphore_available" => (vec![Ty::U64], Ty::I64),
+        "semaphore_i32_new" => (vec![Ty::I32], Ty::U64),
+        "semaphore_i32_try_acquire" => (vec![Ty::U64], Ty::I32),
+        "semaphore_i32_release" | "semaphore_i32_free" => (vec![Ty::U64], Ty::Unit),
+        "semaphore_i32_count" => (vec![Ty::U64], Ty::I32),
+        "bcast_i32_new" => (Vec::new(), Ty::U64),
+        "bcast_i32_subscribe" => (vec![Ty::U64], Ty::U64),
+        "bcast_i32_send" => (vec![Ty::U64, Ty::I32], Ty::I32),
+        "bcast_i32_try_recv" => (vec![Ty::U64], Ty::I64),
+        "bcast_i32_close" | "bcast_i32_free_hub" | "bcast_i32_free_rx" => (vec![Ty::U64], Ty::Unit),
+        "watch_i32_new" => (vec![Ty::I32], Ty::U64),
+        "watch_i32_subscribe" => (vec![Ty::U64], Ty::U64),
+        "watch_i32_send" => (vec![Ty::U64, Ty::I32], Ty::Unit),
+        "watch_i32_try_recv" => (vec![Ty::U64], Ty::I64),
+        "watch_i32_close" | "watch_i32_free_hub" | "watch_i32_free_rx" => (vec![Ty::U64], Ty::Unit),
+        "oneshot_i32_new" => (Vec::new(), Ty::U64),
+        "oneshot_i32_send" => (vec![Ty::U64, Ty::I32], Ty::I32),
+        "oneshot_i32_try_recv" => (vec![Ty::U64], Ty::I64),
+        "oneshot_i32_close" | "oneshot_i32_free" => (vec![Ty::U64], Ty::Unit),
+        "mpsc_new" => (Vec::new(), Ty::U64),
+        "mpsc_close" | "mpsc_free" => (vec![Ty::U64], Ty::Unit),
+        "bcast_generic_new" => (Vec::new(), Ty::U64),
+        "bcast_generic_subscribe" => (vec![Ty::U64], Ty::U64),
+        "bcast_generic_close" | "bcast_generic_free_hub" | "bcast_generic_free_rx" => {
+            (vec![Ty::U64], Ty::Unit)
+        }
+        "watch_generic_subscribe" => (vec![Ty::U64], Ty::U64),
+        "watch_generic_close" | "watch_generic_free_hub" | "watch_generic_free_rx" => {
+            (vec![Ty::U64], Ty::Unit)
+        }
+        "mutex_generic_try_lock" | "mutex_generic_lock_blocking" => (vec![Ty::U64], Ty::I32),
+        "mutex_generic_unlock" | "mutex_generic_free" => (vec![Ty::U64], Ty::Unit),
+        "rwlock_generic_try_read_lock" | "rwlock_generic_try_write_lock" => {
+            (vec![Ty::U64], Ty::I32)
+        }
+        "rwlock_generic_unlock" | "rwlock_generic_free" => (vec![Ty::U64], Ty::Unit),
+        "process_spawn" => (vec![Ty::String, Ty::String], Ty::U64),
+        "process_pid" => (vec![Ty::U64], Ty::I32),
+        "process_try_read_line" => (vec![Ty::U64], Ty::I32),
+        "process_line" => (vec![Ty::U64], Ty::String),
+        "process_write" => (vec![Ty::U64, Ty::String], Ty::I32),
+        "process_flush" => (vec![Ty::U64], Ty::I32),
+        "process_close_stdin" => (vec![Ty::U64], Ty::Unit),
+        "process_free" => (vec![Ty::U64], Ty::Unit),
+        "unix_listener_new" => (vec![Ty::String], Ty::U64),
+        "unix_listener_try_accept" => (vec![Ty::U64], Ty::U64),
+        "unix_listener_free" => (vec![Ty::U64], Ty::Unit),
+        "unix_connect_start" => (vec![Ty::String], Ty::U64),
+        "unix_connect_status" => (vec![Ty::U64], Ty::I32),
+        "unix_stream_try_read_line" => (vec![Ty::U64], Ty::I32),
+        "unix_stream_line" => (vec![Ty::U64], Ty::String),
+        "unix_stream_write_line" => (vec![Ty::U64, Ty::String], Ty::I32),
+        "unix_stream_flush" => (vec![Ty::U64], Ty::I32),
+        "unix_stream_free" => (vec![Ty::U64], Ty::Unit),
+        "tcp_listener_new" => (vec![Ty::String, Ty::I32], Ty::U64),
+        "tcp_listener_port" => (vec![Ty::U64], Ty::I32),
+        "tcp_listener_try_accept" => (vec![Ty::U64], Ty::U64),
+        "tcp_listener_free" => (vec![Ty::U64], Ty::Unit),
+        "tcp_connect_start" => (vec![Ty::String, Ty::I32], Ty::U64),
+        "tcp_connect_status" => (vec![Ty::U64], Ty::I32),
+        "tcp_stream_try_read_line" => (vec![Ty::U64], Ty::I32),
+        "tcp_stream_line" => (vec![Ty::U64], Ty::String),
+        "tcp_stream_write_line" => (vec![Ty::U64, Ty::String], Ty::I32),
+        "tcp_stream_flush" => (vec![Ty::U64], Ty::I32),
+        "tcp_stream_free" => (vec![Ty::U64], Ty::Unit),
+        "udp_socket_new" => (vec![Ty::String, Ty::I32], Ty::U64),
+        "udp_socket_port" => (vec![Ty::U64], Ty::I32),
+        "udp_socket_try_recv" => (vec![Ty::U64], Ty::I32),
+        "udp_socket_line" => (vec![Ty::U64], Ty::String),
+        "udp_socket_peer_host" => (vec![Ty::U64], Ty::String),
+        "udp_socket_peer_port" => (vec![Ty::U64], Ty::I32),
+        "udp_socket_send_to" => (vec![Ty::U64, Ty::String, Ty::I32, Ty::String], Ty::I32),
+        "udp_socket_flush" => (vec![Ty::U64], Ty::I32),
+        "udp_socket_free" => (vec![Ty::U64], Ty::Unit),
+        "joinset_generic_new" => (Vec::new(), Ty::U64),
+        "joinset_generic_push" => (vec![Ty::U64, Ty::U64], Ty::Unit),
+        "joinset_generic_len" => (vec![Ty::U64], Ty::I32),
+        "joinset_generic_take_done" => (vec![Ty::U64], Ty::U64),
+        "joinset_generic_select_done" => (vec![Ty::U64], Ty::U64),
+        "joinset_generic_free" => (vec![Ty::U64], Ty::Unit),
+        "task_handle_destroy" => (vec![Ty::U64], Ty::Unit),
+        "joinset_i32_new" => (Vec::new(), Ty::U64),
+        "joinset_i32_push" => (vec![Ty::U64, Ty::U64], Ty::Unit),
+        "joinset_i32_len" => (vec![Ty::U64], Ty::I32),
+        "joinset_i32_free" => (vec![Ty::U64], Ty::Unit),
+        "file_open" => (vec![Ty::String, Ty::String], Ty::U64),
+        "file_try_read_line" => (vec![Ty::U64], Ty::I32),
+        "file_line" => (vec![Ty::U64], Ty::String),
+        "file_write_line" => (vec![Ty::U64, Ty::String], Ty::I32),
+        "file_flush" => (vec![Ty::U64], Ty::I32),
+        "file_free" => (vec![Ty::U64], Ty::Unit),
+        "fs_remove" => (vec![Ty::String], Ty::Bool),
+        "fs_exists" => (vec![Ty::String], Ty::Bool),
+        "str_len" => (vec![Ty::String], Ty::I32),
+        "str_eq" => (vec![Ty::String, Ty::String], Ty::Bool),
         "assert_eq_i32" => (vec![Ty::I32, Ty::I32], Ty::Unit),
         "panic" => (vec![Ty::String], Ty::Never),
         "exit" => (vec![Ty::I32], Ty::Never),

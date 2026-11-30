@@ -1,0 +1,606 @@
+--- a/crates/saqima-codegen-llvm/runtime/tasks.c
++++ b/crates/saqima-codegen-llvm/runtime/tasks.c
+@@ -27,6 +27,13 @@
+ #include <string.h>
+ #include <time.h>
+ #include <unistd.h>
++#include <arpa/inet.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <netdb.h>
++#include <netinet/in.h>
++#include <poll.h>
++#include <sys/socket.h>
+ 
+ #define SAQ_MAX_WORKERS 16
+ #define SAQ_QUEUE_CAPACITY 4096
+@@ -1553,3 +1560,349 @@
+     pthread_rwlock_destroy(&rwlock->lock);
+     free(rwlock);
+ }
++
++
++/* ------------------------------------------------------------------------- */
++/* TCP: opaque nonblocking listener/stream handles for cooperative I/O.      */
++/* ------------------------------------------------------------------------- */
++
++#define SAQ_TCP_BUFFER 4096
++
++typedef struct {
++    int fd;
++    int port;
++} saq_tcp_listener;
++
++typedef struct {
++    int fd;
++    int state; /* 0 connecting, 1 connected, -1 failed */
++    size_t line_len;
++    char line[SAQ_TCP_BUFFER];
++    size_t out_off;
++    size_t out_len;
++    char out[SAQ_TCP_BUFFER];
++    int eof;
++} saq_tcp_stream;
++
++static int saq_tcp_set_nonblocking(int fd) {
++    int flags = fcntl(fd, F_GETFL, 0);
++    if (flags < 0) {
++        return -1;
++    }
++    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
++}
++
++static void saq_tcp_no_sigpipe(int fd) {
++#ifdef SO_NOSIGPIPE
++    int one = 1;
++    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
++#else
++    (void)fd;
++#endif
++}
++
++uint64_t saq_tcp_listener_new(const char *host, int32_t port) {
++    struct addrinfo hints;
++    memset(&hints, 0, sizeof(hints));
++    hints.ai_family = AF_UNSPEC;
++    hints.ai_socktype = SOCK_STREAM;
++    hints.ai_flags = AI_PASSIVE;
++    char service[16];
++    snprintf(service, sizeof(service), "%d", (int)port);
++    const char *node = (host && host[0]) ? host : NULL;
++    struct addrinfo *addresses = NULL;
++    if (getaddrinfo(node, service, &hints, &addresses) != 0) {
++        return 0;
++    }
++    int fd = -1;
++    for (struct addrinfo *address = addresses; address; address = address->ai_next) {
++        fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
++        if (fd < 0) {
++            continue;
++        }
++        int one = 1;
++        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
++        if (bind(fd, address->ai_addr, address->ai_addrlen) == 0 && listen(fd, 128) == 0) {
++            break;
++        }
++        close(fd);
++        fd = -1;
++    }
++    freeaddrinfo(addresses);
++    if (fd < 0 || saq_tcp_set_nonblocking(fd) != 0) {
++        if (fd >= 0) {
++            close(fd);
++        }
++        return 0;
++    }
++    saq_tcp_listener *listener = calloc(1, sizeof(*listener));
++    if (!listener) {
++        abort();
++    }
++    listener->fd = fd;
++    struct sockaddr_storage local;
++    socklen_t local_len = sizeof(local);
++    if (getsockname(fd, (struct sockaddr *)&local, &local_len) == 0) {
++        if (local.ss_family == AF_INET) {
++            listener->port = ntohs(((struct sockaddr_in *)&local)->sin_port);
++        } else if (local.ss_family == AF_INET6) {
++            listener->port = ntohs(((struct sockaddr_in6 *)&local)->sin6_port);
++        }
++    }
++    return (uint64_t)(uintptr_t)listener;
++}
++
++int32_t saq_tcp_listener_port(uint64_t handle) {
++    saq_tcp_listener *listener = (saq_tcp_listener *)(uintptr_t)handle;
++    return listener ? listener->port : 0;
++}
++
++uint64_t saq_tcp_listener_try_accept(uint64_t handle) {
++    saq_tcp_listener *listener = (saq_tcp_listener *)(uintptr_t)handle;
++    if (!listener || listener->fd < 0) {
++        return 0;
++    }
++    for (;;) {
++        int fd = accept(listener->fd, NULL, NULL);
++        if (fd >= 0) {
++            if (saq_tcp_set_nonblocking(fd) != 0) {
++                close(fd);
++                return 0;
++            }
++            saq_tcp_no_sigpipe(fd);
++            saq_tcp_stream *stream = calloc(1, sizeof(*stream));
++            if (!stream) {
++                abort();
++            }
++            stream->fd = fd;
++            stream->state = 1;
++            return (uint64_t)(uintptr_t)stream;
++        }
++        if (errno == EINTR) {
++            continue;
++        }
++        if (errno == EAGAIN || errno == EWOULDBLOCK) {
++            return 0;
++        }
++        return 0;
++    }
++}
++
++void saq_tcp_listener_free(uint64_t handle) {
++    saq_tcp_listener *listener = (saq_tcp_listener *)(uintptr_t)handle;
++    if (!listener) {
++        return;
++    }
++    if (listener->fd >= 0) {
++        close(listener->fd);
++    }
++    free(listener);
++}
++
++uint64_t saq_tcp_connect_start(const char *host, int32_t port) {
++    struct addrinfo hints;
++    memset(&hints, 0, sizeof(hints));
++    hints.ai_family = AF_UNSPEC;
++    hints.ai_socktype = SOCK_STREAM;
++    char service[16];
++    snprintf(service, sizeof(service), "%d", (int)port);
++    struct addrinfo *addresses = NULL;
++    if (getaddrinfo(host && host[0] ? host : "127.0.0.1", service, &hints, &addresses) != 0) {
++        return 0;
++    }
++    int fd = -1;
++    int state = -1;
++    for (struct addrinfo *address = addresses; address; address = address->ai_next) {
++        fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
++        if (fd < 0) {
++            continue;
++        }
++        saq_tcp_no_sigpipe(fd);
++        if (saq_tcp_set_nonblocking(fd) != 0) {
++            close(fd);
++            fd = -1;
++            continue;
++        }
++        if (connect(fd, address->ai_addr, address->ai_addrlen) == 0) {
++            state = 1;
++            break;
++        }
++        if (errno == EINPROGRESS) {
++            state = 0;
++            break;
++        }
++        close(fd);
++        fd = -1;
++    }
++    freeaddrinfo(addresses);
++    if (fd < 0) {
++        return 0;
++    }
++    saq_tcp_stream *stream = calloc(1, sizeof(*stream));
++    if (!stream) {
++        abort();
++    }
++    stream->fd = fd;
++    stream->state = state;
++    return (uint64_t)(uintptr_t)stream;
++}
++
++int32_t saq_tcp_connect_status(uint64_t handle) {
++    saq_tcp_stream *stream = (saq_tcp_stream *)(uintptr_t)handle;
++    if (!stream) {
++        return -1;
++    }
++    if (stream->state == 1) {
++        return 1;
++    }
++    if (stream->state < 0) {
++        return -1;
++    }
++    struct pollfd poll_fd;
++    poll_fd.fd = stream->fd;
++    poll_fd.events = POLLOUT;
++    poll_fd.revents = 0;
++    int ready = poll(&poll_fd, 1, 0);
++    if (ready == 0) {
++        return 0;
++    }
++    if (ready < 0) {
++        if (errno == EINTR) {
++            return 0;
++        }
++        stream->state = -1;
++        return -1;
++    }
++    int error = 0;
++    socklen_t error_len = sizeof(error);
++    if (getsockopt(stream->fd, SOL_SOCKET, SO_ERROR, &error, &error_len) != 0 || error != 0) {
++        stream->state = -1;
++        return -1;
++    }
++    stream->state = 1;
++    return 1;
++}
++
++int32_t saq_tcp_stream_try_read_line(uint64_t handle) {
++    saq_tcp_stream *stream = (saq_tcp_stream *)(uintptr_t)handle;
++    if (!stream || stream->fd < 0 || stream->state < 0) {
++        return -1;
++    }
++    if (stream->eof) {
++        return -1;
++    }
++    while (stream->line_len < sizeof(stream->line) - 1) {
++        char byte = 0;
++        ssize_t read_count = recv(stream->fd, &byte, 1, 0);
++        if (read_count == 1) {
++            if (byte == '\n') {
++                stream->line[stream->line_len] = '\0';
++                stream->line_len = 0;
++                return 1;
++            }
++            if (byte != '\r') {
++                stream->line[stream->line_len++] = byte;
++            }
++            continue;
++        }
++        if (read_count == 0) {
++            stream->eof = 1;
++            if (stream->line_len > 0) {
++                stream->line[stream->line_len] = '\0';
++                stream->line_len = 0;
++                return 1;
++            }
++            return -1;
++        }
++        if (errno == EINTR) {
++            continue;
++        }
++        if (errno == EAGAIN || errno == EWOULDBLOCK) {
++            if (stream->line_len > 0) {
++                stream->line[stream->line_len] = '\0';
++                stream->line_len = 0;
++                return 1;
++            }
++            return 0;
++        }
++        return -1;
++    }
++    stream->line[stream->line_len] = '\0';
++    stream->line_len = 0;
++    return 1;
++}
++
++const char *saq_tcp_stream_line(uint64_t handle) {
++    saq_tcp_stream *stream = (saq_tcp_stream *)(uintptr_t)handle;
++    return stream ? stream->line : "";
++}
++
++int32_t saq_tcp_stream_flush(uint64_t handle) {
++    saq_tcp_stream *stream = (saq_tcp_stream *)(uintptr_t)handle;
++    if (!stream || stream->fd < 0 || stream->state < 0) {
++        return -1;
++    }
++    while (stream->out_off < stream->out_len) {
++        ssize_t sent = send(stream->fd, stream->out + stream->out_off, stream->out_len - stream->out_off, 0);
++        if (sent > 0) {
++            stream->out_off += (size_t)sent;
++            continue;
++        }
++        if (sent == 0) {
++            return -1;
++        }
++        if (errno == EINTR) {
++            continue;
++        }
++        if (errno == EAGAIN || errno == EWOULDBLOCK) {
++            return 0;
++        }
++        return -1;
++    }
++    stream->out_off = 0;
++    stream->out_len = 0;
++    return 1;
++}
++
++int32_t saq_tcp_stream_write_line(uint64_t handle, const char *line) {
++    saq_tcp_stream *stream = (saq_tcp_stream *)(uintptr_t)handle;
++    if (!stream || stream->fd < 0 || stream->state < 0) {
++        return -1;
++    }
++    if (stream->out_off < stream->out_len) {
++        return saq_tcp_stream_flush(handle);
++    }
++    size_t length = line ? strlen(line) : 0;
++    if (length > sizeof(stream->out) - 1) {
++        length = sizeof(stream->out) - 1;
++    }
++    if (length > 0) {
++        memcpy(stream->out, line, length);
++    }
++    stream->out[length] = '\n';
++    stream->out_len = length + 1;
++    stream->out_off = 0;
++    return saq_tcp_stream_flush(handle);
++}
++
++void saq_tcp_stream_free(uint64_t handle) {
++    saq_tcp_stream *stream = (saq_tcp_stream *)(uintptr_t)handle;
++    if (!stream) {
++        return;
++    }
++    if (stream->fd >= 0) {
++        close(stream->fd);
++    }
++    free(stream);
++}
++
++int32_t saq_str_len(const char *value) {
++    return value ? (int32_t)strlen(value) : 0;
++}
++
++int32_t saq_str_eq(const char *left, const char *right) {
++    if (!left || !right) {
++        return left == right ? 1 : 0;
++    }
++    return strcmp(left, right) == 0 ? 1 : 0;
++}
+--- a/crates/saqima-typeck/src/checker.rs
++++ b/crates/saqima-typeck/src/checker.rs
+@@ -6540,6 +6540,19 @@
+             (vec![Ty::U64], Ty::I32)
+         }
+         "rwlock_generic_unlock" | "rwlock_generic_free" => (vec![Ty::U64], Ty::Unit),
++        "tcp_listener_new" => (vec![Ty::String, Ty::I32], Ty::U64),
++        "tcp_listener_port" => (vec![Ty::U64], Ty::I32),
++        "tcp_listener_try_accept" => (vec![Ty::U64], Ty::U64),
++        "tcp_listener_free" => (vec![Ty::U64], Ty::Unit),
++        "tcp_connect_start" => (vec![Ty::String, Ty::I32], Ty::U64),
++        "tcp_connect_status" => (vec![Ty::U64], Ty::I32),
++        "tcp_stream_try_read_line" => (vec![Ty::U64], Ty::I32),
++        "tcp_stream_line" => (vec![Ty::U64], Ty::String),
++        "tcp_stream_write_line" => (vec![Ty::U64, Ty::String], Ty::I32),
++        "tcp_stream_flush" => (vec![Ty::U64], Ty::I32),
++        "tcp_stream_free" => (vec![Ty::U64], Ty::Unit),
++        "str_len" => (vec![Ty::String], Ty::I32),
++        "str_eq" => (vec![Ty::String, Ty::String], Ty::Bool),
+         "assert_eq_i32" => (vec![Ty::I32, Ty::I32], Ty::Unit),
+         "panic" => (vec![Ty::String], Ty::Never),
+         "exit" => (vec![Ty::I32], Ty::Never),
+--- a/crates/saqima-codegen-llvm/src/typed.rs
++++ b/crates/saqima-codegen-llvm/src/typed.rs
+@@ -785,6 +785,19 @@
+              declare i32 @saq_executor_pending()\n\
+              declare i32 @saq_executor_dropped()\n\
+              declare i32 @saq_executor_shutdown()\ndeclare ptr @saq_scope_begin()\ndeclare void @saq_scope_add(ptr, ptr)\ndeclare void @saq_scope_end(ptr)\n\
++             declare i64 @saq_tcp_listener_new(ptr, i32)\n\
++             declare i32 @saq_tcp_listener_port(i64)\n\
++             declare i64 @saq_tcp_listener_try_accept(i64)\n\
++             declare void @saq_tcp_listener_free(i64)\n\
++             declare i64 @saq_tcp_connect_start(ptr, i32)\n\
++             declare i32 @saq_tcp_connect_status(i64)\n\
++             declare i32 @saq_tcp_stream_try_read_line(i64)\n\
++             declare ptr @saq_tcp_stream_line(i64)\n\
++             declare i32 @saq_tcp_stream_write_line(i64, ptr)\n\
++             declare i32 @saq_tcp_stream_flush(i64)\n\
++             declare void @saq_tcp_stream_free(i64)\n\
++             declare i32 @saq_str_len(ptr)\n\
++             declare i32 @saq_str_eq(ptr, ptr)\n\
+              declare i64 @saq_mpsc_i32_new()\n\
+              declare i32 @saq_mpsc_i32_send(i64, i32)\n\
+              declare i64 @saq_mpsc_i32_try_recv(i64)\n\
+@@ -4008,6 +4021,195 @@
+                     value.operand
+                 ));
+                 Ok(Value::unit())
++            }
++            "tcp_listener_new" => {
++                let host = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing tcp host".into()))?;
++                let port = values
++                    .get(1)
++                    .ok_or_else(|| CodegenError::Unsupported("missing tcp port".into()))?;
++                let handle = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {handle} = call i64 @saq_tcp_listener_new(ptr {}, i32 {})\n",
++                    host.operand, port.operand
++                ));
++                Ok(Value {
++                    operand: handle,
++                    ty: Ty::U64,
++                })
++            }
++            "tcp_listener_port" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing tcp listener".into()))?;
++                let port = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {port} = call i32 @saq_tcp_listener_port(i64 {})\n",
++                    handle.operand
++                ));
++                Ok(Value {
++                    operand: port,
++                    ty: Ty::I32,
++                })
++            }
++            "tcp_listener_try_accept" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing tcp listener".into()))?;
++                let stream = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {stream} = call i64 @saq_tcp_listener_try_accept(i64 {})\n",
++                    handle.operand
++                ));
++                Ok(Value {
++                    operand: stream,
++                    ty: Ty::U64,
++                })
++            }
++            "tcp_listener_free" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing tcp listener".into()))?;
++                self.out.push_str(&format!(
++                    "  call void @saq_tcp_listener_free(i64 {})\n",
++                    handle.operand
++                ));
++                Ok(Value::unit())
++            }
++            "tcp_connect_start" => {
++                let host = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing tcp host".into()))?;
++                let port = values
++                    .get(1)
++                    .ok_or_else(|| CodegenError::Unsupported("missing tcp port".into()))?;
++                let handle = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {handle} = call i64 @saq_tcp_connect_start(ptr {}, i32 {})\n",
++                    host.operand, port.operand
++                ));
++                Ok(Value {
++                    operand: handle,
++                    ty: Ty::U64,
++                })
++            }
++            "tcp_connect_status" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing tcp stream".into()))?;
++                let status = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {status} = call i32 @saq_tcp_connect_status(i64 {})\n",
++                    handle.operand
++                ));
++                Ok(Value {
++                    operand: status,
++                    ty: Ty::I32,
++                })
++            }
++            "tcp_stream_try_read_line" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing tcp stream".into()))?;
++                let status = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {status} = call i32 @saq_tcp_stream_try_read_line(i64 {})\n",
++                    handle.operand
++                ));
++                Ok(Value {
++                    operand: status,
++                    ty: Ty::I32,
++                })
++            }
++            "tcp_stream_line" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing tcp stream".into()))?;
++                let line = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {line} = call ptr @saq_tcp_stream_line(i64 {})\n",
++                    handle.operand
++                ));
++                Ok(Value {
++                    operand: line,
++                    ty: Ty::String,
++                })
++            }
++            "tcp_stream_write_line" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing tcp stream".into()))?;
++                let line = values
++                    .get(1)
++                    .ok_or_else(|| CodegenError::Unsupported("missing tcp line".into()))?;
++                let status = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {status} = call i32 @saq_tcp_stream_write_line(i64 {}, ptr {})\n",
++                    handle.operand, line.operand
++                ));
++                Ok(Value {
++                    operand: status,
++                    ty: Ty::I32,
++                })
++            }
++            "tcp_stream_flush" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing tcp stream".into()))?;
++                let status = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {status} = call i32 @saq_tcp_stream_flush(i64 {})\n",
++                    handle.operand
++                ));
++                Ok(Value {
++                    operand: status,
++                    ty: Ty::I32,
++                })
++            }
++            "tcp_stream_free" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing tcp stream".into()))?;
++                self.out.push_str(&format!(
++                    "  call void @saq_tcp_stream_free(i64 {})\n",
++                    handle.operand
++                ));
++                Ok(Value::unit())
++            }
++            "str_len" => {
++                let value = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing string".into()))?;
++                let length = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {length} = call i32 @saq_str_len(ptr {})\n",
++                    value.operand
++                ));
++                Ok(Value {
++                    operand: length,
++                    ty: Ty::I32,
++                })
++            }
++            "str_eq" => {
++                let left = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing left string".into()))?;
++                let right = values
++                    .get(1)
++                    .ok_or_else(|| CodegenError::Unsupported("missing right string".into()))?;
++                let equal = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {equal} = call i32 @saq_str_eq(ptr {}, ptr {})\n",
++                    left.operand, right.operand
++                ));
++                let value = self.new_temp();
++                self.out
++                    .push_str(&format!("  {value} = icmp ne i32 {equal}, 0\n"));
++                Ok(Value {
++                    operand: value,
++                    ty: Ty::Bool,
++                })
+             }
+             "print_str" | "println_str" => {
+                 let value = values

@@ -1,0 +1,159 @@
+--- a/crates/saqima-codegen-llvm/runtime/tasks.c
++++ b/crates/saqima-codegen-llvm/runtime/tasks.c
+@@ -2995,3 +2995,67 @@
+     }
+     free(process);
+ }
++
++/* ------------------------------------------------------------------------- */
++/* Semaphore: runtime-backed i64 counting semaphore with permit handles.     */
++/* ------------------------------------------------------------------------- */
++
++typedef struct {
++    pthread_mutex_t lock;
++    int64_t count;
++} saq_semaphore;
++
++uint64_t saq_semaphore_new(int64_t count) {
++    saq_semaphore *sem = calloc(1, sizeof(*sem));
++    if (!sem) {
++        abort();
++    }
++    pthread_mutex_init(&sem->lock, NULL);
++    sem->count = count < 0 ? 0 : count;
++    return (uint64_t)(uintptr_t)sem;
++}
++
++int32_t saq_semaphore_try_acquire(uint64_t handle) {
++    saq_semaphore *sem = (saq_semaphore *)(uintptr_t)handle;
++    if (!sem) {
++        return 0;
++    }
++    pthread_mutex_lock(&sem->lock);
++    int32_t acquired = 0;
++    if (sem->count > 0) {
++        sem->count -= 1;
++        acquired = 1;
++    }
++    pthread_mutex_unlock(&sem->lock);
++    return acquired;
++}
++
++void saq_semaphore_release(uint64_t handle) {
++    saq_semaphore *sem = (saq_semaphore *)(uintptr_t)handle;
++    if (!sem) {
++        return;
++    }
++    pthread_mutex_lock(&sem->lock);
++    sem->count += 1;
++    pthread_mutex_unlock(&sem->lock);
++}
++
++int64_t saq_semaphore_available(uint64_t handle) {
++    saq_semaphore *sem = (saq_semaphore *)(uintptr_t)handle;
++    if (!sem) {
++        return 0;
++    }
++    pthread_mutex_lock(&sem->lock);
++    int64_t count = sem->count;
++    pthread_mutex_unlock(&sem->lock);
++    return count;
++}
++
++void saq_semaphore_free(uint64_t handle) {
++    saq_semaphore *sem = (saq_semaphore *)(uintptr_t)handle;
++    if (!sem) {
++        return;
++    }
++    pthread_mutex_destroy(&sem->lock);
++    free(sem);
++}
+--- a/crates/saqima-typeck/src/checker.rs
++++ b/crates/saqima-typeck/src/checker.rs
+@@ -6851,6 +6851,10 @@
+         "rwlock_i32_unlock" | "rwlock_i32_free" => (vec![Ty::U64], Ty::Unit),
+         "rwlock_i32_get" => (vec![Ty::U64], Ty::I32),
+         "rwlock_i32_set" => (vec![Ty::U64, Ty::I32], Ty::Unit),
++        "semaphore_new" => (vec![Ty::I64], Ty::U64),
++        "semaphore_try_acquire" => (vec![Ty::U64], Ty::I32),
++        "semaphore_release" | "semaphore_free" => (vec![Ty::U64], Ty::Unit),
++        "semaphore_available" => (vec![Ty::U64], Ty::I64),
+         "semaphore_i32_new" => (vec![Ty::I32], Ty::U64),
+         "semaphore_i32_try_acquire" => (vec![Ty::U64], Ty::I32),
+         "semaphore_i32_release" | "semaphore_i32_free" => (vec![Ty::U64], Ty::Unit),
+--- a/crates/saqima-codegen-llvm/src/typed.rs
++++ b/crates/saqima-codegen-llvm/src/typed.rs
+@@ -869,6 +869,11 @@
+              declare i32 @saq_rwlock_i32_get(i64)\n\
+              declare void @saq_rwlock_i32_set(i64, i32)\n\
+              declare void @saq_rwlock_i32_free(i64)\n\
++             declare i64 @saq_semaphore_new(i64)\n\
++             declare i32 @saq_semaphore_try_acquire(i64)\n\
++             declare void @saq_semaphore_release(i64)\n\
++             declare i64 @saq_semaphore_available(i64)\n\
++             declare void @saq_semaphore_free(i64)\n\
+              declare i64 @saq_semaphore_i32_new(i32)\n\
+              declare i32 @saq_semaphore_i32_try_acquire(i64)\n\
+              declare void @saq_semaphore_i32_release(i64)\n\
+@@ -6305,6 +6310,61 @@
+                     handle.operand, value.operand
+                 ));
+                 Ok(Value::unit())
++            }
++            "semaphore_new" => {
++                let count = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing semaphore count".into()))?;
++                let handle = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {handle} = call i64 @saq_semaphore_new(i64 {})\n",
++                    count.operand
++                ));
++                Ok(Value {
++                    operand: handle,
++                    ty: Ty::U64,
++                })
++            }
++            "semaphore_try_acquire" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing semaphore handle".into()))?;
++                let status = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {status} = call i32 @saq_semaphore_try_acquire(i64 {})\n",
++                    handle.operand
++                ));
++                Ok(Value {
++                    operand: status,
++                    ty: Ty::I32,
++                })
++            }
++            "semaphore_release" | "semaphore_free" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing semaphore handle".into()))?;
++                let symbol = if name == "semaphore_release" {
++                    "saq_semaphore_release"
++                } else {
++                    "saq_semaphore_free"
++                };
++                self.out
++                    .push_str(&format!("  call void @{symbol}(i64 {})\n", handle.operand));
++                Ok(Value::unit())
++            }
++            "semaphore_available" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing semaphore handle".into()))?;
++                let value = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {value} = call i64 @saq_semaphore_available(i64 {})\n",
++                    handle.operand
++                ));
++                Ok(Value {
++                    operand: value,
++                    ty: Ty::I64,
++                })
+             }
+             "semaphore_i32_new" => {
+                 let count = values

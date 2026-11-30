@@ -1,0 +1,501 @@
+--- a/crates/saqima-codegen-llvm/runtime/tasks.c
++++ b/crates/saqima-codegen-llvm/runtime/tasks.c
+@@ -1194,6 +1194,8 @@
+ typedef struct saq_gbcast_msg {
+     uint64_t seq;
+     size_t size;
++    void (*drop)(void *);
++    void (*clone)(void *, const void *);
+     struct saq_gbcast_msg *next;
+     unsigned char data[];
+ } saq_gbcast_msg;
+@@ -1233,7 +1235,8 @@
+     return (uint64_t)(uintptr_t)rx;
+ }
+ 
+-int32_t saq_bcast_generic_send(uint64_t handle, const void *value, uint64_t size) {
++int32_t saq_bcast_generic_send_owned(uint64_t handle, const void *value, uint64_t size,
++                                     uint64_t drop, uint64_t clone) {
+     saq_gbcast_hub *hub = (saq_gbcast_hub *)(uintptr_t)handle;
+     if (!hub || !value) {
+         return -1;
+@@ -1251,6 +1254,8 @@
+     hub->seq += 1;
+     msg->seq = hub->seq;
+     msg->size = (size_t)size;
++    msg->drop = (void (*)(void *))(uintptr_t)drop;
++    msg->clone = (void (*)(void *, const void *))(uintptr_t)clone;
+     msg->next = NULL;
+     memcpy(msg->data, value, (size_t)size);
+     if (hub->tail) {
+@@ -1263,6 +1268,10 @@
+     return 0;
+ }
+ 
++int32_t saq_bcast_generic_send(uint64_t handle, const void *value, uint64_t size) {
++    return saq_bcast_generic_send_owned(handle, value, size, 0, 0);
++}
++
+ int32_t saq_bcast_generic_try_recv(uint64_t handle, void *out, uint64_t size) {
+     saq_gbcast_rx *rx = (saq_gbcast_rx *)(uintptr_t)handle;
+     if (!rx || !rx->hub || !out) {
+@@ -1280,7 +1289,11 @@
+             pthread_mutex_unlock(&hub->lock);
+             return -1;
+         }
+-        memcpy(out, msg->data, (size_t)size);
++        if (msg->clone) {
++            msg->clone(out, msg->data);
++        } else {
++            memcpy(out, msg->data, (size_t)size);
++        }
+         rx->cursor = want;
+         pthread_mutex_unlock(&hub->lock);
+         return 1;
+@@ -1316,6 +1329,9 @@
+     pthread_mutex_unlock(&hub->lock);
+     while (msg) {
+         saq_gbcast_msg *next = msg->next;
++        if (msg->drop) {
++            msg->drop(msg->data);
++        }
+         free(msg);
+         msg = next;
+     }
+@@ -1327,6 +1343,8 @@
+     pthread_mutex_t lock;
+     unsigned char *value;
+     size_t size;
++    void (*drop)(void *);
++    void (*clone)(void *, const void *);
+     uint64_t version;
+     int closed;
+ } saq_gwatch_hub;
+@@ -1336,7 +1354,8 @@
+     uint64_t seen;
+ } saq_gwatch_rx;
+ 
+-uint64_t saq_watch_generic_new(const void *value, uint64_t size) {
++uint64_t saq_watch_generic_new_owned(const void *value, uint64_t size,
++                                     uint64_t drop, uint64_t clone) {
+     saq_gwatch_hub *hub = calloc(1, sizeof(*hub));
+     if (!hub) {
+         abort();
+@@ -1346,10 +1365,20 @@
+     if (!hub->value) {
+         abort();
+     }
+-    memcpy(hub->value, value, (size_t)size);
++    hub->drop = (void (*)(void *))(uintptr_t)drop;
++    hub->clone = (void (*)(void *, const void *))(uintptr_t)clone;
++    if (hub->clone) {
++        hub->clone(hub->value, value);
++    } else {
++        memcpy(hub->value, value, (size_t)size);
++    }
+     hub->size = (size_t)size;
+     hub->version = 1;
+     return (uint64_t)(uintptr_t)hub;
++}
++
++uint64_t saq_watch_generic_new(const void *value, uint64_t size) {
++    return saq_watch_generic_new_owned(value, size, 0, 0);
+ }
+ 
+ uint64_t saq_watch_generic_subscribe(uint64_t handle) {
+@@ -1363,17 +1392,27 @@
+     return (uint64_t)(uintptr_t)rx;
+ }
+ 
+-void saq_watch_generic_send(uint64_t handle, const void *value, uint64_t size) {
++void saq_watch_generic_send_owned(uint64_t handle, const void *value, uint64_t size,
++                                  uint64_t drop, uint64_t clone) {
+     saq_gwatch_hub *hub = (saq_gwatch_hub *)(uintptr_t)handle;
+     if (!hub || !value) {
+         return;
+     }
+     pthread_mutex_lock(&hub->lock);
+     if (!hub->closed && hub->size == (size_t)size) {
++        if (hub->drop) {
++            hub->drop(hub->value);
++        }
+         memcpy(hub->value, value, (size_t)size);
++        hub->drop = (void (*)(void *))(uintptr_t)drop;
++        hub->clone = (void (*)(void *, const void *))(uintptr_t)clone;
+         hub->version += 1;
+     }
+     pthread_mutex_unlock(&hub->lock);
++}
++
++void saq_watch_generic_send(uint64_t handle, const void *value, uint64_t size) {
++    saq_watch_generic_send_owned(handle, value, size, 0, 0);
+ }
+ 
+ int32_t saq_watch_generic_try_recv(uint64_t handle, void *out, uint64_t size) {
+@@ -1388,7 +1427,11 @@
+             pthread_mutex_unlock(&hub->lock);
+             return -1;
+         }
+-        memcpy(out, hub->value, (size_t)size);
++        if (hub->clone) {
++            hub->clone(out, hub->value);
++        } else {
++            memcpy(out, hub->value, (size_t)size);
++        }
+         rx->seen = hub->version;
+         pthread_mutex_unlock(&hub->lock);
+         return 1;
+@@ -1416,6 +1459,9 @@
+     saq_gwatch_hub *hub = (saq_gwatch_hub *)(uintptr_t)handle;
+     if (!hub) {
+         return;
++    }
++    if (hub->drop) {
++        hub->drop(hub->value);
+     }
+     free(hub->value);
+     pthread_mutex_destroy(&hub->lock);
+--- a/crates/saqima-typeck/src/checker.rs
++++ b/crates/saqima-typeck/src/checker.rs
+@@ -3310,6 +3310,18 @@
+                 }
+                 if name == "drop_glue_for" {
+                     return self.check_drop_glue_for(args, span);
++                }
++                if name == "clone_glue_for" {
++                    return self.check_clone_glue_for(args, span);
++                }
++                if name == "bcast_generic_send_owned" {
++                    return self.check_bcast_send_owned(args, span);
++                }
++                if name == "watch_generic_new_owned" {
++                    return self.check_watch_new_owned(args, span);
++                }
++                if name == "watch_generic_send_owned" {
++                    return self.check_watch_send_owned(args, span);
+                 }
+                 if name == "mpsc_try_recv_into" {
+                     return self.check_mpsc_try_recv_into(args, span);
+@@ -4516,6 +4528,103 @@
+                 args: vec![value],
+             },
+             Ty::U64,
++            span,
++        )
++    }
++
++    fn check_clone_glue_for(&mut self, args: &[Expr], span: Span) -> TypedExpr {
++        if args.len() != 1 {
++            self.error(
++                "SAQ1005",
++                format!("`clone_glue_for` expects 1 argument, found {}", args.len()),
++                span,
++            );
++            return TypedExpr::error(span);
++        }
++        let value = self.check_expr(&args[0], None);
++        TypedExpr::new(
++            TypedExprKind::Builtin {
++                name: "clone_glue_for".to_string(),
++                args: vec![value],
++            },
++            Ty::U64,
++            span,
++        )
++    }
++
++    fn check_bcast_send_owned(&mut self, args: &[Expr], span: Span) -> TypedExpr {
++        if args.len() != 4 {
++            self.error(
++                "SAQ1005",
++                format!(
++                    "`bcast_generic_send_owned` expects 4 arguments, found {}",
++                    args.len()
++                ),
++                span,
++            );
++            return TypedExpr::error(span);
++        }
++        let channel = self.check_expr(&args[0], Some(&Ty::U64));
++        let value = self.check_expr(&args[1], None);
++        let drop_glue = self.check_expr(&args[2], Some(&Ty::U64));
++        let clone_glue = self.check_expr(&args[3], Some(&Ty::U64));
++        TypedExpr::new(
++            TypedExprKind::Builtin {
++                name: "bcast_generic_send_owned".to_string(),
++                args: vec![channel, value, drop_glue, clone_glue],
++            },
++            Ty::I32,
++            span,
++        )
++    }
++
++    fn check_watch_new_owned(&mut self, args: &[Expr], span: Span) -> TypedExpr {
++        if args.len() != 3 {
++            self.error(
++                "SAQ1005",
++                format!(
++                    "`watch_generic_new_owned` expects 3 arguments, found {}",
++                    args.len()
++                ),
++                span,
++            );
++            return TypedExpr::error(span);
++        }
++        let value = self.check_expr(&args[0], None);
++        let drop_glue = self.check_expr(&args[1], Some(&Ty::U64));
++        let clone_glue = self.check_expr(&args[2], Some(&Ty::U64));
++        TypedExpr::new(
++            TypedExprKind::Builtin {
++                name: "watch_generic_new_owned".to_string(),
++                args: vec![value, drop_glue, clone_glue],
++            },
++            Ty::U64,
++            span,
++        )
++    }
++
++    fn check_watch_send_owned(&mut self, args: &[Expr], span: Span) -> TypedExpr {
++        if args.len() != 4 {
++            self.error(
++                "SAQ1005",
++                format!(
++                    "`watch_generic_send_owned` expects 4 arguments, found {}",
++                    args.len()
++                ),
++                span,
++            );
++            return TypedExpr::error(span);
++        }
++        let channel = self.check_expr(&args[0], Some(&Ty::U64));
++        let value = self.check_expr(&args[1], None);
++        let drop_glue = self.check_expr(&args[2], Some(&Ty::U64));
++        let clone_glue = self.check_expr(&args[3], Some(&Ty::U64));
++        TypedExpr::new(
++            TypedExprKind::Builtin {
++                name: "watch_generic_send_owned".to_string(),
++                args: vec![channel, value, drop_glue, clone_glue],
++            },
++            Ty::Unit,
+             span,
+         )
+     }
+--- a/crates/saqima-codegen-llvm/src/typed.rs
++++ b/crates/saqima-codegen-llvm/src/typed.rs
+@@ -501,6 +501,7 @@
+     debug_cu: Option<usize>,
+     debug_types: BTreeMap<String, usize>,
+     drop_callbacks: BTreeMap<String, String>,
++    clone_callbacks: BTreeMap<String, String>,
+     /// Current async task ownership flags while generating a poll body.
+     active_drop_flags: Option<String>,
+     active_drop_bits: BTreeMap<LocalId, u32>,
+@@ -534,6 +535,7 @@
+             debug_cu: None,
+             debug_types: BTreeMap::new(),
+             drop_callbacks: BTreeMap::new(),
++            clone_callbacks: BTreeMap::new(),
+             active_drop_flags: None,
+             active_drop_bits: BTreeMap::new(),
+             scope_stack: Vec::new(),
+@@ -898,6 +900,9 @@
+              declare void @saq_mpsc_free(i64)\n\
+              declare i64 @saq_bcast_generic_new()\n\
+              declare i64 @saq_bcast_generic_subscribe(i64)\n\
++             declare i32 @saq_bcast_generic_send_owned(i64, ptr, i64, i64, i64)\n\
++             declare i64 @saq_watch_generic_new_owned(ptr, i64, i64, i64)\n\
++             declare void @saq_watch_generic_send_owned(i64, ptr, i64, i64, i64)\n\
+              declare i32 @saq_bcast_generic_send(i64, ptr, i64)\n\
+              declare i32 @saq_bcast_generic_try_recv(i64, ptr, i64)\n\
+              declare void @saq_bcast_generic_close(i64)\n\
+@@ -1525,6 +1530,61 @@
+         ));
+         self.emit_drop_plan("%value", ty, "null", "-1", 0)?;
+         self.out.push_str("  ret void\n}\n\n");
++        let function = std::mem::take(&mut self.out);
++        self.deferred_functions.push(function);
++        self.out = saved_out;
++        self.terminated = saved_terminated;
++        Ok(Some(name))
++    }
++
++    fn custom_clone_method(&self, ty: &Ty) -> Option<String> {
++        if !matches!(ty, Ty::Struct(_) | Ty::Generic(_, _) | Ty::Enum(_)) {
++            return None;
++        }
++        let key = program_method_key(self.program, ty, "clone_into")?;
++        let pattern = key.strip_suffix("::clone_into")?;
++        if !self
++            .program
++            .trait_impls
++            .contains(&format!("Clone|{pattern}"))
++        {
++            return None;
++        }
++        let method = program_method(self.program, &key)?;
++        if method.generic_params.is_empty() {
++            return Some(symbol(&method.module, &key));
++        }
++        let Ty::Generic(_, args) = ty else {
++            return None;
++        };
++        if args.iter().any(contains_type_param) {
++            return None;
++        }
++        let specialized =
++            specialized_function_name(&method.module, &key, args, &self.program.module);
++        let function = self.resolved.get(&specialized)?;
++        if !function.generic_params.is_empty() {
++            return None;
++        }
++        Some(symbol(&function.module, &specialized))
++    }
++
++    fn clone_callback(&mut self, ty: &Ty) -> Result<Option<String>, CodegenError> {
++        let Some(method) = self.custom_clone_method(ty) else {
++            return Ok(None);
++        };
++        let key = format!("clone:{}", ty_tag(ty));
++        if let Some(name) = self.clone_callbacks.get(&key) {
++            return Ok(Some(name.clone()));
++        }
++        let name = format!("__saq_clone_{}", sanitize(&ty_tag(ty)));
++        self.clone_callbacks.insert(key, name.clone());
++        let saved_out = std::mem::take(&mut self.out);
++        let saved_terminated = self.terminated;
++        self.terminated = false;
++        self.out.push_str(&format!(
++            "define internal void @{name}(ptr %out, ptr %value) {{\nentry:\n  call void @{method}(ptr %value, ptr %out)\n  ret void\n}}\n\n"
++        ));
+         let function = std::mem::take(&mut self.out);
+         self.deferred_functions.push(function);
+         self.out = saved_out;
+@@ -5313,6 +5373,97 @@
+                     .push_str(&format!("  call void @{symbol}(i64 {})\n", handle.operand));
+                 Ok(Value::unit())
+             }
++            "bcast_generic_send_owned" => {
++                let hub = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing broadcast hub".into()))?;
++                let value = values
++                    .get(1)
++                    .ok_or_else(|| CodegenError::Unsupported("missing broadcast value".into()))?;
++                let drop_glue = values
++                    .get(2)
++                    .ok_or_else(|| CodegenError::Unsupported("missing broadcast drop".into()))?;
++                let clone_glue = values
++                    .get(3)
++                    .ok_or_else(|| CodegenError::Unsupported("missing broadcast clone".into()))?;
++                let value_ty = value.ty.clone();
++                let llvm_ty = self.llvm_ty(&value_ty)?;
++                let (size, _) = type_size_align(self.program, &value_ty)?;
++                let slot = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {slot} = alloca {llvm_ty}\n  store {llvm_ty} {}, ptr {slot}\n",
++                    value.operand
++                ));
++                let status = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {status} = call i32 @saq_bcast_generic_send_owned(i64 {}, ptr {slot}, i64 {size}, i64 {}, i64 {})\n",
++                    hub.operand, drop_glue.operand, clone_glue.operand
++                ));
++                Ok(Value {
++                    operand: status,
++                    ty: Ty::I32,
++                })
++            }
++            "watch_generic_new_owned" => {
++                let value = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing watch value".into()))?;
++                let drop_glue = values
++                    .get(1)
++                    .ok_or_else(|| CodegenError::Unsupported("missing watch drop".into()))?;
++                let clone_glue = values
++                    .get(2)
++                    .ok_or_else(|| CodegenError::Unsupported("missing watch clone".into()))?;
++                let (value_ptr, value_ty) = match &value.ty {
++                    Ty::Ref { inner, .. } => (value.operand.clone(), inner.as_ref().clone()),
++                    other => {
++                        let llvm_ty = self.llvm_ty(other)?;
++                        let slot = self.new_temp();
++                        self.out.push_str(&format!(
++                            "  {slot} = alloca {llvm_ty}\n  store {llvm_ty} {}, ptr {slot}\n",
++                            value.operand
++                        ));
++                        (slot, other.clone())
++                    }
++                };
++                let (size, _) = type_size_align(self.program, &value_ty)?;
++                let handle = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {handle} = call i64 @saq_watch_generic_new_owned(ptr {value_ptr}, i64 {size}, i64 {}, i64 {})\n",
++                    drop_glue.operand, clone_glue.operand
++                ));
++                Ok(Value {
++                    operand: handle,
++                    ty: Ty::U64,
++                })
++            }
++            "watch_generic_send_owned" => {
++                let hub = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing watch hub".into()))?;
++                let value = values
++                    .get(1)
++                    .ok_or_else(|| CodegenError::Unsupported("missing watch value".into()))?;
++                let drop_glue = values
++                    .get(2)
++                    .ok_or_else(|| CodegenError::Unsupported("missing watch drop".into()))?;
++                let clone_glue = values
++                    .get(3)
++                    .ok_or_else(|| CodegenError::Unsupported("missing watch clone".into()))?;
++                let value_ty = value.ty.clone();
++                let llvm_ty = self.llvm_ty(&value_ty)?;
++                let (size, _) = type_size_align(self.program, &value_ty)?;
++                let slot = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {slot} = alloca {llvm_ty}\n  store {llvm_ty} {}, ptr {slot}\n",
++                    value.operand
++                ));
++                self.out.push_str(&format!(
++                    "  call void @saq_watch_generic_send_owned(i64 {}, ptr {slot}, i64 {size}, i64 {}, i64 {})\n",
++                    hub.operand, drop_glue.operand, clone_glue.operand
++                ));
++                Ok(Value::unit())
++            }
+             "watch_generic_new" => {
+                 let value = values
+                     .first()
+@@ -5697,6 +5848,30 @@
+                     other => other.clone(),
+                 };
+                 match self.drop_callback(&ty)? {
++                    Some(symbol) => {
++                        let bits = self.new_temp();
++                        self.out
++                            .push_str(&format!("  {bits} = ptrtoint ptr @{symbol} to i64\n"));
++                        Ok(Value {
++                            operand: bits,
++                            ty: Ty::U64,
++                        })
++                    }
++                    None => Ok(Value {
++                        operand: "0".to_string(),
++                        ty: Ty::U64,
++                    }),
++                }
++            }
++            "clone_glue_for" => {
++                let value = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing clone value".into()))?;
++                let ty = match &value.ty {
++                    Ty::Ref { inner, .. } => inner.as_ref().clone(),
++                    other => other.clone(),
++                };
++                match self.clone_callback(&ty)? {
+                     Some(symbol) => {
+                         let bits = self.new_temp();
+                         self.out

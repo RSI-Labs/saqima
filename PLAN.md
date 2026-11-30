@@ -87,11 +87,15 @@ Implemented now:
 - `saqima-build` with complete `ActionKey` hashing, a local action cache and a
   single-flight queue;
 - `saqima-cas` with atomic content-addressed writes;
-- `saqima-db` with clients, leases, artifacts, dependency edges, roots, actions,
-  workers and GC;
-- `saqima-server` with register/heartbeat/artifact/root/GC/action/worker/stats
-  endpoints, a dashboard and Prometheus metrics;
-- `saqima-client` with HTTP client, shared action lookup and offline local cache;
+- `saqima-db` with clients, leases, artifacts, target/profile variants,
+  dependency edges, roots, actions, workers, callbacks and GC;
+- `saqima-server` with register/heartbeat/artifact/root/GC/action/worker/stats,
+  package/module reference, artifact-variant/dependency, registry-fetching
+  package-prepare, log-query, alert-webhook and monitor endpoints, periodic
+  maintenance, an operable dashboard and Prometheus metrics;
+- `saqima-client` with HTTP client, shared action lookup, digest verification,
+  build lease heartbeats, capability/Docker-mount negotiation, package
+  preparation and offline lockfile/vendor builds;
 - `saqima-ir` canonical IR v9 with a structured, span-free `IrProgram`;
 - `saqima-query` persistent SQLite query database;
 - `saqima-codegen-llvm` lowering canonical IR to LLVM IR and executables via
@@ -152,7 +156,7 @@ flowchart LR
 | P1 | language core | partial: name/type/effect checking, NLL lifetimes, static/dynamic traits (`dyn A + B`, upcasting), coherence/orphan rules, associated types, thread-local runtime effects, generics, async state machines, work-stealing tasks, structured scopes/Send checking and path-sensitive async destructors for task parameters/locals/results with field/generic glue; explicit lifetimes, aggregate continuation values and answer-type polymorphism pending |
 | P2 | native codegen | partial: canonical IR v9 → IR-native LLVM → clang executable, work-stealing async runtime, DWARF/dSYM debug info, async helper source mapping/pretty printers, `saqdbg`, persisted/distributed ThinLTO; formal ABI lowering pending |
 | P3 | incremental compiler | partial: ActionKey, interface split, canonical IR, persistent check queries, function-granular value/body reuse, project-wide module/function dependency cache, cross-package graph invalidation, IR-keyed codegen cache, incremental project linking, LRU/byte quotas and a persistent package metadata cache with signing/vendoring |
-| P4 | multi-agent cache | partial: server/client, leases, roots, GC, actions, worker claim/lease/heartbeat/complete, resource-aware admission (capabilities/CPU/memory/sandbox), sandboxed worker execution with logs, remote source build and dashboard; live pressure scheduling and quota enforcement pending |
+| P4 | multi-agent cache | partial: server/client, leases, roots, cost-aware GC with reuse/network/rarity scoring and soft/high/hard watermarks, per-client byte/artifact quotas, 100-agent dedup/cache-hit/quota simulation, actions, worker claim/lease/heartbeat/complete, resource-aware admission (capabilities/CPU/memory/sandbox), sandboxed worker execution with logs, remote source build, digest verification, artifact target/optimization variants, registry download strategy, client capability/Docker-mount negotiation, package/module reference reconciliation, periodic maintenance GC, operable monitor/dashboard with log query and alert webhook, and client heartbeat watch; preemption and live pressure scheduling remain pending |
 | P5 | packages and tools | partial: manifest/lockfile/resolver, registry, LSP diagnostics + formatting/code actions + definition/completion/rename/hover/signature help/semantic tokens + workspace index/references and mid-request cancellation, canonical formatter, AST linter, test runner, docs generator and `saqdbg`; completion resolve pending |
 | P6 | stable ABI | partial: versioned host/artifact descriptors, minor-range admission, cross-compiler stable-boundary checks, fixtures and an old-artifact/current-module link+run; full conformance matrix, cross-version associated-type/impl reconstruction and async/effect/generic ABI conformance pending |
 

@@ -4,6 +4,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+SAQ_BIN="${CARGO_TARGET_DIR:-target}/debug/saq"
+
 echo "==> formatting"
 cargo fmt --all -- --check
 
@@ -542,8 +544,9 @@ db = "/tmp/saqima-check-config/manager.db"
 cas = "/tmp/saqima-check-config/cas"
 suspect_grace_secs = 60
 max_cache_bytes = 1048576
+download_strategy = "source_only"
 EOF
-./target/debug/saq server --config /tmp/saqima-check-config/server.toml \
+"$SAQ_BIN" server --config /tmp/saqima-check-config/server.toml \
   > /tmp/saqima-check-config/server.log 2>&1 &
 CONFIG_PID=$!
 cleanup_config() {
@@ -561,10 +564,89 @@ curl -sf http://127.0.0.1:18776/health > /dev/null
 cleanup_config
 trap - EXIT
 
+echo "==> client protocol and offline fallback smoke test"
+cargo run --quiet -p saqima-cli -- build examples/hello.sqi --optimization release \
+  --server http://127.0.0.1:1 --root /tmp/saqima-check-offline-cache \
+  --output /tmp/saqima-check-offline-bin > /tmp/saqima-check-offline.log 2>&1
+test -x /tmp/saqima-check-offline-bin
+set +e
+/tmp/saqima-check-offline-bin
+OFFLINE_STATUS=$?
+set -e
+test "$OFFLINE_STATUS" -eq 42
+
+rm -rf /tmp/saqima-check-client
+mkdir -p /tmp/saqima-check-client
+"$SAQ_BIN" server --bind 127.0.0.1:18779 \
+  --db /tmp/saqima-check-client/manager.db \
+  --cas /tmp/saqima-check-client/cas \
+  --maintenance-interval 0 \
+  > /tmp/saqima-check-client/server.log 2>&1 &
+CLIENT_SERVER_PID=$!
+cleanup_client_server() {
+  kill "$CLIENT_SERVER_PID" 2>/dev/null || true
+  wait "$CLIENT_SERVER_PID" 2>/dev/null || true
+}
+trap cleanup_client_server EXIT
+for _ in $(seq 1 100); do
+  if curl -sf http://127.0.0.1:18779/health > /dev/null; then
+    break
+  fi
+  sleep 0.1
+done
+"$SAQ_BIN" build examples/hello.sqi --optimization release \
+  --server http://127.0.0.1:18779 \
+  --root /tmp/saqima-check-client/build-a \
+  --output /tmp/saqima-check-client/a > /tmp/saqima-check-client/first.log 2>&1
+"$SAQ_BIN" build examples/hello.sqi --optimization release \
+  --server http://127.0.0.1:18779 \
+  --root /tmp/saqima-check-client/build-b \
+  --output /tmp/saqima-check-client/b > /tmp/saqima-check-client/second.log 2>&1
+grep -q "server cache: hit" /tmp/saqima-check-client/second.log
+curl -sf http://127.0.0.1:18779/v1/module-references \
+  | grep -q 'example.hello'
+set +e
+/tmp/saqima-check-client/b
+CLIENT_CACHE_STATUS=$?
+set -e
+test "$CLIENT_CACHE_STATUS" -eq 42
+
+"$SAQ_BIN" client register --server http://127.0.0.1:18779 \
+  --kind local-docker --sandbox docker \
+  --mount "$PWD:$PWD" --path "$PWD" > /tmp/saqima-check-client/register.json
+CLIENT_ID=$(python3 -c 'import json;print(json.load(open("/tmp/saqima-check-client/register.json"))["client_id"])')
+"$SAQ_BIN" client heartbeat --server http://127.0.0.1:18779 \
+  --client-id "$CLIENT_ID" > /dev/null
+DUMMY_BINARY=$(printf 'b%.0s' $(seq 1 64))
+"$SAQ_BIN" client package-add --server http://127.0.0.1:18779 \
+  --client-id "$CLIENT_ID" --package math --version 1.0.0 \
+  --source registry+math --target host --optimization release \
+  --compiler-version saqc-check --abi-version 1 \
+  --binary-hash "$DUMMY_BINARY" > /dev/null
+"$SAQ_BIN" client package-list --server http://127.0.0.1:18779 \
+  --client-id "$CLIENT_ID" | grep -q "math 1.0.0"
+"$SAQ_BIN" client package-prepare --server http://127.0.0.1:18779 \
+  --client-id "$CLIENT_ID" --package math --version 1.0.0 \
+  --download-strategy source_only \
+  --target host --optimization release --payload '{"module":"demo"}' \
+  | grep -q '"state": "queued"'
+"$SAQ_BIN" client module-add --server http://127.0.0.1:18779 \
+  --client-id "$CLIENT_ID" --module demo.hello \
+  --content-hash "$(printf 'a%.0s' $(seq 1 64))" > /dev/null
+"$SAQ_BIN" client module-list --server http://127.0.0.1:18779 \
+  | grep -q "demo.hello"
+curl -sf http://127.0.0.1:18779/v1/monitor | grep -q '"status"'
+curl -sf 'http://127.0.0.1:18779/v1/logs?limit=5&q=packages' \
+  | grep -q '"message"'
+"$SAQ_BIN" client remove --server http://127.0.0.1:18779 \
+  --client-id "$CLIENT_ID" | grep -q "removed: true"
+cleanup_client_server
+trap - EXIT
+
 echo "==> worker scheduler and sandbox smoke test"
 rm -rf /tmp/saqima-check-sched
 mkdir -p /tmp/saqima-check-sched
-./target/debug/saq server --bind 127.0.0.1:18777 \
+"$SAQ_BIN" server --bind 127.0.0.1:18777 \
   --db /tmp/saqima-check-sched/manager.db \
   --cas /tmp/saqima-check-sched/cas \
   --worker-token sched-secret \
@@ -583,7 +665,7 @@ for _ in $(seq 1 100); do
 done
 curl -sf http://127.0.0.1:18777/health > /dev/null
 
-./target/debug/saq build examples/hello.sqi --optimization release --remote \
+"$SAQ_BIN" build examples/hello.sqi --optimization release --remote \
   --server http://127.0.0.1:18777 \
   --root /tmp/saqima-check-sched/client-cache \
   --output /tmp/saqima-check-sched/remote-bin \
@@ -600,7 +682,7 @@ grep -q "remote action: queued" /tmp/saqima-check-sched/build.log
 ACTION_KEY=$(grep -oE 'queued \([a-f0-9]+' /tmp/saqima-check-sched/build.log | head -1 | cut -d'(' -f2)
 test -n "$ACTION_KEY"
 
-if ./target/debug/saq worker --server http://127.0.0.1:18777 \
+if "$SAQ_BIN" worker --server http://127.0.0.1:18777 \
   --endpoint http://anonymous --capability sched --once \
   > /tmp/saqima-check-sched/anonymous.log 2>&1; then
   echo "anonymous worker unexpectedly registered"
@@ -608,7 +690,7 @@ if ./target/debug/saq worker --server http://127.0.0.1:18777 \
 fi
 grep -q "401" /tmp/saqima-check-sched/anonymous.log
 
-./target/debug/saq worker --server http://127.0.0.1:18777 \
+"$SAQ_BIN" worker --server http://127.0.0.1:18777 \
   --endpoint http://worker-mismatch --capability wrong --cpus 8 --memory-mb 8192 \
   --sandbox --sandbox-root /tmp/saqima-check-sched/sandboxes --once \
   --token sched-secret \
@@ -617,7 +699,7 @@ grep -q "worker blocked: $ACTION_KEY" /tmp/saqima-check-sched/mismatch.log
 grep -q "missing capabilities: sched" /tmp/saqima-check-sched/mismatch.log
 curl -sf "http://127.0.0.1:18777/v1/actions/$ACTION_KEY" | grep -q '"state":"queued"'
 
-./target/debug/saq worker --server http://127.0.0.1:18777 \
+"$SAQ_BIN" worker --server http://127.0.0.1:18777 \
   --endpoint http://worker-match --capability sched --cpus 4 --memory-mb 4096 \
   --sandbox --sandbox-root /tmp/saqima-check-sched/sandboxes --once \
   --token sched-secret \
@@ -725,10 +807,37 @@ cargo run --quiet -p saqima-cli -- package resolve examples/saqima.toml \
 cargo run --quiet -p saqima-cli -- package cache-stats \
   --cache-dir /tmp/saqima-check-package/cache
 
+echo "==> offline vendor project build smoke test"
+rm -rf /tmp/saqima-check-offline-build
+mkdir -p /tmp/saqima-check-offline-build/src
+cat > /tmp/saqima-check-offline-build/saqima.toml <<'EOF'
+[package]
+name = "offline-app"
+version = "0.1.0"
+
+[dependencies]
+math = "^1.0"
+EOF
+cat > /tmp/saqima-check-offline-build/src/main.sqi <<'EOF'
+module app.main;
+import math;
+fn main() -> i32 { add(40, 2) }
+EOF
+"$SAQ_BIN" build /tmp/saqima-check-offline-build --offline --optimization release \
+  --vendor /tmp/saqima-check-package/vendor \
+  --output /tmp/saqima-check-offline-build/bin \
+  > /tmp/saqima-check-offline-build/build.log 2>&1
+grep -q "offline vendor" /tmp/saqima-check-offline-build/build.log
+set +e
+/tmp/saqima-check-offline-build/bin
+OFFLINE_BUILD_STATUS=$?
+set -e
+test "$OFFLINE_BUILD_STATUS" -eq 42
+
 echo "==> registry blob transport smoke test"
 rm -rf /tmp/saqima-check-registry
 mkdir -p /tmp/saqima-check-registry
-./target/debug/saq registry --index examples/registry.toml \
+"$SAQ_BIN" registry --index examples/registry.toml \
   --bind 127.0.0.1:18778 \
   > /tmp/saqima-check-registry/registry.log 2>&1 &
 REGISTRY_PID=$!

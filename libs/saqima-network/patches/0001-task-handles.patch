@@ -1,0 +1,101 @@
+diff --git a/crates/saqima-codegen-llvm/src/typed.rs b/crates/saqima-codegen-llvm/src/typed.rs
+index fb7227c..6746454 100644
+--- a/crates/saqima-codegen-llvm/src/typed.rs
++++ b/crates/saqima-codegen-llvm/src/typed.rs
+@@ -1781,7 +1833,8 @@ entry:
+             ..
+         } = &inner.kind
+         {
+-            if let Some(ret_ty) = self.async_call_info(module, function) {
++            if let Some((base_module, base_name, ret_ty)) = self.async_call_target(module, function)
++            {
+                 let site = ctx.next_site + 1;
+                 ctx.next_site += 1;
+                 let poll = ctx.poll_labels[site - 1].clone();
+@@ -1797,7 +1850,7 @@ entry:
+                     .map(|value| self.typed_operand(value))
+                     .collect::<Result<Vec<_>, _>>()?
+                     .join(", ");
+-                let base = symbol(module, function);
++                let base = symbol(&base_module, &base_name);
+                 let child = self.new_temp();
+                 self.out.push_str(&format!(
+                     "  {child} = call ptr @{base}_create({operands})\n  store ptr {child}, ptr {child_slot}\n  br label %{poll}\n{poll}:\n"
+@@ -1864,7 +1917,11 @@ entry:
+             .map(|value| self.typed_operand(value))
+             .collect::<Result<Vec<_>, _>>()?
+             .join(", ");
+-        let base = symbol(module, function);
++        let (base_module, base_name) = match self.async_call_target(module, function) {
++            Some((target_module, target_name, _)) => (target_module, target_name),
++            None => (module.clone(), function.clone()),
++        };
++        let base = symbol(&base_module, &base_name);
+         let state = self.new_temp();
+         self.out.push_str(&format!(
+             "  {state} = call ptr @{base}_create({operands})\n"
+@@ -2763,8 +2820,10 @@ entry:
+                         "generic function monomorphization in codegen".into(),
+                     ));
+                 }
+-                if let Some(ret_ty) = self.async_call_info(module, function) {
+-                    return self.gen_block_on_async(module, function, args, &ret_ty);
++                if let Some((base_module, base_name, ret_ty)) =
++                    self.async_call_target(module, function)
++                {
++                    return self.gen_block_on_async(&base_module, &base_name, args, &ret_ty);
+                 }
+                 let values = args
+                     .iter()
+@@ -6074,6 +6892,7 @@ fn substitute_ty(ty: &Ty, substitution: &BTreeMap<String, Ty>) -> Ty {
+             mutable: *mutable,
+             inner: Box::new(substitute_ty(inner, substitution)),
+         },
++        Ty::Task(inner) => Ty::Task(Box::new(substitute_ty(inner, substitution))),
+         Ty::Fn { params, ret } => Ty::Fn {
+             params: params
+                 .iter()
+@@ -6143,6 +6962,9 @@ fn unify_ir_pattern(pattern: &Ty, actual: &Ty, substitution: &mut BTreeMap<Strin
+                 inner: actual_inner,
+             },
+         ) if expected == actual_mut => unify_ir_pattern(expected_inner, actual_inner, substitution),
++        (Ty::Task(expected_inner), Ty::Task(actual_inner)) => {
++            unify_ir_pattern(expected_inner, actual_inner, substitution);
++        }
+         (Ty::Generic(expected, expected_args), Ty::Generic(actual, actual_args))
+             if expected == actual && expected_args.len() == actual_args.len() =>
+         {
+diff --git a/crates/saqima-typeck/src/checker.rs b/crates/saqima-typeck/src/checker.rs
+index c15c98b..a26976e 100644
+--- a/crates/saqima-typeck/src/checker.rs
++++ b/crates/saqima-typeck/src/checker.rs
+@@ -1679,6 +1679,13 @@ impl TypeChecker {
+                     }
+                     return primitive;
+                 }
++                if name == "Task" {
++                    if args.len() != 1 {
++                        self.error("SAQ1004", "`Task` expects one type argument", path.span);
++                        return Ty::Error;
++                    }
++                    return Ty::Task(Box::new(args[0].clone()));
++                }
+                 if name == "Self" {
+                     if !args.is_empty() {
+                         self.error("SAQ1004", "`Self` cannot take type arguments", path.span);
+@@ -6109,6 +6367,7 @@ pub(crate) fn substitute(ty: &Ty, substitution: &BTreeMap<String, Ty>) -> Ty {
+             mutable: *mutable,
+             inner: Box::new(substitute(inner, substitution)),
+         },
++        Ty::Task(inner) => Ty::Task(Box::new(substitute(inner, substitution))),
+         Ty::Fn { params, ret } => Ty::Fn {
+             params: params
+                 .iter()
+@@ -6151,6 +6410,7 @@ fn unify_pattern(param: &Ty, arg: &Ty, substitution: &mut BTreeMap<String, Ty>)
+                 inner: b_inner,
+             },
+         ) if a == b => unify_pattern(a_inner, b_inner, substitution),
++        (Ty::Task(a_inner), Ty::Task(b_inner)) => unify_pattern(a_inner, b_inner, substitution),
+         (
+             Ty::Fn {
+                 params: a_params,

@@ -32,9 +32,13 @@ Rust workspace that proves the architecture end to end:
   deduplication;
 - local content-addressed store (CAS);
 - SQLite reference graph with leases, pins, reachability and cost-aware GC;
-- Global Manager HTTP server with dashboard, Prometheus metrics, remote
-  action/worker endpoints and client, resource-aware admission
-  (capabilities/CPU/memory/sandbox) and a process-level worker sandbox
+- Global Manager HTTP server with operable dashboard, Prometheus metrics,
+  monitor/log/alerts endpoints, remote action/worker endpoints, client
+  heartbeat/removal and capability/Docker-mount negotiation, package/module
+  reference reconciliation, registry download strategy, target/optimization
+  artifact variants, dependency reverse lookup, cost-aware GC with
+  reuse/network/rarity scoring, cache watermarks and per-tenant quotas,
+  resource-aware admission (capabilities/CPU/memory/sandbox) and a process-level worker sandbox
   (`saqima-worker`) with isolated directories, environment allowlists, OS
   limits and retained failure logs;
 - package manifest, lockfile, deterministic semver resolver, cross-package dependency graph with interface/source invalidation, Ed25519 package signing/verification, a persistent package metadata cache and verified offline vendor bundles;
@@ -81,8 +85,17 @@ cargo run -p saqima-cli -- build examples/hello.sqi --server http://127.0.0.1:78
 ```
 
 The second build from a different local cache root hits the shared server cache
-and runs the published binary. The dashboard is at `http://127.0.0.1:7878/`, and
-Prometheus metrics are at `/metrics`.
+and runs the published binary. The dashboard is at `http://127.0.0.1:7878/`,
+Prometheus metrics at `/metrics`, and queryable runtime logs at `/v1/logs`.
+
+Build a project without network access from a vendor bundle or cached lockfile:
+
+```bash
+cargo run -p saqima-cli -- package vendor --manifest app/saqima.toml \
+  --lockfile app/saqima.lock --registry examples/registry.toml \
+  --allow-unsigned --output vendor
+cargo run -p saqima-cli -- build app --offline --vendor vendor
+```
 
 Inspect the local CAS:
 
@@ -124,6 +137,8 @@ crates/
   saqima-runtime/       executor bridge and effect capabilities
   saqima-worker/        worker sandbox: isolated dirs/env, limits, logs
   saqima-std/           standard library facade
+libs/
+  saqima-network/         Async runtime lib (tasks, channels, sync, timers, TCP/UDP/fs)
 docs/                   architecture, ABI, cache, server, roadmap
 draft/                  original language and product drafts
 examples/               sample source and manifest

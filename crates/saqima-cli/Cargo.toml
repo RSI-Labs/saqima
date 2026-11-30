@@ -32,10 +32,11 @@ saqima-server = { path = "../saqima-server" }
 saqima-test = { path = "../saqima-test" }
 saqima-worker = { path = "../saqima-worker" }
 serde_json.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
-tempfile.workspace = true
+ureq.workspace = true

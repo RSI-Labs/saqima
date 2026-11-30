@@ -1,0 +1,117 @@
+--- a/crates/saqima-typeck/src/checker.rs
++++ b/crates/saqima-typeck/src/checker.rs
+@@ -3280,6 +3280,9 @@
+                 }
+                 if name == "task_try_result_i32" {
+                     return self.check_task_try_result_i32(args, span);
++                }
++                if name == "task_result_into" {
++                    return self.check_task_result_into(args, span);
+                 }
+                 if name == "task_abort" {
+                     return self.check_task_abort(args, span);
+@@ -4282,6 +4285,52 @@
+                 args: vec![value],
+             },
+             Ty::I64,
++            span,
++        )
++    }
++
++    fn check_task_result_into(&mut self, args: &[Expr], span: Span) -> TypedExpr {
++        if args.len() != 2 {
++            self.error(
++                "SAQ1005",
++                format!(
++                    "`task_result_into` expects 2 arguments, found {}",
++                    args.len()
++                ),
++                span,
++            );
++            return TypedExpr::error(span);
++        }
++        let value = self.check_expr(&args[0], None);
++        let is_task = matches!(value.ty, Ty::Task(_))
++            || matches!(&value.ty, Ty::Ref { inner, .. } if matches!(inner.as_ref(), Ty::Task(_)));
++        if !is_task {
++            self.error(
++                "SAQ1027",
++                format!(
++                    "`task_result_into` expects `Task<T>` or `&Task<T>`, found `{}`",
++                    value.ty.display()
++                ),
++                value.span,
++            );
++        }
++        let out = self.check_expr(&args[1], None);
++        if !matches!(&out.ty, Ty::Ref { mutable: true, .. }) {
++            self.error(
++                "SAQ1027",
++                format!(
++                    "`task_result_into` expects `&mut T`, found `{}`",
++                    out.ty.display()
++                ),
++                out.span,
++            );
++        }
++        TypedExpr::new(
++            TypedExprKind::Builtin {
++                name: "task_result_into".to_string(),
++                args: vec![value, out],
++            },
++            Ty::Unit,
+             span,
+         )
+     }
+--- a/crates/saqima-codegen-llvm/src/typed.rs
++++ b/crates/saqima-codegen-llvm/src/typed.rs
+@@ -4534,6 +4534,49 @@
+                     ty: Ty::I64,
+                 })
+             }
++            "task_result_into" => {
++                let task = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing task handle".into()))?;
++                let handle = if matches!(task.ty, Ty::Ref { .. }) {
++                    let loaded = self.new_temp();
++                    self.out
++                        .push_str(&format!("  {loaded} = load ptr, ptr {}\n", task.operand));
++                    loaded
++                } else {
++                    task.operand.clone()
++                };
++                let out = values.get(1).ok_or_else(|| {
++                    CodegenError::Unsupported("missing task result destination".into())
++                })?;
++                let element = match &out.ty {
++                    Ty::Ref { inner, .. } => inner.as_ref().clone(),
++                    other => {
++                        return Err(CodegenError::Unsupported(format!(
++                            "task result destination is not a reference: {}",
++                            other.display()
++                        )))
++                    }
++                };
++                let state = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {state} = call ptr @saq_task_join(ptr {handle})\n"
++                ));
++                let function = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {function} = call ptr @saq_task_result_fn(ptr {handle})\n"
++                ));
++                if element != Ty::Unit {
++                    let llvm_ty = self.llvm_ty(&element)?;
++                    let value = self.new_temp();
++                    self.out.push_str(&format!(
++                        "  {value} = call {llvm_ty} {function}(ptr {state})\n"
++                    ));
++                    self.out
++                        .push_str(&format!("  store {llvm_ty} {value}, ptr {}\n", out.operand));
++                }
++                Ok(Value::unit())
++            }
+             "task_is_done" => {
+                 let task = values
+                     .first()

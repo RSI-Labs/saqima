@@ -1,0 +1,311 @@
+--- a/crates/saqima-codegen-llvm/runtime/tasks.c
++++ b/crates/saqima-codegen-llvm/runtime/tasks.c
+@@ -2278,3 +2278,118 @@
+     }
+     return access(path, F_OK) == 0 ? 1 : 0;
+ }
++
++/* ------------------------------------------------------------------------- */
++/* JoinSetI32: dynamic task sets for variadic-by-collection join/select.     */
++/* ------------------------------------------------------------------------- */
++
++typedef struct {
++    uint64_t *items;
++    size_t len;
++    size_t cap;
++    int joined;
++    int selected;
++} saq_joinset_i32;
++
++uint64_t saq_joinset_i32_new(void) {
++    saq_joinset_i32 *set = calloc(1, sizeof(*set));
++    if (!set) {
++        abort();
++    }
++    return (uint64_t)(uintptr_t)set;
++}
++
++void saq_joinset_i32_push(uint64_t handle, uint64_t task) {
++    saq_joinset_i32 *set = (saq_joinset_i32 *)(uintptr_t)handle;
++    if (!set || set->joined || set->selected) {
++        return;
++    }
++    if (set->len == set->cap) {
++        size_t cap = set->cap == 0 ? 4 : set->cap * 2;
++        uint64_t *items = realloc(set->items, cap * sizeof(uint64_t));
++        if (!items) {
++            abort();
++        }
++        set->items = items;
++        set->cap = cap;
++    }
++    set->items[set->len++] = task;
++}
++
++int32_t saq_joinset_i32_len(uint64_t handle) {
++    saq_joinset_i32 *set = (saq_joinset_i32 *)(uintptr_t)handle;
++    return set ? (int32_t)set->len : 0;
++}
++
++static void saq_joinset_i32_destroy_all(saq_joinset_i32 *set) {
++    if (!set) {
++        return;
++    }
++    for (size_t i = 0; i < set->len; i++) {
++        if (set->items[i]) {
++            saq_task_destroy((void *)(uintptr_t)set->items[i]);
++            set->items[i] = 0;
++        }
++    }
++    set->len = 0;
++}
++
++int32_t saq_joinset_i32_try_sum_into(uint64_t handle, int32_t *out) {
++    saq_joinset_i32 *set = (saq_joinset_i32 *)(uintptr_t)handle;
++    if (!set || !out) {
++        return 0;
++    }
++    if (set->joined) {
++        return 1;
++    }
++    for (size_t i = 0; i < set->len; i++) {
++        if (!saq_task_is_done((void *)(uintptr_t)set->items[i])) {
++            return 0;
++        }
++    }
++    int32_t sum = 0;
++    for (size_t i = 0; i < set->len; i++) {
++        sum += (int32_t)saq_task_try_result_i32((void *)(uintptr_t)set->items[i]);
++    }
++    saq_joinset_i32_destroy_all(set);
++    set->joined = 1;
++    *out = sum;
++    return 1;
++}
++
++int32_t saq_joinset_i32_try_select_into(uint64_t handle, int32_t *out) {
++    saq_joinset_i32 *set = (saq_joinset_i32 *)(uintptr_t)handle;
++    if (!set || !out) {
++        return 0;
++    }
++    if (set->selected) {
++        return 0;
++    }
++    if (set->len == 0) {
++        set->selected = 1;
++        *out = -1;
++        return 1;
++    }
++    for (size_t i = 0; i < set->len; i++) {
++        if (saq_task_is_done((void *)(uintptr_t)set->items[i])) {
++            int32_t value = (int32_t)saq_task_try_result_i32((void *)(uintptr_t)set->items[i]);
++            saq_joinset_i32_destroy_all(set);
++            set->selected = 1;
++            *out = value;
++            return 1;
++        }
++    }
++    return 0;
++}
++
++void saq_joinset_i32_free(uint64_t handle) {
++    saq_joinset_i32 *set = (saq_joinset_i32 *)(uintptr_t)handle;
++    if (!set) {
++        return;
++    }
++    if (!set->joined && !set->selected) {
++        saq_joinset_i32_destroy_all(set);
++    }
++    free(set->items);
++    free(set);
++}
+--- a/crates/saqima-typeck/src/checker.rs
++++ b/crates/saqima-typeck/src/checker.rs
+@@ -3283,6 +3283,15 @@
+                 }
+                 if name == "task_result_into" {
+                     return self.check_task_result_into(args, span);
++                }
++                if name == "task_handle_u64" {
++                    return self.check_task_handle_u64(args, span);
++                }
++                if name == "joinset_i32_try_sum_into" {
++                    return self.check_generic_recv_into("joinset_i32_try_sum_into", args, span);
++                }
++                if name == "joinset_i32_try_select_into" {
++                    return self.check_generic_recv_into("joinset_i32_try_select_into", args, span);
+                 }
+                 if name == "task_abort" {
+                     return self.check_task_abort(args, span);
+@@ -4331,6 +4340,38 @@
+                 args: vec![value, out],
+             },
+             Ty::Unit,
++            span,
++        )
++    }
++
++    fn check_task_handle_u64(&mut self, args: &[Expr], span: Span) -> TypedExpr {
++        if args.len() != 1 {
++            self.error(
++                "SAQ1005",
++                format!("`task_handle_u64` expects 1 argument, found {}", args.len()),
++                span,
++            );
++            return TypedExpr::error(span);
++        }
++        let value = self.check_expr(&args[0], None);
++        let is_task = matches!(value.ty, Ty::Task(_))
++            || matches!(&value.ty, Ty::Ref { inner, .. } if matches!(inner.as_ref(), Ty::Task(_)));
++        if !is_task {
++            self.error(
++                "SAQ1027",
++                format!(
++                    "`task_handle_u64` expects `Task<T>` or `&Task<T>`, found `{}`",
++                    value.ty.display()
++                ),
++                value.span,
++            );
++        }
++        TypedExpr::new(
++            TypedExprKind::Builtin {
++                name: "task_handle_u64".to_string(),
++                args: vec![value],
++            },
++            Ty::U64,
+             span,
+         )
+     }
+@@ -6609,6 +6650,10 @@
+         "udp_socket_send_to" => (vec![Ty::U64, Ty::String, Ty::I32, Ty::String], Ty::I32),
+         "udp_socket_flush" => (vec![Ty::U64], Ty::I32),
+         "udp_socket_free" => (vec![Ty::U64], Ty::Unit),
++        "joinset_i32_new" => (Vec::new(), Ty::U64),
++        "joinset_i32_push" => (vec![Ty::U64, Ty::U64], Ty::Unit),
++        "joinset_i32_len" => (vec![Ty::U64], Ty::I32),
++        "joinset_i32_free" => (vec![Ty::U64], Ty::Unit),
+         "file_open" => (vec![Ty::String, Ty::String], Ty::U64),
+         "file_try_read_line" => (vec![Ty::U64], Ty::I32),
+         "file_line" => (vec![Ty::U64], Ty::String),
+--- a/crates/saqima-codegen-llvm/src/typed.rs
++++ b/crates/saqima-codegen-llvm/src/typed.rs
+@@ -807,6 +807,12 @@
+              declare i32 @saq_udp_socket_send_to(i64, ptr, i32, ptr)\n\
+              declare i32 @saq_udp_socket_flush(i64)\n\
+              declare void @saq_udp_socket_free(i64)\n\
++             declare i64 @saq_joinset_i32_new()\n\
++             declare void @saq_joinset_i32_push(i64, i64)\n\
++             declare i32 @saq_joinset_i32_len(i64)\n\
++             declare i32 @saq_joinset_i32_try_sum_into(i64, ptr)\n\
++             declare i32 @saq_joinset_i32_try_select_into(i64, ptr)\n\
++             declare void @saq_joinset_i32_free(i64)\n\
+              declare i64 @saq_file_open(ptr, ptr)\n\
+              declare i32 @saq_file_try_read_line(i64)\n\
+              declare ptr @saq_file_line(i64)\n\
+@@ -4575,6 +4581,106 @@
+                     self.out
+                         .push_str(&format!("  store {llvm_ty} {value}, ptr {}\n", out.operand));
+                 }
++                Ok(Value::unit())
++            }
++            "task_handle_u64" => {
++                let task = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing task handle".into()))?;
++                let handle = if matches!(task.ty, Ty::Ref { .. }) {
++                    let loaded = self.new_temp();
++                    self.out
++                        .push_str(&format!("  {loaded} = load ptr, ptr {}\n", task.operand));
++                    loaded
++                } else {
++                    task.operand.clone()
++                };
++                let value = self.new_temp();
++                self.out
++                    .push_str(&format!("  {value} = ptrtoint ptr {handle} to i64\n"));
++                Ok(Value {
++                    operand: value,
++                    ty: Ty::U64,
++                })
++            }
++            "joinset_i32_new" => {
++                let value = self.new_temp();
++                self.out
++                    .push_str(&format!("  {value} = call i64 @saq_joinset_i32_new()\n"));
++                Ok(Value {
++                    operand: value,
++                    ty: Ty::U64,
++                })
++            }
++            "joinset_i32_push" => {
++                let set = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing joinset".into()))?;
++                let task = values
++                    .get(1)
++                    .ok_or_else(|| CodegenError::Unsupported("missing joinset task".into()))?;
++                self.out.push_str(&format!(
++                    "  call void @saq_joinset_i32_push(i64 {}, i64 {})\n",
++                    set.operand, task.operand
++                ));
++                Ok(Value::unit())
++            }
++            "joinset_i32_len" => {
++                let set = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing joinset".into()))?;
++                let value = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {value} = call i32 @saq_joinset_i32_len(i64 {})\n",
++                    set.operand
++                ));
++                Ok(Value {
++                    operand: value,
++                    ty: Ty::I32,
++                })
++            }
++            "joinset_i32_try_sum_into" => {
++                let set = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing joinset".into()))?;
++                let out = values.get(1).ok_or_else(|| {
++                    CodegenError::Unsupported("missing joinset destination".into())
++                })?;
++                let status = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {status} = call i32 @saq_joinset_i32_try_sum_into(i64 {}, ptr {})\n",
++                    set.operand, out.operand
++                ));
++                Ok(Value {
++                    operand: status,
++                    ty: Ty::I32,
++                })
++            }
++            "joinset_i32_try_select_into" => {
++                let set = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing joinset".into()))?;
++                let out = values.get(1).ok_or_else(|| {
++                    CodegenError::Unsupported("missing joinset destination".into())
++                })?;
++                let status = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {status} = call i32 @saq_joinset_i32_try_select_into(i64 {}, ptr {})\n",
++                    set.operand, out.operand
++                ));
++                Ok(Value {
++                    operand: status,
++                    ty: Ty::I32,
++                })
++            }
++            "joinset_i32_free" => {
++                let set = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing joinset".into()))?;
++                self.out.push_str(&format!(
++                    "  call void @saq_joinset_i32_free(i64 {})\n",
++                    set.operand
++                ));
+                 Ok(Value::unit())
+             }
+             "task_is_done" => {

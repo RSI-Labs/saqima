@@ -1,0 +1,371 @@
+--- a/crates/saqima-codegen-llvm/runtime/tasks.c
++++ b/crates/saqima-codegen-llvm/runtime/tasks.c
+@@ -1475,20 +1475,33 @@
+ typedef struct {
+     pthread_mutex_t lock;
+     size_t size;
++    void (*drop)(void *);
++    void (*clone)(void *, const void *);
+     unsigned char value[];
+ } saq_generic_mutex;
+ 
+-uint64_t saq_mutex_generic_new(const void *value, uint64_t size) {
++uint64_t saq_mutex_generic_new_owned(const void *value, uint64_t size,
++                                     uint64_t drop, uint64_t clone) {
+     saq_generic_mutex *mutex = calloc(1, sizeof(*mutex) + (size_t)size);
+     if (!mutex) {
+         abort();
+     }
+     pthread_mutex_init(&mutex->lock, NULL);
+     mutex->size = (size_t)size;
++    mutex->drop = (void (*)(void *))(uintptr_t)drop;
++    mutex->clone = (void (*)(void *, const void *))(uintptr_t)clone;
+     if (value && size > 0) {
+-        memcpy(mutex->value, value, (size_t)size);
++        if (mutex->clone) {
++            mutex->clone(mutex->value, value);
++        } else {
++            memcpy(mutex->value, value, (size_t)size);
++        }
+     }
+     return (uint64_t)(uintptr_t)mutex;
++}
++
++uint64_t saq_mutex_generic_new(const void *value, uint64_t size) {
++    return saq_mutex_generic_new_owned(value, size, 0, 0);
+ }
+ 
+ int32_t saq_mutex_generic_try_lock(uint64_t handle) {
+@@ -1520,20 +1533,33 @@
+         return 0;
+     }
+     if (size > 0) {
+-        memcpy(out, mutex->value, (size_t)size);
++        if (mutex->clone) {
++            mutex->clone(out, mutex->value);
++        } else {
++            memcpy(out, mutex->value, (size_t)size);
++        }
+     }
+     return 1;
+ }
+ 
+-int32_t saq_mutex_generic_set(uint64_t handle, const void *value, uint64_t size) {
++int32_t saq_mutex_generic_set_owned(uint64_t handle, const void *value, uint64_t size,
++                                    uint64_t drop) {
+     saq_generic_mutex *mutex = (saq_generic_mutex *)(uintptr_t)handle;
+     if (!mutex || !value || mutex->size != (size_t)size) {
+         return 0;
+     }
++    if (mutex->drop) {
++        mutex->drop(mutex->value);
++    }
+     if (size > 0) {
+         memcpy(mutex->value, value, (size_t)size);
+     }
++    mutex->drop = (void (*)(void *))(uintptr_t)drop;
+     return 1;
++}
++
++int32_t saq_mutex_generic_set(uint64_t handle, const void *value, uint64_t size) {
++    return saq_mutex_generic_set_owned(handle, value, size, 0);
+ }
+ 
+ void saq_mutex_generic_free(uint64_t handle) {
+@@ -1541,6 +1567,9 @@
+     if (!mutex) {
+         return;
+     }
++    if (mutex->drop) {
++        mutex->drop(mutex->value);
++    }
+     pthread_mutex_destroy(&mutex->lock);
+     free(mutex);
+ }
+@@ -1548,20 +1577,33 @@
+ typedef struct {
+     pthread_rwlock_t lock;
+     size_t size;
++    void (*drop)(void *);
++    void (*clone)(void *, const void *);
+     unsigned char value[];
+ } saq_generic_rwlock;
+ 
+-uint64_t saq_rwlock_generic_new(const void *value, uint64_t size) {
++uint64_t saq_rwlock_generic_new_owned(const void *value, uint64_t size,
++                                      uint64_t drop, uint64_t clone) {
+     saq_generic_rwlock *rwlock = calloc(1, sizeof(*rwlock) + (size_t)size);
+     if (!rwlock) {
+         abort();
+     }
+     pthread_rwlock_init(&rwlock->lock, NULL);
+     rwlock->size = (size_t)size;
++    rwlock->drop = (void (*)(void *))(uintptr_t)drop;
++    rwlock->clone = (void (*)(void *, const void *))(uintptr_t)clone;
+     if (value && size > 0) {
+-        memcpy(rwlock->value, value, (size_t)size);
++        if (rwlock->clone) {
++            rwlock->clone(rwlock->value, value);
++        } else {
++            memcpy(rwlock->value, value, (size_t)size);
++        }
+     }
+     return (uint64_t)(uintptr_t)rwlock;
++}
++
++uint64_t saq_rwlock_generic_new(const void *value, uint64_t size) {
++    return saq_rwlock_generic_new_owned(value, size, 0, 0);
+ }
+ 
+ int32_t saq_rwlock_generic_try_read_lock(uint64_t handle) {
+@@ -1593,26 +1635,42 @@
+         return 0;
+     }
+     if (size > 0) {
+-        memcpy(out, rwlock->value, (size_t)size);
++        if (rwlock->clone) {
++            rwlock->clone(out, rwlock->value);
++        } else {
++            memcpy(out, rwlock->value, (size_t)size);
++        }
+     }
+     return 1;
+ }
+ 
+-int32_t saq_rwlock_generic_set(uint64_t handle, const void *value, uint64_t size) {
++int32_t saq_rwlock_generic_set_owned(uint64_t handle, const void *value, uint64_t size,
++                                     uint64_t drop) {
+     saq_generic_rwlock *rwlock = (saq_generic_rwlock *)(uintptr_t)handle;
+     if (!rwlock || !value || rwlock->size != (size_t)size) {
+         return 0;
+     }
++    if (rwlock->drop) {
++        rwlock->drop(rwlock->value);
++    }
+     if (size > 0) {
+         memcpy(rwlock->value, value, (size_t)size);
+     }
++    rwlock->drop = (void (*)(void *))(uintptr_t)drop;
+     return 1;
++}
++
++int32_t saq_rwlock_generic_set(uint64_t handle, const void *value, uint64_t size) {
++    return saq_rwlock_generic_set_owned(handle, value, size, 0);
+ }
+ 
+ void saq_rwlock_generic_free(uint64_t handle) {
+     saq_generic_rwlock *rwlock = (saq_generic_rwlock *)(uintptr_t)handle;
+     if (!rwlock) {
+         return;
++    }
++    if (rwlock->drop) {
++        rwlock->drop(rwlock->value);
+     }
+     pthread_rwlock_destroy(&rwlock->lock);
+     free(rwlock);
+--- a/crates/saqima-typeck/src/checker.rs
++++ b/crates/saqima-typeck/src/checker.rs
+@@ -3322,6 +3322,18 @@
+                 }
+                 if name == "watch_generic_send_owned" {
+                     return self.check_watch_send_owned(args, span);
++                }
++                if name == "mutex_generic_new_owned" {
++                    return self.check_owned_new("mutex_generic_new_owned", args, span);
++                }
++                if name == "mutex_generic_set_owned" {
++                    return self.check_owned_set("mutex_generic_set_owned", args, span);
++                }
++                if name == "rwlock_generic_new_owned" {
++                    return self.check_owned_new("rwlock_generic_new_owned", args, span);
++                }
++                if name == "rwlock_generic_set_owned" {
++                    return self.check_owned_set("rwlock_generic_set_owned", args, span);
+                 }
+                 if name == "mpsc_try_recv_into" {
+                     return self.check_mpsc_try_recv_into(args, span);
+@@ -4623,6 +4635,50 @@
+             TypedExprKind::Builtin {
+                 name: "watch_generic_send_owned".to_string(),
+                 args: vec![channel, value, drop_glue, clone_glue],
++            },
++            Ty::Unit,
++            span,
++        )
++    }
++
++    fn check_owned_new(&mut self, name: &str, args: &[Expr], span: Span) -> TypedExpr {
++        if args.len() != 3 {
++            self.error(
++                "SAQ1005",
++                format!("`{name}` expects 3 arguments, found {}", args.len()),
++                span,
++            );
++            return TypedExpr::error(span);
++        }
++        let value = self.check_expr(&args[0], None);
++        let drop_glue = self.check_expr(&args[1], Some(&Ty::U64));
++        let clone_glue = self.check_expr(&args[2], Some(&Ty::U64));
++        TypedExpr::new(
++            TypedExprKind::Builtin {
++                name: name.to_string(),
++                args: vec![value, drop_glue, clone_glue],
++            },
++            Ty::U64,
++            span,
++        )
++    }
++
++    fn check_owned_set(&mut self, name: &str, args: &[Expr], span: Span) -> TypedExpr {
++        if args.len() != 3 {
++            self.error(
++                "SAQ1005",
++                format!("`{name}` expects 3 arguments, found {}", args.len()),
++                span,
++            );
++            return TypedExpr::error(span);
++        }
++        let channel = self.check_expr(&args[0], Some(&Ty::U64));
++        let value = self.check_expr(&args[1], None);
++        let drop_glue = self.check_expr(&args[2], Some(&Ty::U64));
++        TypedExpr::new(
++            TypedExprKind::Builtin {
++                name: name.to_string(),
++                args: vec![channel, value, drop_glue],
+             },
+             Ty::Unit,
+             span,
+--- a/crates/saqima-codegen-llvm/src/typed.rs
++++ b/crates/saqima-codegen-llvm/src/typed.rs
+@@ -915,6 +915,10 @@
+              declare void @saq_watch_generic_close(i64)\n\
+              declare void @saq_watch_generic_free_hub(i64)\n\
+              declare void @saq_watch_generic_free_rx(i64)\n\
++             declare i64 @saq_mutex_generic_new_owned(ptr, i64, i64, i64)\n\
++             declare i32 @saq_mutex_generic_set_owned(i64, ptr, i64, i64)\n\
++             declare i64 @saq_rwlock_generic_new_owned(ptr, i64, i64, i64)\n\
++             declare i32 @saq_rwlock_generic_set_owned(i64, ptr, i64, i64)\n\
+              declare i64 @saq_mutex_generic_new(ptr, i64)\n\
+              declare i32 @saq_mutex_generic_try_lock(i64)\n\
+              declare i32 @saq_mutex_generic_lock(i64)\n\
+@@ -5668,6 +5672,120 @@
+                 self.out.push_str(&format!(
+                     "  call i32 @saq_mutex_generic_set(i64 {}, ptr {slot}, i64 {size})\n",
+                     handle.operand
++                ));
++                Ok(Value::unit())
++            }
++            "mutex_generic_new_owned" => {
++                let value = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing mutex value".into()))?;
++                let drop_glue = values
++                    .get(1)
++                    .ok_or_else(|| CodegenError::Unsupported("missing mutex drop".into()))?;
++                let clone_glue = values
++                    .get(2)
++                    .ok_or_else(|| CodegenError::Unsupported("missing mutex clone".into()))?;
++                let (value_ptr, value_ty) = match &value.ty {
++                    Ty::Ref { inner, .. } => (value.operand.clone(), inner.as_ref().clone()),
++                    other => {
++                        let llvm_ty = self.llvm_ty(other)?;
++                        let slot = self.new_temp();
++                        self.out.push_str(&format!(
++                            "  {slot} = alloca {llvm_ty}\n  store {llvm_ty} {}, ptr {slot}\n",
++                            value.operand
++                        ));
++                        (slot, other.clone())
++                    }
++                };
++                let (size, _) = type_size_align(self.program, &value_ty)?;
++                let handle = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {handle} = call i64 @saq_mutex_generic_new_owned(ptr {value_ptr}, i64 {size}, i64 {}, i64 {})\n",
++                    drop_glue.operand, clone_glue.operand
++                ));
++                Ok(Value {
++                    operand: handle,
++                    ty: Ty::U64,
++                })
++            }
++            "mutex_generic_set_owned" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing mutex handle".into()))?;
++                let value = values
++                    .get(1)
++                    .ok_or_else(|| CodegenError::Unsupported("missing mutex value".into()))?;
++                let drop_glue = values
++                    .get(2)
++                    .ok_or_else(|| CodegenError::Unsupported("missing mutex drop".into()))?;
++                let value_ty = value.ty.clone();
++                let llvm_ty = self.llvm_ty(&value_ty)?;
++                let (size, _) = type_size_align(self.program, &value_ty)?;
++                let slot = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {slot} = alloca {llvm_ty}\n  store {llvm_ty} {}, ptr {slot}\n",
++                    value.operand
++                ));
++                self.out.push_str(&format!(
++                    "  call i32 @saq_mutex_generic_set_owned(i64 {}, ptr {slot}, i64 {size}, i64 {})\n",
++                    handle.operand, drop_glue.operand
++                ));
++                Ok(Value::unit())
++            }
++            "rwlock_generic_new_owned" => {
++                let value = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing rwlock value".into()))?;
++                let drop_glue = values
++                    .get(1)
++                    .ok_or_else(|| CodegenError::Unsupported("missing rwlock drop".into()))?;
++                let clone_glue = values
++                    .get(2)
++                    .ok_or_else(|| CodegenError::Unsupported("missing rwlock clone".into()))?;
++                let (value_ptr, value_ty) = match &value.ty {
++                    Ty::Ref { inner, .. } => (value.operand.clone(), inner.as_ref().clone()),
++                    other => {
++                        let llvm_ty = self.llvm_ty(other)?;
++                        let slot = self.new_temp();
++                        self.out.push_str(&format!(
++                            "  {slot} = alloca {llvm_ty}\n  store {llvm_ty} {}, ptr {slot}\n",
++                            value.operand
++                        ));
++                        (slot, other.clone())
++                    }
++                };
++                let (size, _) = type_size_align(self.program, &value_ty)?;
++                let handle = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {handle} = call i64 @saq_rwlock_generic_new_owned(ptr {value_ptr}, i64 {size}, i64 {}, i64 {})\n",
++                    drop_glue.operand, clone_glue.operand
++                ));
++                Ok(Value {
++                    operand: handle,
++                    ty: Ty::U64,
++                })
++            }
++            "rwlock_generic_set_owned" => {
++                let handle = values
++                    .first()
++                    .ok_or_else(|| CodegenError::Unsupported("missing rwlock handle".into()))?;
++                let value = values
++                    .get(1)
++                    .ok_or_else(|| CodegenError::Unsupported("missing rwlock value".into()))?;
++                let drop_glue = values
++                    .get(2)
++                    .ok_or_else(|| CodegenError::Unsupported("missing rwlock drop".into()))?;
++                let value_ty = value.ty.clone();
++                let llvm_ty = self.llvm_ty(&value_ty)?;
++                let (size, _) = type_size_align(self.program, &value_ty)?;
++                let slot = self.new_temp();
++                self.out.push_str(&format!(
++                    "  {slot} = alloca {llvm_ty}\n  store {llvm_ty} {}, ptr {slot}\n",
++                    value.operand
++                ));
++                self.out.push_str(&format!(
++                    "  call i32 @saq_rwlock_generic_set_owned(i64 {}, ptr {slot}, i64 {size}, i64 {})\n",
++                    handle.operand, drop_glue.operand
+                 ));
+                 Ok(Value::unit())
+             }

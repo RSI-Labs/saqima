@@ -2616,6 +2616,1032 @@ mod tests {
     }
 
     #[test]
+    fn builds_and_runs_network_library_integration() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn main() -> i32 {
+                let hub = broadcast_i32();
+                let tx = hub.sender();
+                let a = hub.subscribe();
+                let b = hub.subscribe();
+                tx.send(20);
+                tx.send(22);
+                tx.close();
+                let a1 = bcast_recv(a).await;
+                let a2 = bcast_recv(a).await;
+                let b1 = bcast_recv(b).await;
+                let b2 = bcast_recv(b).await;
+                let hub_ok = a1 == 20 && a2 == 22 && b1 == 20 && b2 == 22;
+                a.free();
+                b.free();
+                hub.free();
+
+                let w = watch_i32(1);
+                let wtx = w.sender();
+                let wr = w.subscribe();
+                let w0 = watch_recv(wr).await;
+                wtx.send(2);
+                let w1 = watch_recv(wr).await;
+                let watch_ok = w0 == 1 && w1 == 2;
+                wr.free();
+                w.free();
+
+                let ch = channel_i32();
+                let rx = ch.receiver();
+                let ch2 = channel_i32();
+                let rx2 = ch2.receiver();
+                let tx2 = ch2.sender();
+                tx2.send(42);
+                let selected = select2_recv_i32(rx, rx2).await;
+                let select_ok = selected.is_value() && selected.value == 42;
+                ch.free();
+                ch2.free();
+
+                let oh = oneshot_i32();
+                let otx = oh.sender();
+                let orx = oh.receiver();
+                otx.send(42);
+                let oneshot_value = oneshot_recv(orx).await;
+                oh.free();
+
+                let gm = mpsc(0);
+                let gtx = gm.sender();
+                let grx = gm.receiver();
+                gtx.send(42);
+                let generic_value = mpsc_generic_recv(grx).await;
+                gm.free();
+
+                let gb = broadcast(0);
+                let gbtx = gb.sender();
+                let gbrx = gb.subscribe();
+                gbtx.send(42);
+                let generic_bcast = broadcast_generic_recv(gbrx).await;
+                gbrx.free();
+                gb.free();
+
+                let gw = watch(0);
+                let gwtx = gw.sender();
+                let gwrx = gw.subscribe();
+                gwtx.send(42);
+                let generic_watch = watch_generic_recv(gwrx).await;
+                gwrx.free();
+                gw.free();
+
+                let gmx = mutex(0);
+                let gma = spawn(mutex_generic_increment(gmx, 100));
+                let gmb = spawn(mutex_generic_increment(gmx, 100));
+                let _ = await gma;
+                let _ = await gmb;
+                let generic_mutex = gmx.get();
+                gmx.free();
+
+                let grw = rwlock(0);
+                let grwa = spawn(rwlock_generic_increment(grw, 100));
+                let grwb = spawn(rwlock_generic_increment(grw, 100));
+                let _ = await grwa;
+                let _ = await grwb;
+                let generic_rwlock = grw.get();
+                grw.free();
+
+                let listener = tcp_listen("127.0.0.1", 0);
+                let port = listener.port();
+                let client = tcp_connect("127.0.0.1", port).await;
+                let server = tcp_accept(listener).await;
+                let client_ok = tcp_write_line(client, "ping").await;
+                let line = tcp_read_line(server).await;
+                let line_ok = line.is_line();
+                let text_ok = string_eq(line.line, "ping");
+                let tcp_line_ok = line_ok && text_ok;
+                client.free();
+                server.free();
+                listener.free();
+                let tcp_ok = tcp_line_ok && client_ok;
+
+                let generic_ok = oneshot_value == 42
+                    && generic_value == 42
+                    && generic_bcast == 42
+                    && generic_watch == 42
+                    && generic_mutex == 200
+                    && generic_rwlock == 200
+                    && tcp_ok;
+                if hub_ok && watch_ok && select_ok && generic_ok { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_semaphore() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn sem_worker(sem: Semaphore, count: i32) {
+                var i = 0;
+                while i < count {
+                    var acquired = false;
+                    while !acquired {
+                        if sem.try_acquire_raw() {
+                            acquired = true;
+                        } else {
+                            await yield_now();
+                        }
+                    }
+                    sem.release();
+                    i = i + 1;
+                }
+            }
+
+            async fn main() -> i32 {
+                let sem = semaphore(2);
+                let a = spawn(sem_worker(sem, 100));
+                let b = spawn(sem_worker(sem, 100));
+                let c = spawn(sem_worker(sem, 100));
+                let _ = await a;
+                let _ = await b;
+                let _ = await c;
+                let ok = sem.available() == 2;
+                sem.free();
+                if ok { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_owned_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            struct AppProbe { value: i32 }
+
+            impl Clone for AppProbe {
+                fn clone_into(&self, out: &mut AppProbe) {
+                    *out = AppProbe { value: self.value };
+                }
+            }
+
+            impl Drop for AppProbe {
+                fn drop(&mut self) {
+                    if self.value != 0 {
+                        let file = open_file("/tmp/saqima-network-owned-sync.txt", "a");
+                        let _ = file.try_write_line("dropped");
+                        file.free();
+                    }
+                }
+            }
+
+            async fn main() -> i32 {
+                let _ = remove_file("/tmp/saqima-network-owned-sync.txt");
+                let sample = AppProbe { value: 0 };
+                let mutex = owned_mutex(&sample);
+                owned_mutex_lock(mutex).await;
+                mutex.set(AppProbe { value: 7 });
+                mutex.unlock();
+                mutex.free();
+                let mutex_ok = file_exists("/tmp/saqima-network-owned-sync.txt");
+                let _ = remove_file("/tmp/saqima-network-owned-sync.txt");
+
+                let rwlock = owned_rwlock(&sample);
+                owned_rwlock_write_lock(rwlock).await;
+                rwlock.set(AppProbe { value: 9 });
+                rwlock.unlock();
+                rwlock.free();
+                let rwlock_ok = file_exists("/tmp/saqima-network-owned-sync.txt");
+                let _ = remove_file("/tmp/saqima-network-owned-sync.txt");
+
+                if mutex_ok && rwlock_ok { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_owned_broadcast_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            struct AppProbe { value: i32 }
+
+            impl Clone for AppProbe {
+                fn clone_into(&self, out: &mut AppProbe) {
+                    *out = AppProbe { value: self.value };
+                }
+            }
+
+            impl Drop for AppProbe {
+                fn drop(&mut self) {
+                    if self.value != 0 {
+                        let file = open_file("/tmp/saqima-network-owned-bw.txt", "a");
+                        let _ = file.try_write_line("dropped");
+                        file.free();
+                    }
+                }
+            }
+
+            async fn main() -> i32 {
+                let _ = remove_file("/tmp/saqima-network-owned-bw.txt");
+                let sample = AppProbe { value: 0 };
+                let hub = owned_broadcast(&sample);
+                let tx = hub.sender();
+                let rx = hub.subscribe();
+                let sent = owned_broadcast_send(tx, AppProbe { value: 7 });
+                var out = AppProbe { value: 0 };
+                let got = owned_broadcast_recv(rx, &mut out).await;
+                let value_ok = out.value == 7;
+                out.value = 0;
+                rx.free();
+                hub.free();
+                let bcast_ok = sent == 0 && got && value_ok
+                    && file_exists("/tmp/saqima-network-owned-bw.txt");
+                let _ = remove_file("/tmp/saqima-network-owned-bw.txt");
+
+                let watch = owned_watch(&sample);
+                let wtx = watch.sender();
+                let wrx = watch.subscribe();
+                owned_watch_send(wtx, AppProbe { value: 9 });
+                var wout = AppProbe { value: 0 };
+                let wgot = owned_watch_recv(wrx, &mut wout).await;
+                let wvalue_ok = wout.value == 9;
+                wout.value = 0;
+                wrx.free();
+                watch.free();
+                let watch_ok = wgot && wvalue_ok
+                    && file_exists("/tmp/saqima-network-owned-bw.txt");
+                let _ = remove_file("/tmp/saqima-network-owned-bw.txt");
+
+                if bcast_ok && watch_ok { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_owned_mpsc() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            struct AppDropProbe { value: i32 }
+
+            impl Drop for AppDropProbe {
+                fn drop(&mut self) {
+                    if self.value != 0 {
+                        let file = open_file("/tmp/saqima-network-owned-driver.txt", "a");
+                        let _ = file.try_write_line("dropped");
+                        file.free();
+                    }
+                }
+            }
+
+            async fn main() -> i32 {
+                let _ = remove_file("/tmp/saqima-network-owned-driver.txt");
+                let sample = AppDropProbe { value: 0 };
+                let channel = owned_mpsc(&sample);
+                let tx = channel.sender();
+                let rx = channel.receiver();
+                let sent = owned_mpsc_send(tx, AppDropProbe { value: 42 });
+                var out = AppDropProbe { value: 0 };
+                let got = owned_mpsc_recv(rx, &mut out).await;
+                let value_ok = out.value == 42;
+                out.value = 0;
+                channel.free();
+                let recv_ok = sent == 0 && got && value_ok;
+
+                let drop_channel = owned_mpsc(&sample);
+                let drop_tx = drop_channel.sender();
+                let _ = owned_mpsc_send(drop_tx, AppDropProbe { value: 7 });
+                drop_channel.free();
+                let drop_ok = file_exists("/tmp/saqima-network-owned-driver.txt");
+                let _ = remove_file("/tmp/saqima-network-owned-driver.txt");
+
+                if recv_ok && drop_ok { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn main() -> i32 {
+                let echo = spawn_process("/bin/echo", "hello");
+                let line = process_read_line(echo).await;
+                let echo_line_ok = line.is_line();
+                let echo_text_ok = string_eq(line.line, "hello");
+                let echo_status = process_wait(echo).await;
+                echo.free();
+
+                let cat = spawn_process("/bin/cat", "");
+                let wrote = process_write_line(cat, "world").await;
+                cat.close_stdin();
+                let cat_line = process_read_line(cat).await;
+                let cat_line_ok = cat_line.is_line();
+                let cat_text_ok = string_eq(cat_line.line, "world");
+                let cat_status = process_wait(cat).await;
+                cat.free();
+
+                var ok = 1;
+                if !echo_line_ok { ok = 0; }
+                if !echo_text_ok { ok = 0; }
+                if echo_status != 0 { ok = 0; }
+                if !wrote { ok = 0; }
+                if !cat_line_ok { ok = 0; }
+                if !cat_text_ok { ok = 0; }
+                if cat_status != 0 { ok = 0; }
+                if ok == 1 { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_unix() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn main() -> i32 {
+                let _ = remove_file("/tmp/saqima-network-unix-driver.sock");
+                let listener = unix_listen("/tmp/saqima-network-unix-driver.sock");
+                let client = unix_connect("/tmp/saqima-network-unix-driver.sock").await;
+                let server = unix_accept(listener).await;
+                let sent = unix_write_line(client, "hello").await;
+                let line = unix_read_line(server).await;
+                let line_ok = line.is_line();
+                let text_ok = string_eq(line.line, "hello");
+                client.free();
+                server.free();
+                listener.free();
+                let _ = remove_file("/tmp/saqima-network-unix-driver.sock");
+                if sent && line_ok && text_ok { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_join_set_generic() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn msg_pair(a: i32, b: i32) -> Msg {
+                Msg { a, b }
+            }
+
+            async fn delayed_msg(a: i32, b: i32, ms: i32) -> Msg {
+                sleep_ms(ms).await;
+                Msg { a, b }
+            }
+
+            async fn main() -> i32 {
+                let set = join_set(Msg { a: 0, b: 0 });
+                set.push(join_handle(spawn(msg_pair(10, 11))));
+                set.push(join_handle(spawn(msg_pair(5, 11))));
+                set.push(join_handle(spawn(msg_pair(2, 3))));
+                var total = 0;
+                var i = 0;
+                while i < 3 {
+                    var msg = Msg { a: 0, b: 0 };
+                    let got = join_set_next(set, &mut msg).await;
+                    if got { total = total + msg.a + msg.b; }
+                    i = i + 1;
+                }
+                set.free();
+
+                let select_set = join_set(Msg { a: 0, b: 0 });
+                select_set.push(join_handle(spawn(delayed_msg(7, 0, 30))));
+                select_set.push(join_handle(spawn(delayed_msg(20, 22, 1))));
+                select_set.push(join_handle(spawn(delayed_msg(9, 0, 60))));
+                var first = Msg { a: 0, b: 0 };
+                let got = join_set_select_first(select_set, &mut first).await;
+                select_set.free();
+
+                if total == 42 && got && first.a + first.b == 42 { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_join_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn delayed(value: i32, ms: i32) -> i32 {
+                sleep_ms(ms).await;
+                value
+            }
+
+            async fn main() -> i32 {
+                let set = join_set_i32();
+                set.push(join_handle(spawn(delayed(20, 1))));
+                set.push(join_handle(spawn(delayed(11, 1))));
+                set.push(join_handle(spawn(delayed(11, 1))));
+                let sum = join_set_sum(set).await;
+                set.free();
+
+                let select_set = join_set_i32();
+                select_set.push(join_handle(spawn(delayed(7, 30))));
+                select_set.push(join_handle(spawn(delayed(42, 1))));
+                select_set.push(join_handle(spawn(delayed(9, 60))));
+                let first = join_set_select(select_set).await;
+                select_set.free();
+
+                if sum == 42 && first == 42 { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_join3_select3() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn delayed(value: i32, ms: i32) -> i32 {
+                sleep_ms(ms).await;
+                value
+            }
+
+            async fn main() -> i32 {
+                let a = join_handle(spawn(delayed(20, 1)));
+                let b = join_handle(spawn(delayed(11, 1)));
+                let c = join_handle(spawn(delayed(11, 1)));
+                let triple = join3(a, b, c).await;
+                let join_ok = triple.first + triple.second + triple.third == 42;
+                let fast = join_handle(spawn(delayed(42, 1)));
+                let middle = join_handle(spawn(delayed(7, 30)));
+                let late = join_handle(spawn(delayed(9, 60)));
+                let selected = select3_join_i32(fast, middle, late).await;
+                if join_ok && selected == 42 { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn slowish(value: i32, ms: i32) -> i32 {
+                sleep_ms(ms).await;
+                value
+            }
+
+            async fn main() -> i32 {
+                var value = 0;
+                let completed = timeout_into(join_handle(spawn(slowish(42, 1))), 100, &mut value).await;
+                var timed_value = -1;
+                let timed = timeout_into(join_handle(spawn(slowish(42, 50))), 5, &mut timed_value).await;
+                if completed && value == 42 && !timed && timed_value == -1 {
+                    42
+                } else {
+                    1
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_fs() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn main() -> i32 {
+                let _ = remove_file("/tmp/saqima-network-fs-driver.txt");
+                let writer = open_file("/tmp/saqima-network-fs-driver.txt", "w");
+                let wrote = write_file_line(writer, "hello").await;
+                writer.free();
+                let reader = open_file("/tmp/saqima-network-fs-driver.txt", "r");
+                let line = read_file_line(reader).await;
+                let line_ok = line.is_line();
+                let text_ok = string_eq(line.line, "hello");
+                reader.free();
+                let removed = remove_file("/tmp/saqima-network-fs-driver.txt");
+                if wrote && line_ok && text_ok && removed { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_udp() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn main() -> i32 {
+                let a = udp_bind("127.0.0.1", 0);
+                let b = udp_bind("127.0.0.1", 0);
+                let a_port = a.port();
+                let b_port = b.port();
+                let sent = udp_send_to(a, "127.0.0.1", b_port, "ping").await;
+                let packet = udp_recv_from(b).await;
+                let packet_ok = packet.is_packet();
+                let peer_port = packet.port;
+                let text_ok = string_eq(packet.line, "ping");
+                let port_ok = peer_port == a_port;
+                let reply = udp_send_to(b, "127.0.0.1", a_port, "pong").await;
+                let back = udp_recv_from(a).await;
+                let back_ok = back.is_packet();
+                let back_text = string_eq(back.line, "pong");
+                a.free();
+                b.free();
+                if sent && packet_ok && text_ok && port_ok && reply && back_ok && back_text {
+                    42
+                } else {
+                    1
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_rwlock_semaphore() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            r#"
+            module lib.sync;
+            pub struct RwLockI32 { ptr: u64 }
+            pub struct SemaphoreI32 { ptr: u64 }
+            pub fn rwlock_i32(value: i32) -> RwLockI32 {
+                RwLockI32 { ptr: rwlock_i32_new(value) }
+            }
+            pub fn semaphore_i32(count: i32) -> SemaphoreI32 {
+                SemaphoreI32 { ptr: semaphore_i32_new(count) }
+            }
+            impl RwLockI32 {
+                pub fn try_write_lock(&self) -> bool { rwlock_i32_try_write_lock(self.ptr) == 1 }
+                pub fn unlock(&self) { rwlock_i32_unlock(self.ptr); }
+                pub fn get(&self) -> i32 { rwlock_i32_get(self.ptr) }
+                pub fn set(&self, value: i32) { rwlock_i32_set(self.ptr, value); }
+            }
+            impl SemaphoreI32 {
+                pub fn try_acquire(&self) -> bool { semaphore_i32_try_acquire(self.ptr) == 1 }
+                pub fn release(&self) { semaphore_i32_release(self.ptr); }
+                pub fn count(&self) -> i32 { semaphore_i32_count(self.ptr) }
+            }
+            pub async fn rwlock_write_lock(lock: RwLockI32) {
+                var locked = false;
+                while !locked {
+                    if lock.try_write_lock() {
+                        locked = true;
+                    } else {
+                        await yield_now();
+                    }
+                }
+            }
+            pub async fn semaphore_acquire(sem: SemaphoreI32) {
+                var acquired = false;
+                while !acquired {
+                    if sem.try_acquire() {
+                        acquired = true;
+                    } else {
+                        await yield_now();
+                    }
+                }
+            }
+            pub async fn rw_increment(lock: RwLockI32, count: i32) {
+                var i = 0;
+                while i < count {
+                    await rwlock_write_lock(lock);
+                    lock.set(lock.get() + 1);
+                    lock.unlock();
+                    i = i + 1;
+                }
+            }
+            pub async fn sem_worker(sem: SemaphoreI32, count: i32) {
+                var i = 0;
+                while i < count {
+                    await semaphore_acquire(sem);
+                    sem.release();
+                    i = i + 1;
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import lib.sync;
+            async fn main() -> i32 {
+                let rw = rwlock_i32(0);
+                let a = spawn(rw_increment(rw, 100));
+                let b = spawn(rw_increment(rw, 100));
+                let _ = await a;
+                let _ = await b;
+                let sem = semaphore_i32(2);
+                let c = spawn(sem_worker(sem, 100));
+                let d = spawn(sem_worker(sem, 100));
+                let e = spawn(sem_worker(sem, 100));
+                let _ = await c;
+                let _ = await d;
+                let _ = await e;
+                if rw.get() == 200 && sem.count() == 2 { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_mutex_i32() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            r#"
+            module lib.mutex;
+            pub struct MutexI32 { ptr: u64 }
+            pub fn mutex_i32(value: i32) -> MutexI32 {
+                MutexI32 { ptr: mutex_i32_new(value) }
+            }
+            impl MutexI32 {
+                pub fn try_lock(&self) -> bool { mutex_i32_try_lock(self.ptr) == 1 }
+                pub fn unlock(&self) { mutex_i32_unlock(self.ptr); }
+                pub fn get(&self) -> i32 { mutex_i32_get(self.ptr) }
+                pub fn set(&self, value: i32) { mutex_i32_set(self.ptr, value); }
+            }
+            pub async fn mutex_lock(m: MutexI32) {
+                var locked = false;
+                while !locked {
+                    if m.try_lock() {
+                        locked = true;
+                    } else {
+                        await yield_now();
+                    }
+                }
+            }
+            pub async fn mutex_increment(m: MutexI32, count: i32) {
+                var i = 0;
+                while i < count {
+                    await mutex_lock(m);
+                    m.set(m.get() + 1);
+                    m.unlock();
+                    i = i + 1;
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import lib.mutex;
+            async fn main() -> i32 {
+                let m = mutex_i32(0);
+                let a = spawn(mutex_increment(m, 100));
+                let b = spawn(mutex_increment(m, 100));
+                let _ = await a;
+                let _ = await b;
+                m.get()
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(200));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_mpsc_i32() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            r#"
+            module lib.mpsc;
+            pub struct SenderI32 { ptr: u64 }
+            pub struct ReceiverI32 { ptr: u64 }
+            pub struct ChannelI32 { ptr: u64 }
+            pub struct RecvI32 { pub status: i32, pub value: i32 }
+
+            pub fn channel_i32() -> ChannelI32 {
+                ChannelI32 { ptr: mpsc_i32_new() }
+            }
+            impl ChannelI32 {
+                pub fn sender(&self) -> SenderI32 { SenderI32 { ptr: self.ptr } }
+                pub fn receiver(&self) -> ReceiverI32 { ReceiverI32 { ptr: self.ptr } }
+            }
+            impl SenderI32 {
+                pub fn send(&self, value: i32) -> i32 { mpsc_i32_send(self.ptr, value) }
+                pub fn close(&self) { mpsc_i32_close(self.ptr); }
+            }
+            impl ReceiverI32 {
+                pub fn try_recv(&self) -> RecvI32 {
+                    let raw = mpsc_i32_try_recv(self.ptr);
+                    if raw >= (0 as i64) {
+                        RecvI32 { status: 0, value: raw as i32 }
+                    } else if raw == (-2 as i64) {
+                        RecvI32 { status: 2, value: 0 }
+                    } else {
+                        RecvI32 { status: 1, value: 0 }
+                    }
+                }
+            }
+            pub async fn mpsc_recv(rx: ReceiverI32) -> i32 {
+                var result = -1;
+                var done = false;
+                while !done {
+                    let r = rx.try_recv();
+                    if r.status == 0 {
+                        result = r.value;
+                        done = true;
+                    } else if r.status == 2 {
+                        done = true;
+                    } else {
+                        await yield_now();
+                    }
+                }
+                result
+            }
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import lib.mpsc;
+            async fn producer(tx: SenderI32) {
+                tx.send(20);
+                tx.send(22);
+                tx.close();
+            }
+            async fn consumer(rx: ReceiverI32) -> i32 {
+                let a = await mpsc_recv(rx);
+                let b = await mpsc_recv(rx);
+                a + b
+            }
+            async fn main() -> i32 {
+                let ch = channel_i32();
+                let tx = ch.sender();
+                let rx = ch.receiver();
+                let p = spawn(producer(tx));
+                let c = spawn(consumer(rx));
+                let _ = await p;
+                await c
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_generic_join_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            r#"
+            module lib.tokio;
+            pub struct JoinHandle<T> {
+                task: Task<T>,
+            }
+            impl<T> JoinHandle<T> {
+                pub async fn join(self) -> T {
+                    await self.task
+                }
+            }
+            pub fn join_handle<T>(task: Task<T>) -> JoinHandle<T> {
+                JoinHandle { task }
+            }
+            pub async fn join_task<T>(h: JoinHandle<T>) -> T {
+                await h.task
+            }
+            pub async fn work(value: i32) -> i32 {
+                await yield_now();
+                value * 2
+            }
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import lib.tokio;
+            async fn main() -> i32 {
+                let first = join_handle(spawn(work(20)));
+                let second = join_handle(spawn(work(1)));
+                let a = await first.join();
+                let b = await join_task(second);
+                a + b
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
     fn builds_and_runs_cross_module_c_ffi() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(

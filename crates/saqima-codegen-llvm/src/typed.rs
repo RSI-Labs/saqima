@@ -500,6 +500,8 @@ struct Emitter<'a> {
     debug_file: Option<usize>,
     debug_cu: Option<usize>,
     debug_types: BTreeMap<String, usize>,
+    drop_callbacks: BTreeMap<String, String>,
+    clone_callbacks: BTreeMap<String, String>,
     /// Current async task ownership flags while generating a poll body.
     active_drop_flags: Option<String>,
     active_drop_bits: BTreeMap<LocalId, u32>,
@@ -532,6 +534,8 @@ impl<'a> Emitter<'a> {
             debug_file: None,
             debug_cu: None,
             debug_types: BTreeMap::new(),
+            drop_callbacks: BTreeMap::new(),
+            clone_callbacks: BTreeMap::new(),
             active_drop_flags: None,
             active_drop_bits: BTreeMap::new(),
             scope_stack: Vec::new(),
@@ -779,10 +783,73 @@ entry:
              declare ptr @saq_task_join(ptr)\n\
              declare ptr @saq_task_result_fn(ptr)\n\
              declare void @saq_task_destroy(ptr)\n\
+             declare i32 @saq_task_is_done(ptr)\n\
+             declare i64 @saq_task_try_result_i32(ptr)\n\
              declare i32 @saq_executor_workers()\n\
              declare i32 @saq_executor_pending()\n\
              declare i32 @saq_executor_dropped()\n\
              declare i32 @saq_executor_shutdown()\ndeclare ptr @saq_scope_begin()\ndeclare void @saq_scope_add(ptr, ptr)\ndeclare void @saq_scope_end(ptr)\n\
+             declare i64 @saq_process_spawn(ptr, ptr)\n\
+             declare i32 @saq_process_pid(i64)\n\
+             declare i32 @saq_process_try_read_line(i64)\n\
+             declare ptr @saq_process_line(i64)\n\
+             declare i32 @saq_process_write_line(i64, ptr)\n\
+             declare i32 @saq_process_flush(i64)\n\
+             declare void @saq_process_close_stdin(i64)\n\
+             declare i32 @saq_process_try_wait_into(i64, ptr)\n\
+             declare void @saq_process_free(i64)\n\
+             declare i64 @saq_unix_listener_new(ptr)\n\
+             declare i64 @saq_unix_listener_try_accept(i64)\n\
+             declare void @saq_unix_listener_free(i64)\n\
+             declare i64 @saq_unix_connect_start(ptr)\n\
+             declare i32 @saq_unix_connect_status(i64)\n\
+             declare i32 @saq_unix_stream_try_read_line(i64)\n\
+             declare ptr @saq_unix_stream_line(i64)\n\
+             declare i32 @saq_unix_stream_write_line(i64, ptr)\n\
+             declare i32 @saq_unix_stream_flush(i64)\n\
+             declare void @saq_unix_stream_free(i64)\n\
+             declare i64 @saq_tcp_listener_new(ptr, i32)\n\
+             declare i32 @saq_tcp_listener_port(i64)\n\
+             declare i64 @saq_tcp_listener_try_accept(i64)\n\
+             declare void @saq_tcp_listener_free(i64)\n\
+             declare i64 @saq_tcp_connect_start(ptr, i32)\n\
+             declare i32 @saq_tcp_connect_status(i64)\n\
+             declare i32 @saq_tcp_stream_try_read_line(i64)\n\
+             declare ptr @saq_tcp_stream_line(i64)\n\
+             declare i32 @saq_tcp_stream_write_line(i64, ptr)\n\
+             declare i32 @saq_tcp_stream_flush(i64)\n\
+             declare void @saq_tcp_stream_free(i64)\n\
+             declare i32 @saq_str_len(ptr)\n\
+             declare i32 @saq_str_eq(ptr, ptr)\n\
+             declare i64 @saq_udp_socket_new(ptr, i32)\n\
+             declare i32 @saq_udp_socket_port(i64)\n\
+             declare i32 @saq_udp_socket_try_recv(i64)\n\
+             declare ptr @saq_udp_socket_line(i64)\n\
+             declare ptr @saq_udp_socket_peer_host(i64)\n\
+             declare i32 @saq_udp_socket_peer_port(i64)\n\
+             declare i32 @saq_udp_socket_send_to(i64, ptr, i32, ptr)\n\
+             declare i32 @saq_udp_socket_flush(i64)\n\
+             declare void @saq_udp_socket_free(i64)\n\
+             declare i64 @saq_joinset_generic_new()\n\
+             declare void @saq_joinset_generic_push(i64, i64)\n\
+             declare i32 @saq_joinset_generic_len(i64)\n\
+             declare i64 @saq_joinset_generic_take_done(i64)\n\
+             declare i64 @saq_joinset_generic_select_done(i64)\n\
+             declare void @saq_joinset_generic_free(i64)\n\
+             declare i64 @saq_joinset_i32_new()\n\
+             declare void @saq_joinset_i32_push(i64, i64)\n\
+             declare i32 @saq_joinset_i32_len(i64)\n\
+             declare i32 @saq_joinset_i32_try_sum_into(i64, ptr)\n\
+             declare i32 @saq_joinset_i32_try_select_into(i64, ptr)\n\
+             declare void @saq_joinset_i32_free(i64)\n\
+             declare i64 @saq_file_open(ptr, ptr)\n\
+             declare i32 @saq_file_try_read_line(i64)\n\
+             declare ptr @saq_file_line(i64)\n\
+             declare i32 @saq_file_write_line(i64, ptr)\n\
+             declare i32 @saq_file_flush(i64)\n\
+             declare void @saq_file_free(i64)\n\
+             declare i32 @saq_fs_remove(ptr)\n\
+             declare i32 @saq_fs_exists(ptr)\n\
              declare i64 @saq_mpsc_i32_new()\n\
              declare i32 @saq_mpsc_i32_send(i64, i32)\n\
              declare i64 @saq_mpsc_i32_try_recv(i64)\n\
@@ -794,7 +861,83 @@ entry:
              declare void @saq_mutex_i32_unlock(i64)\n\
              declare i32 @saq_mutex_i32_get(i64)\n\
              declare void @saq_mutex_i32_set(i64, i32)\n\
-             declare void @saq_mutex_i32_free(i64)\n\n",
+             declare void @saq_mutex_i32_free(i64)\n\
+             declare i64 @saq_rwlock_i32_new(i32)\n\
+             declare i32 @saq_rwlock_i32_try_read_lock(i64)\n\
+             declare i32 @saq_rwlock_i32_try_write_lock(i64)\n\
+             declare void @saq_rwlock_i32_unlock(i64)\n\
+             declare i32 @saq_rwlock_i32_get(i64)\n\
+             declare void @saq_rwlock_i32_set(i64, i32)\n\
+             declare void @saq_rwlock_i32_free(i64)\n\
+             declare i64 @saq_semaphore_new(i64)\n\
+             declare i32 @saq_semaphore_try_acquire(i64)\n\
+             declare void @saq_semaphore_release(i64)\n\
+             declare i64 @saq_semaphore_available(i64)\n\
+             declare void @saq_semaphore_free(i64)\n\
+             declare i64 @saq_semaphore_i32_new(i32)\n\
+             declare i32 @saq_semaphore_i32_try_acquire(i64)\n\
+             declare void @saq_semaphore_i32_release(i64)\n\
+             declare i32 @saq_semaphore_i32_count(i64)\n\
+             declare void @saq_semaphore_i32_free(i64)\n\
+             declare i64 @saq_bcast_i32_new()\n\
+             declare i64 @saq_bcast_i32_subscribe(i64)\n\
+             declare i32 @saq_bcast_i32_send(i64, i32)\n\
+             declare i64 @saq_bcast_i32_try_recv(i64)\n\
+             declare void @saq_bcast_i32_close(i64)\n\
+             declare void @saq_bcast_i32_free_hub(i64)\n\
+             declare void @saq_bcast_i32_free_rx(i64)\n\
+             declare i64 @saq_watch_i32_new(i32)\n\
+             declare i64 @saq_watch_i32_subscribe(i64)\n\
+             declare void @saq_watch_i32_send(i64, i32)\n\
+             declare i64 @saq_watch_i32_try_recv(i64)\n\
+             declare void @saq_watch_i32_close(i64)\n\
+             declare void @saq_watch_i32_free_hub(i64)\n\
+             declare void @saq_watch_i32_free_rx(i64)\n\
+             declare i64 @saq_oneshot_i32_new()\n\
+             declare i32 @saq_oneshot_i32_send(i64, i32)\n\
+             declare i64 @saq_oneshot_i32_try_recv(i64)\n\
+             declare void @saq_oneshot_i32_close(i64)\n\
+             declare void @saq_oneshot_i32_free(i64)\n\
+             declare i64 @saq_mpsc_new()\n\
+             declare i32 @saq_mpsc_send(i64, ptr, i64, i64)\n\
+             declare i32 @saq_mpsc_try_recv(i64, ptr, i64)\n\
+             declare void @saq_mpsc_close(i64)\n\
+             declare void @saq_mpsc_free(i64)\n\
+             declare i64 @saq_bcast_generic_new()\n\
+             declare i64 @saq_bcast_generic_subscribe(i64)\n\
+             declare i32 @saq_bcast_generic_send_owned(i64, ptr, i64, i64, i64)\n\
+             declare i64 @saq_watch_generic_new_owned(ptr, i64, i64, i64)\n\
+             declare void @saq_watch_generic_send_owned(i64, ptr, i64, i64, i64)\n\
+             declare i32 @saq_bcast_generic_send(i64, ptr, i64)\n\
+             declare i32 @saq_bcast_generic_try_recv(i64, ptr, i64)\n\
+             declare void @saq_bcast_generic_close(i64)\n\
+             declare void @saq_bcast_generic_free_hub(i64)\n\
+             declare void @saq_bcast_generic_free_rx(i64)\n\
+             declare i64 @saq_watch_generic_new(ptr, i64)\n\
+             declare i64 @saq_watch_generic_subscribe(i64)\n\
+             declare void @saq_watch_generic_send(i64, ptr, i64)\n\
+             declare i32 @saq_watch_generic_try_recv(i64, ptr, i64)\n\
+             declare void @saq_watch_generic_close(i64)\n\
+             declare void @saq_watch_generic_free_hub(i64)\n\
+             declare void @saq_watch_generic_free_rx(i64)\n\
+             declare i64 @saq_mutex_generic_new_owned(ptr, i64, i64, i64)\n\
+             declare i32 @saq_mutex_generic_set_owned(i64, ptr, i64, i64)\n\
+             declare i64 @saq_rwlock_generic_new_owned(ptr, i64, i64, i64)\n\
+             declare i32 @saq_rwlock_generic_set_owned(i64, ptr, i64, i64)\n\
+             declare i64 @saq_mutex_generic_new(ptr, i64)\n\
+             declare i32 @saq_mutex_generic_try_lock(i64)\n\
+             declare i32 @saq_mutex_generic_lock(i64)\n\
+             declare void @saq_mutex_generic_unlock(i64)\n\
+             declare i32 @saq_mutex_generic_get_into(i64, ptr, i64)\n\
+             declare i32 @saq_mutex_generic_set(i64, ptr, i64)\n\
+             declare void @saq_mutex_generic_free(i64)\n\
+             declare i64 @saq_rwlock_generic_new(ptr, i64)\n\
+             declare i32 @saq_rwlock_generic_try_read_lock(i64)\n\
+             declare i32 @saq_rwlock_generic_try_write_lock(i64)\n\
+             declare void @saq_rwlock_generic_unlock(i64)\n\
+             declare i32 @saq_rwlock_generic_get_into(i64, ptr, i64)\n\
+             declare i32 @saq_rwlock_generic_set(i64, ptr, i64)\n\
+             declare void @saq_rwlock_generic_free(i64)\n\n",
         );
     }
 
@@ -1378,6 +1521,86 @@ entry:
         }
     }
 
+    fn drop_callback(&mut self, ty: &Ty) -> Result<Option<String>, CodegenError> {
+        if self.drop_plan(ty).is_none() {
+            return Ok(None);
+        }
+        let key = ty_tag(ty);
+        if let Some(name) = self.drop_callbacks.get(&key) {
+            return Ok(Some(name.clone()));
+        }
+        let name = format!("__saq_drop_{}", sanitize(&key));
+        self.drop_callbacks.insert(key, name.clone());
+        let saved_out = std::mem::take(&mut self.out);
+        let saved_terminated = self.terminated;
+        self.terminated = false;
+        self.out.push_str(&format!(
+            "define internal void @{name}(ptr %value) {{\nentry:\n"
+        ));
+        self.emit_drop_plan("%value", ty, "null", "-1", 0)?;
+        self.out.push_str("  ret void\n}\n\n");
+        let function = std::mem::take(&mut self.out);
+        self.deferred_functions.push(function);
+        self.out = saved_out;
+        self.terminated = saved_terminated;
+        Ok(Some(name))
+    }
+
+    fn custom_clone_method(&self, ty: &Ty) -> Option<String> {
+        if !matches!(ty, Ty::Struct(_) | Ty::Generic(_, _) | Ty::Enum(_)) {
+            return None;
+        }
+        let key = program_method_key(self.program, ty, "clone_into")?;
+        let pattern = key.strip_suffix("::clone_into")?;
+        if !self
+            .program
+            .trait_impls
+            .contains(&format!("Clone|{pattern}"))
+        {
+            return None;
+        }
+        let method = program_method(self.program, &key)?;
+        if method.generic_params.is_empty() {
+            return Some(symbol(&method.module, &key));
+        }
+        let Ty::Generic(_, args) = ty else {
+            return None;
+        };
+        if args.iter().any(contains_type_param) {
+            return None;
+        }
+        let specialized =
+            specialized_function_name(&method.module, &key, args, &self.program.module);
+        let function = self.resolved.get(&specialized)?;
+        if !function.generic_params.is_empty() {
+            return None;
+        }
+        Some(symbol(&function.module, &specialized))
+    }
+
+    fn clone_callback(&mut self, ty: &Ty) -> Result<Option<String>, CodegenError> {
+        let Some(method) = self.custom_clone_method(ty) else {
+            return Ok(None);
+        };
+        let key = format!("clone:{}", ty_tag(ty));
+        if let Some(name) = self.clone_callbacks.get(&key) {
+            return Ok(Some(name.clone()));
+        }
+        let name = format!("__saq_clone_{}", sanitize(&ty_tag(ty)));
+        self.clone_callbacks.insert(key, name.clone());
+        let saved_out = std::mem::take(&mut self.out);
+        let saved_terminated = self.terminated;
+        self.terminated = false;
+        self.out.push_str(&format!(
+            "define internal void @{name}(ptr %out, ptr %value) {{\nentry:\n  call void @{method}(ptr %value, ptr %out)\n  ret void\n}}\n\n"
+        ));
+        let function = std::mem::take(&mut self.out);
+        self.deferred_functions.push(function);
+        self.out = saved_out;
+        self.terminated = saved_terminated;
+        Ok(Some(name))
+    }
+
     fn emit_drop_plan(
         &mut self,
         slot: &str,
@@ -1781,7 +2004,8 @@ entry:
             ..
         } = &inner.kind
         {
-            if let Some(ret_ty) = self.async_call_info(module, function) {
+            if let Some((base_module, base_name, ret_ty)) = self.async_call_target(module, function)
+            {
                 let site = ctx.next_site + 1;
                 ctx.next_site += 1;
                 let poll = ctx.poll_labels[site - 1].clone();
@@ -1797,7 +2021,7 @@ entry:
                     .map(|value| self.typed_operand(value))
                     .collect::<Result<Vec<_>, _>>()?
                     .join(", ");
-                let base = symbol(module, function);
+                let base = symbol(&base_module, &base_name);
                 let child = self.new_temp();
                 self.out.push_str(&format!(
                     "  {child} = call ptr @{base}_create({operands})\n  store ptr {child}, ptr {child_slot}\n  br label %{poll}\n{poll}:\n"
@@ -1864,7 +2088,11 @@ entry:
             .map(|value| self.typed_operand(value))
             .collect::<Result<Vec<_>, _>>()?
             .join(", ");
-        let base = symbol(module, function);
+        let (base_module, base_name) = match self.async_call_target(module, function) {
+            Some((target_module, target_name, _)) => (target_module, target_name),
+            None => (module.clone(), function.clone()),
+        };
+        let base = symbol(&base_module, &base_name);
         let state = self.new_temp();
         self.out.push_str(&format!(
             "  {state} = call ptr @{base}_create({operands})\n"
@@ -2763,8 +2991,10 @@ entry:
                         "generic function monomorphization in codegen".into(),
                     ));
                 }
-                if let Some(ret_ty) = self.async_call_info(module, function) {
-                    return self.gen_block_on_async(module, function, args, &ret_ty);
+                if let Some((base_module, base_name, ret_ty)) =
+                    self.async_call_target(module, function)
+                {
+                    return self.gen_block_on_async(&base_module, &base_name, args, &ret_ty);
                 }
                 let values = args
                     .iter()
@@ -3936,6 +4166,711 @@ entry:
                 ));
                 Ok(Value::unit())
             }
+            "process_spawn" => {
+                let program = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing process program".into()))?;
+                let args = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing process args".into()))?;
+                let handle = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {handle} = call i64 @saq_process_spawn(ptr {}, ptr {})\n",
+                    program.operand, args.operand
+                ));
+                Ok(Value {
+                    operand: handle,
+                    ty: Ty::U64,
+                })
+            }
+            "process_pid" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing process handle".into()))?;
+                let pid = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {pid} = call i32 @saq_process_pid(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: pid,
+                    ty: Ty::I32,
+                })
+            }
+            "process_try_read_line" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing process handle".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_process_try_read_line(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "process_line" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing process handle".into()))?;
+                let line = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {line} = call ptr @saq_process_line(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: line,
+                    ty: Ty::String,
+                })
+            }
+            "process_write" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing process handle".into()))?;
+                let line = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing process line".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_process_write_line(i64 {}, ptr {})\n",
+                    handle.operand, line.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "process_flush" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing process handle".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_process_flush(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "process_close_stdin" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing process handle".into()))?;
+                self.out.push_str(&format!(
+                    "  call void @saq_process_close_stdin(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value::unit())
+            }
+            "process_try_wait_into" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing process handle".into()))?;
+                let out = values.get(1).ok_or_else(|| {
+                    CodegenError::Unsupported("missing process status destination".into())
+                })?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_process_try_wait_into(i64 {}, ptr {})\n",
+                    handle.operand, out.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "process_free" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing process handle".into()))?;
+                self.out.push_str(&format!(
+                    "  call void @saq_process_free(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value::unit())
+            }
+            "unix_listener_new" => {
+                let path = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing unix path".into()))?;
+                let handle = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {handle} = call i64 @saq_unix_listener_new(ptr {})\n",
+                    path.operand
+                ));
+                Ok(Value {
+                    operand: handle,
+                    ty: Ty::U64,
+                })
+            }
+            "unix_listener_try_accept" => {
+                let listener = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing unix listener".into()))?;
+                let stream = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {stream} = call i64 @saq_unix_listener_try_accept(i64 {})\n",
+                    listener.operand
+                ));
+                Ok(Value {
+                    operand: stream,
+                    ty: Ty::U64,
+                })
+            }
+            "unix_listener_free" => {
+                let listener = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing unix listener".into()))?;
+                self.out.push_str(&format!(
+                    "  call void @saq_unix_listener_free(i64 {})\n",
+                    listener.operand
+                ));
+                Ok(Value::unit())
+            }
+            "unix_connect_start" => {
+                let path = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing unix path".into()))?;
+                let handle = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {handle} = call i64 @saq_unix_connect_start(ptr {})\n",
+                    path.operand
+                ));
+                Ok(Value {
+                    operand: handle,
+                    ty: Ty::U64,
+                })
+            }
+            "unix_connect_status" => {
+                let stream = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing unix stream".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_unix_connect_status(i64 {})\n",
+                    stream.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "unix_stream_try_read_line" => {
+                let stream = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing unix stream".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_unix_stream_try_read_line(i64 {})\n",
+                    stream.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "unix_stream_line" => {
+                let stream = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing unix stream".into()))?;
+                let line = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {line} = call ptr @saq_unix_stream_line(i64 {})\n",
+                    stream.operand
+                ));
+                Ok(Value {
+                    operand: line,
+                    ty: Ty::String,
+                })
+            }
+            "unix_stream_write_line" => {
+                let stream = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing unix stream".into()))?;
+                let line = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing unix line".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_unix_stream_write_line(i64 {}, ptr {})\n",
+                    stream.operand, line.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "unix_stream_flush" => {
+                let stream = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing unix stream".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_unix_stream_flush(i64 {})\n",
+                    stream.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "unix_stream_free" => {
+                let stream = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing unix stream".into()))?;
+                self.out.push_str(&format!(
+                    "  call void @saq_unix_stream_free(i64 {})\n",
+                    stream.operand
+                ));
+                Ok(Value::unit())
+            }
+            "tcp_listener_new" => {
+                let host = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing tcp host".into()))?;
+                let port = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing tcp port".into()))?;
+                let handle = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {handle} = call i64 @saq_tcp_listener_new(ptr {}, i32 {})\n",
+                    host.operand, port.operand
+                ));
+                Ok(Value {
+                    operand: handle,
+                    ty: Ty::U64,
+                })
+            }
+            "tcp_listener_port" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing tcp listener".into()))?;
+                let port = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {port} = call i32 @saq_tcp_listener_port(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: port,
+                    ty: Ty::I32,
+                })
+            }
+            "tcp_listener_try_accept" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing tcp listener".into()))?;
+                let stream = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {stream} = call i64 @saq_tcp_listener_try_accept(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: stream,
+                    ty: Ty::U64,
+                })
+            }
+            "tcp_listener_free" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing tcp listener".into()))?;
+                self.out.push_str(&format!(
+                    "  call void @saq_tcp_listener_free(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value::unit())
+            }
+            "tcp_connect_start" => {
+                let host = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing tcp host".into()))?;
+                let port = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing tcp port".into()))?;
+                let handle = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {handle} = call i64 @saq_tcp_connect_start(ptr {}, i32 {})\n",
+                    host.operand, port.operand
+                ));
+                Ok(Value {
+                    operand: handle,
+                    ty: Ty::U64,
+                })
+            }
+            "tcp_connect_status" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing tcp stream".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_tcp_connect_status(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "tcp_stream_try_read_line" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing tcp stream".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_tcp_stream_try_read_line(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "tcp_stream_line" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing tcp stream".into()))?;
+                let line = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {line} = call ptr @saq_tcp_stream_line(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: line,
+                    ty: Ty::String,
+                })
+            }
+            "tcp_stream_write_line" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing tcp stream".into()))?;
+                let line = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing tcp line".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_tcp_stream_write_line(i64 {}, ptr {})\n",
+                    handle.operand, line.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "tcp_stream_flush" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing tcp stream".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_tcp_stream_flush(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "tcp_stream_free" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing tcp stream".into()))?;
+                self.out.push_str(&format!(
+                    "  call void @saq_tcp_stream_free(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value::unit())
+            }
+            "str_len" => {
+                let value = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing string".into()))?;
+                let length = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {length} = call i32 @saq_str_len(ptr {})\n",
+                    value.operand
+                ));
+                Ok(Value {
+                    operand: length,
+                    ty: Ty::I32,
+                })
+            }
+            "str_eq" => {
+                let left = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing left string".into()))?;
+                let right = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing right string".into()))?;
+                let equal = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {equal} = call i32 @saq_str_eq(ptr {}, ptr {})\n",
+                    left.operand, right.operand
+                ));
+                let value = self.new_temp();
+                self.out
+                    .push_str(&format!("  {value} = icmp ne i32 {equal}, 0\n"));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::Bool,
+                })
+            }
+            "udp_socket_new" => {
+                let host = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing udp host".into()))?;
+                let port = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing udp port".into()))?;
+                let handle = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {handle} = call i64 @saq_udp_socket_new(ptr {}, i32 {})\n",
+                    host.operand, port.operand
+                ));
+                Ok(Value {
+                    operand: handle,
+                    ty: Ty::U64,
+                })
+            }
+            "udp_socket_port" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing udp socket".into()))?;
+                let port = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {port} = call i32 @saq_udp_socket_port(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: port,
+                    ty: Ty::I32,
+                })
+            }
+            "udp_socket_try_recv" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing udp socket".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_udp_socket_try_recv(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "udp_socket_line" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing udp socket".into()))?;
+                let line = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {line} = call ptr @saq_udp_socket_line(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: line,
+                    ty: Ty::String,
+                })
+            }
+            "udp_socket_peer_host" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing udp socket".into()))?;
+                let host = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {host} = call ptr @saq_udp_socket_peer_host(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: host,
+                    ty: Ty::String,
+                })
+            }
+            "udp_socket_peer_port" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing udp socket".into()))?;
+                let port = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {port} = call i32 @saq_udp_socket_peer_port(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: port,
+                    ty: Ty::I32,
+                })
+            }
+            "udp_socket_send_to" => {
+                let socket = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing udp socket".into()))?;
+                let host = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing udp host".into()))?;
+                let port = values
+                    .get(2)
+                    .ok_or_else(|| CodegenError::Unsupported("missing udp port".into()))?;
+                let line = values
+                    .get(3)
+                    .ok_or_else(|| CodegenError::Unsupported("missing udp line".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_udp_socket_send_to(i64 {}, ptr {}, i32 {}, ptr {})\n",
+                    socket.operand, host.operand, port.operand, line.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "udp_socket_flush" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing udp socket".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_udp_socket_flush(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "udp_socket_free" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing udp socket".into()))?;
+                self.out.push_str(&format!(
+                    "  call void @saq_udp_socket_free(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value::unit())
+            }
+            "file_open" => {
+                let path = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing file path".into()))?;
+                let mode = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing file mode".into()))?;
+                let handle = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {handle} = call i64 @saq_file_open(ptr {}, ptr {})\n",
+                    path.operand, mode.operand
+                ));
+                Ok(Value {
+                    operand: handle,
+                    ty: Ty::U64,
+                })
+            }
+            "file_try_read_line" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing file handle".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_file_try_read_line(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "file_line" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing file handle".into()))?;
+                let line = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {line} = call ptr @saq_file_line(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: line,
+                    ty: Ty::String,
+                })
+            }
+            "file_write_line" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing file handle".into()))?;
+                let line = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing file line".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_file_write_line(i64 {}, ptr {})\n",
+                    handle.operand, line.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "file_flush" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing file handle".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_file_flush(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "file_free" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing file handle".into()))?;
+                self.out.push_str(&format!(
+                    "  call void @saq_file_free(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value::unit())
+            }
+            "fs_remove" => {
+                let path = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing filesystem path".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_fs_remove(ptr {})\n",
+                    path.operand
+                ));
+                let value = self.new_temp();
+                self.out
+                    .push_str(&format!("  {value} = icmp ne i32 {status}, 0\n"));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::Bool,
+                })
+            }
+            "fs_exists" => {
+                let path = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing filesystem path".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_fs_exists(ptr {})\n",
+                    path.operand
+                ));
+                let value = self.new_temp();
+                self.out
+                    .push_str(&format!("  {value} = icmp ne i32 {status}, 0\n"));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::Bool,
+                })
+            }
             "print_str" | "println_str" => {
                 let value = values
                     .first()
@@ -3951,6 +4886,331 @@ entry:
                 ));
                 Ok(Value::unit())
             }
+            "task_abort" => {
+                let task = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing task handle".into()))?;
+                let handle = if matches!(task.ty, Ty::Ref { .. }) {
+                    let loaded = self.new_temp();
+                    self.out
+                        .push_str(&format!("  {loaded} = load ptr, ptr {}\n", task.operand));
+                    loaded
+                } else {
+                    task.operand.clone()
+                };
+                self.out
+                    .push_str(&format!("  call void @saq_task_destroy(ptr {handle})\n"));
+                Ok(Value::unit())
+            }
+            "task_try_result_i32" => {
+                let task = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing task handle".into()))?;
+                let handle = if matches!(task.ty, Ty::Ref { .. }) {
+                    let loaded = self.new_temp();
+                    self.out
+                        .push_str(&format!("  {loaded} = load ptr, ptr {}\n", task.operand));
+                    loaded
+                } else {
+                    task.operand.clone()
+                };
+                let value = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {value} = call i64 @saq_task_try_result_i32(ptr {handle})\n"
+                ));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::I64,
+                })
+            }
+            "task_result_into" => {
+                let task = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing task handle".into()))?;
+                let handle = if matches!(task.ty, Ty::Ref { .. }) {
+                    let loaded = self.new_temp();
+                    self.out
+                        .push_str(&format!("  {loaded} = load ptr, ptr {}\n", task.operand));
+                    loaded
+                } else {
+                    task.operand.clone()
+                };
+                let out = values.get(1).ok_or_else(|| {
+                    CodegenError::Unsupported("missing task result destination".into())
+                })?;
+                let element = match &out.ty {
+                    Ty::Ref { inner, .. } => inner.as_ref().clone(),
+                    other => {
+                        return Err(CodegenError::Unsupported(format!(
+                            "task result destination is not a reference: {}",
+                            other.display()
+                        )))
+                    }
+                };
+                let state = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {state} = call ptr @saq_task_join(ptr {handle})\n"
+                ));
+                let function = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {function} = call ptr @saq_task_result_fn(ptr {handle})\n"
+                ));
+                if element != Ty::Unit {
+                    let llvm_ty = self.llvm_ty(&element)?;
+                    let value = self.new_temp();
+                    self.out.push_str(&format!(
+                        "  {value} = call {llvm_ty} {function}(ptr {state})\n"
+                    ));
+                    self.out
+                        .push_str(&format!("  store {llvm_ty} {value}, ptr {}\n", out.operand));
+                }
+                Ok(Value::unit())
+            }
+            "task_handle_u64" => {
+                let task = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing task handle".into()))?;
+                let handle = if matches!(task.ty, Ty::Ref { .. }) {
+                    let loaded = self.new_temp();
+                    self.out
+                        .push_str(&format!("  {loaded} = load ptr, ptr {}\n", task.operand));
+                    loaded
+                } else {
+                    task.operand.clone()
+                };
+                let value = self.new_temp();
+                self.out
+                    .push_str(&format!("  {value} = ptrtoint ptr {handle} to i64\n"));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::U64,
+                })
+            }
+            "joinset_i32_new" => {
+                let value = self.new_temp();
+                self.out
+                    .push_str(&format!("  {value} = call i64 @saq_joinset_i32_new()\n"));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::U64,
+                })
+            }
+            "joinset_i32_push" => {
+                let set = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing joinset".into()))?;
+                let task = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing joinset task".into()))?;
+                self.out.push_str(&format!(
+                    "  call void @saq_joinset_i32_push(i64 {}, i64 {})\n",
+                    set.operand, task.operand
+                ));
+                Ok(Value::unit())
+            }
+            "joinset_i32_len" => {
+                let set = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing joinset".into()))?;
+                let value = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {value} = call i32 @saq_joinset_i32_len(i64 {})\n",
+                    set.operand
+                ));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::I32,
+                })
+            }
+            "joinset_i32_try_sum_into" => {
+                let set = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing joinset".into()))?;
+                let out = values.get(1).ok_or_else(|| {
+                    CodegenError::Unsupported("missing joinset destination".into())
+                })?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_joinset_i32_try_sum_into(i64 {}, ptr {})\n",
+                    set.operand, out.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "joinset_i32_try_select_into" => {
+                let set = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing joinset".into()))?;
+                let out = values.get(1).ok_or_else(|| {
+                    CodegenError::Unsupported("missing joinset destination".into())
+                })?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_joinset_i32_try_select_into(i64 {}, ptr {})\n",
+                    set.operand, out.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "joinset_i32_free" => {
+                let set = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing joinset".into()))?;
+                self.out.push_str(&format!(
+                    "  call void @saq_joinset_i32_free(i64 {})\n",
+                    set.operand
+                ));
+                Ok(Value::unit())
+            }
+            "task_handle_result_into" => {
+                let raw = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing task handle".into()))?;
+                let out = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing task destination".into()))?;
+                let element = match &out.ty {
+                    Ty::Ref { inner, .. } => inner.as_ref().clone(),
+                    other => {
+                        return Err(CodegenError::Unsupported(format!(
+                            "task destination is not a reference: {}",
+                            other.display()
+                        )))
+                    }
+                };
+                let handle = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {handle} = inttoptr i64 {} to ptr\n",
+                    raw.operand
+                ));
+                let state = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {state} = call ptr @saq_task_join(ptr {handle})\n"
+                ));
+                let function = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {function} = call ptr @saq_task_result_fn(ptr {handle})\n"
+                ));
+                if element != Ty::Unit {
+                    let llvm_ty = self.llvm_ty(&element)?;
+                    let value = self.new_temp();
+                    self.out.push_str(&format!(
+                        "  {value} = call {llvm_ty} {function}(ptr {state})\n"
+                    ));
+                    self.out
+                        .push_str(&format!("  store {llvm_ty} {value}, ptr {}\n", out.operand));
+                }
+                Ok(Value::unit())
+            }
+            "task_handle_destroy" => {
+                let raw = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing task handle".into()))?;
+                let handle = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {handle} = inttoptr i64 {} to ptr\n",
+                    raw.operand
+                ));
+                self.out
+                    .push_str(&format!("  call void @saq_task_destroy(ptr {handle})\n"));
+                Ok(Value::unit())
+            }
+            "joinset_generic_new" => {
+                let value = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {value} = call i64 @saq_joinset_generic_new()\n"
+                ));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::U64,
+                })
+            }
+            "joinset_generic_push" => {
+                let set = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing joinset".into()))?;
+                let task = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing joinset task".into()))?;
+                self.out.push_str(&format!(
+                    "  call void @saq_joinset_generic_push(i64 {}, i64 {})\n",
+                    set.operand, task.operand
+                ));
+                Ok(Value::unit())
+            }
+            "joinset_generic_len" => {
+                let set = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing joinset".into()))?;
+                let value = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {value} = call i32 @saq_joinset_generic_len(i64 {})\n",
+                    set.operand
+                ));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::I32,
+                })
+            }
+            "joinset_generic_take_done" => {
+                let set = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing joinset".into()))?;
+                let value = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {value} = call i64 @saq_joinset_generic_take_done(i64 {})\n",
+                    set.operand
+                ));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::U64,
+                })
+            }
+            "joinset_generic_select_done" => {
+                let set = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing joinset".into()))?;
+                let value = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {value} = call i64 @saq_joinset_generic_select_done(i64 {})\n",
+                    set.operand
+                ));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::U64,
+                })
+            }
+            "joinset_generic_free" => {
+                let set = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing joinset".into()))?;
+                self.out.push_str(&format!(
+                    "  call void @saq_joinset_generic_free(i64 {})\n",
+                    set.operand
+                ));
+                Ok(Value::unit())
+            }
+            "task_is_done" => {
+                let task = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing task handle".into()))?;
+                let done = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {done} = call i32 @saq_task_is_done(ptr {})\n",
+                    task.operand
+                ));
+                let value = self.new_temp();
+                self.out
+                    .push_str(&format!("  {value} = icmp ne i32 {done}, 0\n"));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::Bool,
+                })
+            }
             "yield_now" => Ok(Value::unit()),
             "executor_workers" | "executor_pending" | "executor_dropped" | "executor_shutdown" => {
                 let value = self.new_temp();
@@ -3960,6 +5220,1259 @@ entry:
                     operand: value,
                     ty: Ty::I32,
                 })
+            }
+            "mutex_i32_new" => {
+                let value = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing mutex value".into()))?;
+                let handle = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {handle} = call i64 @saq_mutex_i32_new(i32 {})\n",
+                    value.operand
+                ));
+                Ok(Value {
+                    operand: handle,
+                    ty: Ty::U64,
+                })
+            }
+            "mutex_i32_try_lock" | "mutex_i32_lock" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing mutex handle".into()))?;
+                let symbol = if name == "mutex_i32_try_lock" {
+                    "saq_mutex_i32_try_lock"
+                } else {
+                    "saq_mutex_i32_lock"
+                };
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @{symbol}(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "mutex_i32_unlock" | "mutex_i32_free" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing mutex handle".into()))?;
+                let symbol = if name == "mutex_i32_unlock" {
+                    "saq_mutex_i32_unlock"
+                } else {
+                    "saq_mutex_i32_free"
+                };
+                self.out
+                    .push_str(&format!("  call void @{symbol}(i64 {})\n", handle.operand));
+                Ok(Value::unit())
+            }
+            "mutex_i32_get" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing mutex handle".into()))?;
+                let value = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {value} = call i32 @saq_mutex_i32_get(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::I32,
+                })
+            }
+            "mutex_i32_set" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing mutex handle".into()))?;
+                let value = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing mutex value".into()))?;
+                self.out.push_str(&format!(
+                    "  call void @saq_mutex_i32_set(i64 {}, i32 {})\n",
+                    handle.operand, value.operand
+                ));
+                Ok(Value::unit())
+            }
+            "bcast_generic_new" => {
+                let value = self.new_temp();
+                self.out
+                    .push_str(&format!("  {value} = call i64 @saq_bcast_generic_new()\n"));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::U64,
+                })
+            }
+            "bcast_generic_subscribe" => {
+                let hub = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing broadcast hub".into()))?;
+                let value = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {value} = call i64 @saq_bcast_generic_subscribe(i64 {})\n",
+                    hub.operand
+                ));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::U64,
+                })
+            }
+            "bcast_generic_send" => {
+                let hub = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing broadcast hub".into()))?;
+                let value = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing broadcast value".into()))?;
+                let value_ty = value.ty.clone();
+                let llvm_ty = self.llvm_ty(&value_ty)?;
+                let (size, _) = type_size_align(self.program, &value_ty)?;
+                let slot = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {slot} = alloca {llvm_ty}\n  store {llvm_ty} {}, ptr {slot}\n",
+                    value.operand
+                ));
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_bcast_generic_send(i64 {}, ptr {slot}, i64 {size})\n",
+                    hub.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "bcast_generic_try_recv_into" => {
+                let rx = values.first().ok_or_else(|| {
+                    CodegenError::Unsupported("missing broadcast receiver".into())
+                })?;
+                let out = values.get(1).ok_or_else(|| {
+                    CodegenError::Unsupported("missing broadcast destination".into())
+                })?;
+                let element = match &out.ty {
+                    Ty::Ref { inner, .. } => inner.as_ref().clone(),
+                    other => {
+                        return Err(CodegenError::Unsupported(format!(
+                            "broadcast destination is not a reference: {}",
+                            other.display()
+                        )))
+                    }
+                };
+                let (size, _) = type_size_align(self.program, &element)?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_bcast_generic_try_recv(i64 {}, ptr {}, i64 {size})\n",
+                    rx.operand, out.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "bcast_generic_close" | "bcast_generic_free_hub" | "bcast_generic_free_rx" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing broadcast handle".into()))?;
+                let symbol = match name {
+                    "bcast_generic_close" => "saq_bcast_generic_close",
+                    "bcast_generic_free_hub" => "saq_bcast_generic_free_hub",
+                    _ => "saq_bcast_generic_free_rx",
+                };
+                self.out
+                    .push_str(&format!("  call void @{symbol}(i64 {})\n", handle.operand));
+                Ok(Value::unit())
+            }
+            "bcast_generic_send_owned" => {
+                let hub = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing broadcast hub".into()))?;
+                let value = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing broadcast value".into()))?;
+                let drop_glue = values
+                    .get(2)
+                    .ok_or_else(|| CodegenError::Unsupported("missing broadcast drop".into()))?;
+                let clone_glue = values
+                    .get(3)
+                    .ok_or_else(|| CodegenError::Unsupported("missing broadcast clone".into()))?;
+                let value_ty = value.ty.clone();
+                let llvm_ty = self.llvm_ty(&value_ty)?;
+                let (size, _) = type_size_align(self.program, &value_ty)?;
+                let slot = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {slot} = alloca {llvm_ty}\n  store {llvm_ty} {}, ptr {slot}\n",
+                    value.operand
+                ));
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_bcast_generic_send_owned(i64 {}, ptr {slot}, i64 {size}, i64 {}, i64 {})\n",
+                    hub.operand, drop_glue.operand, clone_glue.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "watch_generic_new_owned" => {
+                let value = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing watch value".into()))?;
+                let drop_glue = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing watch drop".into()))?;
+                let clone_glue = values
+                    .get(2)
+                    .ok_or_else(|| CodegenError::Unsupported("missing watch clone".into()))?;
+                let (value_ptr, value_ty) = match &value.ty {
+                    Ty::Ref { inner, .. } => (value.operand.clone(), inner.as_ref().clone()),
+                    other => {
+                        let llvm_ty = self.llvm_ty(other)?;
+                        let slot = self.new_temp();
+                        self.out.push_str(&format!(
+                            "  {slot} = alloca {llvm_ty}\n  store {llvm_ty} {}, ptr {slot}\n",
+                            value.operand
+                        ));
+                        (slot, other.clone())
+                    }
+                };
+                let (size, _) = type_size_align(self.program, &value_ty)?;
+                let handle = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {handle} = call i64 @saq_watch_generic_new_owned(ptr {value_ptr}, i64 {size}, i64 {}, i64 {})\n",
+                    drop_glue.operand, clone_glue.operand
+                ));
+                Ok(Value {
+                    operand: handle,
+                    ty: Ty::U64,
+                })
+            }
+            "watch_generic_send_owned" => {
+                let hub = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing watch hub".into()))?;
+                let value = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing watch value".into()))?;
+                let drop_glue = values
+                    .get(2)
+                    .ok_or_else(|| CodegenError::Unsupported("missing watch drop".into()))?;
+                let clone_glue = values
+                    .get(3)
+                    .ok_or_else(|| CodegenError::Unsupported("missing watch clone".into()))?;
+                let value_ty = value.ty.clone();
+                let llvm_ty = self.llvm_ty(&value_ty)?;
+                let (size, _) = type_size_align(self.program, &value_ty)?;
+                let slot = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {slot} = alloca {llvm_ty}\n  store {llvm_ty} {}, ptr {slot}\n",
+                    value.operand
+                ));
+                self.out.push_str(&format!(
+                    "  call void @saq_watch_generic_send_owned(i64 {}, ptr {slot}, i64 {size}, i64 {}, i64 {})\n",
+                    hub.operand, drop_glue.operand, clone_glue.operand
+                ));
+                Ok(Value::unit())
+            }
+            "watch_generic_new" => {
+                let value = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing watch value".into()))?;
+                let (value_ptr, value_ty) = match &value.ty {
+                    Ty::Ref { inner, .. } => (value.operand.clone(), inner.as_ref().clone()),
+                    other => {
+                        let llvm_ty = self.llvm_ty(other)?;
+                        let slot = self.new_temp();
+                        self.out.push_str(&format!(
+                            "  {slot} = alloca {llvm_ty}\n  store {llvm_ty} {}, ptr {slot}\n",
+                            value.operand
+                        ));
+                        (slot, other.clone())
+                    }
+                };
+                let (size, _) = type_size_align(self.program, &value_ty)?;
+                let handle = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {handle} = call i64 @saq_watch_generic_new(ptr {value_ptr}, i64 {size})\n"
+                ));
+                Ok(Value {
+                    operand: handle,
+                    ty: Ty::U64,
+                })
+            }
+            "watch_generic_subscribe" => {
+                let hub = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing watch hub".into()))?;
+                let value = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {value} = call i64 @saq_watch_generic_subscribe(i64 {})\n",
+                    hub.operand
+                ));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::U64,
+                })
+            }
+            "watch_generic_send" => {
+                let hub = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing watch hub".into()))?;
+                let value = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing watch value".into()))?;
+                let value_ty = value.ty.clone();
+                let llvm_ty = self.llvm_ty(&value_ty)?;
+                let (size, _) = type_size_align(self.program, &value_ty)?;
+                let slot = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {slot} = alloca {llvm_ty}\n  store {llvm_ty} {}, ptr {slot}\n",
+                    value.operand
+                ));
+                self.out.push_str(&format!(
+                    "  call void @saq_watch_generic_send(i64 {}, ptr {slot}, i64 {size})\n",
+                    hub.operand
+                ));
+                Ok(Value::unit())
+            }
+            "watch_generic_try_recv_into" => {
+                let rx = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing watch receiver".into()))?;
+                let out = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing watch destination".into()))?;
+                let element = match &out.ty {
+                    Ty::Ref { inner, .. } => inner.as_ref().clone(),
+                    other => {
+                        return Err(CodegenError::Unsupported(format!(
+                            "watch destination is not a reference: {}",
+                            other.display()
+                        )))
+                    }
+                };
+                let (size, _) = type_size_align(self.program, &element)?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_watch_generic_try_recv(i64 {}, ptr {}, i64 {size})\n",
+                    rx.operand, out.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "watch_generic_close" | "watch_generic_free_hub" | "watch_generic_free_rx" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing watch handle".into()))?;
+                let symbol = match name {
+                    "watch_generic_close" => "saq_watch_generic_close",
+                    "watch_generic_free_hub" => "saq_watch_generic_free_hub",
+                    _ => "saq_watch_generic_free_rx",
+                };
+                self.out
+                    .push_str(&format!("  call void @{symbol}(i64 {})\n", handle.operand));
+                Ok(Value::unit())
+            }
+            "mutex_generic_new" => {
+                let value = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing mutex value".into()))?;
+                let (value_ptr, value_ty) = match &value.ty {
+                    Ty::Ref { inner, .. } => (value.operand.clone(), inner.as_ref().clone()),
+                    other => {
+                        let llvm_ty = self.llvm_ty(other)?;
+                        let slot = self.new_temp();
+                        self.out.push_str(&format!(
+                            "  {slot} = alloca {llvm_ty}\n  store {llvm_ty} {}, ptr {slot}\n",
+                            value.operand
+                        ));
+                        (slot, other.clone())
+                    }
+                };
+                let (size, _) = type_size_align(self.program, &value_ty)?;
+                let handle = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {handle} = call i64 @saq_mutex_generic_new(ptr {value_ptr}, i64 {size})\n"
+                ));
+                Ok(Value {
+                    operand: handle,
+                    ty: Ty::U64,
+                })
+            }
+            "mutex_generic_try_lock" | "mutex_generic_lock_blocking" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing mutex handle".into()))?;
+                let symbol = if name == "mutex_generic_try_lock" {
+                    "saq_mutex_generic_try_lock"
+                } else {
+                    "saq_mutex_generic_lock"
+                };
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @{symbol}(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "mutex_generic_unlock" | "mutex_generic_free" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing mutex handle".into()))?;
+                let symbol = if name == "mutex_generic_unlock" {
+                    "saq_mutex_generic_unlock"
+                } else {
+                    "saq_mutex_generic_free"
+                };
+                self.out
+                    .push_str(&format!("  call void @{symbol}(i64 {})\n", handle.operand));
+                Ok(Value::unit())
+            }
+            "mutex_generic_get_into" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing mutex handle".into()))?;
+                let out = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing mutex destination".into()))?;
+                let element = match &out.ty {
+                    Ty::Ref { inner, .. } => inner.as_ref().clone(),
+                    other => {
+                        return Err(CodegenError::Unsupported(format!(
+                            "mutex destination is not a reference: {}",
+                            other.display()
+                        )))
+                    }
+                };
+                let (size, _) = type_size_align(self.program, &element)?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_mutex_generic_get_into(i64 {}, ptr {}, i64 {size})\n",
+                    handle.operand, out.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "mutex_generic_set" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing mutex handle".into()))?;
+                let value = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing mutex value".into()))?;
+                let value_ty = value.ty.clone();
+                let llvm_ty = self.llvm_ty(&value_ty)?;
+                let (size, _) = type_size_align(self.program, &value_ty)?;
+                let slot = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {slot} = alloca {llvm_ty}\n  store {llvm_ty} {}, ptr {slot}\n",
+                    value.operand
+                ));
+                self.out.push_str(&format!(
+                    "  call i32 @saq_mutex_generic_set(i64 {}, ptr {slot}, i64 {size})\n",
+                    handle.operand
+                ));
+                Ok(Value::unit())
+            }
+            "mutex_generic_new_owned" => {
+                let value = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing mutex value".into()))?;
+                let drop_glue = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing mutex drop".into()))?;
+                let clone_glue = values
+                    .get(2)
+                    .ok_or_else(|| CodegenError::Unsupported("missing mutex clone".into()))?;
+                let (value_ptr, value_ty) = match &value.ty {
+                    Ty::Ref { inner, .. } => (value.operand.clone(), inner.as_ref().clone()),
+                    other => {
+                        let llvm_ty = self.llvm_ty(other)?;
+                        let slot = self.new_temp();
+                        self.out.push_str(&format!(
+                            "  {slot} = alloca {llvm_ty}\n  store {llvm_ty} {}, ptr {slot}\n",
+                            value.operand
+                        ));
+                        (slot, other.clone())
+                    }
+                };
+                let (size, _) = type_size_align(self.program, &value_ty)?;
+                let handle = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {handle} = call i64 @saq_mutex_generic_new_owned(ptr {value_ptr}, i64 {size}, i64 {}, i64 {})\n",
+                    drop_glue.operand, clone_glue.operand
+                ));
+                Ok(Value {
+                    operand: handle,
+                    ty: Ty::U64,
+                })
+            }
+            "mutex_generic_set_owned" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing mutex handle".into()))?;
+                let value = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing mutex value".into()))?;
+                let drop_glue = values
+                    .get(2)
+                    .ok_or_else(|| CodegenError::Unsupported("missing mutex drop".into()))?;
+                let value_ty = value.ty.clone();
+                let llvm_ty = self.llvm_ty(&value_ty)?;
+                let (size, _) = type_size_align(self.program, &value_ty)?;
+                let slot = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {slot} = alloca {llvm_ty}\n  store {llvm_ty} {}, ptr {slot}\n",
+                    value.operand
+                ));
+                self.out.push_str(&format!(
+                    "  call i32 @saq_mutex_generic_set_owned(i64 {}, ptr {slot}, i64 {size}, i64 {})\n",
+                    handle.operand, drop_glue.operand
+                ));
+                Ok(Value::unit())
+            }
+            "rwlock_generic_new_owned" => {
+                let value = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing rwlock value".into()))?;
+                let drop_glue = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing rwlock drop".into()))?;
+                let clone_glue = values
+                    .get(2)
+                    .ok_or_else(|| CodegenError::Unsupported("missing rwlock clone".into()))?;
+                let (value_ptr, value_ty) = match &value.ty {
+                    Ty::Ref { inner, .. } => (value.operand.clone(), inner.as_ref().clone()),
+                    other => {
+                        let llvm_ty = self.llvm_ty(other)?;
+                        let slot = self.new_temp();
+                        self.out.push_str(&format!(
+                            "  {slot} = alloca {llvm_ty}\n  store {llvm_ty} {}, ptr {slot}\n",
+                            value.operand
+                        ));
+                        (slot, other.clone())
+                    }
+                };
+                let (size, _) = type_size_align(self.program, &value_ty)?;
+                let handle = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {handle} = call i64 @saq_rwlock_generic_new_owned(ptr {value_ptr}, i64 {size}, i64 {}, i64 {})\n",
+                    drop_glue.operand, clone_glue.operand
+                ));
+                Ok(Value {
+                    operand: handle,
+                    ty: Ty::U64,
+                })
+            }
+            "rwlock_generic_set_owned" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing rwlock handle".into()))?;
+                let value = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing rwlock value".into()))?;
+                let drop_glue = values
+                    .get(2)
+                    .ok_or_else(|| CodegenError::Unsupported("missing rwlock drop".into()))?;
+                let value_ty = value.ty.clone();
+                let llvm_ty = self.llvm_ty(&value_ty)?;
+                let (size, _) = type_size_align(self.program, &value_ty)?;
+                let slot = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {slot} = alloca {llvm_ty}\n  store {llvm_ty} {}, ptr {slot}\n",
+                    value.operand
+                ));
+                self.out.push_str(&format!(
+                    "  call i32 @saq_rwlock_generic_set_owned(i64 {}, ptr {slot}, i64 {size}, i64 {})\n",
+                    handle.operand, drop_glue.operand
+                ));
+                Ok(Value::unit())
+            }
+            "rwlock_generic_new" => {
+                let value = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing rwlock value".into()))?;
+                let (value_ptr, value_ty) = match &value.ty {
+                    Ty::Ref { inner, .. } => (value.operand.clone(), inner.as_ref().clone()),
+                    other => {
+                        let llvm_ty = self.llvm_ty(other)?;
+                        let slot = self.new_temp();
+                        self.out.push_str(&format!(
+                            "  {slot} = alloca {llvm_ty}\n  store {llvm_ty} {}, ptr {slot}\n",
+                            value.operand
+                        ));
+                        (slot, other.clone())
+                    }
+                };
+                let (size, _) = type_size_align(self.program, &value_ty)?;
+                let handle = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {handle} = call i64 @saq_rwlock_generic_new(ptr {value_ptr}, i64 {size})\n"
+                ));
+                Ok(Value {
+                    operand: handle,
+                    ty: Ty::U64,
+                })
+            }
+            "rwlock_generic_try_read_lock" | "rwlock_generic_try_write_lock" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing rwlock handle".into()))?;
+                let symbol = if name == "rwlock_generic_try_read_lock" {
+                    "saq_rwlock_generic_try_read_lock"
+                } else {
+                    "saq_rwlock_generic_try_write_lock"
+                };
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @{symbol}(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "rwlock_generic_unlock" | "rwlock_generic_free" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing rwlock handle".into()))?;
+                let symbol = if name == "rwlock_generic_unlock" {
+                    "saq_rwlock_generic_unlock"
+                } else {
+                    "saq_rwlock_generic_free"
+                };
+                self.out
+                    .push_str(&format!("  call void @{symbol}(i64 {})\n", handle.operand));
+                Ok(Value::unit())
+            }
+            "rwlock_generic_get_into" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing rwlock handle".into()))?;
+                let out = values.get(1).ok_or_else(|| {
+                    CodegenError::Unsupported("missing rwlock destination".into())
+                })?;
+                let element = match &out.ty {
+                    Ty::Ref { inner, .. } => inner.as_ref().clone(),
+                    other => {
+                        return Err(CodegenError::Unsupported(format!(
+                            "rwlock destination is not a reference: {}",
+                            other.display()
+                        )))
+                    }
+                };
+                let (size, _) = type_size_align(self.program, &element)?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_rwlock_generic_get_into(i64 {}, ptr {}, i64 {size})\n",
+                    handle.operand, out.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "rwlock_generic_set" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing rwlock handle".into()))?;
+                let value = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing rwlock value".into()))?;
+                let value_ty = value.ty.clone();
+                let llvm_ty = self.llvm_ty(&value_ty)?;
+                let (size, _) = type_size_align(self.program, &value_ty)?;
+                let slot = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {slot} = alloca {llvm_ty}\n  store {llvm_ty} {}, ptr {slot}\n",
+                    value.operand
+                ));
+                self.out.push_str(&format!(
+                    "  call i32 @saq_rwlock_generic_set(i64 {}, ptr {slot}, i64 {size})\n",
+                    handle.operand
+                ));
+                Ok(Value::unit())
+            }
+            "mpsc_new" => {
+                let value = self.new_temp();
+                self.out
+                    .push_str(&format!("  {value} = call i64 @saq_mpsc_new()\n"));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::U64,
+                })
+            }
+            "mpsc_send" => {
+                let channel = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing mpsc handle".into()))?;
+                let value = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing mpsc value".into()))?;
+                let value_ty = value.ty.clone();
+                let llvm_ty = self.llvm_ty(&value_ty)?;
+                let (size, _) = type_size_align(self.program, &value_ty)?;
+                let slot = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {slot} = alloca {llvm_ty}\n  store {llvm_ty} {}, ptr {slot}\n",
+                    value.operand
+                ));
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_mpsc_send(i64 {}, ptr {slot}, i64 {size}, i64 0)\n",
+                    channel.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "mpsc_send_owned" => {
+                let channel = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing mpsc handle".into()))?;
+                let value = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing mpsc value".into()))?;
+                let drop_glue = values
+                    .get(2)
+                    .ok_or_else(|| CodegenError::Unsupported("missing mpsc drop glue".into()))?;
+                let value_ty = value.ty.clone();
+                let llvm_ty = self.llvm_ty(&value_ty)?;
+                let (size, _) = type_size_align(self.program, &value_ty)?;
+                let slot = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {slot} = alloca {llvm_ty}\n  store {llvm_ty} {}, ptr {slot}\n",
+                    value.operand
+                ));
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_mpsc_send(i64 {}, ptr {slot}, i64 {size}, i64 {})\n",
+                    channel.operand, drop_glue.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "drop_glue_for" => {
+                let value = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing drop value".into()))?;
+                let ty = match &value.ty {
+                    Ty::Ref { inner, .. } => inner.as_ref().clone(),
+                    other => other.clone(),
+                };
+                match self.drop_callback(&ty)? {
+                    Some(symbol) => {
+                        let bits = self.new_temp();
+                        self.out
+                            .push_str(&format!("  {bits} = ptrtoint ptr @{symbol} to i64\n"));
+                        Ok(Value {
+                            operand: bits,
+                            ty: Ty::U64,
+                        })
+                    }
+                    None => Ok(Value {
+                        operand: "0".to_string(),
+                        ty: Ty::U64,
+                    }),
+                }
+            }
+            "clone_glue_for" => {
+                let value = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing clone value".into()))?;
+                let ty = match &value.ty {
+                    Ty::Ref { inner, .. } => inner.as_ref().clone(),
+                    other => other.clone(),
+                };
+                match self.clone_callback(&ty)? {
+                    Some(symbol) => {
+                        let bits = self.new_temp();
+                        self.out
+                            .push_str(&format!("  {bits} = ptrtoint ptr @{symbol} to i64\n"));
+                        Ok(Value {
+                            operand: bits,
+                            ty: Ty::U64,
+                        })
+                    }
+                    None => Ok(Value {
+                        operand: "0".to_string(),
+                        ty: Ty::U64,
+                    }),
+                }
+            }
+            "mpsc_try_recv_into" => {
+                let channel = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing mpsc handle".into()))?;
+                let out = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing mpsc destination".into()))?;
+                let element = match &out.ty {
+                    Ty::Ref { inner, .. } => inner.as_ref().clone(),
+                    other => {
+                        return Err(CodegenError::Unsupported(format!(
+                            "mpsc destination is not a reference: {}",
+                            other.display()
+                        )))
+                    }
+                };
+                let (size, _) = type_size_align(self.program, &element)?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_mpsc_try_recv(i64 {}, ptr {}, i64 {size})\n",
+                    channel.operand, out.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "mpsc_close" | "mpsc_free" => {
+                let channel = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing mpsc handle".into()))?;
+                let symbol = if name == "mpsc_close" {
+                    "saq_mpsc_close"
+                } else {
+                    "saq_mpsc_free"
+                };
+                self.out
+                    .push_str(&format!("  call void @{symbol}(i64 {})\n", channel.operand));
+                Ok(Value::unit())
+            }
+            "oneshot_i32_new" => {
+                let value = self.new_temp();
+                self.out
+                    .push_str(&format!("  {value} = call i64 @saq_oneshot_i32_new()\n"));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::U64,
+                })
+            }
+            "oneshot_i32_send" => {
+                let slot = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing oneshot handle".into()))?;
+                let value = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing oneshot value".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_oneshot_i32_send(i64 {}, i32 {})\n",
+                    slot.operand, value.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "oneshot_i32_try_recv" => {
+                let slot = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing oneshot handle".into()))?;
+                let value = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {value} = call i64 @saq_oneshot_i32_try_recv(i64 {})\n",
+                    slot.operand
+                ));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::I64,
+                })
+            }
+            "oneshot_i32_close" | "oneshot_i32_free" => {
+                let slot = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing oneshot handle".into()))?;
+                let symbol = if name == "oneshot_i32_close" {
+                    "saq_oneshot_i32_close"
+                } else {
+                    "saq_oneshot_i32_free"
+                };
+                self.out
+                    .push_str(&format!("  call void @{symbol}(i64 {})\n", slot.operand));
+                Ok(Value::unit())
+            }
+            "bcast_i32_new" => {
+                let value = self.new_temp();
+                self.out
+                    .push_str(&format!("  {value} = call i64 @saq_bcast_i32_new()\n"));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::U64,
+                })
+            }
+            "bcast_i32_subscribe" => {
+                let hub = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing broadcast hub".into()))?;
+                let value = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {value} = call i64 @saq_bcast_i32_subscribe(i64 {})\n",
+                    hub.operand
+                ));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::U64,
+                })
+            }
+            "bcast_i32_send" => {
+                let hub = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing broadcast hub".into()))?;
+                let value = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing broadcast value".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_bcast_i32_send(i64 {}, i32 {})\n",
+                    hub.operand, value.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "bcast_i32_try_recv" => {
+                let rx = values.first().ok_or_else(|| {
+                    CodegenError::Unsupported("missing broadcast receiver".into())
+                })?;
+                let value = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {value} = call i64 @saq_bcast_i32_try_recv(i64 {})\n",
+                    rx.operand
+                ));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::I64,
+                })
+            }
+            "bcast_i32_close" | "bcast_i32_free_hub" | "bcast_i32_free_rx" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing broadcast handle".into()))?;
+                let symbol = match name {
+                    "bcast_i32_close" => "saq_bcast_i32_close",
+                    "bcast_i32_free_hub" => "saq_bcast_i32_free_hub",
+                    _ => "saq_bcast_i32_free_rx",
+                };
+                self.out
+                    .push_str(&format!("  call void @{symbol}(i64 {})\n", handle.operand));
+                Ok(Value::unit())
+            }
+            "watch_i32_new" => {
+                let value = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing watch value".into()))?;
+                let handle = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {handle} = call i64 @saq_watch_i32_new(i32 {})\n",
+                    value.operand
+                ));
+                Ok(Value {
+                    operand: handle,
+                    ty: Ty::U64,
+                })
+            }
+            "watch_i32_subscribe" => {
+                let hub = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing watch hub".into()))?;
+                let value = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {value} = call i64 @saq_watch_i32_subscribe(i64 {})\n",
+                    hub.operand
+                ));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::U64,
+                })
+            }
+            "watch_i32_send" => {
+                let hub = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing watch hub".into()))?;
+                let value = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing watch value".into()))?;
+                self.out.push_str(&format!(
+                    "  call void @saq_watch_i32_send(i64 {}, i32 {})\n",
+                    hub.operand, value.operand
+                ));
+                Ok(Value::unit())
+            }
+            "watch_i32_try_recv" => {
+                let rx = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing watch receiver".into()))?;
+                let value = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {value} = call i64 @saq_watch_i32_try_recv(i64 {})\n",
+                    rx.operand
+                ));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::I64,
+                })
+            }
+            "watch_i32_close" | "watch_i32_free_hub" | "watch_i32_free_rx" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing watch handle".into()))?;
+                let symbol = match name {
+                    "watch_i32_close" => "saq_watch_i32_close",
+                    "watch_i32_free_hub" => "saq_watch_i32_free_hub",
+                    _ => "saq_watch_i32_free_rx",
+                };
+                self.out
+                    .push_str(&format!("  call void @{symbol}(i64 {})\n", handle.operand));
+                Ok(Value::unit())
+            }
+            "rwlock_i32_new" => {
+                let value = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing rwlock value".into()))?;
+                let handle = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {handle} = call i64 @saq_rwlock_i32_new(i32 {})\n",
+                    value.operand
+                ));
+                Ok(Value {
+                    operand: handle,
+                    ty: Ty::U64,
+                })
+            }
+            "rwlock_i32_try_read_lock" | "rwlock_i32_try_write_lock" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing rwlock handle".into()))?;
+                let symbol = if name == "rwlock_i32_try_read_lock" {
+                    "saq_rwlock_i32_try_read_lock"
+                } else {
+                    "saq_rwlock_i32_try_write_lock"
+                };
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @{symbol}(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "rwlock_i32_unlock" | "rwlock_i32_free" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing rwlock handle".into()))?;
+                let symbol = if name == "rwlock_i32_unlock" {
+                    "saq_rwlock_i32_unlock"
+                } else {
+                    "saq_rwlock_i32_free"
+                };
+                self.out
+                    .push_str(&format!("  call void @{symbol}(i64 {})\n", handle.operand));
+                Ok(Value::unit())
+            }
+            "rwlock_i32_get" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing rwlock handle".into()))?;
+                let value = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {value} = call i32 @saq_rwlock_i32_get(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::I32,
+                })
+            }
+            "rwlock_i32_set" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing rwlock handle".into()))?;
+                let value = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing rwlock value".into()))?;
+                self.out.push_str(&format!(
+                    "  call void @saq_rwlock_i32_set(i64 {}, i32 {})\n",
+                    handle.operand, value.operand
+                ));
+                Ok(Value::unit())
+            }
+            "semaphore_new" => {
+                let count = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing semaphore count".into()))?;
+                let handle = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {handle} = call i64 @saq_semaphore_new(i64 {})\n",
+                    count.operand
+                ));
+                Ok(Value {
+                    operand: handle,
+                    ty: Ty::U64,
+                })
+            }
+            "semaphore_try_acquire" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing semaphore handle".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_semaphore_try_acquire(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "semaphore_release" | "semaphore_free" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing semaphore handle".into()))?;
+                let symbol = if name == "semaphore_release" {
+                    "saq_semaphore_release"
+                } else {
+                    "saq_semaphore_free"
+                };
+                self.out
+                    .push_str(&format!("  call void @{symbol}(i64 {})\n", handle.operand));
+                Ok(Value::unit())
+            }
+            "semaphore_available" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing semaphore handle".into()))?;
+                let value = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {value} = call i64 @saq_semaphore_available(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::I64,
+                })
+            }
+            "semaphore_i32_new" => {
+                let count = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing semaphore count".into()))?;
+                let handle = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {handle} = call i64 @saq_semaphore_i32_new(i32 {})\n",
+                    count.operand
+                ));
+                Ok(Value {
+                    operand: handle,
+                    ty: Ty::U64,
+                })
+            }
+            "semaphore_i32_try_acquire" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing semaphore handle".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_semaphore_i32_try_acquire(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "semaphore_i32_release" | "semaphore_i32_free" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing semaphore handle".into()))?;
+                let symbol = if name == "semaphore_i32_release" {
+                    "saq_semaphore_i32_release"
+                } else {
+                    "saq_semaphore_i32_free"
+                };
+                self.out
+                    .push_str(&format!("  call void @{symbol}(i64 {})\n", handle.operand));
+                Ok(Value::unit())
+            }
+            "semaphore_i32_count" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing semaphore handle".into()))?;
+                let value = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {value} = call i32 @saq_semaphore_i32_count(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::I32,
+                })
+            }
+            "mpsc_i32_new" => {
+                let value = self.new_temp();
+                self.out
+                    .push_str(&format!("  {value} = call i64 @saq_mpsc_i32_new()\n"));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::U64,
+                })
+            }
+            "mpsc_i32_send" => {
+                let channel = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing channel handle".into()))?;
+                let value = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing channel value".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_mpsc_i32_send(i64 {}, i32 {})\n",
+                    channel.operand, value.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "mpsc_i32_try_recv" => {
+                let channel = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing channel handle".into()))?;
+                let value = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {value} = call i64 @saq_mpsc_i32_try_recv(i64 {})\n",
+                    channel.operand
+                ));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::I64,
+                })
+            }
+            "mpsc_i32_close" | "mpsc_i32_free" => {
+                let channel = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing channel handle".into()))?;
+                let symbol = if name == "mpsc_i32_close" {
+                    "saq_mpsc_i32_close"
+                } else {
+                    "saq_mpsc_i32_free"
+                };
+                self.out
+                    .push_str(&format!("  call void @{symbol}(i64 {})\n", channel.operand));
+                Ok(Value::unit())
             }
             "assert" => {
                 let value = values
@@ -6074,6 +8587,7 @@ fn substitute_ty(ty: &Ty, substitution: &BTreeMap<String, Ty>) -> Ty {
             mutable: *mutable,
             inner: Box::new(substitute_ty(inner, substitution)),
         },
+        Ty::Task(inner) => Ty::Task(Box::new(substitute_ty(inner, substitution))),
         Ty::Fn { params, ret } => Ty::Fn {
             params: params
                 .iter()
@@ -6143,6 +8657,9 @@ fn unify_ir_pattern(pattern: &Ty, actual: &Ty, substitution: &mut BTreeMap<Strin
                 inner: actual_inner,
             },
         ) if expected == actual_mut => unify_ir_pattern(expected_inner, actual_inner, substitution),
+        (Ty::Task(expected_inner), Ty::Task(actual_inner)) => {
+            unify_ir_pattern(expected_inner, actual_inner, substitution);
+        }
         (Ty::Generic(expected, expected_args), Ty::Generic(actual, actual_args))
             if expected == actual && expected_args.len() == actual_args.len() =>
         {

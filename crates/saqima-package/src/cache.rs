@@ -19,7 +19,7 @@ use saqima_common::{hash_bytes, hash_canonical_json, ContentHash};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::resolver::{RegistryIndex, RegistryPackage};
+use crate::resolver::{RegistryArtifact, RegistryIndex, RegistryPackage};
 use crate::{Lockfile, Manifest, PackageError};
 
 const CACHE_SCHEMA: u32 = 1;
@@ -255,6 +255,52 @@ impl PackageCache {
     }
 }
 
+/// Which declared artifacts a vendor bundle should download. Source-like
+/// artifacts (source/interface/metadata/smi) are always kept when
+/// `source_only` is set; otherwise a host/optimization filter narrows the
+/// binary/object set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VendorArtifactPolicy {
+    pub source_only: bool,
+    pub target: Option<String>,
+    pub optimization: Option<String>,
+}
+
+impl VendorArtifactPolicy {
+    pub fn includes(&self, artifact: &RegistryArtifact) -> bool {
+        if self.source_only {
+            return artifact_is_source_like(&artifact.kind);
+        }
+        if artifact_is_source_like(&artifact.kind) {
+            return true;
+        }
+        if let Some(target) = &self.target {
+            let target_matches = artifact.target == *target
+                || artifact.target == "native"
+                || artifact.target == "host";
+            if !target_matches {
+                return false;
+            }
+        }
+        if let Some(optimization) = &self.optimization {
+            if !optimization.is_empty()
+                && artifact.optimization != *optimization
+                && artifact.optimization != "default"
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn artifact_is_source_like(kind: &str) -> bool {
+    matches!(
+        kind.to_ascii_lowercase().as_str(),
+        "source" | "interface" | "metadata" | "smi"
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VendorReport {
     pub schema: u32,
@@ -350,10 +396,11 @@ pub fn vendor_packages(
         require_signatures,
         &BTreeMap::new(),
         false,
+        &VendorArtifactPolicy::default(),
     )
 }
 
-/// Vendor signed metadata plus declared binary/object artifacts. Every declared
+/// Vendor signed metadata plus declared binary/object artifacts. Every selected
 /// artifact must be present in `blobs`; bytes are verified before writing.
 pub fn vendor_packages_with_blobs(
     cache: &PackageCache,
@@ -363,6 +410,27 @@ pub fn vendor_packages_with_blobs(
     require_signatures: bool,
     blobs: &BTreeMap<ContentHash, Vec<u8>>,
 ) -> Result<VendorReport, PackageError> {
+    vendor_packages_with_blobs_filtered(
+        cache,
+        lockfile,
+        registry,
+        output,
+        require_signatures,
+        blobs,
+        &VendorArtifactPolicy::default(),
+    )
+}
+
+/// Vendor signed metadata plus only the artifacts selected by `policy`.
+pub fn vendor_packages_with_blobs_filtered(
+    cache: &PackageCache,
+    lockfile: &Lockfile,
+    registry: &RegistryIndex,
+    output: impl AsRef<Path>,
+    require_signatures: bool,
+    blobs: &BTreeMap<ContentHash, Vec<u8>>,
+    policy: &VendorArtifactPolicy,
+) -> Result<VendorReport, PackageError> {
     vendor_packages_inner(
         cache,
         lockfile,
@@ -371,6 +439,7 @@ pub fn vendor_packages_with_blobs(
         require_signatures,
         blobs,
         true,
+        policy,
     )
 }
 
@@ -383,6 +452,7 @@ fn vendor_packages_inner(
     require_signatures: bool,
     blobs: &BTreeMap<ContentHash, Vec<u8>>,
     require_blobs: bool,
+    policy: &VendorArtifactPolicy,
 ) -> Result<VendorReport, PackageError> {
     lockfile.validate()?;
     registry.validate()?;
@@ -443,7 +513,7 @@ fn vendor_packages_inner(
             .map_err(|error| PackageError::Cache(error.to_string()))?;
         write_atomic(&path, &bytes)?;
         source_files += write_package_sources(output, package)?;
-        artifacts += write_package_artifacts(output, package, blobs, require_blobs)?;
+        artifacts += write_package_artifacts(output, package, blobs, require_blobs, policy)?;
     }
     let report = VendorReport {
         schema: VENDOR_SCHEMA,
@@ -503,6 +573,7 @@ fn write_package_artifacts(
     package: &RegistryPackage,
     blobs: &BTreeMap<ContentHash, Vec<u8>>,
     require_blobs: bool,
+    policy: &VendorArtifactPolicy,
 ) -> Result<usize, PackageError> {
     let base = output
         .join("packages")
@@ -510,6 +581,9 @@ fn write_package_artifacts(
         .join("artifacts");
     let mut written = 0;
     for artifact in &package.artifacts {
+        if !policy.includes(artifact) {
+            continue;
+        }
         let Some(bytes) = blobs.get(&artifact.content_hash) else {
             if require_blobs {
                 return Err(PackageError::Cache(format!(
@@ -855,6 +929,94 @@ mod tests {
             &BTreeMap::new(),
         );
         assert!(missing.is_err());
+    }
+
+    #[test]
+    fn vendor_policy_filters_artifacts_by_platform_and_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = PackageCache::open(dir.path().join("cache")).unwrap();
+        let mut registry = signed_registry(&signer());
+        let host_bytes = b"host object";
+        let other_bytes = b"other object";
+        let interface_bytes = b"interface";
+        let host_hash = ContentHash::new(hash_bytes(host_bytes));
+        let other_hash = ContentHash::new(hash_bytes(other_bytes));
+        let interface_hash = ContentHash::new(hash_bytes(interface_bytes));
+        let math = registry
+            .packages
+            .iter_mut()
+            .find(|package| package.name == "math")
+            .unwrap();
+        math.artifacts.push(crate::RegistryArtifact {
+            kind: "object".to_string(),
+            target: "host".to_string(),
+            abi: "1.0".to_string(),
+            optimization: "release".to_string(),
+            content_hash: host_hash,
+        });
+        math.artifacts.push(crate::RegistryArtifact {
+            kind: "object".to_string(),
+            target: "aarch64-unknown-linux-gnu".to_string(),
+            abi: "1.0".to_string(),
+            optimization: "release".to_string(),
+            content_hash: other_hash,
+        });
+        math.artifacts.push(crate::RegistryArtifact {
+            kind: "interface".to_string(),
+            target: "any".to_string(),
+            abi: "1.0".to_string(),
+            optimization: "default".to_string(),
+            content_hash: interface_hash,
+        });
+        signer().sign_package(math).unwrap();
+        let lockfile = crate::resolve_manifest(&manifest(), &registry).unwrap();
+        let blobs = BTreeMap::from([
+            (host_hash, host_bytes.to_vec()),
+            (other_hash, other_bytes.to_vec()),
+            (interface_hash, interface_bytes.to_vec()),
+        ]);
+
+        let host_output = dir.path().join("host-vendor");
+        let host_policy = VendorArtifactPolicy {
+            source_only: false,
+            target: Some("host".to_string()),
+            optimization: None,
+        };
+        let report = vendor_packages_with_blobs_filtered(
+            &cache,
+            &lockfile,
+            &registry,
+            &host_output,
+            true,
+            &blobs,
+            &host_policy,
+        )
+        .unwrap();
+        assert_eq!(report.artifacts, 2);
+        let artifacts = host_output.join("packages/math-1.2.0/artifacts");
+        assert!(artifacts.join(host_hash.to_hex()).is_file());
+        assert!(artifacts.join(interface_hash.to_hex()).is_file());
+        assert!(!artifacts.join(other_hash.to_hex()).exists());
+
+        let source_output = dir.path().join("source-vendor");
+        let source_policy = VendorArtifactPolicy {
+            source_only: true,
+            ..VendorArtifactPolicy::default()
+        };
+        let report = vendor_packages_with_blobs_filtered(
+            &cache,
+            &lockfile,
+            &registry,
+            &source_output,
+            true,
+            &blobs,
+            &source_policy,
+        )
+        .unwrap();
+        assert_eq!(report.artifacts, 1);
+        let artifacts = source_output.join("packages/math-1.2.0/artifacts");
+        assert!(artifacts.join(interface_hash.to_hex()).is_file());
+        assert!(!artifacts.join(host_hash.to_hex()).exists());
     }
 
     #[test]

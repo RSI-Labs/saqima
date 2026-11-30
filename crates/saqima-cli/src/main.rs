@@ -14,6 +14,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use saqima_build::{ActionCache, ActionKind, ActionSpec};
 use saqima_client::{
     wait_for_action_artifact, ClientConfig, GlobalManager, HttpGlobalManager, LocalCache,
+    PackagePrepareOptions,
 };
 use saqima_codegen_llvm::{
     compile_ir_text_to_executable, CodegenBackend, CodegenOptions, OptLevel, StubBackend,
@@ -22,20 +23,23 @@ use saqima_common::{
     hash_bytes, hash_canonical_json, ActionPriority, ActionRequirements, ContentHash,
     WorkerResources,
 };
-use saqima_db::ClientKind;
+use saqima_db::{now_unix, ArtifactVariantRecord, ClientKind};
 use saqima_dbg::{DebugBuildOptions, DebugSession};
 use saqima_doc::generate as generate_docs;
 use saqima_driver::{debug_map_from_program, Compiler, CompilerFingerprint, Project, ThinLtoIndex};
 use saqima_format::format_source;
 use saqima_lint::{line_column, lint_source_with, LintOptions};
 use saqima_package::{
-    resolve_manifest, vendor_packages, vendor_packages_with_blobs, Lockfile, Manifest,
-    PackageCache, PackageGraph, PackageSigner, RegistryIndex, VendorBundle,
+    resolve_manifest, vendor_packages, vendor_packages_with_blobs_filtered, Lockfile, Manifest,
+    PackageCache, PackageGraph, PackageSigner, RegistryIndex, VendorArtifactPolicy, VendorBundle,
 };
 use saqima_query::QueryDatabase;
-use saqima_server::ServerConfig;
+use saqima_server::{DownloadStrategy, ServerConfig};
 use saqima_test::{discover_tests, run_path, TestOptions};
-use saqima_worker::{detect_hostname, detect_pressure, detect_resources, Sandbox, SandboxConfig};
+use saqima_worker::{
+    detect_hostname, detect_pressure, detect_resources, run_child_cancellable, CancellationToken,
+    Sandbox, SandboxConfig,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -46,6 +50,16 @@ use saqima_worker::{detect_hostname, detect_pressure, detect_resources, Sandbox,
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+/// Offline project dependency options for build/run.
+#[derive(Debug, Clone)]
+struct DependencyBuildOptions {
+    offline: bool,
+    lockfile: Option<PathBuf>,
+    vendor: Option<PathBuf>,
+    package_cache: PathBuf,
+    require_signature: bool,
 }
 
 /// Scheduler admission requirements for remote actions.
@@ -60,6 +74,9 @@ struct RemoteRequirementsArgs {
     /// Minimum worker memory in MiB.
     #[arg(long, default_value_t = 0)]
     min_memory_mb: u64,
+    /// Maximum compiler threads the action may use (0 = worker default).
+    #[arg(long, default_value_t = 0)]
+    max_threads: u32,
     /// Require a worker that executes actions in a sandbox.
     #[arg(long)]
     require_sandbox: bool,
@@ -78,6 +95,7 @@ impl RemoteRequirementsArgs {
             min_cpus: self.min_cpus,
             min_memory_mb: self.min_memory_mb,
             sandbox: self.require_sandbox,
+            max_threads: self.max_threads,
         };
         requirements.normalize();
         if requirements.sandbox && requirements.min_memory_mb == 0 {
@@ -161,6 +179,21 @@ enum Command {
         root: PathBuf,
         #[arg(long)]
         query_db: Option<PathBuf>,
+        /// Build a project offline from a lockfile and local package cache.
+        #[arg(long)]
+        offline: bool,
+        /// Lockfile to use for an offline build (defaults to <project>/saqima.lock).
+        #[arg(long)]
+        lockfile: Option<PathBuf>,
+        /// Signed vendor directory produced by `saq package vendor`.
+        #[arg(long)]
+        vendor: Option<PathBuf>,
+        /// Persistent package metadata cache used by offline builds.
+        #[arg(long, default_value = ".saqima/package-cache")]
+        package_cache: PathBuf,
+        /// Require signatures when reading a vendor bundle offline.
+        #[arg(long)]
+        require_signature: bool,
         #[command(flatten)]
         requirements: RemoteRequirementsArgs,
     },
@@ -173,6 +206,21 @@ enum Command {
         thin_lto: bool,
         #[arg(long)]
         query_db: Option<PathBuf>,
+        /// Build a project offline from a lockfile and local package cache.
+        #[arg(long)]
+        offline: bool,
+        /// Lockfile to use for an offline build (defaults to <project>/saqima.lock).
+        #[arg(long)]
+        lockfile: Option<PathBuf>,
+        /// Signed vendor directory produced by `saq package vendor`.
+        #[arg(long)]
+        vendor: Option<PathBuf>,
+        /// Persistent package metadata cache used by offline builds.
+        #[arg(long, default_value = ".saqima/package-cache")]
+        package_cache: PathBuf,
+        /// Require signatures when reading a vendor bundle offline.
+        #[arg(long)]
+        require_signature: bool,
         #[command(flatten)]
         requirements: RemoteRequirementsArgs,
         #[arg(last = true)]
@@ -339,9 +387,43 @@ enum Command {
         /// Grace before suspect clients lose their references.
         #[arg(long)]
         suspect_grace: Option<i64>,
+        /// Default optimization profile when a package reference omits one.
+        #[arg(long)]
+        default_optimization: Option<String>,
         /// Maximum CAS bytes; GC purges trash until the limit holds.
         #[arg(long)]
         max_cache_bytes: Option<u64>,
+        /// Soft/high/hard GC watermarks as percentages of max_cache_bytes.
+        #[arg(long)]
+        cache_soft_watermark: Option<u8>,
+        #[arg(long)]
+        cache_high_watermark: Option<u8>,
+        #[arg(long)]
+        cache_hard_watermark: Option<u8>,
+        /// Per-client reachable byte quota.
+        #[arg(long)]
+        per_client_bytes: Option<u64>,
+        /// Per-client reachable artifact-count quota.
+        #[arg(long)]
+        per_client_artifacts: Option<u64>,
+        /// Maximum accepted artifact body size in bytes.
+        #[arg(long)]
+        max_artifact_bytes: Option<u64>,
+        /// Package artifact download strategy: source_only, host_platform, all.
+        #[arg(long)]
+        download_strategy: Option<String>,
+        /// HTTP(S) webhook notified when monitor warnings appear or clear.
+        #[arg(long)]
+        alert_webhook: Option<String>,
+        /// Periodic reconciliation/GC interval in seconds (0 disables).
+        #[arg(long)]
+        maintenance_interval: Option<i64>,
+        /// Disable pin roots; pinned-but-unreferenced data becomes collectable.
+        #[arg(long)]
+        no_pins: bool,
+        /// Disable the trash window and delete unreferenced artifacts directly.
+        #[arg(long)]
+        no_trash: bool,
         /// Write manager logs to this file.
         #[arg(long)]
         log_file: Option<PathBuf>,
@@ -511,9 +593,34 @@ enum ClientCommand {
         kind: ClientKindArg,
         #[arg(long)]
         endpoint: Option<String>,
+        /// Mark the client as running on the manager host.
+        #[arg(long)]
+        same_host: bool,
+        /// Do not expose an inbound endpoint (remote clients).
+        #[arg(long)]
+        outbound_only: bool,
+        /// none, docker, nsjail or seatbelt.
+        #[arg(long)]
+        sandbox: Option<String>,
+        /// Host-to-client path mapping, repeatable: --mount HOST:CLIENT.
+        #[arg(long = "mount")]
+        mounted_paths: Vec<String>,
     },
-    /// Renew a client lease.
+    /// Renew a client lease, optionally as a foreground heartbeat loop.
     Heartbeat {
+        #[arg(long, default_value = "http://127.0.0.1:7878")]
+        server: String,
+        #[arg(long)]
+        client_id: String,
+        /// Keep renewing until the process is stopped.
+        #[arg(long)]
+        watch: bool,
+        /// Heartbeat interval in seconds (default 30).
+        #[arg(long)]
+        interval: Option<u64>,
+    },
+    /// Explicitly release a client lease and all of its roots.
+    Remove {
         #[arg(long, default_value = "http://127.0.0.1:7878")]
         server: String,
         #[arg(long)]
@@ -535,6 +642,52 @@ enum ClientCommand {
         source_hash: Option<String>,
         #[arg(long)]
         interface_hash: Option<String>,
+        /// Compiled binary digest the client wants kept available.
+        #[arg(long)]
+        binary_hash: Option<String>,
+        /// Binary target triple (defaults to the host).
+        #[arg(long)]
+        target: Option<String>,
+        /// Binary optimization profile (defaults to `default`).
+        #[arg(long)]
+        optimization: Option<String>,
+        /// Compiler fingerprint that produced the binary (defaults to current).
+        #[arg(long)]
+        compiler_version: Option<String>,
+        /// Module ABI version of the binary (defaults to the current ABI).
+        #[arg(long)]
+        abi_version: Option<u32>,
+        /// Action key that produces the binary when it is missing.
+        #[arg(long)]
+        action_key: Option<String>,
+    },
+    /// Ask the manager to prepare a package binary, queueing a build if needed.
+    PackagePrepare {
+        #[arg(long, default_value = "http://127.0.0.1:7878")]
+        server: String,
+        #[arg(long)]
+        client_id: String,
+        #[arg(long)]
+        package: String,
+        #[arg(long)]
+        version: String,
+        /// Worker ActionSpec JSON; required when the binary is absent.
+        #[arg(long)]
+        payload: Option<String>,
+        /// Registry HTTP endpoint to fetch declared artifacts from.
+        #[arg(long)]
+        registry_url: Option<String>,
+        /// source_only, host_platform or all.
+        #[arg(long)]
+        download_strategy: Option<String>,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        optimization: Option<String>,
+        #[arg(long)]
+        priority: Option<String>,
+        #[arg(long)]
+        callback_url: Option<String>,
     },
     /// Remove a package dependency report.
     PackageRemove {
@@ -683,6 +836,15 @@ enum PackageCommand {
         /// Download declared binary/object artifacts from this registry.
         #[arg(long)]
         registry_url: Option<String>,
+        /// Artifact download strategy: source_only, host_platform, all.
+        #[arg(long, default_value = "all")]
+        download_strategy: String,
+        /// Target triple for host_platform filtering; defaults to the local host.
+        #[arg(long)]
+        target: Option<String>,
+        /// Only vendor this optimization profile (all profiles when omitted).
+        #[arg(long)]
+        optimization: Option<String>,
     },
     /// Select the best declared artifact for a target and optimization profile.
     Artifacts {
@@ -818,8 +980,13 @@ async fn main() -> Result<()> {
             remote,
             root,
             query_db,
+            offline,
+            lockfile,
+            vendor,
+            package_cache,
+            require_signature,
             requirements,
-        } => run_build(
+        } => run_build_with_dependencies(
             &path,
             &optimization,
             thin_lto,
@@ -835,15 +1002,27 @@ async fn main() -> Result<()> {
             &root,
             query_db.as_deref(),
             &[],
+            &DependencyBuildOptions {
+                offline,
+                lockfile,
+                vendor,
+                package_cache,
+                require_signature,
+            },
         ),
         Command::Run {
             path,
             optimization,
             thin_lto,
             query_db,
+            offline,
+            lockfile,
+            vendor,
+            package_cache,
+            require_signature,
             requirements,
             args,
-        } => run_build(
+        } => run_build_with_dependencies(
             &path,
             &optimization,
             thin_lto,
@@ -859,6 +1038,13 @@ async fn main() -> Result<()> {
             &PathBuf::from(".saqima/cache"),
             query_db.as_deref(),
             &args,
+            &DependencyBuildOptions {
+                offline,
+                lockfile,
+                vendor,
+                package_cache,
+                require_signature,
+            },
         ),
         Command::Interface {
             path,
@@ -955,7 +1141,19 @@ async fn main() -> Result<()> {
             enforce_pressure,
             no_enforce_pressure,
             suspect_grace,
+            default_optimization,
             max_cache_bytes,
+            cache_soft_watermark,
+            cache_high_watermark,
+            cache_hard_watermark,
+            per_client_bytes,
+            per_client_artifacts,
+            max_artifact_bytes,
+            download_strategy,
+            alert_webhook,
+            maintenance_interval,
+            no_pins,
+            no_trash,
             log_file,
             max_log_bytes,
         } => {
@@ -994,8 +1192,48 @@ async fn main() -> Result<()> {
             if let Some(value) = suspect_grace {
                 config.suspect_grace_secs = value;
             }
+            if let Some(value) = default_optimization {
+                config.default_optimization = value;
+            }
             if let Some(value) = max_cache_bytes {
                 config.max_cache_bytes = Some(value);
+            }
+            if let Some(value) = cache_soft_watermark {
+                config.cache_soft_watermark_percent = value;
+            }
+            if let Some(value) = cache_high_watermark {
+                config.cache_high_watermark_percent = value;
+            }
+            if let Some(value) = cache_hard_watermark {
+                config.cache_hard_watermark_percent = value;
+            }
+            if let Some(value) = per_client_bytes {
+                config.per_client_byte_quota = Some(value);
+            }
+            if let Some(value) = per_client_artifacts {
+                config.per_client_artifact_quota = Some(value);
+            }
+            if let Some(value) = max_artifact_bytes {
+                config.max_artifact_bytes = Some(value);
+            }
+            if let Some(value) = download_strategy {
+                config.download_strategy = DownloadStrategy::parse(&value).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "invalid --download-strategy `{value}` (source_only, host_platform, all)"
+                    )
+                })?;
+            }
+            if let Some(value) = alert_webhook {
+                config.alert_webhook = Some(value);
+            }
+            if let Some(value) = maintenance_interval {
+                config.maintenance_interval_secs = value;
+            }
+            if no_pins {
+                config.pins_enabled = false;
+            }
+            if no_trash {
+                config.trash_enabled = false;
             }
             if let Some(value) = log_file {
                 config.log_file = Some(value);
@@ -1380,6 +1618,7 @@ fn run_project_build(
     root: &std::path::Path,
     query_db: Option<&std::path::Path>,
     program_args: &[String],
+    server: Option<&str>,
 ) -> Result<()> {
     let project = Project::load(path)?;
     let check = match query_db {
@@ -1411,46 +1650,139 @@ fn run_project_build(
         .map(PathBuf::from)
         .unwrap_or_else(|| default_output_path(path));
     let project_key = project_action_key(&check, optimization, &options);
-    let action_cache = ActionCache::new(root.join("project-build"))?;
-    let cached = if options.debug_info {
-        None
-    } else {
-        action_cache.get(&project_key)
-    };
-    if let Some(cached) = cached {
-        std::fs::copy(&cached, &executable).with_context(|| {
-            format!(
-                "restoring cached project {} -> {}",
-                cached.display(),
-                executable.display()
-            )
-        })?;
-        make_executable(&executable)?;
-        println!("project cache: hit ({})", cached.display());
-    } else {
-        let module_cache = root.join("project-modules");
-        let codegen = project.build_checked_cached(&check, &executable, &options, &module_cache)?;
-        action_cache.put_file(&project_key, &executable)?;
-        println!("project cache: miss");
-        println!(
-            "module codegen: ir reused={} emitted={} objects reused={} compiled={}",
-            codegen.ir_reused.len(),
-            codegen.ir_emitted.len(),
-            codegen.objects_reused.len(),
-            codegen.objects_compiled.len()
-        );
-        println!(
-            "project link: mode={} reused={} changed={} bundled={} bundle_reused={} key={}",
-            codegen.link_mode,
-            codegen.link_reused,
-            codegen.changed_modules.len(),
-            codegen.bundled_modules.len(),
-            codegen.bundle_reused,
-            codegen
-                .link_key
-                .map(|key| key.to_hex())
-                .unwrap_or_else(|| "<none>".to_string())
-        );
+    let server_key = format!("project:{}", project_key.to_hex());
+    let mut server_client: Option<(HttpGlobalManager, String)> = None;
+    let mut restored_from_server = false;
+    if let Some(server_url) = server {
+        let manager = HttpGlobalManager::new(server_url);
+        let config = ClientConfig::new(manager.base_url().to_string(), client_root_path(path));
+        match manager.register(&config) {
+            Ok(registration) => {
+                println!("server: {}", manager.base_url());
+                println!("client: {}", registration.client_id);
+                keep_client_lease_alive(
+                    &manager,
+                    &registration.client_id,
+                    registration.lease_expires_at,
+                );
+                match manager.find_artifact_by_action_key(&server_key, "binary") {
+                    Ok(Some(metadata)) => {
+                        let hash = ContentHash::from_hex(&metadata.content_hash)
+                            .map_err(|error| anyhow::anyhow!("invalid artifact hash: {error}"))?;
+                        match manager.get_artifact(&hash) {
+                            Ok(bytes) => {
+                                std::fs::write(&executable, &bytes)?;
+                                make_executable(&executable)?;
+                                if let Err(error) = manager.add_lease(
+                                    &registration.client_id,
+                                    &format!("binary:{}", metadata.content_hash),
+                                    3_600,
+                                ) {
+                                    eprintln!("server lease could not be created: {error}");
+                                }
+                                println!("server cache: hit ({})", metadata.content_hash);
+                                restored_from_server = true;
+                            }
+                            Err(error) => {
+                                eprintln!("server cache entry could not be fetched: {error}");
+                            }
+                        }
+                    }
+                    Ok(None) => println!("server cache: miss"),
+                    Err(error) => eprintln!("server cache lookup failed: {error}"),
+                }
+                server_client = Some((manager, registration.client_id));
+            }
+            Err(error) => {
+                eprintln!(
+                    "server unavailable ({error}); building the project locally without shared cache"
+                );
+            }
+        }
+    }
+    if !restored_from_server {
+        let action_cache = ActionCache::new(root.join("project-build"))?;
+        let cached = if options.debug_info {
+            None
+        } else {
+            action_cache.get(&project_key)
+        };
+        if let Some(cached) = cached {
+            std::fs::copy(&cached, &executable).with_context(|| {
+                format!(
+                    "restoring cached project {} -> {}",
+                    cached.display(),
+                    executable.display()
+                )
+            })?;
+            make_executable(&executable)?;
+            println!("project cache: hit ({})", cached.display());
+        } else {
+            let module_cache = root.join("project-modules");
+            let codegen =
+                project.build_checked_cached(&check, &executable, &options, &module_cache)?;
+            action_cache.put_file(&project_key, &executable)?;
+            println!("project cache: miss");
+            println!(
+                "module codegen: ir reused={} emitted={} objects reused={} compiled={}",
+                codegen.ir_reused.len(),
+                codegen.ir_emitted.len(),
+                codegen.objects_reused.len(),
+                codegen.objects_compiled.len()
+            );
+            println!(
+                "project link: mode={} reused={} changed={} bundled={} bundle_reused={} key={}",
+                codegen.link_mode,
+                codegen.link_reused,
+                codegen.changed_modules.len(),
+                codegen.bundled_modules.len(),
+                codegen.bundle_reused,
+                codegen
+                    .link_key
+                    .map(|key| key.to_hex())
+                    .unwrap_or_else(|| "<none>".to_string())
+            );
+        }
+        if let Some((manager, client_id)) = &server_client {
+            match (|| -> Result<()> {
+                let bytes = std::fs::read(&executable)
+                    .with_context(|| format!("reading {}", executable.display()))?;
+                let hash = ContentHash::new(hash_bytes(&bytes));
+                let fingerprint = CompilerFingerprint::current();
+                let mut variant = ArtifactVariantRecord::new(hash.to_hex(), "binary", now_unix());
+                variant.target = fingerprint.target.triple.clone();
+                variant.optimization = optimization.to_string();
+                variant.compiler_version = fingerprint.as_string();
+                variant.abi_version = saqima_common::MODULE_ABI_VERSION;
+                variant.action_key = Some(server_key.clone());
+                manager.put_artifact_with_variant(
+                    &hash,
+                    &bytes,
+                    "binary",
+                    0,
+                    Some(&server_key),
+                    &variant,
+                )?;
+                manager.add_lease(client_id, &format!("binary:{hash}"), 3_600)?;
+                for module in &check.modules {
+                    if let Ok(source) = std::fs::read(&module.path) {
+                        let source_hash = ContentHash::new(hash_bytes(&source));
+                        manager.add_client_module(
+                            client_id,
+                            &module.name,
+                            &source_hash.to_hex(),
+                            Some(&module.interface_hash.to_hex()),
+                            None,
+                        )?;
+                    }
+                }
+                println!("server artifact: binary:{hash}");
+                Ok(())
+            })() {
+                Ok(()) => {}
+                Err(error) => eprintln!("server publish failed (local build kept): {error}"),
+            }
+        }
     }
 
     println!("project: {}", path.display());
@@ -1490,8 +1822,6 @@ fn project_action_key(
     for module in &check.modules {
         bytes.extend_from_slice(module.name.as_bytes());
         bytes.push(0);
-        bytes.extend_from_slice(module.path.display().to_string().as_bytes());
-        bytes.push(0);
         bytes.extend_from_slice(module.interface_hash.as_bytes());
         bytes.push(0);
         // Trait supertraits, FFI declarations and private bodies are not all in
@@ -1519,6 +1849,269 @@ fn project_action_key(
     }
     bytes.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
     ContentHash::new(hash_bytes(&bytes))
+}
+
+/// Native clients register a repository root, not a single source file, so the
+/// manager can reconcile the whole workspace during maintenance.
+fn client_root_path(path: &std::path::Path) -> PathBuf {
+    let root = if path.is_dir() {
+        path.to_path_buf()
+    } else {
+        path.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_path_buf()
+    };
+    root.canonicalize().unwrap_or(root)
+}
+
+/// Report the module and its artifact hashes to the manager. This turns the
+/// build into a durable reference, not just an anonymous client registration.
+fn report_module_reference(
+    manager: &HttpGlobalManager,
+    client_id: &str,
+    module: &str,
+    source_hash: &ContentHash,
+    interface_hash: &ContentHash,
+    binary_hash: Option<&str>,
+) {
+    if let Err(error) = manager.add_client_module(
+        client_id,
+        module,
+        &source_hash.to_hex(),
+        Some(&interface_hash.to_hex()),
+        binary_hash,
+    ) {
+        eprintln!("server module reference could not be reported: {error}");
+    }
+}
+
+/// Keep a build client's lease alive while the command runs. Builds can take
+/// longer than the default one-hour lease; without this the server would treat
+/// the still-running build as suspect and release its roots.
+fn keep_client_lease_alive(manager: &HttpGlobalManager, client_id: &str, lease_expires_at: i64) {
+    let interval = (lease_expires_at.saturating_sub(now_unix()).max(60) / 3).max(10) as u64;
+    let manager = manager.clone();
+    let client_id = client_id.to_string();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(interval));
+        if manager.heartbeat(&client_id).is_err() {
+            // The manager may be restarting. Keep trying; the build process
+            // itself is the authority on when this thread should stop.
+            std::thread::sleep(Duration::from_secs(30));
+        }
+    });
+}
+
+/// Materialize a project plus its locked dependency sources into a temporary
+/// staging directory, then let the normal project compiler discover all
+/// modules without touching the network.
+fn stage_offline_project(
+    project: &std::path::Path,
+    dependencies: &DependencyBuildOptions,
+) -> Result<tempfile::TempDir> {
+    let manifest_path = project.join("saqima.toml");
+    if !manifest_path.is_file() {
+        anyhow::bail!("offline project build requires {}", manifest_path.display());
+    }
+    if dependencies.vendor.is_some() && dependencies.lockfile.is_some() {
+        anyhow::bail!("use either --vendor (which carries its own lockfile) or --lockfile");
+    }
+    let manifest = Manifest::load(&manifest_path)?;
+    let mut packages = std::collections::BTreeMap::new();
+    if let Some(vendor) = &dependencies.vendor {
+        let bundle = VendorBundle::load(vendor, dependencies.require_signature)?;
+        PackageGraph::from_lockfile(&manifest, &bundle.lockfile)?;
+        for locked in &bundle.lockfile.packages {
+            let package = bundle
+                .index
+                .package(&locked.name, &locked.version)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "vendored package `{} {}` is missing from the vendor index",
+                        locked.name,
+                        locked.version
+                    )
+                })?;
+            packages.insert(
+                format!("{}-{}", package.name, package.version),
+                package.source_files.clone(),
+            );
+        }
+        println!(
+            "offline vendor: {} (packages={}, signed={}, artifacts={})",
+            vendor.display(),
+            bundle.report.packages,
+            bundle.report.signed_packages,
+            bundle.report.artifacts
+        );
+    } else {
+        let lockfile_path = dependencies
+            .lockfile
+            .clone()
+            .unwrap_or_else(|| project.join("saqima.lock"));
+        if !lockfile_path.is_file() {
+            anyhow::bail!(
+                "offline build requires a lockfile ({} is missing) or --vendor",
+                lockfile_path.display()
+            );
+        }
+        let lockfile = Lockfile::parse(&std::fs::read_to_string(&lockfile_path)?)?;
+        PackageGraph::from_lockfile(&manifest, &lockfile)?;
+        let cache = PackageCache::open(&dependencies.package_cache)?;
+        for locked in &lockfile.packages {
+            let package = cache.load_package(&locked.name, &locked.version)?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "offline and missing package metadata for `{} {}`; run `saq package vendor` or resolve with a package cache first",
+                    locked.name,
+                    locked.version
+                )
+            })?;
+            packages.insert(
+                format!("{}-{}", package.name, package.version),
+                package.source_files.clone(),
+            );
+        }
+        println!(
+            "offline lockfile: {} (packages={})",
+            lockfile_path.display(),
+            lockfile.packages.len()
+        );
+    }
+
+    let staging = tempfile::tempdir()?;
+    copy_project_sources(project, staging.path())?;
+    let mut files = 0usize;
+    for (package, sources) in &packages {
+        if sources.is_empty() {
+            eprintln!("offline package `{package}` has no embedded source files");
+            continue;
+        }
+        for (relative, text) in sources {
+            let relative = std::path::Path::new(relative);
+            if relative.is_absolute()
+                || relative
+                    .components()
+                    .any(|component| !matches!(component, std::path::Component::Normal(_)))
+            {
+                anyhow::bail!(
+                    "offline package `{package}` contains an unsafe source path `{}`",
+                    relative.display()
+                );
+            }
+            let target = staging.path().join("vendor").join(package).join(relative);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&target, text)?;
+            files += 1;
+        }
+    }
+    println!(
+        "offline dependencies: {} package(s), {} source file(s)",
+        packages.len(),
+        files
+    );
+    Ok(staging)
+}
+
+fn copy_project_sources(source: &std::path::Path, destination: &std::path::Path) -> Result<()> {
+    fn ignored(name: &str) -> bool {
+        matches!(
+            name,
+            ".git" | ".hg" | ".svn" | ".saqima" | "target" | "node_modules" | "vendor"
+        )
+    }
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if ignored(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let target = destination.join(name.as_ref());
+        if path.is_dir() {
+            std::fs::create_dir_all(&target)?;
+            copy_project_sources(&path, &target)?;
+        } else if path.is_file() {
+            std::fs::copy(&path, &target)?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_build_with_dependencies(
+    path: &PathBuf,
+    optimization: &str,
+    thin_lto: bool,
+    requirements: &ActionRequirements,
+    priority: ActionPriority,
+    callback_url: Option<&str>,
+    backend: BackendArg,
+    output_path: Option<&std::path::Path>,
+    emit_ir: bool,
+    run: bool,
+    server: Option<&str>,
+    remote: bool,
+    root: &PathBuf,
+    query_db: Option<&std::path::Path>,
+    program_args: &[String],
+    dependencies: &DependencyBuildOptions,
+) -> Result<()> {
+    if !dependencies.offline {
+        if dependencies.lockfile.is_some() || dependencies.vendor.is_some() {
+            anyhow::bail!("--lockfile and --vendor require --offline for build/run");
+        }
+        return run_build(
+            path,
+            optimization,
+            thin_lto,
+            requirements,
+            priority,
+            callback_url,
+            backend,
+            output_path,
+            emit_ir,
+            run,
+            server,
+            remote,
+            root,
+            query_db,
+            program_args,
+        );
+    }
+    if !path.is_dir() {
+        anyhow::bail!("--offline build/run currently requires a project directory");
+    }
+    if server.is_some() || remote {
+        anyhow::bail!("--offline cannot be combined with --server or --remote");
+    }
+    if !matches!(backend, BackendArg::Llvm) {
+        anyhow::bail!("offline project builds require the LLVM backend");
+    }
+    let staged = stage_offline_project(path, dependencies)?;
+    println!(
+        "offline project: {} (staged {})",
+        path.display(),
+        staged.path().display()
+    );
+    let output = output_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_output_path(path));
+    let staged_path = staged.path().to_path_buf();
+    run_project_build(
+        &staged_path,
+        optimization,
+        thin_lto,
+        Some(&output),
+        run,
+        root,
+        query_db,
+        program_args,
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1568,6 +2161,7 @@ fn run_build(
             root,
             query_db,
             program_args,
+            server,
         );
     }
     let compiler = match query_db {
@@ -1669,87 +2263,143 @@ fn run_build(
             let mut server_client: Option<(HttpGlobalManager, String)> = None;
             if let Some(server_url) = server {
                 let manager = HttpGlobalManager::new(server_url);
-                let config = ClientConfig::new(manager.base_url().to_string(), path.clone());
-                let registration = manager.register(&config)?;
-                println!("server: {}", manager.base_url());
-                println!("client: {}", registration.client_id);
-                match manager.find_artifact_by_action_key(&action_key_hex, "binary")? {
-                    Some(metadata) => {
-                        let content = ContentHash::from_hex(&metadata.content_hash)
-                            .map_err(|error| anyhow::anyhow!("invalid artifact hash: {error}"))?;
-                        match manager.get_artifact(&content) {
-                            Ok(bytes) => {
-                                std::fs::write(&executable, &bytes)?;
-                                make_executable(&executable)?;
-                                println!("backend: llvm (clang)");
-                                println!("server cache: hit ({})", metadata.content_hash);
-                                println!("output: {}", executable.display());
-                                if run {
-                                    run_program(&executable, program_args)?;
+                let config =
+                    ClientConfig::new(manager.base_url().to_string(), client_root_path(path));
+                let registration = match manager.register(&config) {
+                    Ok(registration) => Some(registration),
+                    Err(error) if remote => {
+                        return Err(error).context("registering with the global manager");
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "server unavailable ({error}); building locally without shared cache"
+                        );
+                        None
+                    }
+                };
+                if let Some(registration) = registration {
+                    println!("server: {}", manager.base_url());
+                    println!("client: {}", registration.client_id);
+                    keep_client_lease_alive(
+                        &manager,
+                        &registration.client_id,
+                        registration.lease_expires_at,
+                    );
+                    match manager.find_artifact_by_action_key(&action_key_hex, "binary") {
+                        Ok(Some(metadata)) => {
+                            let content =
+                                ContentHash::from_hex(&metadata.content_hash).map_err(|error| {
+                                    anyhow::anyhow!("invalid artifact hash: {error}")
+                                })?;
+                            match manager.get_artifact(&content) {
+                                Ok(bytes) => {
+                                    cache.put(&bytes)?;
+                                    std::fs::write(&executable, &bytes)?;
+                                    make_executable(&executable)?;
+                                    if let Err(error) = manager.add_lease(
+                                        &registration.client_id,
+                                        &format!("binary:{}", metadata.content_hash),
+                                        3_600,
+                                    ) {
+                                        eprintln!("server lease could not be created: {error}");
+                                    }
+                                    report_module_reference(
+                                        &manager,
+                                        &registration.client_id,
+                                        &output.module,
+                                        &source_hash,
+                                        &interface_hash,
+                                        Some(&metadata.content_hash),
+                                    );
+                                    println!("backend: llvm (clang)");
+                                    println!("server cache: hit ({})", metadata.content_hash);
+                                    println!("output: {}", executable.display());
+                                    if run {
+                                        run_program(&executable, program_args)?;
+                                    }
+                                    println!("cache root: {}", cache.store().root().display());
+                                    return Ok(());
                                 }
-                                println!("cache root: {}", cache.store().root().display());
-                                return Ok(());
-                            }
-                            Err(error) => {
-                                eprintln!("server cache entry could not be fetched: {error}");
+                                Err(error) => {
+                                    eprintln!("server cache entry could not be fetched: {error}");
+                                }
                             }
                         }
+                        Ok(None) => println!("server cache: miss"),
+                        Err(error) => {
+                            eprintln!("server cache lookup failed: {error}");
+                        }
                     }
-                    None => println!("server cache: miss"),
-                }
-                if remote {
-                    let source_text = String::from_utf8(source.clone())
-                        .context("remote actions require UTF-8 source")?;
-                    let source_name = path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("source.sqi")
-                        .to_string();
-                    let spec = ActionSpec::binary(
-                        output.module.clone(),
-                        source_name,
-                        source_text,
-                        optimization,
-                        compiler.fingerprint.target.triple.clone(),
-                        compiler.fingerprint.as_string(),
-                    )
-                    .with_requirements(requirements.clone());
-                    manager.queue_action_with_options(
-                        &action_key_hex,
-                        Some(&spec.encode()),
-                        requirements,
-                        priority,
-                        callback_url,
-                    )?;
-                    if requirements.is_empty() {
-                        println!("remote action: queued ({action_key_hex})");
-                    } else {
-                        println!(
-                            "remote action: queued ({action_key_hex}, admission: {})",
-                            describe_requirements(requirements)
+                    if remote {
+                        let source_text = String::from_utf8(source.clone())
+                            .context("remote actions require UTF-8 source")?;
+                        let source_name = path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("source.sqi")
+                            .to_string();
+                        let spec = ActionSpec::binary(
+                            output.module.clone(),
+                            source_name,
+                            source_text,
+                            optimization,
+                            compiler.fingerprint.target.triple.clone(),
+                            compiler.fingerprint.as_string(),
+                        )
+                        .with_requirements(requirements.clone());
+                        manager.queue_action_with_options(
+                            &action_key_hex,
+                            Some(&spec.encode()),
+                            requirements,
+                            priority,
+                            callback_url,
+                        )?;
+                        if requirements.is_empty() {
+                            println!("remote action: queued ({action_key_hex})");
+                        } else {
+                            println!(
+                                "remote action: queued ({action_key_hex}, admission: {})",
+                                describe_requirements(requirements)
+                            );
+                        }
+                        let metadata = wait_for_action_artifact(
+                            &manager,
+                            &action_key_hex,
+                            "binary",
+                            Duration::from_secs(300),
+                        )?;
+                        let content = ContentHash::from_hex(&metadata.content_hash)
+                            .map_err(|error| anyhow::anyhow!("invalid artifact hash: {error}"))?;
+                        let bytes = manager.get_artifact(&content)?;
+                        cache.put(&bytes)?;
+                        std::fs::write(&executable, &bytes)?;
+                        make_executable(&executable)?;
+                        if let Err(error) = manager.add_lease(
+                            &registration.client_id,
+                            &format!("binary:{}", metadata.content_hash),
+                            3_600,
+                        ) {
+                            eprintln!("server lease could not be created: {error}");
+                        }
+                        report_module_reference(
+                            &manager,
+                            &registration.client_id,
+                            &output.module,
+                            &source_hash,
+                            &interface_hash,
+                            Some(&metadata.content_hash),
                         );
+                        println!("remote action: completed ({})", metadata.content_hash);
+                        println!("backend: llvm (clang, remote worker)");
+                        println!("output: {}", executable.display());
+                        if run {
+                            run_program(&executable, program_args)?;
+                        }
+                        println!("cache root: {}", cache.store().root().display());
+                        return Ok(());
                     }
-                    let metadata = wait_for_action_artifact(
-                        &manager,
-                        &action_key_hex,
-                        "binary",
-                        Duration::from_secs(60),
-                    )?;
-                    let content = ContentHash::from_hex(&metadata.content_hash)
-                        .map_err(|error| anyhow::anyhow!("invalid artifact hash: {error}"))?;
-                    let bytes = manager.get_artifact(&content)?;
-                    std::fs::write(&executable, &bytes)?;
-                    make_executable(&executable)?;
-                    println!("remote action: completed ({})", metadata.content_hash);
-                    println!("backend: llvm (clang, remote worker)");
-                    println!("output: {}", executable.display());
-                    if run {
-                        run_program(&executable, program_args)?;
-                    }
-                    println!("cache root: {}", cache.store().root().display());
-                    return Ok(());
+                    server_client = Some((manager, registration.client_id));
                 }
-                server_client = Some((manager, registration.client_id));
             }
 
             let action_cache = ActionCache::new(root.join("build"))?;
@@ -1803,13 +2453,70 @@ fn run_build(
             }
 
             if let Some((manager, client_id)) = &server_client {
-                let bytes = std::fs::read(&executable)
-                    .with_context(|| format!("reading {}", executable.display()))?;
-                let hash = ContentHash::new(hash_bytes(&bytes));
-                manager.put_artifact_with_key(&hash, &bytes, "binary", 0, Some(&action_key_hex))?;
-                let root = manager.add_lease(client_id, &format!("binary:{hash}"), 3_600)?;
-                println!("server artifact: binary:{hash}");
-                println!("server root: {}", root.root_id);
+                match (|| -> Result<()> {
+                    let bytes = std::fs::read(&executable)
+                        .with_context(|| format!("reading {}", executable.display()))?;
+                    let hash = ContentHash::new(hash_bytes(&bytes));
+                    let mut variant =
+                        ArtifactVariantRecord::new(hash.to_hex(), "binary", now_unix());
+                    variant.target = compiler.fingerprint.target.triple.clone();
+                    variant.optimization = optimization.to_string();
+                    variant.compiler_version = compiler.fingerprint.as_string();
+                    variant.abi_version = saqima_common::MODULE_ABI_VERSION;
+                    variant.interface_hash = Some(interface_hash.to_hex());
+                    variant.source_hash = Some(source_hash.to_hex());
+                    variant.action_key = Some(action_key_hex.clone());
+                    manager.put_artifact_with_variant(
+                        &hash,
+                        &bytes,
+                        "binary",
+                        0,
+                        Some(&action_key_hex),
+                        &variant,
+                    )?;
+                    // The binary is the critical object. Root it before
+                    // uploading auxiliary metadata so an auxiliary failure
+                    // cannot leave the result unprotected.
+                    let root = manager.add_lease(client_id, &format!("binary:{hash}"), 3_600)?;
+                    println!("server artifact: binary:{hash}");
+                    println!("server root: {}", root.root_id);
+                    if let Err(error) = (|| -> Result<()> {
+                        // Store the source and interface with the binary so a
+                        // later client can reproduce or inspect the build, and
+                        // record the dependency edges that keep them reachable.
+                        let interface_bytes = interface.to_bytes()?;
+                        let interface_server_hash = ContentHash::new(hash_bytes(&interface_bytes));
+                        manager.put_artifact(&source_hash, &source, "source", 0)?;
+                        manager.put_artifact(
+                            &interface_server_hash,
+                            &interface_bytes,
+                            "interface",
+                            0,
+                        )?;
+                        manager.add_artifact_dependency(
+                            &format!("binary:{hash}"),
+                            &format!("source:{source_hash}"),
+                        )?;
+                        manager.add_artifact_dependency(
+                            &format!("binary:{hash}"),
+                            &format!("interface:{interface_server_hash}"),
+                        )?;
+                        manager.add_client_module(
+                            client_id,
+                            &output.module,
+                            &source_hash.to_hex(),
+                            Some(&interface_hash.to_hex()),
+                            Some(&hash.to_hex()),
+                        )?;
+                        Ok(())
+                    })() {
+                        eprintln!("server metadata publish failed (binary kept): {error}");
+                    }
+                    Ok(())
+                })() {
+                    Ok(()) => {}
+                    Err(error) => eprintln!("server publish failed (local build kept): {error}"),
+                }
             }
 
             if run {
@@ -2229,8 +2936,20 @@ fn run_worker(
     );
     loop {
         let pressure = detect_pressure();
-        let _ = manager.heartbeat_worker_pressure(&worker.worker_id, &pressure);
-        let report = manager.claim_action_report(&worker.worker_id)?;
+        if let Err(error) = manager.heartbeat_worker_pressure(&worker.worker_id, &pressure) {
+            eprintln!("worker heartbeat failed: {error}");
+        }
+        let report = match manager.claim_action_report(&worker.worker_id) {
+            Ok(report) => report,
+            Err(error) if once => {
+                return Err(error).context("claiming a remote action");
+            }
+            Err(error) => {
+                eprintln!("worker claim failed: {error}");
+                std::thread::sleep(Duration::from_millis(poll_ms.max(200)));
+                continue;
+            }
+        };
         for blocked in &report.blocked {
             println!("worker blocked: {}: {}", blocked.action_key, blocked.reason);
         }
@@ -2241,22 +2960,28 @@ fn run_worker(
                     action.action_key, action.attempts
                 );
                 let stop = Arc::new(AtomicBool::new(false));
+                let preempt = CancellationToken::new();
                 let heartbeat = {
                     let manager = manager.clone();
                     let action_key = action.action_key.clone();
                     let worker_id = worker.worker_id.clone();
                     let stop = Arc::clone(&stop);
+                    let preempt = preempt.clone();
                     std::thread::spawn(move || {
                         while !stop.load(Ordering::Relaxed) {
-                            std::thread::sleep(Duration::from_secs(1));
+                            std::thread::sleep(Duration::from_millis(500));
                             if stop.load(Ordering::Relaxed) {
                                 break;
                             }
-                            let _ = manager.heartbeat_action(&action_key, &worker_id);
+                            if let Ok(updated) = manager.heartbeat_action(&action_key, &worker_id) {
+                                if updated.preempt_requested {
+                                    preempt.request();
+                                }
+                            }
                         }
                     })
                 };
-                let outcome = (|| -> Result<ContentHash> {
+                let outcome = (|| -> Result<Option<ContentHash>> {
                     let payload = action
                         .payload
                         .as_deref()
@@ -2275,24 +3000,58 @@ fn run_worker(
                         let config = SandboxConfig::new(sandbox_root, resources.clone())
                             .with_cpu_seconds(cpu_limit_secs)
                             .keep(keep_sandbox);
-                        execute_remote_spec_sandboxed(&spec, &action.action_key, &config)?
+                        execute_remote_spec_sandboxed(&spec, &action.action_key, &config, &preempt)?
                     } else {
-                        execute_remote_spec(&spec)?
+                        execute_remote_spec_process(&spec, &action.action_key, &preempt)?
+                    };
+                    let Some(bytes) = bytes else {
+                        return Ok(None);
                     };
                     let hash = ContentHash::new(hash_bytes(&bytes));
-                    manager.put_artifact_with_key(
+                    let mut variant =
+                        ArtifactVariantRecord::new(hash.to_hex(), "binary", now_unix());
+                    variant.target = spec.target.clone();
+                    variant.optimization = spec.optimization.clone();
+                    variant.compiler_version = spec.compiler_fingerprint.clone();
+                    variant.abi_version = saqima_common::MODULE_ABI_VERSION;
+                    variant.action_key = Some(action.action_key.clone());
+                    manager.put_artifact_with_variant(
                         &hash,
                         &bytes,
                         "binary",
                         0,
                         Some(&action.action_key),
+                        &variant,
                     )?;
-                    Ok(hash)
+                    // Hold a short lease so an aggressive GC cannot reclaim the
+                    // fresh result before the waiting client creates its own
+                    // root that traverses these dependency edges.
+                    if let Err(error) =
+                        manager.add_lease(&worker.worker_id, &format!("binary:{hash}"), 600)
+                    {
+                        eprintln!("worker lease could not be created: {error}");
+                    }
+                    // Remember the exact source the worker consumed and link
+                    // it to the binary for reference-aware GC. This is
+                    // auxiliary: a failure must not discard the binary result.
+                    if let Err(error) = (|| -> Result<()> {
+                        let source_bytes = spec.source.as_bytes();
+                        let source_hash = ContentHash::new(hash_bytes(source_bytes));
+                        manager.put_artifact(&source_hash, source_bytes, "source", 0)?;
+                        manager.add_artifact_dependency(
+                            &format!("binary:{hash}"),
+                            &format!("source:{source_hash}"),
+                        )?;
+                        Ok(())
+                    })() {
+                        eprintln!("worker source metadata publish failed: {error}");
+                    }
+                    Ok(Some(hash))
                 })();
                 stop.store(true, Ordering::Relaxed);
                 let _ = heartbeat.join();
                 match outcome {
-                    Ok(hash) => {
+                    Ok(Some(hash)) => {
                         let done = manager.complete_action(
                             &action.action_key,
                             &worker.worker_id,
@@ -2304,6 +3063,16 @@ fn run_worker(
                         println!(
                             "worker complete: {} ({}) state={}",
                             action.action_key, hash, done.state
+                        );
+                    }
+                    Ok(None) => {
+                        let requeued =
+                            manager.preempt_action(&action.action_key, &worker.worker_id)?;
+                        println!(
+                            "worker preempted: {} (state={}, priority={})",
+                            action.action_key,
+                            requeued.state,
+                            requeued.priority.as_str()
                         );
                     }
                     Err(error) => {
@@ -2348,6 +3117,9 @@ fn describe_requirements(requirements: &ActionRequirements) -> String {
     if requirements.min_memory_mb > 0 {
         parts.push(format!("memory>={}MiB", requirements.min_memory_mb));
     }
+    if requirements.max_threads > 0 {
+        parts.push(format!("threads<={}", requirements.max_threads));
+    }
     if requirements.sandbox {
         parts.push("sandbox".to_string());
     }
@@ -2362,16 +3134,14 @@ fn execute_remote_spec_sandboxed(
     spec: &ActionSpec,
     action_key: &str,
     config: &SandboxConfig,
-) -> Result<Vec<u8>> {
+    preempt: &CancellationToken,
+) -> Result<Option<Vec<u8>>> {
     let sandbox = Sandbox::create(config, action_key)?;
     let payload = sandbox.work_dir().join("action.json");
     std::fs::write(&payload, spec.encode())
         .with_context(|| format!("writing {}", payload.display()))?;
     let output = sandbox.work_dir().join("artifact.bin");
-    let executable = std::env::var_os("SAQ_WORKER_EXECUTABLE")
-        .map(PathBuf::from)
-        .map(Ok)
-        .unwrap_or_else(|| std::env::current_exe().context("resolving the saq executable"))?;
+    let executable = worker_executable()?;
     let mut command = sandbox.command(&executable)?;
     command
         .arg("worker-exec")
@@ -2379,13 +3149,17 @@ fn execute_remote_spec_sandboxed(
         .arg(&payload)
         .arg("--output")
         .arg(&output);
-    let result = command
-        .output()
+    apply_thread_limit(&mut command, &spec.requirements);
+    let result = run_child_cancellable(&mut command, preempt, Duration::from_millis(100))
         .with_context(|| format!("spawning {}", executable.display()))?;
     sandbox.append_log(b"--- worker-exec stdout ---\n");
     sandbox.append_log(&result.stdout);
     sandbox.append_log(b"\n--- worker-exec stderr ---\n");
     sandbox.append_log(&result.stderr);
+    if result.preempted {
+        let _ = sandbox.finish();
+        return Ok(None);
+    }
     if !result.status.success() {
         let tail = sandbox.log_tail(4096);
         let directory = sandbox.preserve();
@@ -2406,13 +3180,98 @@ fn execute_remote_spec_sandboxed(
     if let Some(path) = sandbox.finish()? {
         println!("worker sandbox kept: {}", path.display());
     }
-    Ok(bytes)
+    Ok(Some(bytes))
+}
+
+/// Run a non-sandboxed action in a child process so it can be preempted.
+fn execute_remote_spec_process(
+    spec: &ActionSpec,
+    action_key: &str,
+    preempt: &CancellationToken,
+) -> Result<Option<Vec<u8>>> {
+    let directory = tempfile::tempdir().context("creating worker staging directory")?;
+    let payload = directory.path().join("action.json");
+    std::fs::write(&payload, spec.encode())
+        .with_context(|| format!("writing {}", payload.display()))?;
+    let output = directory.path().join("artifact.bin");
+    let executable = worker_executable()?;
+    let mut command = std::process::Command::new(&executable);
+    command
+        .arg("worker-exec")
+        .arg("--payload")
+        .arg(&payload)
+        .arg("--output")
+        .arg(&output);
+    apply_thread_limit(&mut command, &spec.requirements);
+    let result = run_child_cancellable(&mut command, preempt, Duration::from_millis(100))
+        .with_context(|| format!("spawning {} for {action_key}", executable.display()))?;
+    if result.preempted {
+        return Ok(None);
+    }
+    if !result.status.success() {
+        anyhow::bail!(
+            "worker-exec failed ({}): {}",
+            result.status,
+            String::from_utf8_lossy(&result.stderr).trim()
+        );
+    }
+    let bytes =
+        std::fs::read(&output).with_context(|| format!("reading artifact {}", output.display()))?;
+    Ok(Some(bytes))
+}
+
+fn apply_thread_limit(command: &mut std::process::Command, requirements: &ActionRequirements) {
+    if requirements.max_threads > 0 {
+        let limit = requirements.max_threads.to_string();
+        command.env("SAQ_MAX_THREADS", &limit);
+        command.env("RAYON_NUM_THREADS", &limit);
+        command.env("OMP_NUM_THREADS", &limit);
+    }
+}
+
+fn worker_executable() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("SAQ_WORKER_EXECUTABLE") {
+        return Ok(PathBuf::from(path));
+    }
+    if let Some(path) = std::env::var_os("CARGO_BIN_EXE_saq") {
+        let path = PathBuf::from(path);
+        // In unit tests Cargo may point this at the libtest harness
+        // (`deps/saq-<hash>`), which does not understand `worker-exec`.
+        if path.file_name().and_then(|name| name.to_str()) == Some("saq") && path.is_file() {
+            return Ok(path);
+        }
+    }
+    let current = std::env::current_exe().context("resolving the saq executable")?;
+    // Unit tests run as `target/debug/deps/saq-<hash>`; the real binary is the
+    // sibling `target/debug/saq`. Prefer it so tests exercise the same child
+    // path as production.
+    if current
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .is_some_and(|name| name == "deps")
+    {
+        if let Some(candidate) = current
+            .parent()
+            .and_then(|parent| parent.parent())
+            .map(|parent| parent.join("saq"))
+        {
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Ok(current)
 }
 
 fn run_worker_exec(payload: &std::path::Path, output: &std::path::Path) -> Result<()> {
     let text = std::fs::read_to_string(payload)
         .with_context(|| format!("reading {}", payload.display()))?;
     let spec = ActionSpec::decode(&text)?;
+    if let Ok(millis) = std::env::var("SAQ_WORKER_EXEC_DELAY_MS") {
+        if let Ok(millis) = millis.parse::<u64>() {
+            std::thread::sleep(Duration::from_millis(millis.min(60_000)));
+        }
+    }
     let bytes = execute_remote_spec(&spec)?;
     std::fs::write(output, &bytes).with_context(|| format!("writing {}", output.display()))?;
     println!("worker-exec: {} bytes", bytes.len());
@@ -2422,6 +3281,15 @@ fn run_worker_exec(payload: &std::path::Path, output: &std::path::Path) -> Resul
 fn execute_remote_spec(spec: &ActionSpec) -> Result<Vec<u8>> {
     if !(1..=2).contains(&spec.schema_version) {
         anyhow::bail!("unsupported remote action schema {}", spec.schema_version);
+    }
+    spec.requirements
+        .validate()
+        .map_err(|message| anyhow::anyhow!("invalid action requirements: {message}"))?;
+    if spec.requirements.max_threads > 0 {
+        let limit = spec.requirements.max_threads.to_string();
+        std::env::set_var("SAQ_MAX_THREADS", &limit);
+        std::env::set_var("RAYON_NUM_THREADS", &limit);
+        std::env::set_var("OMP_NUM_THREADS", &limit);
     }
     if spec.output_kind != "binary" {
         anyhow::bail!("unsupported remote output kind `{}`", spec.output_kind);
@@ -2495,23 +3363,67 @@ fn run_client(command: ClientCommand) -> Result<()> {
             path,
             kind,
             endpoint,
+            same_host,
+            outbound_only,
+            sandbox,
+            mounted_paths,
         } => {
             let manager = HttpGlobalManager::new(server);
             let mut config = ClientConfig::new(
                 manager.base_url().to_string(),
                 path.canonicalize().unwrap_or(path),
             )
-            .with_kind(kind.into_db());
+            .with_kind(kind.into_db())
+            .with_outbound_only(outbound_only);
+            if same_host {
+                config = config.with_same_host(true);
+            }
+            if let Some(sandbox) = sandbox {
+                config = config.with_sandbox(sandbox);
+            }
+            for mapping in mounted_paths {
+                let (host_path, client_path) = mapping.split_once(':').ok_or_else(|| {
+                    anyhow::anyhow!("--mount must be HOST_PATH:CLIENT_PATH, got `{mapping}`")
+                })?;
+                if host_path.is_empty() || client_path.is_empty() {
+                    anyhow::bail!("--mount requires non-empty host and client paths");
+                }
+                config = config.with_mount(host_path, client_path);
+            }
             if let Some(endpoint) = endpoint {
                 config = config.with_endpoint(endpoint);
             }
             let registration = manager.register(&config)?;
             println!("{}", serde_json::to_string_pretty(&registration)?);
         }
-        ClientCommand::Heartbeat { server, client_id } => {
+        ClientCommand::Heartbeat {
+            server,
+            client_id,
+            watch,
+            interval,
+        } => {
             let manager = HttpGlobalManager::new(server);
-            let heartbeat = manager.heartbeat(&client_id)?;
-            println!("{}", serde_json::to_string_pretty(&heartbeat)?);
+            if !watch {
+                let heartbeat = manager.heartbeat(&client_id)?;
+                println!("{}", serde_json::to_string_pretty(&heartbeat)?);
+            } else {
+                let interval = Duration::from_secs(interval.unwrap_or(30).max(1));
+                loop {
+                    match manager.heartbeat(&client_id) {
+                        Ok(heartbeat) => println!(
+                            "client {client_id} lease_expires_at={}",
+                            heartbeat.lease_expires_at
+                        ),
+                        Err(error) => eprintln!("heartbeat failed: {error}"),
+                    }
+                    std::thread::sleep(interval);
+                }
+            }
+        }
+        ClientCommand::Remove { server, client_id } => {
+            let manager = HttpGlobalManager::new(server);
+            let removed = manager.remove_client(&client_id)?;
+            println!("removed: {removed}");
         }
         ClientCommand::PackageAdd {
             server,
@@ -2521,17 +3433,67 @@ fn run_client(command: ClientCommand) -> Result<()> {
             source,
             source_hash,
             interface_hash,
+            binary_hash,
+            target,
+            optimization,
+            compiler_version,
+            abi_version,
+            action_key,
         } => {
             let manager = HttpGlobalManager::new(server);
-            let record = manager.add_client_package(
+            let fingerprint = CompilerFingerprint::current();
+            let target = target.unwrap_or_else(|| fingerprint.target.triple.clone());
+            let optimization = optimization.unwrap_or_else(|| "default".to_string());
+            let compiler_version = compiler_version.unwrap_or_else(|| fingerprint.as_string());
+            let record = manager.add_client_package_with_artifacts(
                 &client_id,
                 &package,
                 &version,
                 &source,
                 source_hash.as_deref(),
                 interface_hash.as_deref(),
+                binary_hash.as_deref(),
+                &target,
+                &optimization,
+                &compiler_version,
+                abi_version.unwrap_or(saqima_common::MODULE_ABI_VERSION),
+                action_key.as_deref(),
             )?;
             println!("{}", serde_json::to_string_pretty(&record)?);
+        }
+        ClientCommand::PackagePrepare {
+            server,
+            client_id,
+            package,
+            version,
+            payload,
+            registry_url,
+            download_strategy,
+            target,
+            optimization,
+            priority,
+            callback_url,
+        } => {
+            if let Some(strategy) = &download_strategy {
+                DownloadStrategy::parse(strategy).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "invalid --download-strategy `{strategy}` (source_only, host_platform, all)"
+                    )
+                })?;
+            }
+            let manager = HttpGlobalManager::new(server);
+            let options = PackagePrepareOptions {
+                registry_url,
+                download_strategy,
+                target,
+                optimization,
+                payload,
+                priority,
+                callback_url,
+                ..PackagePrepareOptions::default()
+            };
+            let result = manager.prepare_package(&client_id, &package, &version, &options)?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
         }
         ClientCommand::PackageRemove {
             server,
@@ -2619,12 +3581,15 @@ fn run_client(command: ClientCommand) -> Result<()> {
                     } else {
                         for package in packages {
                             println!(
-                                "{} {} source={} source_hash={:?} interface_hash={:?}",
+                                "{} {} source={} source_hash={:?} interface_hash={:?} binary_hash={:?} target={} optimization={}",
                                 package.name,
                                 package.version,
                                 package.source,
                                 package.source_hash,
-                                package.interface_hash
+                                package.interface_hash,
+                                package.binary_hash,
+                                package.target,
+                                package.optimization
                             );
                         }
                     }
@@ -2679,6 +3644,11 @@ fn run_package(command: PackageCommand) -> Result<()> {
                 })?;
                 let bundle = VendorBundle::load(&vendor, require_signature)?;
                 PackageGraph::from_lockfile(&manifest_value, &bundle.lockfile)?;
+                for locked in &bundle.lockfile.packages {
+                    if let Some(package) = bundle.index.package(&locked.name, &locked.version) {
+                        cache.store_package(package)?;
+                    }
+                }
                 println!(
                     "package cache: offline vendor={} packages={} signed={}",
                     bundle.directory.display(),
@@ -2697,7 +3667,7 @@ fn run_package(command: PackageCommand) -> Result<()> {
                     registry_value.verify_signatures(true)?;
                 }
                 let key = cache.resolve_key(&manifest_value, &registry_value)?;
-                match cache.load_lockfile(key)? {
+                let lockfile = match cache.load_lockfile(key)? {
                     Some(lockfile) => {
                         println!("package cache: hit ({key})");
                         lockfile
@@ -2708,7 +3678,13 @@ fn run_package(command: PackageCommand) -> Result<()> {
                         println!("package cache: miss ({key})");
                         lockfile
                     }
+                };
+                for locked in &lockfile.packages {
+                    if let Some(package) = registry_value.package(&locked.name, &locked.version) {
+                        cache.store_package(package)?;
+                    }
                 }
+                lockfile
             };
             let output = output.unwrap_or_else(|| default_lockfile_path(&manifest));
             std::fs::write(&output, lockfile.to_toml()?)
@@ -2944,6 +3920,9 @@ fn run_package(command: PackageCommand) -> Result<()> {
             cache_dir,
             allow_unsigned,
             registry_url,
+            download_strategy,
+            target,
+            optimization,
         } => {
             let manifest_value = Manifest::load(&manifest)?;
             let lockfile_text = std::fs::read_to_string(&lockfile)
@@ -2954,12 +3933,30 @@ fn run_package(command: PackageCommand) -> Result<()> {
                 .with_context(|| format!("reading {}", registry.display()))?;
             let registry_value = RegistryIndex::parse(&registry_text)?;
             let cache = PackageCache::open(&cache_dir)?;
+            let strategy = DownloadStrategy::parse(&download_strategy).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid --download-strategy `{download_strategy}` (source_only, host_platform, all)"
+                )
+            })?;
+            let policy = VendorArtifactPolicy {
+                source_only: strategy == DownloadStrategy::SourceOnly,
+                target: (strategy == DownloadStrategy::HostPlatform).then(|| {
+                    target
+                        .clone()
+                        .unwrap_or_else(saqima_server::host_target_triple)
+                }),
+                optimization: optimization.clone(),
+            };
             let report = match registry_url {
                 Some(url) => {
                     let client = saqima_registry::RegistryClient::new(&url);
                     let mut blobs = std::collections::BTreeMap::new();
                     for package in &registry_value.packages {
-                        for artifact in &package.artifacts {
+                        for artifact in package
+                            .artifacts
+                            .iter()
+                            .filter(|artifact| policy.includes(artifact))
+                        {
                             if blobs.contains_key(&artifact.content_hash) {
                                 continue;
                             }
@@ -2969,13 +3966,14 @@ fn run_package(command: PackageCommand) -> Result<()> {
                             blobs.insert(artifact.content_hash, bytes);
                         }
                     }
-                    vendor_packages_with_blobs(
+                    vendor_packages_with_blobs_filtered(
                         &cache,
                         &lockfile_value,
                         &registry_value,
                         &output,
                         !allow_unsigned,
                         &blobs,
+                        &policy,
                     )?
                 }
                 None => vendor_packages(
@@ -3663,8 +4661,33 @@ fn run_lto_link(
 fn run_action_key(path: &PathBuf, action: ActionArg, optimization: &str) -> Result<()> {
     let compiler = Compiler::new();
     let output = compiler.check_path(path)?;
+    let opt_level = parse_opt_level(optimization)?;
+    let mut options = CodegenOptions {
+        opt_level,
+        debug_info: matches!(opt_level, OptLevel::O0),
+        target: compiler.fingerprint.target.triple.clone(),
+        ..CodegenOptions::default()
+    };
+    let mut codegen_flags = Vec::new();
+    if options.debug_info {
+        if let Some(program) = &output.typed {
+            let source = std::fs::read_to_string(path)?;
+            let map = debug_map_from_program(program, &source, path.display().to_string());
+            options.debug_map = Some(map);
+            codegen_flags.push(format!(
+                "debug-map:{}",
+                ContentHash::new(hash_canonical_json(options.debug_map.as_ref().unwrap())?)
+            ));
+        }
+    }
     let key = compiler
-        .action_key(action.into_build(), &output, optimization, &[], &[])
+        .action_key(
+            action.into_build(),
+            &output,
+            optimization,
+            &[],
+            &codegen_flags,
+        )
         .expect("action key");
     println!("module: {}", output.module);
     println!("action: {:?}", key.action);
@@ -3684,6 +4707,7 @@ fn init_tracing() {
 }
 
 fn init_server_tracing(log_file: Option<&std::path::Path>, max_log_bytes: Option<u64>) {
+    saqima_server::set_log_limit_bytes(max_log_bytes);
     let Some(path) = log_file else {
         init_tracing();
         return;
@@ -3696,18 +4720,17 @@ fn init_server_tracing(log_file: Option<&std::path::Path>, max_log_bytes: Option
     let _ = tracing_subscriber::fmt()
         .with_env_filter(env_filter())
         .with_ansi(false)
-        .with_writer(move || RotatingWriter::new(&writer_path, max_log_bytes))
+        .with_writer(move || RotatingWriter::new(&writer_path))
         .try_init();
 }
 
 struct RotatingWriter {
     path: std::path::PathBuf,
     file: Option<std::fs::File>,
-    max: Option<u64>,
 }
 
 impl RotatingWriter {
-    fn new(path: &std::path::Path, max: Option<u64>) -> Self {
+    fn new(path: &std::path::Path) -> Self {
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -3716,7 +4739,6 @@ impl RotatingWriter {
         Self {
             path: path.to_path_buf(),
             file: Some(file),
-            max,
         }
     }
 
@@ -3741,7 +4763,7 @@ impl RotatingWriter {
 
 impl std::io::Write for RotatingWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if let Some(max) = self.max.filter(|max| *max > 0) {
+        if let Some(max) = saqima_server::log_limit_bytes().filter(|max| *max > 0) {
             let len = self
                 .file
                 .as_ref()
@@ -3770,6 +4792,11 @@ impl std::io::Write for RotatingWriter {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    /// LLDB attaches are process-global on macOS; running two debugger tests in
+    /// parallel makes the second attach fail under load. Keep them serial.
+    #[cfg(target_os = "macos")]
+    static DEBUGGER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn package_graph_cli_reports_clean_and_invalidated_graphs() {
@@ -3930,26 +4957,10 @@ mod tests {
 
     #[test]
     fn abi_check_cli_accepts_async_effect_dictionary_fixture_and_rejects_future_layout() {
-        let directory = tempfile::tempdir().unwrap();
         let fixtures =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../saqima-abi/fixtures");
-        let host_target = serde_json::to_value(saqima_abi::TargetInfo::host()).unwrap();
-        let mut paths = Vec::new();
-        for (name, expected_ok) in [
-            ("v1-conformance.json", true),
-            ("v2-dictionary-layout.json", false),
-        ] {
-            let mut artifact: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(fixtures.join(name)).unwrap()).unwrap();
-            artifact["target"] = host_target.clone();
-            let path = directory.path().join(name);
-            std::fs::write(&path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
-            paths.push((path, expected_ok));
-        }
-        for (path, expected_ok) in paths {
-            let result = run_abi_check(&path, &[], false);
-            assert_eq!(result.is_ok(), expected_ok, "{}", path.display());
-        }
+        run_abi_check(&fixtures.join("v1-conformance.json"), &[], false).unwrap();
+        assert!(run_abi_check(&fixtures.join("v2-dictionary-layout.json"), &[], false).is_err());
     }
 
     #[test]
@@ -4051,6 +5062,9 @@ mod tests {
             cache_dir: cache_dir.clone(),
             allow_unsigned: false,
             registry_url: None,
+            download_strategy: "all".to_string(),
+            target: None,
+            optimization: None,
         })
         .unwrap();
         assert!(vendor.join("index.toml").is_file());
@@ -4080,6 +5094,9 @@ mod tests {
             cache_dir,
             allow_unsigned: false,
             registry_url: None,
+            download_strategy: "all".to_string(),
+            target: None,
+            optimization: None,
         })
         .is_err());
 
@@ -4093,16 +5110,18 @@ mod tests {
     }
 
     #[test]
-    fn rotating_log_writer_rotates_at_the_configured_size() {
+    fn rotating_log_writer_rotates_at_the_runtime_limit() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("server.log");
-        let mut writer = RotatingWriter::new(&path, Some(10));
+        saqima_server::set_log_limit_bytes(Some(10));
+        let mut writer = RotatingWriter::new(&path);
         std::io::Write::write_all(&mut writer, b"12345678").unwrap();
         std::io::Write::write_all(&mut writer, b"abcdefgh").unwrap();
         std::io::Write::flush(&mut writer).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"abcdefgh");
         let rotated = directory.path().join("server.log.1");
         assert_eq!(std::fs::read(&rotated).unwrap(), b"12345678");
+        saqima_server::set_log_limit_bytes(None);
     }
 
     #[test]
@@ -4235,6 +5254,9 @@ mod tests {
             cache_dir: cache,
             allow_unsigned: false,
             registry_url: None,
+            download_strategy: "all".to_string(),
+            target: None,
+            optimization: None,
         })
         .unwrap();
         let source =
@@ -4291,9 +5313,149 @@ mod tests {
         .is_err());
     }
 
+    #[test]
+    fn offline_vendor_project_build_stages_dependency_sources() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("offline-app");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(
+            project.join("saqima.toml"),
+            "[package]\nname = \"offline-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nmath = \"^1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("src/main.sqi"),
+            "module app.main;\nimport math;\nfn main() -> i32 { add(40, 2) }\n",
+        )
+        .unwrap();
+        let mut sources = std::collections::BTreeMap::new();
+        sources.insert(
+            "src/lib.sqi".to_string(),
+            "module math;\npub fn add(a: i32, b: i32) -> i32 { a + b }\n".to_string(),
+        );
+        let index = RegistryIndex {
+            packages: vec![saqima_package::RegistryPackage {
+                name: "math".to_string(),
+                version: "1.0.0".to_string(),
+                source: "registry+test".to_string(),
+                checksum: Some("math-1".to_string()),
+                source_hash: None,
+                interface_hash: None,
+                dependencies: std::collections::BTreeMap::new(),
+                source_files: sources,
+                artifacts: Vec::new(),
+                signature: None,
+            }],
+        };
+        let manifest = Manifest::load(project.join("saqima.toml")).unwrap();
+        let lockfile = resolve_manifest(&manifest, &index).unwrap();
+        let cache = PackageCache::open(directory.path().join("package-cache")).unwrap();
+        let vendor = directory.path().join("vendor");
+        vendor_packages(&cache, &lockfile, &index, &vendor, false).unwrap();
+        let output = directory.path().join("offline-bin");
+        run_build_with_dependencies(
+            &project,
+            "release",
+            false,
+            &ActionRequirements::default(),
+            ActionPriority::Foreground,
+            None,
+            BackendArg::Llvm,
+            Some(&output),
+            false,
+            false,
+            None,
+            false,
+            &directory.path().join("cache"),
+            None,
+            &[],
+            &DependencyBuildOptions {
+                offline: true,
+                lockfile: None,
+                vendor: Some(vendor),
+                package_cache: directory.path().join("package-cache"),
+                require_signature: false,
+            },
+        )
+        .unwrap();
+        let status = std::process::Command::new(&output).status().unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[test]
+    fn offline_lockfile_build_uses_cached_package_sources() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("offline-lock-app");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(
+            project.join("saqima.toml"),
+            "[package]\nname = \"offline-lock-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nmath = \"^1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("src/main.sqi"),
+            "module app.main;\nimport math;\nfn main() -> i32 { add(40, 2) }\n",
+        )
+        .unwrap();
+        let mut sources = std::collections::BTreeMap::new();
+        sources.insert(
+            "src/lib.sqi".to_string(),
+            "module math;\npub fn add(a: i32, b: i32) -> i32 { a + b }\n".to_string(),
+        );
+        let package = saqima_package::RegistryPackage {
+            name: "math".to_string(),
+            version: "1.0.0".to_string(),
+            source: "registry+test".to_string(),
+            checksum: Some("math-1".to_string()),
+            source_hash: None,
+            interface_hash: None,
+            dependencies: std::collections::BTreeMap::new(),
+            source_files: sources,
+            artifacts: Vec::new(),
+            signature: None,
+        };
+        let index = RegistryIndex {
+            packages: vec![package.clone()],
+        };
+        let manifest = Manifest::load(project.join("saqima.toml")).unwrap();
+        let lockfile = resolve_manifest(&manifest, &index).unwrap();
+        std::fs::write(project.join("saqima.lock"), lockfile.to_toml().unwrap()).unwrap();
+        let cache = PackageCache::open(directory.path().join("package-cache")).unwrap();
+        cache.store_package(&package).unwrap();
+        let output = directory.path().join("offline-lock-bin");
+        run_build_with_dependencies(
+            &project,
+            "release",
+            false,
+            &ActionRequirements::default(),
+            ActionPriority::Foreground,
+            None,
+            BackendArg::Llvm,
+            Some(&output),
+            false,
+            false,
+            None,
+            false,
+            &directory.path().join("cache"),
+            None,
+            &[],
+            &DependencyBuildOptions {
+                offline: true,
+                lockfile: None,
+                vendor: None,
+                package_cache: directory.path().join("package-cache"),
+                require_signature: false,
+            },
+        )
+        .unwrap();
+        let status = std::process::Command::new(&output).status().unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn dbg_cli_builds_dsym_and_stops_at_a_breakpoint() {
+        let _guard = DEBUGGER_TEST_LOCK.lock().unwrap();
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("debug.sqi");
         std::fs::write(
@@ -4364,6 +5526,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn dbg_cli_runs_async_state_pretty_printer() {
+        let _guard = DEBUGGER_TEST_LOCK.lock().unwrap();
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("async-debug.sqi");
         std::fs::write(
@@ -4527,6 +5690,7 @@ mod tests {
             capabilities: vec!["arm64".to_string()],
             min_cpus: 2,
             min_memory_mb: 0,
+            max_threads: 0,
             require_sandbox: true,
             priority: PriorityArg::Foreground,
             callback_url: None,
@@ -4536,6 +5700,7 @@ mod tests {
             capabilities: vec!["bad tag".to_string()],
             min_cpus: 0,
             min_memory_mb: 0,
+            max_threads: 0,
             require_sandbox: false,
             priority: PriorityArg::Foreground,
             callback_url: None,
@@ -4546,6 +5711,7 @@ mod tests {
             capabilities: vec!["ARM64".to_string(), "arm64".to_string()],
             min_cpus: 4,
             min_memory_mb: 4096,
+            max_threads: 6,
             require_sandbox: true,
             priority: PriorityArg::Foreground,
             callback_url: None,
@@ -4555,12 +5721,32 @@ mod tests {
         let text = describe_requirements(&requirements);
         assert!(text.contains("capabilities=[arm64]"), "{text}");
         assert!(text.contains("cpus>=4"), "{text}");
+        assert!(text.contains("threads<=6"), "{text}");
         assert!(text.contains("memory>=4096MiB"), "{text}");
         assert!(text.contains("sandbox"), "{text}");
         assert_eq!(
             describe_requirements(&ActionRequirements::default()),
             "none"
         );
+    }
+
+    #[test]
+    fn compiler_thread_limit_is_propagated_to_child_env() {
+        let mut command = std::process::Command::new("true");
+        apply_thread_limit(
+            &mut command,
+            &ActionRequirements::default().with_max_threads(3),
+        );
+        let envs = command.get_envs().collect::<Vec<_>>();
+        for key in ["SAQ_MAX_THREADS", "RAYON_NUM_THREADS", "OMP_NUM_THREADS"] {
+            assert!(
+                envs.iter().any(|(name, value)| {
+                    name.to_string_lossy() == key
+                        && value.is_some_and(|value| value.to_string_lossy() == "3")
+                }),
+                "{key} missing from {envs:?}"
+            );
+        }
     }
 
     #[test]

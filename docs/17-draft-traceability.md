@@ -21,8 +21,8 @@ Status values:
 | goal.md L14–16 | fine-grained incremental cache at file/function/interface/generic/action | docs/03, 06, 23, 24 | interface hash, ActionKey, canonical IR, persistent check cache, function-granular canonical value reuse, per-function dependency body-check skipping, project-wide module/function dependency cache, cross-package graph invalidation, IR-keyed codegen cache and eviction done; persistent package metadata cache/signing/vendoring done |
 | goal.md L19–21 | global build coordinator deduplicates agents | docs/07, crates/saqima-build, saqima-db | done (queue/dedup) |
 | goal.md L24–26 | reference-aware artifact storage | docs/07, crates/saqima-db | done (roots/reachability) |
-| goal.md L29–31 | cost-aware GC | docs/07, ADR-0007 | partial (cost ordering) |
-| goal.md L34 | 1000 agents, one shared build infrastructure | docs/07, 13, 14 | planned (100-agent target) |
+| goal.md L29–31 | cost-aware GC | docs/07, ADR-0007 | implemented: reuse probability, network-fetch cost, rarity, soft/high/hard watermarks |
+| goal.md L34 | 1000 agents, one shared build infrastructure | docs/07, 13, 14 | 100-agent concurrency/dedup/cache-hit/quota simulation implemented; 1000-agent multi-host design remains roadmap |
 
 ## B. Language requirements
 
@@ -41,50 +41,50 @@ Status values:
 
 | Draft | Requirement | Where | Status |
 |---|---|---|---|
-| L63 | unified package management, link instead of copy | docs/09, crates/saqima-package | manifest/lockfile done; resolver planned |
+| L63 | unified package management, link instead of copy | docs/09, crates/saqima-package | manifest/lockfile/resolver, persistent cache and vendoring implemented |
 | L65 | compile once, share binaries across agents | docs/06, 07 | ActionKey + single-flight done |
 | L69–73 | caches are one-way and fill local storage | docs/07, ADR-0007 | addressed by roots/GC |
 | L77 | server as tyrant, clients register | docs/07, 08, 15, crates/saqima-server | done |
 | L79 | dependency refcount add/remove reporting | docs/07, ADR-0006 | changed: reconcile + leases |
 | L81 | trash bin for source and binaries | docs/07, crates/saqima-db | done (trash/purge) |
-| L83 | disable trash => delete unreferenced | docs/07 | planned (config) |
+| L83 | disable trash => delete unreferenced | docs/07 | implemented (`trash_enabled = false` purges immediately) |
 | L85–89 | server prepares deps, default server-side fetch/compile | docs/06, 07, ADR-0009 | changed: local-first, server coordinates |
 | L91 | module checksum = source files + filenames | docs/05, 06, ADR-0005 | changed: InterfaceHash + ImplHash + ActionKey |
 | L93 | transitive deps cached, reference graph, GC | docs/06, 07, crates/saqima-db | done (artifact_deps + reachability) |
-| L95–97 | per-client optimization level | docs/06, 16 | changed: small profile set; bitcode cache later |
-| L99–101 | source/binary packages with target metadata | docs/05, 09, crates/saqima-abi | package metadata/signing/vendoring, durable publisher accounts/rotation/transparency, registry HTTP/blob transport and binary artifact vendoring done; multi-artifact target/optimization selection done; vendor platform filtering pending |
-| L103–105 | OS/arch/compiler defaults | docs/05, 09 | target model done; "latest" default rejected |
-| L107 | server download strategy | docs/07, 09 | planned |
-| L109–111 | client delete reports | docs/07, 08 | done (DELETE client/roots); reconcile planned |
-| L113–115 | server scans local repo for orphans | docs/07 | planned |
-| L117–123 | pin/unpin, pin disabled behavior | docs/07, crates/saqima-db | pin done; "no report" corrected via reconcile |
-| L125–133 | native / local Docker / remote modes | docs/08 | model designed; remote outbound-only |
+| L95–97 | per-client optimization level | docs/06, 16 | implemented: target/profile artifact variants, per-profile binaries/sources, and a manager `default_optimization` used when the client omits a profile; small profile set, bitcode cache later |
+| L99–101 | source/binary packages with target metadata | docs/05, 07, 09, crates/saqima-abi | package metadata/signing/vendoring, durable publisher accounts/rotation/transparency, registry HTTP/blob transport and binary artifact vendoring done; manager-side target/optimization/compiler variants and package artifact availability/preparation done; vendor platform/profile filtering implemented |
+| L103–105 | OS/arch/compiler defaults | docs/05, 09 | target defaults to the manager host triple, optimization to `default_optimization`; an omitted compiler version is a latest-compatible wildcard, while explicit mismatches are rejected |
+| L107 | server download strategy | docs/07, 09 | implemented: `source_only`, `host_platform`, `all`, wired into package prepare |
+| L109–111 | client delete reports | docs/07, 08 | done (DELETE client/roots, `saq client remove`) |
+| L113–115 | server scans local repo for orphans | docs/07 | implemented: native/local-Docker module rescan removes deleted modules |
+| L117–123 | pin/unpin, pin disabled behavior | docs/07, crates/saqima-db | implemented: pin roots, pin ownership cleanup, and pin-disable GC policy |
+| L125–133 | native / local Docker / remote modes | docs/08 | implemented: capability negotiation (`same_host`, `outbound_only`, `sandbox`, `mounted_paths`), native scan, Docker host-mount scan and optional remote endpoint health probe; outbound-only remote clients are lease-driven. Full server-initiated module/path inventory over the remote endpoint is explicitly deferred because clients do not expose an inbound repository server in v0 |
 | L131 | delete client data when unreachable | docs/07, ADR-0006 | changed: lease + grace, never nuke on one failure |
 | L135 | database for clients/deps | docs/15, crates/saqima-db | done (SQLite) |
 | L137 | request handling + one compile per module | docs/07, crates/saqima-build/db | changed: ActionKey single-flight |
-| L139 | server server config file (implemented) | docs/08, 15 | partial (CLI flags) |
-| L141–143 | actions, workers, local/remote execution | docs/07, 20 | action queue, worker registry, resource-aware claim/lease/heartbeat/complete, sandboxed remote source build, blocked-action diagnostics, per-host quotas, opt-in live-pressure admission and priority ordering done; preemption and durable/authenticated callback delivery pending |
-| L145 | web UI | docs/11, 14 | read-only dashboard implemented; full UI P5 |
-| L147 | logging system | docs/12 | planned (structured logs) |
-| L149 | cache size and log size limits | docs/07, 12 | quotas/watermarks designed |
-| L151 | monitoring and alerts | docs/12 | planned |
-| L153 | client local fetch/compile/cache/offline | docs/08, crates/saqima-client | local cache done; offline resolution planned |
+| L139 | server server config file (implemented) | docs/07, 08, 15 | implemented (bind/db/cas/TTLs/quotas/maintenance/pins/trash/log) |
+| L141–143 | actions, workers, local/remote execution | docs/07, 20 | action queue, worker registry, resource-aware claim/lease/heartbeat/complete, per-action `max_threads` admission/merge/DB/compiler-env propagation, sandboxed remote source build, blocked-action diagnostics, per-host quotas, opt-in live-pressure admission, priority ordering and true worker preemption done; durable/authenticated callback delivery done |
+| L145 | web UI | docs/07, 11, 14 | implemented: dashboard with clients/artifacts/actions/workers/references/logs plus GC/reconcile/pin/unpin/delete-client/package add/remove, artifact fetch actions and runtime cache/log limits |
+| L147 | logging system | docs/07, 12 | implemented: request/event tracing, rotating file logs and queryable in-memory `/v1/logs` |
+| L149 | cache size and log size limits | docs/07, 12 | implemented: cost-aware GC, soft/high/hard cache watermarks, per-client byte/artifact quotas, rotating log size, and runtime cache/log limits via `GET/PUT /v1/config` plus the dashboard |
+| L151 | monitoring and alerts | docs/07, 12 | implemented: `/metrics`, `/v1/monitor`, dashboard and alert-webhook warning/recovery notifications |
+| L153 | client local fetch/compile/cache/offline | docs/08, crates/saqima-client | local cache, digest verification, server-down local fallback and offline lockfile/vendor builds implemented |
 | L155–157 | pin cleanup when repo deleted | docs/07, crates/saqima-db | `release_client` done |
 
 ## D. Language specification parts
 
 | Spec part | Requirement | Where | Status |
 |---|---|---|---|
-| P1 | stable module ABI | docs/05, ADR-0003 | boundary designed and versioned; cross-version stable link/run, `.smi` gate, consumer type checking, trait/effect reconstruction and an async/effect/generic-dictionary fixture matrix implemented; associated-type/impl records pending |
+| P1 | stable module ABI | docs/05, ADR-0003 | boundary designed and versioned; cross-version stable link/run, `.smi` gate, consumer type checking and trait/effect reconstruction implemented; full matrix pending |
 | P2 | explicit dependencies | docs/04 | parser done; resolver planned |
-| P3 | parallel compilation | docs/03, 06, 24 | query DB, action cache, sandboxed remote worker execution, per-host quotas and opt-in live pressure done; preemption pending |
+| P3 | parallel compilation | docs/03, 06, 24 | query DB, action cache, sandboxed remote worker execution, per-host quotas, opt-in live pressure and priority preemption done |
 | P4 | immutable interfaces | docs/05, crates/saqima-interface | done |
 | P5 | deterministic builds | docs/06, 13 | key design done; reproducibility suite planned |
 | P6 | explicit effects | docs/04, 05 | syntax/ABI designed; checker planned |
 | P7 | explicit ownership | docs/04 | syntax; checker planned |
 | P8 | optimization freedom | docs/05 | internal/stable split done |
 | P9 | artifact reuse | docs/06, 07 | CAS + refs done |
-| P10 | agent-friendly APIs | docs/11 | JSON API partial |
+| P10 | agent-friendly APIs | docs/11 | server/client JSON API and JSON-RPC implemented; a packaged agent SDK and LSP completion-resolve extensions are explicitly deferred |
 | Part II | lexical/syntax | crates/saqima-lexer/parser | done for 0.1 subset |
 | Part III | structs/enums/traits/generics | docs/04, 19, 22 | static/dynamic traits (`dyn A + B`, upcasting), generics, trait bounds, associated-type/GAT projections, `dyn Trait<Item = ...>` bindings, generic-impl dyn targets, bounded GAT trait objects and trait coherence/orphan rules done; specialization pending |
 | Part IV | functions/closures | docs/04 | parser done; semantics planned |
@@ -95,7 +95,7 @@ Status values:
 | Part IX | modules/packages | docs/04, 09, 22 | project multi-module builds, generic structs/enums/methods and receivers, trait bounds, enum struct payloads, imported bodies, private helper closure, manifest, resolver and registry done |
 | Part X | stable ABI | docs/05 | versioned descriptors, minor-range admission, cross-compiler fixtures, old-artifact link/run, async/effect/generic-dictionary contract matrix and `.smi` consumer trait/effect typechecking done; associated-type/impl metadata and Windows target conformance pending |
 | Part XI | compiler pipeline/LLVM | docs/03, 18, 23, crates/saqima-codegen-llvm | canonical IR v9, IR-native LLVM backend, DWARF/dSYM debug info, async debug mapping/pretty printers and persisted/distributed ThinLTO done; formal ABI pending |
-| Part XII | global artifact system | docs/06, 07, 24 | CAS/reference graph and persistent query DB done |
+| Part XII | global artifact system | docs/06, 07, 24 | CAS/reference graph, artifact variants, dependency reverse lookup, periodic reconcile/GC and persistent query DB done |
 | Part XIII | standard library | docs/10, crates/saqima-std | facade |
 | Part XIV | contracts/verification/security | docs/04, 12 | deferred |
 | Part XV | FFI | docs/05, 18, 20 | `extern "C"`/`#[ffi(C)]` declarations, ABI-safe scalar/pointer checking, raw LLVM calls and linker resolution done; headers, callbacks, variadics and C exports pending |
@@ -103,7 +103,7 @@ Status values:
 | Part XVII | diagnostics/LSP/agent interface | docs/03, 11, crates/saqima-lsp | diagnostics, JSON-RPC, formatting, lint quick fixes, definition/completion/rename, hover/signature help, semantic tokens, workspace index/references and cooperative mid-request cancellation done; completion resolve pending |
 | Part XVIII | runtime/platform | docs/10, crates/saqima-runtime | block_on done |
 | Part XIX | versioning | docs/05, crates/saqima-common | constants done |
-| Part XX | testing/conformance | docs/13 | 589 tests; full conformance suites planned |
+| Part XX | testing/conformance | docs/13 | 666 workspace tests; full conformance suites planned |
 | Part XXI | example program | examples/hello.sqi | subset done |
 | Part XXII | roadmap | docs/14 | done |
 | Part XXIII | decisions/deferred | docs/16 | done |
@@ -137,7 +137,11 @@ These are not omissions. They are corrections based on the architecture review.
 - GPU/NPU;
 - self-hosting;
 - public registry billing;
-- web UI before P4.
+- web UI before P4;
+- TLS termination and mutual client authentication; v0 expects loopback/reverse-proxy TLS plus the optional worker bearer token;
+- a packaged agent SDK; the JSON API and `saqima-client` library are the supported embedding surface;
+- multi-package workspace resolution; v0 resolves one manifest/lockfile per repository;
+- server-initiated remote module/path inventory; outbound-only remote clients are lease-driven and optionally health-probed at their endpoint.
 
 Every deferred item has a phase or an open decision in
 [`14-roadmap.md`](14-roadmap.md) and [`16-open-decisions.md`](16-open-decisions.md).
