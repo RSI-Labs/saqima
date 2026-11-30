@@ -5009,16 +5009,70 @@ running 1 test
 test result: ok. 1 passed
 ```
 
+### Process effect
+
+Every process builtin and `std.process` wrapper requires `!{Process}`. The
+checker reports `SAQ1035` once per function, applies the rule to private
+functions too, and propagates the effect through wrapper calls.
+
+```text
+$ cargo test -p saqima-typeck --quiet without_the_process
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-driver --quiet rejects_process_wrapper
+running 1 test
+.
+test result: ok. 1 passed
+```
+
+`process_try_wait_into` takes the same path; the source check emits:
+
+```text
+Error[SAQ1035]: process operations require `!{Process}` on the enclosing function
+```
+
+### Argv vectors, cwd, environment and stderr
+
+```text
+process_spawn_argv(program, args, cwd, env) -> u64
+process_try_read_stderr_line(handle) -> i32
+process_stderr_line(handle) -> String
+```
+
+`args` and `env` are newline-separated vectors; each argument line preserves
+spaces. A non-empty `env` replaces the environment. stderr has its own
+nonblocking pipe and line buffer.
+
+The project test spawns:
+
+- `printf("[%s]", "a b")` to prove exact argv splitting;
+- `/bin/sh -c "echo boom >&2"` to read stderr;
+- `/bin/pwd` with cwd `/`;
+- `/usr/bin/env` with `SAQ_PROCESS_TEST=works`;
+- a missing program, expecting exit status 127.
+
+```text
+$ cargo test -p saqima-driver --quiet builds_and_runs_process_argv
+running 1 test
+.
+test result: ok. 1 passed
+```
+
 Coverage: `process_lifecycle_reports_exit_codes_and_signals`,
 `process_scope_terminates_and_reaps_children_at_block_exit`,
+`process_scope_cleans_up_on_early_return`,
 `builds_and_runs_process_cancel_scope_and_exit_status`,
+`builds_and_runs_process_argv_env_cwd_and_stderr`,
 `accepts_process_scope_and_lifecycle_builtins`,
-`rejects_invalid_process_builtin_arguments`.
+`rejects_invalid_process_builtin_arguments`,
+`rejects_process_builtins_without_the_process_effect`,
+`rejects_process_wrapper_calls_without_the_process_effect`.
 
 Limitations: process scopes are thread-local and do not follow tasks that
-migrate between executor workers; stderr is inherited rather than piped;
-environment/cwd/argv-vector APIs and a compile-time `Process` effect check are
-not implemented.
+migrate between executor workers; environment replacement is a `KEY=VALUE`
+line vector, and argv lines cannot contain literal newlines.
 
 
 ## 4bg. WinDbg async/process pretty printers

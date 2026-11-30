@@ -2,7 +2,7 @@
 
 An async runtime library for Saqima, modeled on Tokio's API shape.
 
-**Status: v0.29 runtime subset, not a full Tokio port.** Saqima implements
+**Status: v0.30 runtime subset, not a full Tokio port.** Saqima implements
 `async fn`, `await`, `spawn`, `cancel`, `yield_now`, a work-stealing executor
 and async drop in the language/runtime. This package adds a runtime facade,
 task handles, channels, synchronization primitives, timers and fixed-arity
@@ -255,7 +255,7 @@ cache root.
 
 ## Tests
 
-The library has 115 tests. Representative output:
+The library has 117 tests. Representative output:
 
 ```text
 $ saq test libs/saqima-network/src/network.sqi --no-cache --jobs 1
@@ -331,11 +331,13 @@ test network::string_helpers_work ... ok
 test network::sync_bound_accepts_i32 ... ok
 test network::sync_bound_accepts_references ... ok
 test network::scope_joins_spawned_tasks ... ok
+test network::scope_await_joins_spawned_tasks ... ok
 test network::scope_cancels_child_on_parent_cancel ... ok
+test network::scope_cancels_child_while_parent_suspended ... ok
 test network::select2_recv_i32_picks_ready ... ok
 test network::sleep_ms_waits ... ok
 ...
-test result: ok. 115 passed; 0 failed; 0 cached
+test result: ok. 117 passed; 0 failed; 0 cached
 ```
 
 The async tests are never result-cached by the runner; `--no-cache` makes that
@@ -352,6 +354,7 @@ test project::tests::builds_and_runs_cross_module_mutex_i32 ... ok
 test project::tests::builds_and_runs_cross_module_rwlock_semaphore ... ok
 test project::tests::builds_and_runs_cross_module_scope_join ... ok
 test project::tests::builds_and_runs_cross_module_scope_cancel ... ok
+test project::tests::builds_and_runs_cross_module_scope_await_cancel ... ok
 ```
 
 ## Documentation
@@ -372,12 +375,12 @@ saq doc libs/saqima-network/src/network.sqi --html \
 - `spawn` requires a direct async call (function, method, generic or imported);
   async blocks/closures and arbitrary `Future` values are not supported.
 - `scope { ... }` tracks every `spawn` in the block. A normal exit waits for all
-  children; if the enclosing task is canceled while the scope is joining, the
-  scope cancels the remaining children and reaps them before returning. Task
-  drop glue runs when the last handle reference is released.
-- Scope bodies currently should not contain a direct `await`: nested block
-  awaits are not lowered through the scope yet, and cancellation while the
-  parent is suspended inside a scope body is not propagated until scope exit.
+  children; `await` inside a scope body is lowered by the async state machine,
+  and the scope handle is persisted in the task state across suspension points.
+  If the enclosing task is canceled while suspended inside the scope, the
+  runtime cancels the remaining children and reaps them.
+- `await` inside `if`/`match` branches and `for` loops is still not lowered
+  through the scope; use `while`/`loop` or move the await into a helper task.
 - `oneshot_i32` is a true split sender/receiver; `oneshot<T>` is a pre-filled
   task-backed one-shot.
 - `mpsc<T>`, `broadcast<T>`, `watch<T>`, `Mutex<T>` and `RwLock<T>` use runtime

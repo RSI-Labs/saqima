@@ -2849,6 +2849,7 @@ typedef struct {
     pid_t pid;
     int stdin_fd;
     int stdout_fd;
+    int stderr_fd;
     int reaped;
     int status;
     int term_signal;
@@ -2860,6 +2861,8 @@ typedef struct {
     size_t out_off;
     size_t out_len;
     char out[SAQ_TCP_BUFFER];
+    size_t err_len;
+    char err_line[SAQ_TCP_BUFFER];
 } saq_process;
 
 static char **saq_process_argv(const char *program, const char *args) {
@@ -2919,6 +2922,147 @@ static void saq_process_argv_free(char **argv) {
     free(argv);
 }
 
+static char **saq_process_lines(const char *text) {
+    size_t cap = 16;
+    size_t count = 0;
+    char **items = malloc(cap * sizeof(char *));
+    if (!items) {
+        abort();
+    }
+    const char *cursor = text ? text : "";
+    while (*cursor) {
+        const char *start = cursor;
+        while (*cursor && *cursor != '\n') {
+            cursor += 1;
+        }
+        size_t length = (size_t)(cursor - start);
+        if (length > 0 && start[length - 1] == '\r') {
+            length -= 1;
+        }
+        if (length > 0) {
+            if (count + 1 >= cap) {
+                cap *= 2;
+                char **resized = realloc(items, cap * sizeof(char *));
+                if (!resized) {
+                    abort();
+                }
+                items = resized;
+            }
+            items[count] = malloc(length + 1);
+            if (!items[count]) {
+                abort();
+            }
+            memcpy(items[count], start, length);
+            items[count][length] = '\0';
+            count += 1;
+        }
+        if (*cursor == '\n') {
+            cursor += 1;
+        }
+    }
+    items[count] = NULL;
+    return items;
+}
+
+uint64_t saq_process_spawn_argv(const char *program, const char *args,
+                                const char *cwd, const char *env) {
+    if (!program || !program[0]) {
+        return 0;
+    }
+    int stdin_pipe[2];
+    int stdout_pipe[2];
+    int stderr_pipe[2];
+    if (pipe(stdin_pipe) != 0) {
+        return 0;
+    }
+    if (pipe(stdout_pipe) != 0) {
+        close(stdin_pipe[0]);
+        close(stdin_pipe[1]);
+        return 0;
+    }
+    if (pipe(stderr_pipe) != 0) {
+        close(stdin_pipe[0]);
+        close(stdin_pipe[1]);
+        close(stdout_pipe[0]);
+        close(stdout_pipe[1]);
+        return 0;
+    }
+    char **extra = saq_process_lines(args);
+    size_t count = 0;
+    while (extra[count]) {
+        count += 1;
+    }
+    char **argv = malloc((count + 2) * sizeof(char *));
+    if (!argv) {
+        abort();
+    }
+    argv[0] = (char *)program;
+    for (size_t i = 0; i < count; i++) {
+        argv[i + 1] = extra[i];
+    }
+    argv[count + 1] = NULL;
+    char **envp = NULL;
+    if (env && env[0]) {
+        envp = saq_process_lines(env);
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(stdin_pipe[0]);
+        close(stdin_pipe[1]);
+        close(stdout_pipe[0]);
+        close(stdout_pipe[1]);
+        close(stderr_pipe[0]);
+        close(stderr_pipe[1]);
+        free(argv);
+        saq_process_argv_free(extra);
+        saq_process_argv_free(envp);
+        return 0;
+    }
+    if (pid == 0) {
+        close(stdin_pipe[1]);
+        close(stdout_pipe[0]);
+        close(stderr_pipe[0]);
+        dup2(stdin_pipe[0], STDIN_FILENO);
+        dup2(stdout_pipe[1], STDOUT_FILENO);
+        dup2(stderr_pipe[1], STDERR_FILENO);
+        close(stdin_pipe[0]);
+        close(stdout_pipe[1]);
+        close(stderr_pipe[1]);
+        if (cwd && cwd[0] && chdir(cwd) != 0) {
+            _exit(126);
+        }
+        if (envp) {
+            execve(program, argv, envp);
+        } else {
+            execvp(program, argv);
+        }
+        _exit(127);
+    }
+    free(argv);
+    saq_process_argv_free(extra);
+    saq_process_argv_free(envp);
+    close(stdin_pipe[0]);
+    close(stdout_pipe[1]);
+    close(stderr_pipe[1]);
+    saq_tcp_set_nonblocking(stdin_pipe[1]);
+    saq_tcp_set_nonblocking(stdout_pipe[0]);
+    saq_tcp_set_nonblocking(stderr_pipe[0]);
+    saq_process *process = calloc(1, sizeof(*process));
+    if (!process) {
+        abort();
+    }
+    process->pid = pid;
+    process->stdin_fd = stdin_pipe[1];
+    process->stdout_fd = stdout_pipe[0];
+    process->stderr_fd = stderr_pipe[0];
+    process->refs = 1;
+    uint64_t handle = (uint64_t)(uintptr_t)process;
+    if (g_process_scope) {
+        saq_process_scope_add(g_process_scope, handle);
+    }
+    return handle;
+}
+
 uint64_t saq_process_spawn(const char *program, const char *args) {
     if (!program || !program[0]) {
         return 0;
@@ -2965,6 +3109,7 @@ uint64_t saq_process_spawn(const char *program, const char *args) {
     process->pid = pid;
     process->stdin_fd = stdin_pipe[1];
     process->stdout_fd = stdout_pipe[0];
+    process->stderr_fd = -1;
     process->refs = 1;
     uint64_t handle = (uint64_t)(uintptr_t)process;
     if (g_process_scope) {
@@ -2978,30 +3123,30 @@ int32_t saq_process_pid(uint64_t handle) {
     return process ? (int32_t)process->pid : 0;
 }
 
-int32_t saq_process_try_read_line(uint64_t handle) {
-    saq_process *process = (saq_process *)(uintptr_t)handle;
-    if (!process || process->stdout_fd < 0) {
+static int32_t saq_process_read_line(int fd, char *buffer, size_t *length,
+                                     size_t capacity) {
+    if (fd < 0) {
         return 2;
     }
     size_t budget = 256;
-    while (budget-- > 0 && process->line_len < sizeof(process->line) - 1) {
+    while (budget-- > 0 && *length < capacity - 1) {
         char byte = 0;
-        ssize_t read_count = read(process->stdout_fd, &byte, 1);
+        ssize_t read_count = read(fd, &byte, 1);
         if (read_count == 1) {
             if (byte == '\n') {
-                process->line[process->line_len] = '\0';
-                process->line_len = 0;
+                buffer[*length] = '\0';
+                *length = 0;
                 return 1;
             }
             if (byte != '\r') {
-                process->line[process->line_len++] = byte;
+                buffer[(*length)++] = byte;
             }
             continue;
         }
         if (read_count == 0) {
-            if (process->line_len > 0) {
-                process->line[process->line_len] = '\0';
-                process->line_len = 0;
+            if (*length > 0) {
+                buffer[*length] = '\0';
+                *length = 0;
                 return 1;
             }
             return 2;
@@ -3010,21 +3155,44 @@ int32_t saq_process_try_read_line(uint64_t handle) {
             continue;
         }
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            if (process->line_len > 0) {
-                process->line[process->line_len] = '\0';
-                process->line_len = 0;
+            if (*length > 0) {
+                buffer[*length] = '\0';
+                *length = 0;
                 return 1;
             }
             return 0;
         }
         return 2;
     }
-    if (process->line_len >= sizeof(process->line) - 1) {
-        process->line[process->line_len] = '\0';
-        process->line_len = 0;
+    if (*length >= capacity - 1) {
+        buffer[*length] = '\0';
+        *length = 0;
         return 1;
     }
     return 0;
+}
+
+int32_t saq_process_try_read_line(uint64_t handle) {
+    saq_process *process = (saq_process *)(uintptr_t)handle;
+    if (!process) {
+        return 2;
+    }
+    return saq_process_read_line(process->stdout_fd, process->line,
+                                 &process->line_len, sizeof(process->line));
+}
+
+int32_t saq_process_try_read_stderr_line(uint64_t handle) {
+    saq_process *process = (saq_process *)(uintptr_t)handle;
+    if (!process) {
+        return 2;
+    }
+    return saq_process_read_line(process->stderr_fd, process->err_line,
+                                 &process->err_len, sizeof(process->err_line));
+}
+
+const char *saq_process_stderr_line(uint64_t handle) {
+    saq_process *process = (saq_process *)(uintptr_t)handle;
+    return process ? process->err_line : "";
 }
 
 const char *saq_process_line(uint64_t handle) {
@@ -3221,6 +3389,10 @@ void saq_process_free(uint64_t handle) {
     if (process->stdout_fd >= 0) {
         close(process->stdout_fd);
         process->stdout_fd = -1;
+    }
+    if (process->stderr_fd >= 0) {
+        close(process->stderr_fd);
+        process->stderr_fd = -1;
     }
     if (--process->refs == 0) {
         if (!process->reaped) {

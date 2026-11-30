@@ -2746,6 +2746,98 @@ mod tests {
     }
 
     #[test]
+    fn builds_and_runs_cross_module_scope_branches() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn branch_work() -> i32 {
+                var sum = 0;
+                if 1 == 1 {
+                    await yield_now();
+                    sum = sum + 1;
+                }
+                match 7 {
+                    7 => {
+                        await yield_now();
+                        sum = sum + 2;
+                    },
+                    _ => {
+                        sum = sum + 100;
+                    },
+                }
+                for x in [1, 2, 3] {
+                    await yield_now();
+                    sum = sum + x;
+                }
+                sum
+            }
+
+            async fn branch_child(flag: MutexI32, rx: ReceiverI32) {
+                flag.set(1);
+                let _ = mpsc_recv(rx).await;
+                flag.set(2);
+            }
+
+            async fn branch_parent(ready: MutexI32, flag: MutexI32, rx: ReceiverI32) -> i32 {
+                scope {
+                    let _task = spawn(branch_child(flag, rx));
+                    ready.set(1);
+                    for x in [1, 2, 3] {
+                        await yield_now();
+                    }
+                    0
+                }
+            }
+
+            fn main() -> i32 {
+                let work = spawn(branch_work());
+                var value = -1;
+                while value < 0 {
+                    value = task_try_result_i32(&work) as i32;
+                }
+                let branch_ok = value == 9;
+
+                let ready = mutex_i32(0);
+                let flag = mutex_i32(0);
+                let channel = channel_i32();
+                let tx = channel.sender();
+                let rx = channel.receiver();
+                let parent = spawn(branch_parent(ready, flag, rx));
+                while ready.get() == 0 {
+                }
+                while flag.get() == 0 {
+                }
+                cancel(parent);
+                tx.send(42);
+                var spin = 0;
+                while spin < 5000000 {
+                    spin = spin + 1;
+                }
+                let cancel_ok = flag.get() == 1;
+                flag.free();
+                ready.free();
+                channel.free();
+                if branch_ok && cancel_ok { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
     fn builds_and_runs_cross_module_scope_await_cancel() {
         let dir = tempfile::tempdir().unwrap();
         let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3401,7 +3493,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_and_runs_process_cancel_scope_and_exit_status() {
+    fn rejects_process_wrapper_calls_without_the_process_effect() {
         let dir = tempfile::tempdir().unwrap();
         let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../libs/saqima-network/src/network.sqi");
@@ -3413,6 +3505,124 @@ mod tests {
             import network;
 
             async fn main() -> i32 {
+                let child = spawn_process("/bin/sleep", "1");
+                child.free();
+                0
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let checked = project.check();
+        assert!(!checked.is_ok());
+        assert!(
+            checked
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "SAQ1035"),
+            "{:?}",
+            checked.diagnostics
+        );
+    }
+
+    #[test]
+    fn builds_and_runs_process_argv_env_cwd_and_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn main() -> i32 !{Process} {
+                let printf = spawn_process_argv("/usr/bin/printf", "[%s]\na b", "", "");
+                let printf_line = process_read_line(printf).await;
+                let printf_has_line = printf_line.is_line();
+                let printf_text = printf_line.line;
+                let printf_ok = printf_has_line && string_eq(printf_text, "[a b]");
+                let printf_status = process_wait(printf).await;
+                printf.free();
+
+                let stderr_child = spawn_process_argv(
+                    "/bin/sh",
+                    "-c\necho boom >&2",
+                    "",
+                    ""
+                );
+                let error_line = process_read_stderr_line(stderr_child).await;
+                let error_has_line = error_line.is_line();
+                let error_text = error_line.line;
+                let stderr_ok = error_has_line && string_eq(error_text, "boom");
+                let stderr_status = process_wait(stderr_child).await;
+                stderr_child.free();
+
+                let pwd = spawn_process_argv("/bin/pwd", "", "/", "");
+                let pwd_line = process_read_line(pwd).await;
+                let pwd_has_line = pwd_line.is_line();
+                let pwd_text = pwd_line.line;
+                let cwd_ok = pwd_has_line && string_eq(pwd_text, "/");
+                let pwd_status = process_wait(pwd).await;
+                pwd.free();
+
+                let env = spawn_process_argv(
+                    "/usr/bin/env",
+                    "",
+                    "",
+                    "SAQ_PROCESS_TEST=works"
+                );
+                let env_line = process_read_line(env).await;
+                let env_has_line = env_line.is_line();
+                let env_text = env_line.line;
+                let env_ok = env_has_line && string_eq(env_text, "SAQ_PROCESS_TEST=works");
+                let env_status = process_wait(env).await;
+                env.free();
+
+                let missing = spawn_process_argv("/no/such/saqima-program", "", "", "");
+                let missing_status = process_wait(missing).await;
+                missing.free();
+
+                if printf_ok
+                    && printf_status == 0
+                    && stderr_ok
+                    && stderr_status == 0
+                    && cwd_ok
+                    && pwd_status == 0
+                    && env_ok
+                    && env_status == 0
+                    && missing_status == 127
+                {
+                    42
+                } else {
+                    1
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_process_cancel_scope_and_exit_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn main() -> i32 !{Process} {
                 let failed = spawn_process("/usr/bin/false", "");
                 let status = process_wait(failed).await;
                 let code = failed.exit_code();
@@ -3467,7 +3677,7 @@ mod tests {
             module app.main;
             import network;
 
-            async fn main() -> i32 {
+            async fn main() -> i32 !{Process} {
                 let echo = spawn_process("/bin/echo", "hello");
                 let line = process_read_line(echo).await;
                 let echo_line_ok = line.is_line();

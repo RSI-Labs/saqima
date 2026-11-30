@@ -465,6 +465,14 @@ requires every argument value to satisfy `Send` (`SAQ1034`):
 `fn f<T: Send>(...)`. Negative impls and auto-trait leakage through unsafe code
 are not modeled.
 
+### Process effect
+
+Process builtins (`process_spawn`, `process_spawn_argv`, line I/O, wait,
+cancel/kill, status, free) and every `std.process` wrapper require
+`!{Process}`. Missing the declaration reports `SAQ1035` once per function; the
+effect propagates through function/method calls and applies to private functions
+as well as public ones.
+
 ## 4c. Runtime effect handlers
 
 Effects are capability interfaces. An effect declaration names operations:

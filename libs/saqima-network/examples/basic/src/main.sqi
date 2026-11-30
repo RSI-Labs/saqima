@@ -59,7 +59,7 @@ async fn delayed_msg(a: i32, b: i32, ms: i32) -> Msg {
     Msg { a, b }
 }
 
-async fn main() -> i32 {
+async fn main() -> i32 !{Process} {
     let rt = runtime();
     println_str("workers:");
     println_i32(rt.workers());
@@ -128,6 +128,7 @@ async fn main() -> i32 {
     let scope_mutex = mutex_i32(0);
     let _scope_value = scope {
         let scope_task = spawn(mutex_increment(scope_mutex, 40));
+        await yield_now();
         0
     };
     let scoped_total = scope_mutex.get();

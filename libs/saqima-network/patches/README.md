@@ -245,11 +245,9 @@ handles could not move into spawned tasks now that `spawn` enforces `Send`.
 - Adds regression coverage for structured `scope { ... }` semantics:
   - codegen tests for parent-cancellation propagation and task drop glue;
   - cross-module driver tests for scope auto-join and cancellation.
-- The runtime/codegen implementation (`saq_scope_cancel`,
-  cancellation-aware `saq_scope_end`, scope cleanup on early return) is already
-  present in `HEAD` (commit `73df069`); this incremental patch adds only the new
-  tests.
-- Apply it on the current `HEAD`.
+- The runtime/codegen implementation and these tests are already present in the
+  current `HEAD`; this patch is a historical snapshot of the step that added the
+  regression coverage. Applying it to the current `HEAD` is not required.
 
 ## Apply
 
@@ -269,23 +267,26 @@ handles could not move into spawned tasks now that `spawn` enforces `Send`.
 # git apply libs/saqima-network/patches/0013-owned-bcast-watch.patch
 # git apply libs/saqima-network/patches/0014-owned-sync.patch
 # git apply libs/saqima-network/patches/0015-semaphore.patch
-# On current HEAD, apply the incremental sync-drop patch:
-git apply libs/saqima-network/patches/0016-sync-drop.patch
-git apply libs/saqima-network/patches/0017-sync-trait.patch
-git apply libs/saqima-network/patches/0018-sync-refs.patch
-git apply libs/saqima-network/patches/0019-timeout-macro.patch
-git apply libs/saqima-network/patches/0020-select-generic.patch
-git apply libs/saqima-network/patches/0021-generic-spawn.patch
-git apply libs/saqima-network/patches/0022-structured-scope.patch
+# 0016-0022 are historical incremental snapshots. Apply them only to the
+# matching older base commit; the current HEAD already contains all of them.
+# git apply libs/saqima-network/patches/0016-sync-drop.patch
+# git apply libs/saqima-network/patches/0017-sync-trait.patch
+# git apply libs/saqima-network/patches/0018-sync-refs.patch
+# git apply libs/saqima-network/patches/0019-timeout-macro.patch
+# git apply libs/saqima-network/patches/0020-select-generic.patch
+# git apply libs/saqima-network/patches/0021-generic-spawn.patch
+# git apply libs/saqima-network/patches/0022-structured-scope.patch
 cargo build -p saqima-cli --release
 ```
 
 The working tree also contains the `saqima-network` tests and the driver
 regression tests. The patch files are historical snapshots of the enabling
 compiler/runtime work. Later compiler changes, including the parser-level
-`join!` / `select!` / `timeout!` expansions and structured `scope` cancellation,
-are already present in the current `HEAD`; if a snapshot no longer applies,
-treat the current source as authoritative.
+`join!` / `select!` / `timeout!` expansions, structured `scope` cancellation,
+scope-body `await` lowering and mid-suspension cancellation, are already present
+in the current `HEAD`; if a snapshot no longer applies, treat the current source
+as authoritative. No additional incremental patch is needed for the scope-await
+work; the current implementation and regression tests are in `HEAD`.
 
 ## Verified
 
@@ -351,7 +352,9 @@ test network::string_helpers_work ... ok
 test network::sync_bound_accepts_i32 ... ok
 test network::sync_bound_accepts_references ... ok
 test network::scope_joins_spawned_tasks ... ok
+test network::scope_await_joins_spawned_tasks ... ok
 test network::scope_cancels_child_on_parent_cancel ... ok
+test network::scope_cancels_child_while_parent_suspended ... ok
 test network::select2_recv_i32_picks_ready ... ok
 test network::select2_join_i32_picks_first ... ok
 test network::join3_works ... ok
@@ -370,7 +373,7 @@ test network::try_join2_i32_becomes_ready ... ok
 test network::oneshot_i32_works ... ok
 test network::sleep_ms_waits ... ok
 ...
-test result: ok. 115 passed; 0 failed; 0 cached
+test result: ok. 117 passed; 0 failed; 0 cached
 ```
 
 Cross-module driver tests:
@@ -402,6 +405,7 @@ test project::tests::rejects_non_sync_bound ... ok
 test project::tests::builds_and_runs_cross_module_variadic_macros ... ok
 test project::tests::builds_and_runs_cross_module_scope_join ... ok
 test project::tests::builds_and_runs_cross_module_scope_cancel ... ok
+test project::tests::builds_and_runs_cross_module_scope_await_cancel ... ok
 ```
 
 The integration test now also runs a loopback TCP line round-trip through the

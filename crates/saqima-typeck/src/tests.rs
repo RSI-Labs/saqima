@@ -2558,7 +2558,7 @@ fn accepts_process_scope_and_lifecycle_builtins() {
     assert_ok(
         r#"
         module demo;
-        fn main() -> i32 {
+        fn main() -> i32 !{Process} {
             let cancelled = process {
                 let child = process_spawn("/bin/sleep", "5");
                 let cancelled = process_cancel(child, 20);
@@ -2572,6 +2572,30 @@ fn accepts_process_scope_and_lifecycle_builtins() {
             cancelled
         }
         "#,
+    );
+}
+
+#[test]
+fn rejects_process_builtins_without_the_process_effect() {
+    assert_error(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            process_spawn("/bin/sleep", "1");
+            0
+        }
+        "#,
+        "SAQ1035",
+    );
+    assert_error(
+        r#"
+        module demo;
+        fn spawn_one() -> u64 {
+            process_spawn("/bin/sleep", "1")
+        }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1035",
     );
 }
 

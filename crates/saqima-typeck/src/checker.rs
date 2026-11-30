@@ -241,6 +241,7 @@ pub struct TypeChecker {
     handle_depth: usize,
     diagnostics: Vec<Diagnostic>,
     current: Option<CurrentFn>,
+    process_effect_reported: bool,
     scopes: Vec<BTreeMap<String, LocalId>>,
     locals: Vec<LocalInfo>,
     loop_depth: usize,
@@ -286,6 +287,8 @@ impl TypeChecker {
                 },
             );
         }
+        let mut effects = externals.effects.clone();
+        effects.insert("Process".to_string());
         let mut traits = externals.traits.clone();
         // `Drop` is a compiler-provided marker trait. A user impl supplies
         // `drop(&mut self)`, optionally declared `async`.
@@ -301,7 +304,7 @@ impl TypeChecker {
             fn_defs: BTreeMap::new(),
             method_defs: BTreeMap::new(),
             impl_type: None,
-            effects: externals.effects.clone(),
+            effects,
             traits,
             direct_supertraits: BTreeMap::new(),
             trait_supertraits: externals.trait_supertraits.clone(),
@@ -325,6 +328,7 @@ impl TypeChecker {
             handle_depth: 0,
             diagnostics: Vec::new(),
             current: None,
+            process_effect_reported: false,
             scopes: Vec::new(),
             locals: Vec::new(),
             loop_depth: 0,
@@ -2512,6 +2516,7 @@ impl TypeChecker {
     ) -> Option<TypedFunction> {
         let signature = signature.clone();
         let generics = signature.generic_params.clone();
+        self.process_effect_reported = false;
         self.current = Some(CurrentFn {
             ret: signature.ret.clone(),
             declared_effects: signature.effects.clone(),
@@ -3404,6 +3409,7 @@ impl TypeChecker {
                     return self.check_generic_recv_into("joinset_i32_try_select_into", args, span);
                 }
                 if name == "process_try_wait_into" {
+                    self.require_process_effect(span);
                     return self.check_generic_recv_into("process_try_wait_into", args, span);
                 }
                 if name == "task_abort" {
@@ -4922,6 +4928,9 @@ impl TypeChecker {
         args: &[Expr],
         span: Span,
     ) -> TypedExpr {
+        if name.starts_with("process_") {
+            self.require_process_effect(span);
+        }
         if args.len() != signature.params.len() {
             self.error(
                 "SAQ1005",
@@ -6037,8 +6046,34 @@ impl TypeChecker {
         }
     }
 
+    fn require_process_effect(&mut self, span: Span) {
+        if self
+            .handled_effects
+            .iter()
+            .any(|handled| handled.contains("Process"))
+        {
+            return;
+        }
+        let missing = self
+            .current
+            .as_ref()
+            .is_some_and(|current| !current.declared_effects.contains("Process"));
+        if let Some(current) = &mut self.current {
+            current.inferred_effects.insert("Process".to_string());
+        }
+        if missing && !self.process_effect_reported {
+            self.process_effect_reported = true;
+            self.error(
+                "SAQ1035",
+                "process operations require `!{Process}` on the enclosing function".to_string(),
+                span,
+            );
+        }
+    }
+
     fn record_effects(&mut self, effects: &BTreeSet<String>, span: Span) {
         let mut missing = Vec::new();
+        let mut process_missing = false;
         if let Some(current) = &mut self.current {
             for effect in effects {
                 if self
@@ -6049,10 +6084,23 @@ impl TypeChecker {
                     continue;
                 }
                 current.inferred_effects.insert(effect.clone());
-                if current.is_public && !current.declared_effects.contains(effect) {
-                    missing.push(effect.clone());
+                let must_declare = current.is_public || effect == "Process";
+                if must_declare && !current.declared_effects.contains(effect) {
+                    if effect == "Process" {
+                        process_missing = true;
+                    } else {
+                        missing.push(effect.clone());
+                    }
                 }
             }
+        }
+        if process_missing && !self.process_effect_reported {
+            self.process_effect_reported = true;
+            self.error(
+                "SAQ1035",
+                "process operations require `!{Process}` on the enclosing function".to_string(),
+                span,
+            );
         }
         for effect in missing {
             self.error(
@@ -7031,9 +7079,15 @@ fn builtin_signature(name: &str) -> Option<FnSig> {
         }
         "rwlock_generic_unlock" | "rwlock_generic_free" => (vec![Ty::U64], Ty::Unit),
         "process_spawn" => (vec![Ty::String, Ty::String], Ty::U64),
+        "process_spawn_argv" => (
+            vec![Ty::String, Ty::String, Ty::String, Ty::String],
+            Ty::U64,
+        ),
         "process_pid" => (vec![Ty::U64], Ty::I32),
         "process_try_read_line" => (vec![Ty::U64], Ty::I32),
         "process_line" => (vec![Ty::U64], Ty::String),
+        "process_try_read_stderr_line" => (vec![Ty::U64], Ty::I32),
+        "process_stderr_line" => (vec![Ty::U64], Ty::String),
         "process_write" => (vec![Ty::U64, Ty::String], Ty::I32),
         "process_flush" => (vec![Ty::U64], Ty::I32),
         "process_close_stdin" => (vec![Ty::U64], Ty::Unit),

@@ -14,7 +14,7 @@ Saqima already provides `async fn`, `await`, `spawn`, `cancel` and
 that can be built on top of those primitives today. See README.md and
 GAP.md for the supported surface and the Tokio features that are blocked
 by missing language/runtime support.</pre>
-<p class="kind">interface 7370f5cb4f8cc7211c2d1351e0f9ec8fa3f98b263b5b1028939297b79a247fc8</p>
+<p class="kind">interface 5342e3e77a9e1b1b5ca8425ac2e627477fc3d531e1c3d39dc2eeda3514e6d663</p>
 <section id="item-0">
 <h2>Clone <span class="kind">trait</span></h2>
 <pre><code>trait Clone</code></pre>
@@ -2489,7 +2489,7 @@ unchanged with `ready == false`.</pre>
 </section>
 <section id="item-213">
 <h2>spawn_process <span class="kind">function</span></h2>
-<pre><code>fn spawn_process(program: String, args: String) -&gt; Child</code></pre>
+<pre><code>fn spawn_process(program: String, args: String) -&gt; Child !{Process}</code></pre>
 <pre class="docs">Spawn `program` with a whitespace-separated argument string.</pre>
 </section>
 <section id="item-214">
@@ -2501,87 +2501,87 @@ unchanged with `ready == false`.</pre>
 </div>
 <div class="member">
 <h4>pid <span class="kind">method</span></h4>
-<pre><code>fn pid(&amp;self) -&gt; i32</code></pre>
+<pre><code>fn pid(&amp;self) -&gt; i32 !{Process}</code></pre>
 </div>
 <div class="member">
 <h4>try_read_line <span class="kind">method</span></h4>
-<pre><code>fn try_read_line(&amp;self) -&gt; ProcessLine</code></pre>
+<pre><code>fn try_read_line(&amp;self) -&gt; ProcessLine !{Process}</code></pre>
 <pre class="docs">Poll for one stdout line.</pre>
 </div>
 <div class="member">
 <h4>read_line <span class="kind">method</span></h4>
-<pre><code>async fn read_line(&amp;self) -&gt; ProcessLine</code></pre>
+<pre><code>async fn read_line(&amp;self) -&gt; ProcessLine !{Process}</code></pre>
 <pre class="docs">Cooperatively wait for one stdout line.</pre>
 </div>
 <div class="member">
 <h4>try_write_line <span class="kind">method</span></h4>
-<pre><code>fn try_write_line(&amp;self, line: String) -&gt; i32</code></pre>
+<pre><code>fn try_write_line(&amp;self, line: String) -&gt; i32 !{Process}</code></pre>
 <pre class="docs">Try to queue one stdin line.</pre>
 </div>
 <div class="member">
 <h4>write_line <span class="kind">method</span></h4>
-<pre><code>async fn write_line(&amp;self, line: String) -&gt; bool</code></pre>
+<pre><code>async fn write_line(&amp;self, line: String) -&gt; bool !{Process}</code></pre>
 <pre class="docs">Cooperatively write one stdin line.</pre>
 </div>
 <div class="member">
 <h4>close_stdin <span class="kind">method</span></h4>
-<pre><code>fn close_stdin(&amp;self)</code></pre>
+<pre><code>fn close_stdin(&amp;self) !{Process}</code></pre>
 </div>
 <div class="member">
 <h4>try_wait_into <span class="kind">method</span></h4>
-<pre><code>fn try_wait_into(&amp;self, out: &amp;mut i32) -&gt; bool</code></pre>
+<pre><code>fn try_wait_into(&amp;self, out: &amp;mut i32) -&gt; bool !{Process}</code></pre>
 <pre class="docs">Copy the exit status once the child has exited.</pre>
 </div>
 <div class="member">
 <h4>wait <span class="kind">method</span></h4>
-<pre><code>async fn wait(&amp;self) -&gt; i32</code></pre>
+<pre><code>async fn wait(&amp;self) -&gt; i32 !{Process}</code></pre>
 <pre class="docs">Cooperatively wait for the child and return its exit status.</pre>
 </div>
 <div class="member">
 <h4>cancel <span class="kind">method</span></h4>
-<pre><code>fn cancel(&amp;self, grace_ms: i32) -&gt; i32</code></pre>
+<pre><code>fn cancel(&amp;self, grace_ms: i32) -&gt; i32 !{Process}</code></pre>
 <pre class="docs">Send SIGTERM, wait up to `grace_ms`, then SIGKILL. Returns the final
 status (128 + signal when terminated).</pre>
 </div>
 <div class="member">
 <h4>kill <span class="kind">method</span></h4>
-<pre><code>fn kill(&amp;self) -&gt; i32</code></pre>
+<pre><code>fn kill(&amp;self) -&gt; i32 !{Process}</code></pre>
 <pre class="docs">Send SIGKILL immediately and reap the child.</pre>
 </div>
 <div class="member">
 <h4>exit_code <span class="kind">method</span></h4>
-<pre><code>fn exit_code(&amp;self) -&gt; i32</code></pre>
+<pre><code>fn exit_code(&amp;self) -&gt; i32 !{Process}</code></pre>
 <pre class="docs">Exit code once the child has exited normally; -1 while running or after
 a signal.</pre>
 </div>
 <div class="member">
 <h4>termination_signal <span class="kind">method</span></h4>
-<pre><code>fn termination_signal(&amp;self) -&gt; i32</code></pre>
+<pre><code>fn termination_signal(&amp;self) -&gt; i32 !{Process}</code></pre>
 <pre class="docs">Termination signal once exited; 0 for a normal exit, -1 while running.</pre>
 </div>
 <div class="member">
 <h4>is_running <span class="kind">method</span></h4>
-<pre><code>fn is_running(&amp;self) -&gt; bool</code></pre>
+<pre><code>fn is_running(&amp;self) -&gt; bool !{Process}</code></pre>
 <pre class="docs">Whether the child is still running (polls and reaps opportunistically).</pre>
 </div>
 <div class="member">
 <h4>free <span class="kind">method</span></h4>
-<pre><code>fn free(self)</code></pre>
+<pre><code>fn free(self) !{Process}</code></pre>
 </div>
 </section>
 <section id="item-215">
 <h2>process_read_line <span class="kind">function</span></h2>
-<pre><code>async fn process_read_line(child: Child) -&gt; ProcessLine</code></pre>
+<pre><code>async fn process_read_line(child: Child) -&gt; ProcessLine !{Process}</code></pre>
 <pre class="docs">Free-function async process line read for cross-module use.</pre>
 </section>
 <section id="item-216">
 <h2>process_write_line <span class="kind">function</span></h2>
-<pre><code>async fn process_write_line(child: Child, line: String) -&gt; bool</code></pre>
+<pre><code>async fn process_write_line(child: Child, line: String) -&gt; bool !{Process}</code></pre>
 <pre class="docs">Free-function async process line write for cross-module use.</pre>
 </section>
 <section id="item-217">
 <h2>process_wait <span class="kind">function</span></h2>
-<pre><code>async fn process_wait(child: Child) -&gt; i32</code></pre>
+<pre><code>async fn process_wait(child: Child) -&gt; i32 !{Process}</code></pre>
 <pre class="docs">Free-function async process wait for cross-module use.</pre>
 </section>
 <section id="item-218">

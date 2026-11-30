@@ -504,6 +504,12 @@ impl Value {
     }
 }
 
+#[derive(Clone)]
+enum AsyncSlotKind {
+    Value(Ty),
+    Index,
+}
+
 struct AsyncCtx {
     state_field: String,
     flags: String,
@@ -513,11 +519,13 @@ struct AsyncCtx {
     done_tag: usize,
     child_ptrs: Vec<String>,
     scope_slots: Vec<String>,
+    slots: Vec<(String, AsyncSlotKind)>,
     poll_labels: Vec<String>,
     resume_labels: Vec<String>,
     pending_labels: Vec<String>,
     next_site: usize,
     next_scope_slot: usize,
+    next_slot: usize,
 }
 
 struct StructInstance {
@@ -881,9 +889,12 @@ entry:
              declare i32 @saq_executor_dropped()\n\
              declare i32 @saq_executor_shutdown()\ndeclare ptr @saq_scope_begin()\ndeclare void @saq_scope_add(ptr, ptr)\ndeclare void @saq_scope_cancel(ptr)\ndeclare void @saq_scope_end(ptr)\ndeclare ptr @saq_process_scope_begin()\ndeclare void @saq_process_scope_add(ptr, i64)\ndeclare void @saq_process_scope_end(ptr)\n\
              declare i64 @saq_process_spawn(ptr, ptr)\n\
+             declare i64 @saq_process_spawn_argv(ptr, ptr, ptr, ptr)\n\
              declare i32 @saq_process_pid(i64)\n\
              declare i32 @saq_process_try_read_line(i64)\n\
              declare ptr @saq_process_line(i64)\n\
+             declare i32 @saq_process_try_read_stderr_line(i64)\n\
+             declare ptr @saq_process_stderr_line(i64)\n\
              declare i32 @saq_process_write_line(i64, ptr)\n\
              declare i32 @saq_process_flush(i64)\n\
              declare void @saq_process_close_stdin(i64)\n\
@@ -1283,6 +1294,12 @@ entry:
         for _ in 0..scopes {
             fields.push("ptr".to_string());
         }
+        for slot in async_slots(&function.body) {
+            match slot {
+                AsyncSlotKind::Value(ty) => fields.push(self.llvm_ty(&ty)?),
+                AsyncSlotKind::Index => fields.push("i64".to_string()),
+            }
+        }
         Ok(format!("{{ {} }}", fields.join(", ")))
     }
 
@@ -1394,6 +1411,17 @@ entry:
             self.out.push_str(&format!(
                 "  %scope{index} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {field}\n  store ptr null, ptr %scope{index}\n"
             ));
+        }
+        let slot_base = scope_base + scopes;
+        for (index, slot) in async_slots(&function.body).into_iter().enumerate() {
+            let field = slot_base + index;
+            self.out.push_str(&format!(
+                "  %slot{index} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {field}\n"
+            ));
+            if let AsyncSlotKind::Index = slot {
+                self.out
+                    .push_str(&format!("  store i64 0, ptr %slot{index}\n"));
+            }
         }
         self.out.push_str("  ret ptr %task\n}\n\n");
         if let Some((_, entry, body)) = debug {
@@ -1896,6 +1924,17 @@ entry:
             ));
             scope_slots.push(pointer);
         }
+        let slot_base = scope_base + scope_count;
+        let slot_kinds = async_slots(&function.body);
+        let mut slots = Vec::with_capacity(slot_kinds.len());
+        for (index, kind) in slot_kinds.into_iter().enumerate() {
+            let pointer = self.new_temp();
+            let field = slot_base + index;
+            self.out.push_str(&format!(
+                "  {pointer} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {field}\n"
+            ));
+            slots.push((pointer, kind));
+        }
         let result_ptr = if matches!(function.ret, Ty::Unit | Ty::Never) {
             None
         } else {
@@ -1940,11 +1979,13 @@ entry:
             done_tag,
             child_ptrs,
             scope_slots,
+            slots,
             poll_labels,
             resume_labels,
             pending_labels,
             next_site: 0,
             next_scope_slot: 0,
+            next_slot: 0,
         };
         let saved_flags = self.active_drop_flags.take();
         let saved_bits = std::mem::take(&mut self.active_drop_bits);
@@ -2004,6 +2045,17 @@ entry:
                 .emit_async_await(inner, ctx)?
                 .unwrap_or_else(Value::unit)),
             IrExprKind::Scope { block } => self.emit_async_scope(block, ctx),
+            IrExprKind::Block(block) => Ok(self
+                .emit_async_block_value(block, ctx)?
+                .unwrap_or_else(Value::unit)),
+            IrExprKind::If {
+                cond,
+                then_block,
+                else_branch,
+            } => self.emit_async_if(cond, then_block, else_branch.as_deref(), &expr.ty, ctx),
+            IrExprKind::Match { scrutinee, arms } => {
+                self.emit_async_match(scrutinee, arms, &expr.ty, ctx)
+            }
             _ => self.gen_expr(expr),
         }
     }
@@ -2102,7 +2154,7 @@ entry:
                 IrStmt::Loop { body } => self.emit_async_loop(body, ctx)?,
                 IrStmt::For {
                     local, iter, body, ..
-                } => self.emit_for(*local, iter, body)?,
+                } => self.emit_async_for(*local, iter, body, ctx)?,
                 IrStmt::Return(value) => {
                     let value = match value {
                         Some(value) => Some(self.emit_async_expr_value(value, ctx)?),
@@ -2194,6 +2246,290 @@ entry:
         if !self.terminated {
             self.out.push_str(&format!("  br label %{body_label}\n"));
         }
+        self.out.push_str(&format!("{exit_label}:\n"));
+        self.terminated = false;
+        Ok(())
+    }
+
+    fn emit_async_if(
+        &mut self,
+        cond: &IrExpr,
+        then_block: &IrBlock,
+        else_branch: Option<&IrExpr>,
+        ty: &Ty,
+        ctx: &mut AsyncCtx,
+    ) -> Result<Value, CodegenError> {
+        let result_slot = if matches!(ty, Ty::Unit | Ty::Never) {
+            None
+        } else {
+            let (slot, kind) =
+                ctx.slots.get(ctx.next_slot).cloned().ok_or_else(|| {
+                    CodegenError::Unsupported("missing async if result slot".into())
+                })?;
+            ctx.next_slot += 1;
+            match kind {
+                AsyncSlotKind::Value(_) => Some((slot, self.llvm_ty(ty)?)),
+                AsyncSlotKind::Index => {
+                    return Err(CodegenError::Unsupported("invalid if result slot".into()))
+                }
+            }
+        };
+        let then_label = self.new_label();
+        let else_label = self.new_label();
+        let merge_label = self.new_label();
+        let condition = self.gen_expr(cond)?;
+        self.out.push_str(&format!(
+            "  br i1 {}, label %{then_label}, label %{else_label}\n",
+            condition.operand
+        ));
+        self.out.push_str(&format!("{then_label}:\n"));
+        self.terminated = false;
+        let then_value = self.emit_async_block_value(then_block, ctx)?;
+        if !self.terminated {
+            if let (Some((slot, llvm_ty)), Some(value)) = (&result_slot, then_value) {
+                self.out.push_str(&format!(
+                    "  store {llvm_ty} {}, ptr {slot}\n",
+                    value.operand
+                ));
+            }
+            self.out.push_str(&format!("  br label %{merge_label}\n"));
+        }
+        self.out.push_str(&format!("{else_label}:\n"));
+        self.terminated = false;
+        if let Some(else_branch) = else_branch {
+            let else_value = self.emit_async_expr_value(else_branch, ctx)?;
+            if !self.terminated {
+                if let Some((slot, llvm_ty)) = &result_slot {
+                    self.out.push_str(&format!(
+                        "  store {llvm_ty} {}, ptr {slot}\n",
+                        else_value.operand
+                    ));
+                }
+                self.out.push_str(&format!("  br label %{merge_label}\n"));
+            }
+        } else {
+            self.out.push_str(&format!("  br label %{merge_label}\n"));
+        }
+        self.out.push_str(&format!("{merge_label}:\n"));
+        self.terminated = false;
+        if let Some((slot, llvm_ty)) = result_slot {
+            let temp = self.new_temp();
+            self.out
+                .push_str(&format!("  {temp} = load {llvm_ty}, ptr {slot}\n"));
+            Ok(Value {
+                operand: temp,
+                ty: ty.clone(),
+            })
+        } else {
+            Ok(Value::unit())
+        }
+    }
+
+    fn emit_async_match(
+        &mut self,
+        scrutinee: &IrExpr,
+        arms: &[IrArm],
+        ty: &Ty,
+        ctx: &mut AsyncCtx,
+    ) -> Result<Value, CodegenError> {
+        if arms.is_empty() {
+            return Ok(Value::unit());
+        }
+        let result_slot = if matches!(ty, Ty::Unit | Ty::Never) {
+            None
+        } else {
+            let (slot, kind) = ctx.slots.get(ctx.next_slot).cloned().ok_or_else(|| {
+                CodegenError::Unsupported("missing async match result slot".into())
+            })?;
+            ctx.next_slot += 1;
+            match kind {
+                AsyncSlotKind::Value(_) => Some((slot, self.llvm_ty(ty)?)),
+                AsyncSlotKind::Index => {
+                    return Err(CodegenError::Unsupported(
+                        "invalid match result slot".into(),
+                    ))
+                }
+            }
+        };
+        let scrutinee_value = self.emit_async_expr_value(scrutinee, ctx)?;
+        let scrutinee_ty = self.llvm_ty(&scrutinee_value.ty)?;
+        let is_enum = match &scrutinee_value.ty {
+            Ty::Enum(_) => true,
+            Ty::Generic(name, _) => self.program.enums.contains_key(name),
+            _ => false,
+        };
+        let enum_slot = if is_enum {
+            let slot = self.new_temp();
+            self.out.push_str(&format!(
+                "  {slot} = alloca {scrutinee_ty}\n  store {scrutinee_ty} {}, ptr {slot}\n",
+                scrutinee_value.operand
+            ));
+            Some((slot, scrutinee_ty.clone()))
+        } else {
+            None
+        };
+        let merge_label = self.new_label();
+        let mut arm_labels = Vec::new();
+        for _ in arms {
+            arm_labels.push(self.new_label());
+        }
+        let mut catch_all = false;
+        for (index, arm) in arms.iter().enumerate() {
+            if catch_all {
+                break;
+            }
+            if arm.guard.is_some() {
+                return Err(CodegenError::Unsupported("match guards".into()));
+            }
+            let next_label = arm_labels
+                .get(index + 1)
+                .cloned()
+                .unwrap_or_else(|| merge_label.clone());
+            self.emit_pattern_branch(
+                &arm.pattern,
+                &scrutinee_value,
+                &scrutinee_ty,
+                enum_slot.as_ref().map(|(slot, _)| slot.as_str()),
+                &arm_labels[index],
+                &next_label,
+            )?;
+            self.out.push_str(&format!("{}:\n", arm_labels[index]));
+            self.terminated = false;
+            if let IrPattern::Binding(local) = &arm.pattern {
+                if let Some((slot, local_ty)) = self.locals.get(local).cloned() {
+                    let local_llvm_ty = self.llvm_ty(&local_ty)?;
+                    self.out.push_str(&format!(
+                        "  store {local_llvm_ty} {}, ptr {slot}\n",
+                        scrutinee_value.operand
+                    ));
+                }
+            }
+            if let IrPattern::EnumVariant {
+                variant, fields, ..
+            } = &arm.pattern
+            {
+                if let Some((slot, enum_ty)) = &enum_slot {
+                    self.bind_enum_payloads(slot, &scrutinee_value.ty, enum_ty, variant, fields)?;
+                }
+            }
+            let value = self.emit_async_expr_value(&arm.body, ctx)?;
+            if !self.terminated {
+                if let Some((slot, llvm_ty)) = &result_slot {
+                    self.out.push_str(&format!(
+                        "  store {llvm_ty} {}, ptr {slot}\n",
+                        value.operand
+                    ));
+                }
+                self.out.push_str(&format!("  br label %{merge_label}\n"));
+            }
+            catch_all = matches!(arm.pattern, IrPattern::Wildcard | IrPattern::Binding(_));
+        }
+        self.out.push_str(&format!("{merge_label}:\n"));
+        self.terminated = false;
+        if let Some((slot, llvm_ty)) = result_slot {
+            let temp = self.new_temp();
+            self.out
+                .push_str(&format!("  {temp} = load {llvm_ty}, ptr {slot}\n"));
+            Ok(Value {
+                operand: temp,
+                ty: ty.clone(),
+            })
+        } else {
+            Ok(Value::unit())
+        }
+    }
+
+    fn emit_async_for(
+        &mut self,
+        local: LocalId,
+        iter: &IrExpr,
+        body: &IrBlock,
+        ctx: &mut AsyncCtx,
+    ) -> Result<(), CodegenError> {
+        let value = self.emit_async_expr_value(iter, ctx)?;
+        let Ty::Array(element, len) = &value.ty else {
+            return Err(CodegenError::Unsupported(
+                "`for` over a non-array value".into(),
+            ));
+        };
+        let array_ty = self.llvm_ty(&value.ty)?;
+        let element_ty = self.llvm_ty(element.as_ref())?;
+        let (array_slot, array_kind) = ctx
+            .slots
+            .get(ctx.next_slot)
+            .cloned()
+            .ok_or_else(|| CodegenError::Unsupported("missing async for array slot".into()))?;
+        ctx.next_slot += 1;
+        if !matches!(array_kind, AsyncSlotKind::Value(_)) {
+            return Err(CodegenError::Unsupported(
+                "invalid async for array slot".into(),
+            ));
+        }
+        let (index_slot, index_kind) = ctx
+            .slots
+            .get(ctx.next_slot)
+            .cloned()
+            .ok_or_else(|| CodegenError::Unsupported("missing async for index slot".into()))?;
+        ctx.next_slot += 1;
+        if !matches!(index_kind, AsyncSlotKind::Index) {
+            return Err(CodegenError::Unsupported(
+                "invalid async for index slot".into(),
+            ));
+        }
+        self.out.push_str(&format!(
+            "  store {array_ty} {}, ptr {array_slot}\n  store i64 0, ptr {index_slot}\n",
+            value.operand
+        ));
+        let cond_label = self.new_label();
+        let body_label = self.new_label();
+        let increment_label = self.new_label();
+        let exit_label = self.new_label();
+        self.out.push_str(&format!("  br label %{cond_label}\n"));
+        self.out.push_str(&format!("{cond_label}:\n"));
+        let index = self.new_temp();
+        self.out
+            .push_str(&format!("  {index} = load i64, ptr {index_slot}\n"));
+        let condition = self.new_temp();
+        self.out
+            .push_str(&format!("  {condition} = icmp slt i64 {index}, {len}\n"));
+        self.out.push_str(&format!(
+            "  br i1 {condition}, label %{body_label}, label %{exit_label}\n"
+        ));
+        self.out.push_str(&format!("{body_label}:\n"));
+        let item_ptr = self.new_temp();
+        self.out.push_str(&format!(
+            "  {item_ptr} = getelementptr inbounds {array_ty}, ptr {array_slot}, i64 0, i64 {index}\n"
+        ));
+        let item = self.new_temp();
+        self.out
+            .push_str(&format!("  {item} = load {element_ty}, ptr {item_ptr}\n"));
+        if let Some((slot, _)) = self.locals.get(&local).cloned() {
+            self.out
+                .push_str(&format!("  store {element_ty} {item}, ptr {slot}\n"));
+        }
+        if let Some(bit) = ctx.drop_bits.get(&local).copied() {
+            self.async_set_flag(&ctx.flags, bit, true);
+        }
+        self.break_targets
+            .push((exit_label.clone(), increment_label.clone()));
+        self.terminated = false;
+        self.emit_async_block_value(body, ctx)?;
+        self.break_targets.pop();
+        if !self.terminated {
+            self.out
+                .push_str(&format!("  br label %{increment_label}\n"));
+        }
+        self.out.push_str(&format!("{increment_label}:\n"));
+        self.terminated = false;
+        let current = self.new_temp();
+        self.out
+            .push_str(&format!("  {current} = load i64, ptr {index_slot}\n"));
+        let next = self.new_temp();
+        self.out
+            .push_str(&format!("  {next} = add i64 {current}, 1\n"));
+        self.out
+            .push_str(&format!("  store i64 {next}, ptr {index_slot}\n"));
+        self.out.push_str(&format!("  br label %{cond_label}\n"));
         self.out.push_str(&format!("{exit_label}:\n"));
         self.terminated = false;
         Ok(())
@@ -4675,6 +5011,29 @@ entry:
                     ty: Ty::U64,
                 })
             }
+            "process_spawn_argv" => {
+                let program = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing process program".into()))?;
+                let args = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing process args".into()))?;
+                let cwd = values
+                    .get(2)
+                    .ok_or_else(|| CodegenError::Unsupported("missing process cwd".into()))?;
+                let env = values
+                    .get(3)
+                    .ok_or_else(|| CodegenError::Unsupported("missing process env".into()))?;
+                let handle = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {handle} = call i64 @saq_process_spawn_argv(ptr {}, ptr {}, ptr {}, ptr {})\n",
+                    program.operand, args.operand, cwd.operand, env.operand
+                ));
+                Ok(Value {
+                    operand: handle,
+                    ty: Ty::U64,
+                })
+            }
             "process_pid" => {
                 let handle = values
                     .first()
@@ -4710,6 +5069,34 @@ entry:
                 let line = self.new_temp();
                 self.out.push_str(&format!(
                     "  {line} = call ptr @saq_process_line(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: line,
+                    ty: Ty::String,
+                })
+            }
+            "process_try_read_stderr_line" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing process handle".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_process_try_read_stderr_line(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "process_stderr_line" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing process handle".into()))?;
+                let line = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {line} = call ptr @saq_process_stderr_line(i64 {})\n",
                     handle.operand
                 ));
                 Ok(Value {
@@ -9558,6 +9945,10 @@ fn async_await_kinds(block: &IrBlock) -> Vec<bool> {
             IrStmt::While { body, .. } | IrStmt::Loop { body } => {
                 kinds.extend(async_await_kinds(body));
             }
+            IrStmt::For { iter, body, .. } => {
+                async_await_expr(iter, &mut kinds);
+                kinds.extend(async_await_kinds(body));
+            }
             _ => {}
         }
     }
@@ -9572,7 +9963,81 @@ fn async_await_expr(expr: &IrExpr, kinds: &mut Vec<bool>) {
         IrExprKind::Await { expr } if !matches!(expr.ty, Ty::Task(_)) => {
             kinds.push(is_yield_inner(expr));
         }
-        IrExprKind::Scope { block } => kinds.extend(async_await_kinds(block)),
+        IrExprKind::Scope { block } | IrExprKind::Block(block) => {
+            kinds.extend(async_await_kinds(block));
+        }
+        IrExprKind::If {
+            then_block,
+            else_branch,
+            ..
+        } => {
+            kinds.extend(async_await_kinds(then_block));
+            if let Some(else_branch) = else_branch {
+                async_await_expr(else_branch, kinds);
+            }
+        }
+        IrExprKind::Match { scrutinee, arms } => {
+            async_await_expr(scrutinee, kinds);
+            for arm in arms {
+                async_await_expr(&arm.body, kinds);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn async_slots(block: &IrBlock) -> Vec<AsyncSlotKind> {
+    let mut slots = Vec::new();
+    for stmt in &block.stmts {
+        match stmt {
+            IrStmt::Let {
+                init: Some(expr), ..
+            } => async_slots_expr(expr, &mut slots),
+            IrStmt::Expr(expr) => async_slots_expr(expr, &mut slots),
+            IrStmt::Return(Some(expr)) => async_slots_expr(expr, &mut slots),
+            IrStmt::While { body, .. } | IrStmt::Loop { body } => {
+                slots.extend(async_slots(body));
+            }
+            IrStmt::For { iter, body, .. } => {
+                slots.push(AsyncSlotKind::Value(iter.ty.clone()));
+                slots.push(AsyncSlotKind::Index);
+                slots.extend(async_slots(body));
+            }
+            _ => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        async_slots_expr(tail, &mut slots);
+    }
+    slots
+}
+
+fn async_slots_expr(expr: &IrExpr, slots: &mut Vec<AsyncSlotKind>) {
+    match &expr.kind {
+        IrExprKind::If {
+            then_block,
+            else_branch,
+            ..
+        } => {
+            if !matches!(expr.ty, Ty::Unit | Ty::Never) {
+                slots.push(AsyncSlotKind::Value(expr.ty.clone()));
+            }
+            slots.extend(async_slots(then_block));
+            if let Some(else_branch) = else_branch {
+                async_slots_expr(else_branch, slots);
+            }
+        }
+        IrExprKind::Match { scrutinee, arms } => {
+            if !matches!(expr.ty, Ty::Unit | Ty::Never) {
+                slots.push(AsyncSlotKind::Value(expr.ty.clone()));
+            }
+            async_slots_expr(scrutinee, slots);
+            for arm in arms {
+                async_slots_expr(&arm.body, slots);
+            }
+        }
+        IrExprKind::Scope { block } => slots.extend(async_slots(block)),
+        IrExprKind::Block(block) => slots.extend(async_slots(block)),
         _ => {}
     }
 }
@@ -9745,7 +10210,7 @@ mod tests {
     fn process_lifecycle_reports_exit_codes_and_signals() {
         let source = r#"
             module demo;
-            fn main() -> i32 {
+            fn main() -> i32 !{Process} {
                 let failed = process_spawn("/usr/bin/false", "");
                 var status = -1;
                 var done = false;
@@ -9794,7 +10259,7 @@ mod tests {
     fn process_scope_cleans_up_on_early_return() {
         let source = r#"
             module demo;
-            fn main() -> i32 {
+            fn main() -> i32 !{Process} {
                 let pid = process {
                     let child = process_spawn("/bin/sleep", "10");
                     let pid = process_pid(child);
@@ -9827,7 +10292,7 @@ mod tests {
     fn process_scope_terminates_and_reaps_children_at_block_exit() {
         let source = r#"
             module demo;
-            fn main() -> i32 {
+            fn main() -> i32 !{Process} {
                 let pid = process {
                     let child = process_spawn("/bin/sleep", "10");
                     let pid = process_pid(child);
@@ -11946,6 +12411,141 @@ fn main() -> i32 {
                     spin = spin + 1;
                 }
                 let value = mutex_i32_get(flag);
+                mutex_i32_free(flag);
+                mutex_i32_free(ready);
+                value
+            }
+            "#);
+        assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn structured_scope_await_if_match_for() {
+        let (code, _) = run(r#"
+            module demo;
+            async fn work() -> i32 {
+                var sum = 0;
+                if 1 == 1 {
+                    await yield_now();
+                    sum = sum + 1;
+                }
+                match 7 {
+                    7 => {
+                        await yield_now();
+                        sum = sum + 2;
+                    },
+                    _ => {
+                        sum = sum + 100;
+                    },
+                }
+                for x in [1, 2, 3] {
+                    await yield_now();
+                    sum = sum + x;
+                }
+                sum
+            }
+            fn main() -> i32 {
+                let task = spawn(work());
+                var value = -1;
+                while value < 0 {
+                    value = task_try_result_i32(&task) as i32;
+                }
+                value
+            }
+            "#);
+        assert_eq!(code, 9);
+    }
+
+    #[test]
+    fn structured_scope_cancel_inside_if() {
+        let (code, _) = run(r#"
+            module demo;
+            async fn child(flag: u64, rx: u64) -> i32 {
+                mutex_i32_set(flag, 1);
+                var value = mpsc_i32_try_recv(rx);
+                while value < 0 {
+                    await yield_now();
+                    value = mpsc_i32_try_recv(rx);
+                }
+                mutex_i32_set(flag, 2);
+                0
+            }
+            async fn work(ready: u64, flag: u64, rx: u64) -> i32 {
+                scope {
+                    let _task = spawn(child(flag, rx));
+                    mutex_i32_set(ready, 1);
+                    if 1 == 1 {
+                        await yield_now();
+                    }
+                    0
+                }
+            }
+            fn main() -> i32 {
+                let ready = mutex_i32_new(0);
+                let flag = mutex_i32_new(0);
+                let channel = mpsc_i32_new();
+                let task = spawn(work(ready, flag, channel));
+                while mutex_i32_get(ready) == 0 {
+                }
+                while mutex_i32_get(flag) == 0 {
+                }
+                cancel(task);
+                let _ = mpsc_i32_send(channel, 42);
+                var spin = 0;
+                while spin < 5000000 {
+                    spin = spin + 1;
+                }
+                let value = mutex_i32_get(flag);
+                mpsc_i32_free(channel);
+                mutex_i32_free(flag);
+                mutex_i32_free(ready);
+                value
+            }
+            "#);
+        assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn structured_scope_cancel_inside_for() {
+        let (code, _) = run(r#"
+            module demo;
+            async fn child(flag: u64, rx: u64) -> i32 {
+                mutex_i32_set(flag, 1);
+                var value = mpsc_i32_try_recv(rx);
+                while value < 0 {
+                    await yield_now();
+                    value = mpsc_i32_try_recv(rx);
+                }
+                mutex_i32_set(flag, 2);
+                0
+            }
+            async fn work(ready: u64, flag: u64, rx: u64) -> i32 {
+                scope {
+                    let _task = spawn(child(flag, rx));
+                    mutex_i32_set(ready, 1);
+                    for x in [1, 2, 3] {
+                        await yield_now();
+                    }
+                    0
+                }
+            }
+            fn main() -> i32 {
+                let ready = mutex_i32_new(0);
+                let flag = mutex_i32_new(0);
+                let channel = mpsc_i32_new();
+                let task = spawn(work(ready, flag, channel));
+                while mutex_i32_get(ready) == 0 {
+                }
+                while mutex_i32_get(flag) == 0 {
+                }
+                cancel(task);
+                let _ = mpsc_i32_send(channel, 42);
+                var spin = 0;
+                while spin < 5000000 {
+                    spin = spin + 1;
+                }
+                let value = mutex_i32_get(flag);
+                mpsc_i32_free(channel);
                 mutex_i32_free(flag);
                 mutex_i32_free(ready);
                 value
