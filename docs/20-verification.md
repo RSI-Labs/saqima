@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 574
+total tests: 576
 ```
 
 Coverage includes:
@@ -3650,7 +3650,7 @@ running 2 tests
 test result: ok. 2 passed
 
 $ cargo test --workspace --quiet
-tests=574
+tests=576
 ```
 
 `old-trait-lib.smi.json` (producer `0.0.9`) declares `Point`, trait `Show`
@@ -4062,6 +4062,42 @@ asserts claims return interactive, foreground, background.
 Limitations: priority changes ordering only; it does not preempt a running
 lower-priority action. Worker push/callback notifications are also pending.
 
+## 4at. Worker completion callbacks
+
+Queued actions may carry `callback_url`. On completion or failure the manager
+POSTs:
+
+```json
+{"action_key":"...","state":"done","worker_id":"...","attempts":1,
+ "error":null,"finished_at":...,"priority":"foreground"}
+```
+
+Delivery uses a 2 s timeout and up to three attempts; a failed webhook never
+changes the stored action or the completion response.
+
+### Evidence
+
+```text
+$ cargo test -p saqima-server --quiet completion_callbacks
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-server --quiet callback_urls_must
+running 1 test
+.
+test result: ok. 1 passed
+```
+
+The first test runs an HTTP callback that fails the first request and succeeds
+on retry, then completes an action and waits for at least two deliveries. The
+second rejects `file://` callback URLs and verifies completion still succeeds
+when the callback host is unreachable.
+
+Limitations: callbacks are unsigned, best-effort and process-local; there is no
+durable retry queue, dead-letter store, authentication header or per-client
+callback secret yet.
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -4165,7 +4201,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 27 workspace crates
-~58,900 lines of Rust
+~59,200 lines of Rust
 ```
 
 ## 7. What this does not prove

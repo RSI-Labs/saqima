@@ -338,6 +338,9 @@ pub struct QueueActionRequest {
     /// `background`, `foreground` or `interactive`.
     #[serde(default)]
     pub priority: Option<String>,
+    /// Optional HTTP(S) URL notified on completion/failure.
+    #[serde(default)]
+    pub callback_url: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -828,6 +831,15 @@ async fn queue_action(
     requirements
         .validate()
         .map_err(|message| ApiError::bad_request("invalid_requirements", message))?;
+    let callback_url = request.callback_url.as_deref().map(str::trim);
+    if let Some(url) = callback_url {
+        if url.len() > 2048 || !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(ApiError::bad_request(
+                "invalid_callback_url",
+                "callback_url must be an HTTP(S) URL up to 2048 characters",
+            ));
+        }
+    }
     let priority = match request.priority.as_deref() {
         Some(value) => ActionPriority::parse(value).ok_or_else(|| {
             ApiError::bad_request(
@@ -839,12 +851,13 @@ async fn queue_action(
     };
     let outcome = {
         let mut db = lock_db(&state)?;
-        db.queue_action_with_priority(
+        db.queue_action_with_options(
             &request.action_key,
             now_unix(),
             request.payload.as_deref(),
             &requirements,
             priority,
+            callback_url,
         )?
     };
     let outcome = match outcome {
@@ -927,6 +940,7 @@ async fn complete_action(
         let action = db
             .action(&key)?
             .ok_or_else(|| ApiError::not_found("action_not_found", format!("action `{key}`")))?;
+        schedule_callback(&action);
         return Ok(Json(action));
     };
     let Some(worker_id) = request.worker_id else {
@@ -968,6 +982,7 @@ async fn complete_action(
         request.success,
         request.error.as_deref(),
     )?;
+    schedule_callback(&action);
     Ok(Json(action))
 }
 
@@ -1094,6 +1109,45 @@ async fn package_references(
 ) -> Result<Json<Vec<PackageReference>>, ApiError> {
     let db = lock_db(&state)?;
     Ok(Json(db.package_references()?))
+}
+
+fn schedule_callback(action: &ActionRecord) {
+    let Some(url) = action.callback_url.clone() else {
+        return;
+    };
+    let payload = serde_json::json!({
+        "action_key": action.action_key,
+        "state": action.state,
+        "worker_id": action.worker_id,
+        "attempts": action.attempts,
+        "error": action.error,
+        "finished_at": action.finished_at,
+        "priority": action.priority.as_str(),
+    });
+    tokio::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || deliver_callback(&url, &payload)).await;
+    });
+}
+
+fn deliver_callback(url: &str, payload: &serde_json::Value) -> Result<(), String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(2))
+        .build();
+    let mut last_error = String::new();
+    for attempt in 0..3 {
+        match agent.post(url).send_json(payload.clone()) {
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                last_error = error.to_string();
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        100 * (attempt + 1) as u64,
+                    ));
+                }
+            }
+        }
+    }
+    Err(last_error)
 }
 
 fn authorize_worker(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
@@ -1329,6 +1383,7 @@ mod tests {
     use super::*;
     use axum::http::Request;
     use http_body_util::BodyExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tower::ServiceExt;
 
     fn test_state() -> (tempfile::TempDir, AppState) {
@@ -2326,6 +2381,124 @@ mod tests {
             .unwrap();
         let references: Vec<PackageReference> = body_json(response).await;
         assert!(references.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn completion_callbacks_are_delivered_with_retry() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let callback_hits = Arc::clone(&hits);
+        let callback_app = Router::new().route(
+            "/hook",
+            post(move || {
+                let hits = Arc::clone(&callback_hits);
+                async move {
+                    let attempt = hits.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        (StatusCode::INTERNAL_SERVER_ERROR, "retry")
+                    } else {
+                        (StatusCode::OK, "ok")
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let callback_server = tokio::spawn(async move {
+            axum::serve(listener, callback_app).await.unwrap();
+        });
+
+        let (_dir, state) = test_state();
+        let app = router(state);
+        let callback_url = format!("http://{address}/hook");
+        let body = serde_json::json!({
+            "action_key": "callback-action",
+            "payload": "{}",
+            "callback_url": callback_url,
+        });
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/actions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/actions/callback-action/complete")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let mut delivered = false;
+        for _ in 0..100 {
+            if hits.load(Ordering::SeqCst) >= 2 {
+                delivered = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        callback_server.abort();
+        assert!(delivered, "callback was not retried/delivered");
+    }
+
+    #[tokio::test]
+    async fn callback_urls_must_be_http_and_completion_survives_an_unreachable_callback() {
+        let (_dir, state) = test_state();
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/actions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"action_key":"bad-callback","callback_url":"file:///tmp/hook"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/actions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"action_key":"unreachable","callback_url":"http://127.0.0.1:1/hook"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/actions/unreachable/complete")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]

@@ -66,6 +66,9 @@ struct RemoteRequirementsArgs {
     /// Scheduler priority: background, foreground or interactive.
     #[arg(long, value_enum, default_value_t = PriorityArg::Foreground)]
     priority: PriorityArg,
+    /// POST the action result to this HTTP(S) URL on completion/failure.
+    #[arg(long)]
+    callback_url: Option<String>,
 }
 
 impl RemoteRequirementsArgs {
@@ -792,6 +795,7 @@ async fn main() -> Result<()> {
             thin_lto,
             &requirements.to_requirements()?,
             requirements.priority(),
+            requirements.callback_url.as_deref(),
             backend,
             output.as_deref(),
             emit_ir,
@@ -815,6 +819,7 @@ async fn main() -> Result<()> {
             thin_lto,
             &requirements.to_requirements()?,
             requirements.priority(),
+            requirements.callback_url.as_deref(),
             BackendArg::Llvm,
             None,
             false,
@@ -1437,6 +1442,7 @@ fn run_build(
     thin_lto: bool,
     requirements: &ActionRequirements,
     priority: ActionPriority,
+    callback_url: Option<&str>,
     backend: BackendArg,
     output_path: Option<&std::path::Path>,
     emit_ir: bool,
@@ -1622,11 +1628,12 @@ fn run_build(
                         compiler.fingerprint.as_string(),
                     )
                     .with_requirements(requirements.clone());
-                    manager.queue_action_with_priority(
+                    manager.queue_action_with_options(
                         &action_key_hex,
                         Some(&spec.encode()),
                         requirements,
                         priority,
+                        callback_url,
                     )?;
                     if requirements.is_empty() {
                         println!("remote action: queued ({action_key_hex})");
@@ -4042,6 +4049,7 @@ mod tests {
             true,
             &ActionRequirements::default(),
             ActionPriority::Foreground,
+            None,
             BackendArg::Llvm,
             None,
             false,
@@ -4059,6 +4067,7 @@ mod tests {
             true,
             &ActionRequirements::default(),
             ActionPriority::Foreground,
+            None,
             BackendArg::Stub,
             None,
             false,
@@ -4240,6 +4249,7 @@ mod tests {
             min_memory_mb: 0,
             require_sandbox: true,
             priority: PriorityArg::Foreground,
+            callback_url: None,
         };
         assert!(invalid.to_requirements().is_err());
         let invalid = RemoteRequirementsArgs {
@@ -4248,6 +4258,7 @@ mod tests {
             min_memory_mb: 0,
             require_sandbox: false,
             priority: PriorityArg::Foreground,
+            callback_url: None,
         };
         assert!(invalid.to_requirements().is_err());
 
@@ -4257,6 +4268,7 @@ mod tests {
             min_memory_mb: 4096,
             require_sandbox: true,
             priority: PriorityArg::Foreground,
+            callback_url: None,
         };
         let requirements = args.to_requirements().unwrap();
         assert_eq!(requirements.capabilities, vec!["arm64"]);
@@ -4326,6 +4338,7 @@ mod tests {
                 false,
                 &ActionRequirements::default(),
                 ActionPriority::Foreground,
+                None,
                 BackendArg::Llvm,
                 Some(&client_output),
                 false,

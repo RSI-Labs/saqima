@@ -189,6 +189,9 @@ pub struct ActionRecord {
     pub requirements: ActionRequirements,
     #[serde(default)]
     pub priority: ActionPriority,
+    /// Optional completion callback URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback_url: Option<String>,
 }
 
 /// Why a queued action could not be claimed by a worker, with the admission
@@ -342,8 +345,8 @@ impl Database {
         )?;
         self.ensure_column("build_actions", "priority", "INTEGER NOT NULL DEFAULT 1")?;
         self.conn.execute(
-            "INSERT INTO schema_meta(key, value) VALUES('schema_version', '7')
-             ON CONFLICT(key) DO UPDATE SET value = '7'",
+            "INSERT INTO schema_meta(key, value) VALUES('schema_version', '8')
+             ON CONFLICT(key) DO UPDATE SET value = '8'",
             [],
         )?;
         Ok(())
@@ -1008,6 +1011,19 @@ impl Database {
         requirements: &ActionRequirements,
         priority: ActionPriority,
     ) -> Result<QueueOutcome> {
+        self.queue_action_with_options(action_key, now, payload, requirements, priority, None)
+    }
+
+    /// Queue with all scheduler/notification options.
+    pub fn queue_action_with_options(
+        &mut self,
+        action_key: &str,
+        now: Timestamp,
+        payload: Option<&str>,
+        requirements: &ActionRequirements,
+        priority: ActionPriority,
+        callback_url: Option<&str>,
+    ) -> Result<QueueOutcome> {
         let mut requirements = requirements.clone();
         requirements.normalize();
         requirements.validate().map_err(DbError::Invalid)?;
@@ -1035,6 +1051,7 @@ impl Database {
                      min_memory_mb = ?5,
                      require_sandbox = ?6,
                      priority = MAX(priority, ?7),
+                     callback_url = COALESCE(?8, callback_url),
                      state = CASE WHEN state = 'failed' THEN 'queued' ELSE state END,
                      error = CASE WHEN state = 'failed' THEN NULL ELSE error END,
                      worker_id = CASE WHEN state = 'failed' THEN NULL ELSE worker_id END,
@@ -1049,7 +1066,8 @@ impl Database {
                     min_cpus,
                     min_memory_mb,
                     require_sandbox,
-                    priority.as_i64()
+                    priority.as_i64(),
+                    callback_url
                 ],
             )?;
             Ok(QueueOutcome::Deduplicated)
@@ -1060,8 +1078,8 @@ impl Database {
                 "INSERT INTO build_actions(
                      action_key, state, created_at, waiters, payload,
                      required_capabilities, min_cpus, min_memory_mb, require_sandbox,
-                     priority
-                 ) VALUES(?1, 'queued', ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8)",
+                     priority, callback_url
+                 ) VALUES(?1, 'queued', ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     action_key,
                     now,
@@ -1070,7 +1088,8 @@ impl Database {
                     min_cpus,
                     min_memory_mb,
                     require_sandbox,
-                    priority.as_i64()
+                    priority.as_i64(),
+                    callback_url
                 ],
             )?;
             Ok(QueueOutcome::New)
@@ -1175,7 +1194,7 @@ impl Database {
                         started_at, finished_at, waiters, payload,
                         lease_expires_at, attempts, error,
                         required_capabilities, min_cpus, min_memory_mb, require_sandbox,
-                        priority
+                        priority, callback_url
                  FROM build_actions
                  WHERE state = 'queued'
                  ORDER BY priority DESC, created_at ASC, rowid ASC",
@@ -1328,7 +1347,7 @@ impl Database {
                         started_at, finished_at, waiters, payload,
                         lease_expires_at, attempts, error,
                         required_capabilities, min_cpus, min_memory_mb, require_sandbox,
-                        priority
+                        priority, callback_url
                  FROM build_actions WHERE action_key = ?1",
                 params![action_key],
                 action_from_row,
@@ -1343,7 +1362,7 @@ impl Database {
                     started_at, finished_at, waiters, payload,
                     lease_expires_at, attempts, error,
                     required_capabilities, min_cpus, min_memory_mb, require_sandbox,
-                    priority
+                    priority, callback_url
              FROM build_actions ORDER BY created_at DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], action_from_row)?;
@@ -1548,6 +1567,7 @@ fn action_from_row(row: &Row<'_>) -> rusqlite::Result<ActionRecord> {
         error: row.get(10)?,
         requirements: requirements_from_row_at(row, 11)?,
         priority: ActionPriority::from_i64(row.get::<_, i64>(15)?),
+        callback_url: row.get(16)?,
     })
 }
 
@@ -1754,7 +1774,8 @@ CREATE TABLE IF NOT EXISTS build_actions (
     min_cpus INTEGER NOT NULL DEFAULT 0,
     min_memory_mb INTEGER NOT NULL DEFAULT 0,
     require_sandbox INTEGER NOT NULL DEFAULT 0,
-    priority INTEGER NOT NULL DEFAULT 1
+    priority INTEGER NOT NULL DEFAULT 1,
+    callback_url TEXT
 );
 
 CREATE TABLE IF NOT EXISTS workers (

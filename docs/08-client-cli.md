@@ -172,6 +172,7 @@ the deterministic stub path for cache experiments. Async functions are executed
 as resumable state machines in v0; synchronous callers use an inline poll
 bridge and async callers propagate `Pending`. `--server`
 enables shared action lookup and publication through the Global Manager.
+Remote builds accept `--callback-url` to receive a completion/failure webhook.
 Remote builds accept `--priority` (`background`, `foreground`, `interactive`);
 the manager orders claims by priority then age. Worker control-plane endpoints
 accept an optional bearer token

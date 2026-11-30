@@ -79,7 +79,8 @@ CREATE TABLE build_actions (
     min_cpus INTEGER NOT NULL DEFAULT 0,
     min_memory_mb INTEGER NOT NULL DEFAULT 0,
     require_sandbox INTEGER NOT NULL DEFAULT 0,
-    priority INTEGER NOT NULL DEFAULT 1
+    priority INTEGER NOT NULL DEFAULT 1,
+    callback_url TEXT
 );
 
 CREATE TABLE workers (
@@ -100,7 +101,7 @@ CREATE TABLE workers (
 );
 ```
 
-`schema_meta` records `schema_version = 7`; opening an earlier database adds the
+`schema_meta` records `schema_version = 8`; opening an earlier database adds the
 new worker/action columns with their conservative defaults.
 
 Indexes cover content hash, artifact state, root artifact/owner/expiry, reverse
@@ -337,7 +338,7 @@ with a different local cache gets a shared build.
 ### Actions
 
 ```http
-POST /v1/actions          {"action_key":"...","priority":"interactive","requirements":{"capabilities":["arm64"],"min_cpus":4,"min_memory_mb":4096,"sandbox":true}}
+POST /v1/actions          {"action_key":"...","priority":"interactive","callback_url":"https://agent.example/hook","requirements":{"capabilities":["arm64"],"min_cpus":4,"min_memory_mb":4096,"sandbox":true}}
 GET  /v1/actions/{key}
 GET  /v1/actions?limit=50
 POST /v1/actions/{key}/start     {"worker_id":"..."}  (legacy)
@@ -347,7 +348,11 @@ POST /v1/actions/{key}/complete
 ```
 
 Queueing the same action key twice returns `"outcome":"deduplicated"`; the
-`waiters` count is visible on the action record.
+`waiters` count is visible on the action record. `callback_url` must be HTTP(S)
+and at most 2048 characters. Completion POSTs
+`{"action_key","state","worker_id","attempts","error","finished_at","priority"}`
+to it with a 2 s timeout and up to three attempts; delivery failure does not
+change the completion response.
 
 ### Workers
 

@@ -241,6 +241,18 @@ pub trait GlobalManager {
         self.queue_action_with_requirements(action_key, payload, requirements)
     }
 
+    /// Queue an action with priority and an optional completion callback.
+    fn queue_action_with_options(
+        &self,
+        action_key: &str,
+        payload: Option<&str>,
+        requirements: &ActionRequirements,
+        priority: ActionPriority,
+        _callback_url: Option<&str>,
+    ) -> Result<(), ClientError> {
+        self.queue_action_with_priority(action_key, payload, requirements, priority)
+    }
+
     /// Claim with admission diagnostics. Managers that do not implement the
     /// report endpoint fall back to the plain claim result.
     fn claim_action_report(&self, worker_id: &str) -> Result<ClaimReport, ClientError> {
@@ -651,6 +663,25 @@ impl GlobalManager for HttpGlobalManager {
             "payload": payload,
             "requirements": requirements,
             "priority": priority.as_str(),
+        });
+        ureq::post(&self.url("/v1/actions")).send_json(payload)?;
+        Ok(())
+    }
+
+    fn queue_action_with_options(
+        &self,
+        action_key: &str,
+        payload: Option<&str>,
+        requirements: &ActionRequirements,
+        priority: ActionPriority,
+        callback_url: Option<&str>,
+    ) -> Result<(), ClientError> {
+        let payload = serde_json::json!({
+            "action_key": action_key,
+            "payload": payload,
+            "requirements": requirements,
+            "priority": priority.as_str(),
+            "callback_url": callback_url,
         });
         ureq::post(&self.url("/v1/actions")).send_json(payload)?;
         Ok(())

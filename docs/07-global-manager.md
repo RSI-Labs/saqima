@@ -281,6 +281,10 @@ Worker
   the action key; completion without an artifact or from the wrong worker is
   rejected.
 - Outputs are uploaded to CAS before the action is marked complete.
+- A queued action may carry a `callback_url`. On success/failure the manager
+  POSTs a JSON result (`action_key`, `state`, `worker_id`, `attempts`, `error`,
+  `finished_at`, `priority`) with a 2 s timeout and up to three attempts. Callback
+  delivery is best-effort and never changes the stored action result.
 - Retries are idempotent because the key is stable.
 
 ### Remote execution
