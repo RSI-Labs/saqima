@@ -478,6 +478,23 @@ impl InterfaceArtifact {
             })
     }
 
+    /// Verify the signature against a durable publisher account. The embedded
+    /// key is only a hint: the account must pin it and it must not be revoked.
+    pub fn verify_signature_with_store(
+        &self,
+        store: &saqima_package::PublisherStore,
+        require: bool,
+    ) -> Result<(), InterfaceDecodeError> {
+        self.verify_signature(require)?;
+        let Some(signature) = &self.signature else {
+            return Ok(());
+        };
+        store
+            .authorize(&signature.publisher, &signature.public_key)
+            .map_err(|error| InterfaceDecodeError::Signature(error.to_string()))?;
+        Ok(())
+    }
+
     pub fn check_compatibility(&self, host: &InterfaceHost) -> InterfaceCompatibilityReport {
         let mut report = InterfaceCompatibilityReport {
             compatible: true,
@@ -766,6 +783,34 @@ mod tests {
         let unsigned = self::artifact();
         assert!(unsigned.verify_signature(true).is_err());
         unsigned.verify_signature(false).unwrap();
+    }
+
+    #[test]
+    fn interface_signatures_require_a_trusted_active_publisher_key() {
+        use saqima_package::{PackageSigner, PublisherStore};
+
+        let signer = InterfaceSigner::from_seed("alice", [13u8; 32]).unwrap();
+        let mut artifact = artifact();
+        artifact.sign(&signer).unwrap();
+
+        let mut store = PublisherStore::default();
+        assert!(artifact.verify_signature_with_store(&store, true).is_err());
+        store.create_account("alice", None, 100).unwrap();
+        assert!(artifact.verify_signature_with_store(&store, true).is_err());
+        store
+            .add_key("alice", &signer.public_key_hex(), 101)
+            .unwrap();
+        artifact.verify_signature_with_store(&store, true).unwrap();
+
+        let next = PackageSigner::from_seed("alice", [14u8; 32]).unwrap();
+        store
+            .rotate_key("alice", &next.public_key_hex(), 200)
+            .unwrap();
+        assert!(artifact.verify_signature_with_store(&store, true).is_err());
+
+        let unsigned = self::artifact();
+        assert!(unsigned.verify_signature_with_store(&store, true).is_err());
+        unsigned.verify_signature_with_store(&store, false).unwrap();
     }
 
     #[test]

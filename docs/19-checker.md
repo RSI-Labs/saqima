@@ -858,8 +858,9 @@ Limitations:
   yet;
 - the JSON decoder remains the default; `--binary` emits the versioned `SMI1`
   encoding;
-- Ed25519 interface signatures cover the binary body, but there is no publisher
-  key registry/provenance chain for interface signatures yet.
+- Ed25519 interface signatures cover the binary body and can be checked against
+  a durable publisher account (`verify_signature_with_store`); the CLI
+  `interface-check` flag for supplying that store is not wired yet.
 
 ## 5. Async checking and tasks
 

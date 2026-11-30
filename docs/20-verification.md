@@ -3810,9 +3810,27 @@ Coverage additions:
 - `binary_smi_fixture_decodes_and_typechecks`
 - `interface_cli_writes_signed_binary_artifacts_and_rejects_tampering`
 
+### Publisher-bound interface signatures
+
+`verify_signature_with_store` requires the artifact's publisher to exist in a
+durable `PublisherStore`, the embedded key to be pinned to that account, and the
+key to be active. Rotating the account key makes the old signature fail even
+though the Ed25519 bytes are still valid.
+
+```text
+$ cargo test -p saqima-interface --quiet
+running 15 tests
+...............
+test result: ok. 15 passed
+```
+
+`interface_signatures_require_a_trusted_active_publisher_key` covers unknown
+publisher, unpinned key, accepted key, rotation and unsigned optional/required
+handling.
+
 Limitations: associated-type projections (`Self::Item`) and trait impl records
 are not reconstructed from `.smi`; function-type/slice syntax is not parsed
-back; interface signatures are not tied to a publisher account/revocation list.
+back; the CLI does not expose `--publisher-store` for `interface-check` yet.
 These remain on the P6 conformance roadmap.
 
 ## 4an. Worker bearer-token authentication

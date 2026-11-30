@@ -109,6 +109,11 @@ writes a signed binary artifact; `interface-check --require-signature` verifies
 it before compatibility/typechecking. The signature is attached after the body,
 so JSON-encoded signatures verify over the same payload.
 
+`InterfaceArtifact::verify_signature_with_store` additionally requires the
+publisher to exist in a durable `PublisherStore`, the embedded key to be pinned
+to that account, and the key not to be revoked. The embedded public key is only
+a hint; account state is the trust decision.
+
 ### Versioned `.smi` artifact
 
 The file artifact wraps the interface in an explicit decoder envelope:

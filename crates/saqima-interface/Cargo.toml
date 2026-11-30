@@ -8,6 +8,7 @@ license.workspace = true
 saqima-ast = { path = "../saqima-ast" }
 ring.workspace = true
 saqima-common = { path = "../saqima-common" }
+saqima-package = { path = "../saqima-package" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

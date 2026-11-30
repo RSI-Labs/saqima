@@ -1088,6 +1088,7 @@ dependencies = [
  "ring",
  "saqima-ast",
  "saqima-common",
+ "saqima-package",
  "saqima-parser",
  "serde",
  "serde_json",
