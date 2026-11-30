@@ -2506,7 +2506,7 @@ pub async fn tcp_write_line_timeout(stream: TcpStream, line: String, ms: i32) ->
 
 /// Result of a UDP datagram receive.
 pub struct UdpPacket {
- /// 1 when a datagram is available, 2 on socket failure.
+ /// 1 when a datagram is available, 2 on socket failure, 3 on timeout.
  pub status: i32,
  /// Datagram payload without a trailing newline.
  pub line: String,
@@ -2527,6 +2527,10 @@ impl UdpPacket {
 
  pub fn is_error(&self) -> bool {
   self.status == 2
+ }
+
+ pub fn is_timeout(&self) -> bool {
+  self.status == 3
  }
 }
 
@@ -2590,6 +2594,36 @@ impl UdpSocket {
   packet
  }
 
+ /// Cooperatively wait for one datagram with a millisecond timeout.
+ /// Status 3 means the timeout expired.
+ pub async fn recv_from_timeout(&self, ms: i32) -> UdpPacket {
+  var packet = UdpPacket { status: 0, line: "", host: "", port: 0 };
+  let start = now_ns();
+  let limit = if ms < 0 { 0 as i64 } else { (ms as i64) * 1000000 };
+  var done = false;
+  while !done {
+   let status = udp_socket_try_recv(self.ptr);
+   if status == 1 {
+    packet = UdpPacket {
+     status: 1,
+     line: udp_socket_line(self.ptr),
+     host: udp_socket_peer_host(self.ptr),
+     port: udp_socket_peer_port(self.ptr),
+    };
+    done = true;
+   } else if status == -1 {
+    packet = UdpPacket { status: 2, line: "", host: "", port: 0 };
+    done = true;
+   } else if now_ns() - start >= limit {
+    packet = UdpPacket { status: 3, line: "", host: "", port: 0 };
+    done = true;
+   } else {
+    await yield_now();
+   }
+  }
+  packet
+ }
+
  /// Try to send one datagram.
  pub fn try_send_to(&self, host: String, port: i32, line: String) -> i32 {
   udp_socket_send_to(self.ptr, host, port, line)
@@ -2618,6 +2652,38 @@ impl UdpSocket {
   ok
  }
 
+ /// Cooperatively send one datagram with a millisecond timeout.
+ /// Returns 1 on success, 0 on timeout, -1 on error.
+ pub async fn send_to_timeout(&self, host: String, port: i32, line: String, ms: i32) -> i32 {
+  let start = now_ns();
+  let limit = if ms < 0 { 0 as i64 } else { (ms as i64) * 1000000 };
+  let first = udp_socket_send_to(self.ptr, host, port, line);
+  var result = 0;
+  if first == 1 {
+   result = 1;
+  } else if first == -1 {
+   result = -1;
+  } else {
+   var done = false;
+   while !done {
+    let status = udp_socket_flush(self.ptr);
+    if status == 1 {
+     result = 1;
+     done = true;
+    } else if status == -1 {
+     result = -1;
+     done = true;
+    } else if now_ns() - start >= limit {
+     result = 0;
+     done = true;
+    } else {
+     await yield_now();
+    }
+   }
+  }
+  result
+ }
+
  pub fn free(self) {
   udp_socket_free(self.ptr);
  }
@@ -2631,6 +2697,16 @@ pub async fn udp_recv_from(socket: UdpSocket) -> UdpPacket {
 /// Free-function async UDP send for cross-module use.
 pub async fn udp_send_to(socket: UdpSocket, host: String, port: i32, line: String) -> bool {
  socket.send_to(host, port, line).await
+}
+
+/// Free-function async UDP receive with timeout for cross-module use.
+pub async fn udp_recv_from_timeout(socket: UdpSocket, ms: i32) -> UdpPacket {
+ socket.recv_from_timeout(ms).await
+}
+
+/// Free-function async UDP send with timeout for cross-module use.
+pub async fn udp_send_to_timeout(socket: UdpSocket, host: String, port: i32, line: String, ms: i32) -> i32 {
+ socket.send_to_timeout(host, port, line, ms).await
 }
 
 /// Result of a file line read.
@@ -2760,7 +2836,8 @@ pub fn file_exists(path: String) -> bool {
 
 /// Result of a Unix-domain line read.
 pub struct UnixLine {
- /// 1 when a line is available, 2 when the stream closed or failed.
+ /// 1 when a line is available, 2 when the stream closed or failed,
+ /// 3 when a timeout expired.
  pub status: i32,
  /// Line payload without the trailing newline.
  pub line: String,
@@ -2773,6 +2850,10 @@ impl UnixLine {
 
  pub fn is_closed(&self) -> bool {
   self.status == 2
+ }
+
+ pub fn is_timeout(&self) -> bool {
+  self.status == 3
  }
 }
 
@@ -2844,6 +2925,35 @@ pub async fn unix_connect(path: String) -> UnixStream {
  stream
 }
 
+/// Connect cooperatively with a millisecond timeout.
+///
+/// Returns an invalid stream on timeout or error.
+pub async fn unix_connect_timeout(path: String, ms: i32) -> UnixStream {
+ let ptr = unix_connect_start(path);
+ var stream = UnixStream { ptr: 0 };
+ if ptr != (0 as u64) {
+  stream = UnixStream { ptr };
+  let start = now_ns();
+  let limit = if ms < 0 { 0 as i64 } else { (ms as i64) * 1000000 };
+  var status = unix_connect_status(ptr);
+  while status == 0 {
+   if now_ns() - start >= limit {
+    stream.free();
+    stream = UnixStream { ptr: 0 };
+    status = -1;
+   } else {
+    await yield_now();
+    status = unix_connect_status(ptr);
+   }
+  }
+  if status < 0 && stream.is_valid() {
+   stream.free();
+   stream = UnixStream { ptr: 0 };
+  }
+ }
+ stream
+}
+
 impl UnixStream {
  pub fn is_valid(&self) -> bool {
   self.ptr != (0 as u64)
@@ -2880,6 +2990,31 @@ impl UnixStream {
   result
  }
 
+ /// Cooperatively wait for one line with a millisecond timeout.
+ /// Status 3 means the timeout expired.
+ pub async fn read_line_timeout(&self, ms: i32) -> UnixLine {
+  var result = UnixLine { status: 0, line: "" };
+  let start = now_ns();
+  let limit = if ms < 0 { 0 as i64 } else { (ms as i64) * 1000000 };
+  var done = false;
+  while !done {
+   let status = unix_stream_try_read_line(self.ptr);
+   if status == 1 {
+    result = UnixLine { status: 1, line: unix_stream_line(self.ptr) };
+    done = true;
+   } else if status == -1 {
+    result = UnixLine { status: 2, line: "" };
+    done = true;
+   } else if now_ns() - start >= limit {
+    result = UnixLine { status: 3, line: "" };
+    done = true;
+   } else {
+    await yield_now();
+   }
+  }
+  result
+ }
+
  /// Try to queue one newline-terminated line.
  pub fn try_write_line(&self, line: String) -> i32 {
   unix_stream_write_line(self.ptr, line)
@@ -2908,6 +3043,38 @@ impl UnixStream {
   ok
  }
 
+ /// Cooperatively write one line with a millisecond timeout.
+ /// Returns 1 on success, 0 on timeout (the line may remain queued), -1 on error.
+ pub async fn write_line_timeout(&self, line: String, ms: i32) -> i32 {
+  let start = now_ns();
+  let limit = if ms < 0 { 0 as i64 } else { (ms as i64) * 1000000 };
+  let first = unix_stream_write_line(self.ptr, line);
+  var result = 0;
+  if first == 1 {
+   result = 1;
+  } else if first == -1 {
+   result = -1;
+  } else {
+   var done = false;
+   while !done {
+    let status = unix_stream_flush(self.ptr);
+    if status == 1 {
+     result = 1;
+     done = true;
+    } else if status == -1 {
+     result = -1;
+     done = true;
+    } else if now_ns() - start >= limit {
+     result = 0;
+     done = true;
+    } else {
+     await yield_now();
+    }
+   }
+  }
+  result
+ }
+
  pub fn free(self) {
   unix_stream_free(self.ptr);
  }
@@ -2926,6 +3093,16 @@ pub async fn unix_read_line(stream: UnixStream) -> UnixLine {
 /// Free-function async Unix line write for cross-module use.
 pub async fn unix_write_line(stream: UnixStream, line: String) -> bool {
  stream.write_line(line).await
+}
+
+/// Free-function async Unix line read with timeout for cross-module use.
+pub async fn unix_read_line_timeout(stream: UnixStream, ms: i32) -> UnixLine {
+ stream.read_line_timeout(ms).await
+}
+
+/// Free-function async Unix line write with timeout for cross-module use.
+pub async fn unix_write_line_timeout(stream: UnixStream, line: String, ms: i32) -> i32 {
+ stream.write_line_timeout(line, ms).await
 }
 
 /// Result of a child-process line read.
@@ -4084,6 +4261,71 @@ fn unix_try_accept_empty() {
 }
 
 #[test]
+async fn unix_connect_timeout_success() {
+ let _ = remove_file("/tmp/saqima-network-unix-timeout.sock");
+ let listener = unix_listen("/tmp/saqima-network-unix-timeout.sock");
+ assert(listener.is_valid());
+ let client = unix_connect_timeout("/tmp/saqima-network-unix-timeout.sock", 1000).await;
+ assert(client.is_valid());
+ let server = unix_accept(listener).await;
+ assert(server.is_valid());
+ client.free();
+ server.free();
+ listener.free();
+ let _ = remove_file("/tmp/saqima-network-unix-timeout.sock");
+}
+
+#[test]
+async fn unix_connect_timeout_invalid() {
+ let _ = remove_file("/tmp/saqima-network-unix-timeout-missing.sock");
+ let stream = unix_connect_timeout("/tmp/saqima-network-unix-timeout-missing.sock", 50).await;
+ assert(!stream.is_valid());
+ stream.free();
+}
+
+#[test]
+async fn unix_read_line_timeout_expires() {
+ let _ = remove_file("/tmp/saqima-network-unix-read-timeout.sock");
+ let listener = unix_listen("/tmp/saqima-network-unix-read-timeout.sock");
+ let client = unix_connect_timeout("/tmp/saqima-network-unix-read-timeout.sock", 1000).await;
+ let server = unix_accept(listener).await;
+ let timed = unix_read_line_timeout(server, 5).await;
+ assert(timed.is_timeout());
+ assert(unix_write_line(client, "hello").await);
+ let line = unix_read_line_timeout(server, 1000).await;
+ let line_ok = line.is_line();
+ let text_ok = string_eq(line.line, "hello");
+ assert(line_ok);
+ assert(text_ok);
+ client.free();
+ server.free();
+ listener.free();
+ let _ = remove_file("/tmp/saqima-network-unix-read-timeout.sock");
+}
+
+#[test]
+async fn unix_write_line_timeout_expires() {
+ let _ = remove_file("/tmp/saqima-network-unix-write-timeout.sock");
+ let listener = unix_listen("/tmp/saqima-network-unix-write-timeout.sock");
+ let client = unix_connect_timeout("/tmp/saqima-network-unix-write-timeout.sock", 1000).await;
+ let server = unix_accept(listener).await;
+ var timed_out = false;
+ var i = 0;
+ while !timed_out && i < 16384 {
+  let status = unix_write_line_timeout(client, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 1);
+  if status == 0 {
+   timed_out = true;
+  }
+  i = i + 1;
+ }
+ assert(timed_out);
+ client.free();
+ server.free();
+ listener.free();
+ let _ = remove_file("/tmp/saqima-network-unix-write-timeout.sock");
+}
+
+#[test]
 async fn unix_loopback_line() {
  let _ = remove_file("/tmp/saqima-network-unix-basic.sock");
  let listener = unix_listen("/tmp/saqima-network-unix-basic.sock");
@@ -4157,6 +4399,39 @@ fn fs_open_missing() {
  let file = open_file("/tmp/saqima-network-fs-missing-xyz.txt", "r");
  assert(!file.is_valid());
  file.free();
+}
+
+#[test]
+async fn udp_recv_from_timeout_expires() {
+ let a = udp_bind("127.0.0.1", 0);
+ let b = udp_bind("127.0.0.1", 0);
+ let b_port = b.port();
+ let empty = udp_recv_from_timeout(b, 5).await;
+ assert(empty.is_timeout());
+ assert(udp_send_to(a, "127.0.0.1", b_port, "late").await);
+ let packet = udp_recv_from_timeout(b, 1000).await;
+ let packet_ok = packet.is_packet();
+ let text_ok = string_eq(packet.line, "late");
+ assert(packet_ok);
+ assert(text_ok);
+ a.free();
+ b.free();
+}
+
+#[test]
+async fn udp_send_to_timeout_success() {
+ let a = udp_bind("127.0.0.1", 0);
+ let b = udp_bind("127.0.0.1", 0);
+ let b_port = b.port();
+ let status = udp_send_to_timeout(a, "127.0.0.1", b_port, "fast", 1000).await;
+ assert_eq_i32(status, 1);
+ let packet = udp_recv_from_timeout(b, 1000).await;
+ let packet_ok = packet.is_packet();
+ let text_ok = string_eq(packet.line, "fast");
+ assert(packet_ok);
+ assert(text_ok);
+ a.free();
+ b.free();
 }
 
 #[test]

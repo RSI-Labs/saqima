@@ -2746,6 +2746,85 @@ mod tests {
     }
 
     #[test]
+    fn builds_and_runs_cross_module_udp_unix_timeouts() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn main() -> i32 {
+                let a = udp_bind("127.0.0.1", 0);
+                let b = udp_bind("127.0.0.1", 0);
+                let b_port = b.port();
+                let empty = udp_recv_from_timeout(b, 5).await;
+                let udp_timed = empty.is_timeout();
+                let udp_sent = udp_send_to_timeout(a, "127.0.0.1", b_port, "ping", 1000).await == 1;
+                let request = udp_recv_from_timeout(b, 1000).await;
+                let request_ok = request.is_packet();
+                let request_text = string_eq(request.line, "ping");
+                a.free();
+                b.free();
+
+                let _ = remove_file("/tmp/saqima-network-driver-unix-timeout.sock");
+                let listener = unix_listen("/tmp/saqima-network-driver-unix-timeout.sock");
+                let client = unix_connect_timeout("/tmp/saqima-network-driver-unix-timeout.sock", 1000).await;
+                let server = unix_accept(listener).await;
+                let unix_connected = client.is_valid() && server.is_valid();
+                let unix_timed = unix_read_line_timeout(server, 5).await;
+                let read_timed = unix_timed.is_timeout();
+                let sent = unix_write_line(client, "hello").await;
+                let line = unix_read_line_timeout(server, 1000).await;
+                let line_kind_ok = line.is_line();
+                let line_text_ok = string_eq(line.line, "hello");
+                let line_ok = line_kind_ok && line_text_ok;
+                client.free();
+                server.free();
+                listener.free();
+                let _ = remove_file("/tmp/saqima-network-driver-unix-timeout.sock");
+
+                let _ = remove_file("/tmp/saqima-network-driver-unix-sink.sock");
+                let sink_listener = unix_listen("/tmp/saqima-network-driver-unix-sink.sock");
+                let sink_client = unix_connect_timeout("/tmp/saqima-network-driver-unix-sink.sock", 1000).await;
+                let sink_server = unix_accept(sink_listener).await;
+                var write_timed_out = false;
+                var i = 0;
+                while !write_timed_out && i < 16384 {
+                    let status = unix_write_line_timeout(sink_client, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 1);
+                    if status == 0 {
+                        write_timed_out = true;
+                    }
+                    i = i + 1;
+                }
+                sink_client.free();
+                sink_server.free();
+                sink_listener.free();
+                let _ = remove_file("/tmp/saqima-network-driver-unix-sink.sock");
+
+                let udp_ok = udp_timed && udp_sent && request_ok && request_text;
+                let unix_ok = unix_connected && read_timed && sent && line_ok;
+                if udp_ok && unix_ok && write_timed_out {
+                    42
+                } else {
+                    1
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
     fn builds_and_runs_cross_module_tcp_timeouts() {
         let dir = tempfile::tempdir().unwrap();
         let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

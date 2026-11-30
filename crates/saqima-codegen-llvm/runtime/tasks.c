@@ -2860,6 +2860,7 @@ struct saq_process_scope {
     struct saq_process_scope *parent;
     atomic_int refs;
     atomic_int closed;
+    pthread_mutex_t lock;
 };
 
 static void saq_process_scope_add(void *scope_handle, uint64_t handle);
@@ -2872,6 +2873,7 @@ static void saq_process_scope_retain(saq_process_scope *scope) {
 
 static void saq_process_scope_release(saq_process_scope *scope) {
     if (scope && atomic_fetch_sub(&scope->refs, 1) == 1) {
+        pthread_mutex_destroy(&scope->lock);
         free(scope);
     }
 }
@@ -3449,6 +3451,7 @@ void *saq_process_scope_begin(void) {
     scope->parent = g_process_scope;
     atomic_init(&scope->refs, 1);
     atomic_init(&scope->closed, 0);
+    pthread_mutex_init(&scope->lock, NULL);
     g_process_scope = scope;
     return scope;
 }
@@ -3459,7 +3462,9 @@ void saq_process_scope_add(void *scope_handle, uint64_t handle) {
     if (!scope || !process) {
         return;
     }
+    pthread_mutex_lock(&scope->lock);
     if (atomic_load(&scope->closed)) {
+        pthread_mutex_unlock(&scope->lock);
         saq_process_cancel(handle, 50);
         return;
     }
@@ -3471,6 +3476,7 @@ void saq_process_scope_add(void *scope_handle, uint64_t handle) {
     entry->handle = handle;
     entry->next = scope->head;
     scope->head = entry;
+    pthread_mutex_unlock(&scope->lock);
 }
 
 void saq_process_scope_end(void *scope_handle) {
@@ -3478,7 +3484,9 @@ void saq_process_scope_end(void *scope_handle) {
     if (!scope) {
         return;
     }
+    pthread_mutex_lock(&scope->lock);
     if (atomic_load(&scope->closed)) {
+        pthread_mutex_unlock(&scope->lock);
         return;
     }
     atomic_store(&scope->closed, 1);
@@ -3486,6 +3494,8 @@ void saq_process_scope_end(void *scope_handle) {
         g_process_scope = scope->parent;
     }
     saq_process_scope_entry *entry = scope->head;
+    scope->head = NULL;
+    pthread_mutex_unlock(&scope->lock);
     while (entry) {
         saq_process_scope_entry *next = entry->next;
         saq_process *process = (saq_process *)(uintptr_t)entry->handle;
@@ -3504,7 +3514,6 @@ void saq_process_scope_end(void *scope_handle) {
         free(entry);
         entry = next;
     }
-    scope->head = NULL;
     saq_process_scope_release(scope);
 }
 

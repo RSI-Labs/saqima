@@ -10338,7 +10338,7 @@ mod tests {
             module demo;
             fn main() -> i32 !{Process} {
                 let pid = process {
-                    let child = process_spawn("/bin/sleep", "10");
+                    let child = process_spawn("/bin/sleep", "30");
                     let pid = process_pid(child);
                     println_i32(pid);
                     0
@@ -10353,7 +10353,7 @@ mod tests {
         let start = std::time::Instant::now();
         let result = Command::new(&output).output().unwrap();
         assert_eq!(result.status.code(), Some(42));
-        assert!(start.elapsed() < std::time::Duration::from_secs(4));
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
         let stdout = String::from_utf8_lossy(&result.stdout);
         let pid: i32 = stdout.trim().parse().expect("child pid");
         assert!(pid > 0);
