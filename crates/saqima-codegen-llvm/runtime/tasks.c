@@ -37,6 +37,7 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <signal.h>
+#include <poll.h>
 
 #define SAQ_MAX_WORKERS 16
 #define SAQ_QUEUE_CAPACITY 4096
@@ -1954,6 +1955,229 @@ int32_t saq_byte_buf_load_string(uint64_t handle, const char **value_ref) {
 }
 
 /* ------------------------------------------------------------------------- */
+/* Cooperative timer queue: monotonic min-heap of deadline handles.          */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    int64_t deadline_ns;
+    int active;
+    int expired;
+} saq_timer;
+
+static saq_timer **g_timers;
+static size_t g_timer_len;
+static size_t g_timer_cap;
+static int64_t g_timer_created;
+static int64_t g_timer_expired;
+static pthread_mutex_t g_timer_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int64_t saq_timer_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static int saq_timer_less(const saq_timer *left, const saq_timer *right) {
+    return left->deadline_ns < right->deadline_ns;
+}
+
+static void saq_timer_swap(size_t left, size_t right) {
+    saq_timer *tmp = g_timers[left];
+    g_timers[left] = g_timers[right];
+    g_timers[right] = tmp;
+}
+
+static void saq_timer_sift_up(size_t index) {
+    while (index > 0) {
+        size_t parent = (index - 1) / 2;
+        if (!saq_timer_less(g_timers[index], g_timers[parent])) {
+            break;
+        }
+        saq_timer_swap(index, parent);
+        index = parent;
+    }
+}
+
+static void saq_timer_sift_down(size_t index) {
+    for (;;) {
+        size_t left = index * 2 + 1;
+        size_t right = left + 1;
+        size_t smallest = index;
+        if (left < g_timer_len && saq_timer_less(g_timers[left], g_timers[smallest])) {
+            smallest = left;
+        }
+        if (right < g_timer_len && saq_timer_less(g_timers[right], g_timers[smallest])) {
+            smallest = right;
+        }
+        if (smallest == index) {
+            return;
+        }
+        saq_timer_swap(index, smallest);
+        index = smallest;
+    }
+}
+
+static int saq_timer_reserve(size_t capacity) {
+    if (capacity <= g_timer_cap) {
+        return 1;
+    }
+    size_t next = g_timer_cap ? g_timer_cap : 16;
+    while (next < capacity) {
+        next *= 2;
+    }
+    saq_timer **items = (saq_timer **)realloc(g_timers, next * sizeof(*items));
+    if (!items) {
+        return 0;
+    }
+    g_timers = items;
+    g_timer_cap = next;
+    return 1;
+}
+
+static size_t saq_timer_find(const saq_timer *timer) {
+    for (size_t index = 0; index < g_timer_len; index++) {
+        if (g_timers[index] == timer) {
+            return index;
+        }
+    }
+    return SIZE_MAX;
+}
+
+static void saq_timer_remove(size_t index) {
+    if (index >= g_timer_len) {
+        return;
+    }
+    size_t last = g_timer_len - 1;
+    if (index != last) {
+        g_timers[index] = g_timers[last];
+    }
+    g_timer_len = last;
+    if (index < g_timer_len) {
+        saq_timer_sift_down(index);
+        saq_timer_sift_up(index);
+    }
+}
+
+uint64_t saq_timer_after_ns(int64_t delay_ns) {
+    if (delay_ns < 0) {
+        delay_ns = 0;
+    }
+    saq_timer *timer = (saq_timer *)calloc(1, sizeof(*timer));
+    if (!timer) {
+        abort();
+    }
+    timer->deadline_ns = saq_timer_now_ns() + delay_ns;
+    timer->active = 1;
+    pthread_mutex_lock(&g_timer_lock);
+    if (!saq_timer_reserve(g_timer_len + 1)) {
+        pthread_mutex_unlock(&g_timer_lock);
+        free(timer);
+        return 0;
+    }
+    g_timers[g_timer_len] = timer;
+    g_timer_len += 1;
+    saq_timer_sift_up(g_timer_len - 1);
+    g_timer_created += 1;
+    pthread_mutex_unlock(&g_timer_lock);
+    return (uint64_t)(uintptr_t)timer;
+}
+
+int32_t saq_timer_ready(uint64_t handle) {
+    saq_timer *timer = (saq_timer *)(uintptr_t)handle;
+    if (!timer) {
+        return -1;
+    }
+    pthread_mutex_lock(&g_timer_lock);
+    if (timer->expired) {
+        pthread_mutex_unlock(&g_timer_lock);
+        return 1;
+    }
+    if (saq_timer_now_ns() < timer->deadline_ns) {
+        pthread_mutex_unlock(&g_timer_lock);
+        return 0;
+    }
+    timer->expired = 1;
+    size_t index = saq_timer_find(timer);
+    if (index != SIZE_MAX) {
+        timer->active = 0;
+        saq_timer_remove(index);
+    }
+    g_timer_expired += 1;
+    pthread_mutex_unlock(&g_timer_lock);
+    return 1;
+}
+
+int64_t saq_timer_remaining_ns(uint64_t handle) {
+    saq_timer *timer = (saq_timer *)(uintptr_t)handle;
+    if (!timer) {
+        return -1;
+    }
+    pthread_mutex_lock(&g_timer_lock);
+    if (!timer->active || timer->expired) {
+        pthread_mutex_unlock(&g_timer_lock);
+        return 0;
+    }
+    int64_t remaining = timer->deadline_ns - saq_timer_now_ns();
+    if (remaining < 0) {
+        remaining = 0;
+    }
+    pthread_mutex_unlock(&g_timer_lock);
+    return remaining;
+}
+
+void saq_timer_free(uint64_t handle) {
+    saq_timer *timer = (saq_timer *)(uintptr_t)handle;
+    if (!timer) {
+        return;
+    }
+    pthread_mutex_lock(&g_timer_lock);
+    if (timer->active) {
+        size_t index = saq_timer_find(timer);
+        if (index != SIZE_MAX) {
+            saq_timer_remove(index);
+        }
+        timer->active = 0;
+    }
+    pthread_mutex_unlock(&g_timer_lock);
+    free(timer);
+}
+
+int32_t saq_timer_active_count(void) {
+    pthread_mutex_lock(&g_timer_lock);
+    int32_t count = (int32_t)g_timer_len;
+    pthread_mutex_unlock(&g_timer_lock);
+    return count;
+}
+
+int64_t saq_timer_created_count(void) {
+    pthread_mutex_lock(&g_timer_lock);
+    int64_t count = g_timer_created;
+    pthread_mutex_unlock(&g_timer_lock);
+    return count;
+}
+
+int64_t saq_timer_expired_count(void) {
+    pthread_mutex_lock(&g_timer_lock);
+    int64_t count = g_timer_expired;
+    pthread_mutex_unlock(&g_timer_lock);
+    return count;
+}
+
+int64_t saq_timer_next_ns(void) {
+    pthread_mutex_lock(&g_timer_lock);
+    if (g_timer_len == 0) {
+        pthread_mutex_unlock(&g_timer_lock);
+        return -1;
+    }
+    int64_t remaining = g_timers[0]->deadline_ns - saq_timer_now_ns();
+    if (remaining < 0) {
+        remaining = 0;
+    }
+    pthread_mutex_unlock(&g_timer_lock);
+    return remaining;
+}
+
+/* ------------------------------------------------------------------------- */
 /* TCP: opaque nonblocking listener/stream handles for cooperative I/O.      */
 /* ------------------------------------------------------------------------- */
 
@@ -2176,6 +2400,47 @@ int32_t saq_tcp_connect_status(uint64_t handle) {
     }
     stream->state = 1;
     return 1;
+}
+
+void saq_timer_sleep_ms(int32_t millis) {
+    if (millis <= 0) {
+        return;
+    }
+    if (millis > 3600000) {
+        millis = 3600000;
+    }
+    struct timespec pause;
+    pause.tv_sec = millis / 1000;
+    pause.tv_nsec = (long)(millis % 1000) * 1000000L;
+    while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {
+    }
+}
+
+static int32_t saq_stream_wait(uint64_t handle, int32_t millis, short events) {
+    saq_tcp_stream *stream = (saq_tcp_stream *)(uintptr_t)handle;
+    if (!stream || stream->fd < 0 || stream->state < 0) {
+        return -1;
+    }
+    struct pollfd descriptor;
+    descriptor.fd = stream->fd;
+    descriptor.events = events;
+    descriptor.revents = 0;
+    int result = poll(&descriptor, 1, millis < 0 ? -1 : millis);
+    if (result < 0) {
+        return errno == EINTR ? 0 : -1;
+    }
+    if (result == 0) {
+        return 0;
+    }
+    return (descriptor.revents & (events | POLLHUP | POLLERR)) ? 1 : 0;
+}
+
+int32_t saq_tcp_stream_wait_readable(uint64_t handle, int32_t millis) {
+    return saq_stream_wait(handle, millis, POLLIN);
+}
+
+int32_t saq_tcp_stream_wait_writable(uint64_t handle, int32_t millis) {
+    return saq_stream_wait(handle, millis, POLLOUT);
 }
 
 int32_t saq_tcp_stream_try_read_line(uint64_t handle) {
@@ -3286,6 +3551,14 @@ int32_t saq_unix_connect_status(uint64_t handle) {
 
 int32_t saq_unix_stream_try_read_line(uint64_t handle) {
     return saq_tcp_stream_try_read_line(handle);
+}
+
+int32_t saq_unix_stream_wait_readable(uint64_t handle, int32_t millis) {
+    return saq_tcp_stream_wait_readable(handle, millis);
+}
+
+int32_t saq_unix_stream_wait_writable(uint64_t handle, int32_t millis) {
+    return saq_tcp_stream_wait_writable(handle, millis);
 }
 
 const char *saq_unix_stream_line(uint64_t handle) {

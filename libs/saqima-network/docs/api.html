@@ -14,7 +14,7 @@ Saqima already provides `async fn`, `await`, `spawn`, `cancel` and
 that can be built on top of those primitives today. See README.md and
 GAP.md for the supported surface and the Tokio features that are blocked
 by missing language/runtime support.</pre>
-<p class="kind">interface fa568cf1b491db737562aeac72ee877d5b9e27a166c35fe78e0d60ce0f6dd610</p>
+<p class="kind">interface 6d577a0996145a4bf27025a243273f912bb8bf1d9351d3c9064b34cf6d5b1286</p>
 <section id="item-0">
 <h2>ByteBuf <span class="kind">struct</span></h2>
 <pre><code>struct ByteBuf</code></pre>
@@ -2108,7 +2108,8 @@ unchanged with `ready == false`.</pre>
 <section id="item-178">
 <h2>TcpListener <span class="kind">struct</span></h2>
 <pre><code>struct TcpListener</code></pre>
-<pre class="docs">A nonblocking TCP listener.</pre>
+<pre class="docs">A nonblocking TCP listener.
+A blocking reactor readiness primitive for a TCP stream.</pre>
 <div class="member">
 <h4>ptr <span class="kind">field</span></h4>
 <pre><code>ptr: u64</code></pre>
@@ -2180,9 +2181,17 @@ covered by the timeout.</pre>
 <pre class="docs">Poll for one line without waiting.</pre>
 </div>
 <div class="member">
+<h4>wait_readable <span class="kind">method</span></h4>
+<pre><code>fn wait_readable(&amp;self, millis: i32) -&gt; bool</code></pre>
+<pre class="docs">Cooperatively wait for one line. Status 2 means EOF or failure.</pre>
+</div>
+<div class="member">
+<h4>wait_writable <span class="kind">method</span></h4>
+<pre><code>fn wait_writable(&amp;self, millis: i32) -&gt; bool</code></pre>
+</div>
+<div class="member">
 <h4>read_line <span class="kind">method</span></h4>
 <pre><code>async fn read_line(&amp;self) -&gt; TcpLine</code></pre>
-<pre class="docs">Cooperatively wait for one line. Status 2 means EOF or failure.</pre>
 </div>
 <div class="member">
 <h4>try_write_line <span class="kind">method</span></h4>
@@ -2522,6 +2531,34 @@ Returns 1 when sent, 0 while pending, -1 on error.</pre>
 <pre class="docs">Cooperatively write one newline-terminated line.</pre>
 </div>
 <div class="member">
+<h4>try_read_bytes <span class="kind">method</span></h4>
+<pre><code>fn try_read_bytes(&amp;self, buffer: &amp;ByteBuf) -&gt; i32</code></pre>
+<pre class="docs">Poll one raw byte read into `buffer`.
+Returns 1 when bytes were read, 0 while pending, 2 at EOF, -1 on error.</pre>
+</div>
+<div class="member">
+<h4>read_bytes_into <span class="kind">method</span></h4>
+<pre><code>async fn read_bytes_into(&amp;self, buffer: &amp;ByteBuf) -&gt; i32</code></pre>
+<pre class="docs">Cooperatively read one chunk into `buffer`.
+Returns the number of bytes read, 0 at EOF, -1 on error.</pre>
+</div>
+<div class="member">
+<h4>try_write_bytes <span class="kind">method</span></h4>
+<pre><code>fn try_write_bytes(&amp;self, buffer: &amp;ByteBuf) -&gt; i32</code></pre>
+<pre class="docs">Try to queue `buffer` for writing.
+Returns 1 when fully written, 0 while pending, -1 on error.</pre>
+</div>
+<div class="member">
+<h4>flush_bytes <span class="kind">method</span></h4>
+<pre><code>fn flush_bytes(&amp;self) -&gt; i32</code></pre>
+<pre class="docs">Flush bytes queued by `try_write_bytes`.</pre>
+</div>
+<div class="member">
+<h4>write_bytes <span class="kind">method</span></h4>
+<pre><code>async fn write_bytes(&amp;self, buffer: &amp;ByteBuf) -&gt; bool</code></pre>
+<pre class="docs">Cooperatively write all bytes in `buffer`.</pre>
+</div>
+<div class="member">
 <h4>flush <span class="kind">method</span></h4>
 <pre><code>fn flush(&amp;self) -&gt; i32</code></pre>
 </div>
@@ -2541,16 +2578,26 @@ Returns 1 when sent, 0 while pending, -1 on error.</pre>
 <pre class="docs">Free-function async file line write for cross-module use.</pre>
 </section>
 <section id="item-211">
+<h2>read_file_bytes <span class="kind">function</span></h2>
+<pre><code>async fn read_file_bytes(file: File, buffer: &amp;ByteBuf) -&gt; i32</code></pre>
+<pre class="docs">Free-function raw file byte read for cross-module use.</pre>
+</section>
+<section id="item-212">
+<h2>write_file_bytes <span class="kind">function</span></h2>
+<pre><code>async fn write_file_bytes(file: File, buffer: &amp;ByteBuf) -&gt; bool</code></pre>
+<pre class="docs">Free-function raw file byte write for cross-module use.</pre>
+</section>
+<section id="item-213">
 <h2>remove_file <span class="kind">function</span></h2>
 <pre><code>fn remove_file(path: String) -&gt; bool</code></pre>
 <pre class="docs">Remove a filesystem path.</pre>
 </section>
-<section id="item-212">
+<section id="item-214">
 <h2>file_exists <span class="kind">function</span></h2>
 <pre><code>fn file_exists(path: String) -&gt; bool</code></pre>
 <pre class="docs">Check whether a filesystem path exists.</pre>
 </section>
-<section id="item-213">
+<section id="item-215">
 <h2>UnixLine <span class="kind">struct</span></h2>
 <pre><code>struct UnixLine</code></pre>
 <pre class="docs">Result of a Unix-domain line read.</pre>
@@ -2566,7 +2613,7 @@ Returns 1 when sent, 0 while pending, -1 on error.</pre>
 <pre class="docs">Line payload without the trailing newline.</pre>
 </div>
 </section>
-<section id="item-214">
+<section id="item-216">
 <h2>impl UnixLine <span class="kind">impl</span></h2>
 <pre><code>impl UnixLine</code></pre>
 <div class="member">
@@ -2582,7 +2629,7 @@ Returns 1 when sent, 0 while pending, -1 on error.</pre>
 <pre><code>fn is_timeout(&amp;self) -&gt; bool</code></pre>
 </div>
 </section>
-<section id="item-215">
+<section id="item-217">
 <h2>UnixListener <span class="kind">struct</span></h2>
 <pre><code>struct UnixListener</code></pre>
 <pre class="docs">A nonblocking Unix-domain listener.</pre>
@@ -2591,12 +2638,12 @@ Returns 1 when sent, 0 while pending, -1 on error.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-216">
+<section id="item-218">
 <h2>unix_listen <span class="kind">function</span></h2>
 <pre><code>fn unix_listen(path: String) -&gt; UnixListener</code></pre>
 <pre class="docs">Bind a Unix-domain socket path.</pre>
 </section>
-<section id="item-217">
+<section id="item-219">
 <h2>impl UnixListener <span class="kind">impl</span></h2>
 <pre><code>impl UnixListener</code></pre>
 <div class="member">
@@ -2618,7 +2665,7 @@ Returns 1 when sent, 0 while pending, -1 on error.</pre>
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-218">
+<section id="item-220">
 <h2>UnixStream <span class="kind">struct</span></h2>
 <pre><code>struct UnixStream</code></pre>
 <pre class="docs">A nonblocking Unix-domain stream with line-oriented helpers.</pre>
@@ -2627,19 +2674,19 @@ Returns 1 when sent, 0 while pending, -1 on error.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-219">
+<section id="item-221">
 <h2>unix_connect <span class="kind">function</span></h2>
 <pre><code>async fn unix_connect(path: String) -&gt; UnixStream</code></pre>
 <pre class="docs">Connect cooperatively to a Unix-domain socket path.</pre>
 </section>
-<section id="item-220">
+<section id="item-222">
 <h2>unix_connect_timeout <span class="kind">function</span></h2>
 <pre><code>async fn unix_connect_timeout(path: String, ms: i32) -&gt; UnixStream</code></pre>
 <pre class="docs">Connect cooperatively with a millisecond timeout.
 
 Returns an invalid stream on timeout or error.</pre>
 </section>
-<section id="item-221">
+<section id="item-223">
 <h2>impl UnixStream <span class="kind">impl</span></h2>
 <pre><code>impl UnixStream</code></pre>
 <div class="member">
@@ -2652,9 +2699,17 @@ Returns an invalid stream on timeout or error.</pre>
 <pre class="docs">Poll for one line without waiting.</pre>
 </div>
 <div class="member">
+<h4>wait_readable <span class="kind">method</span></h4>
+<pre><code>fn wait_readable(&amp;self, millis: i32) -&gt; bool</code></pre>
+<pre class="docs">Cooperatively wait for one line.</pre>
+</div>
+<div class="member">
+<h4>wait_writable <span class="kind">method</span></h4>
+<pre><code>fn wait_writable(&amp;self, millis: i32) -&gt; bool</code></pre>
+</div>
+<div class="member">
 <h4>read_line <span class="kind">method</span></h4>
 <pre><code>async fn read_line(&amp;self) -&gt; UnixLine</code></pre>
-<pre class="docs">Cooperatively wait for one line.</pre>
 </div>
 <div class="member">
 <h4>read_line_timeout <span class="kind">method</span></h4>
@@ -2716,47 +2771,47 @@ Returns 1 when fully sent, 0 while pending, -1 on error.</pre>
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-222">
+<section id="item-224">
 <h2>unix_accept <span class="kind">function</span></h2>
 <pre><code>async fn unix_accept(listener: UnixListener) -&gt; UnixStream</code></pre>
 <pre class="docs">Free-function async Unix accept for cross-module use.</pre>
 </section>
-<section id="item-223">
+<section id="item-225">
 <h2>unix_read_line <span class="kind">function</span></h2>
 <pre><code>async fn unix_read_line(stream: UnixStream) -&gt; UnixLine</code></pre>
 <pre class="docs">Free-function async Unix line read for cross-module use.</pre>
 </section>
-<section id="item-224">
+<section id="item-226">
 <h2>unix_write_line <span class="kind">function</span></h2>
 <pre><code>async fn unix_write_line(stream: UnixStream, line: String) -&gt; bool</code></pre>
 <pre class="docs">Free-function async Unix line write for cross-module use.</pre>
 </section>
-<section id="item-225">
+<section id="item-227">
 <h2>unix_read_line_timeout <span class="kind">function</span></h2>
 <pre><code>async fn unix_read_line_timeout(stream: UnixStream, ms: i32) -&gt; UnixLine</code></pre>
 <pre class="docs">Free-function async Unix line read with timeout for cross-module use.</pre>
 </section>
-<section id="item-226">
+<section id="item-228">
 <h2>unix_write_line_timeout <span class="kind">function</span></h2>
 <pre><code>async fn unix_write_line_timeout(stream: UnixStream, line: String, ms: i32) -&gt; i32</code></pre>
 <pre class="docs">Free-function async Unix line write with timeout for cross-module use.</pre>
 </section>
-<section id="item-227">
+<section id="item-229">
 <h2>unix_read_bytes <span class="kind">function</span></h2>
 <pre><code>async fn unix_read_bytes(stream: UnixStream, buffer: &amp;ByteBuf) -&gt; i32</code></pre>
 <pre class="docs">Free-function raw Unix byte read for cross-module use.</pre>
 </section>
-<section id="item-228">
+<section id="item-230">
 <h2>unix_write_bytes <span class="kind">function</span></h2>
 <pre><code>async fn unix_write_bytes(stream: UnixStream, buffer: &amp;ByteBuf) -&gt; bool</code></pre>
 <pre class="docs">Free-function raw Unix byte write for cross-module use.</pre>
 </section>
-<section id="item-229">
+<section id="item-231">
 <h2>unix_shutdown_write <span class="kind">function</span></h2>
 <pre><code>fn unix_shutdown_write(stream: UnixStream) -&gt; bool</code></pre>
 <pre class="docs">Free-function Unix half-close for cross-module use.</pre>
 </section>
-<section id="item-230">
+<section id="item-232">
 <h2>ProcessLine <span class="kind">struct</span></h2>
 <pre><code>struct ProcessLine</code></pre>
 <pre class="docs">Result of a child-process line read.</pre>
@@ -2771,7 +2826,7 @@ Returns 1 when fully sent, 0 while pending, -1 on error.</pre>
 <pre class="docs">Line payload without the trailing newline.</pre>
 </div>
 </section>
-<section id="item-231">
+<section id="item-233">
 <h2>impl ProcessLine <span class="kind">impl</span></h2>
 <pre><code>impl ProcessLine</code></pre>
 <div class="member">
@@ -2783,12 +2838,12 @@ Returns 1 when fully sent, 0 while pending, -1 on error.</pre>
 <pre><code>fn is_closed(&amp;self) -&gt; bool</code></pre>
 </div>
 </section>
-<section id="item-232">
+<section id="item-234">
 <h2>new_process_vector <span class="kind">function</span></h2>
 <pre><code>fn new_process_vector() -&gt; ProcessVector !{Process}</code></pre>
 <pre class="docs">Create a length-prefixed vector builder.</pre>
 </section>
-<section id="item-233">
+<section id="item-235">
 <h2>ProcessVector <span class="kind">struct</span></h2>
 <pre><code>struct ProcessVector</code></pre>
 <pre class="docs">Length-prefixed vector builder for exact argv/environment entries.</pre>
@@ -2797,7 +2852,7 @@ Returns 1 when fully sent, 0 while pending, -1 on error.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-234">
+<section id="item-236">
 <h2>impl ProcessVector <span class="kind">impl</span></h2>
 <pre><code>impl ProcessVector</code></pre>
 <div class="member">
@@ -2813,14 +2868,14 @@ Returns 1 when fully sent, 0 while pending, -1 on error.</pre>
 <pre><code>fn free(self) !{Process}</code></pre>
 </div>
 </section>
-<section id="item-235">
+<section id="item-237">
 <h2>spawn_process_vectors <span class="kind">function</span></h2>
 <pre><code>fn spawn_process_vectors(program: String, argv: ProcessVector, cwd: String, env: ProcessVector) -&gt; Child !{Process}</code></pre>
 <pre class="docs">Spawn using length-prefixed argv/environment vectors. Entries may contain
 spaces, colons, quotes or newlines. `env` entries are `KEY=VALUE`; PATH is
 inherited when the vector does not set it.</pre>
 </section>
-<section id="item-236">
+<section id="item-238">
 <h2>Child <span class="kind">struct</span></h2>
 <pre><code>struct Child</code></pre>
 <pre class="docs">A spawned child process with piped stdio.</pre>
@@ -2829,19 +2884,19 @@ inherited when the vector does not set it.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-237">
+<section id="item-239">
 <h2>spawn_process <span class="kind">function</span></h2>
 <pre><code>fn spawn_process(program: String, args: String) -&gt; Child !{Process}</code></pre>
 <pre class="docs">Spawn `program` with a whitespace-separated argument string.</pre>
 </section>
-<section id="item-238">
+<section id="item-240">
 <h2>spawn_process_argv <span class="kind">function</span></h2>
 <pre><code>fn spawn_process_argv(program: String, args: String, cwd: String, env: String) -&gt; Child !{Process}</code></pre>
 <pre class="docs">Spawn with exact argv lines, an optional working directory and an
 optional newline-separated `KEY=VALUE` environment (replacing the inherited
 environment).</pre>
 </section>
-<section id="item-239">
+<section id="item-241">
 <h2>impl Child <span class="kind">impl</span></h2>
 <pre><code>impl Child</code></pre>
 <div class="member">
@@ -2871,6 +2926,46 @@ environment).</pre>
 <h4>write_line <span class="kind">method</span></h4>
 <pre><code>async fn write_line(&amp;self, line: String) -&gt; bool !{Process}</code></pre>
 <pre class="docs">Cooperatively write one stdin line.</pre>
+</div>
+<div class="member">
+<h4>try_read_bytes <span class="kind">method</span></h4>
+<pre><code>fn try_read_bytes(&amp;self, buffer: &amp;ByteBuf) -&gt; i32 !{Process}</code></pre>
+<pre class="docs">Poll one raw stdout byte read into `buffer`.
+Returns 1 when bytes were read, 0 while pending, 2 at EOF, -1 on error.</pre>
+</div>
+<div class="member">
+<h4>read_bytes_into <span class="kind">method</span></h4>
+<pre><code>async fn read_bytes_into(&amp;self, buffer: &amp;ByteBuf) -&gt; i32 !{Process}</code></pre>
+<pre class="docs">Cooperatively read one stdout byte chunk into `buffer`.
+Returns the number of bytes read, 0 at EOF, -1 on error.</pre>
+</div>
+<div class="member">
+<h4>try_read_stderr_bytes <span class="kind">method</span></h4>
+<pre><code>fn try_read_stderr_bytes(&amp;self, buffer: &amp;ByteBuf) -&gt; i32 !{Process}</code></pre>
+<pre class="docs">Poll one raw stderr byte read into `buffer`.
+Returns 1 when bytes were read, 0 while pending, 2 at EOF, -1 on error.</pre>
+</div>
+<div class="member">
+<h4>read_stderr_bytes_into <span class="kind">method</span></h4>
+<pre><code>async fn read_stderr_bytes_into(&amp;self, buffer: &amp;ByteBuf) -&gt; i32 !{Process}</code></pre>
+<pre class="docs">Cooperatively read one stderr byte chunk into `buffer`.
+Returns the number of bytes read, 0 at EOF, -1 on error.</pre>
+</div>
+<div class="member">
+<h4>try_write_bytes <span class="kind">method</span></h4>
+<pre><code>fn try_write_bytes(&amp;self, buffer: &amp;ByteBuf) -&gt; i32 !{Process}</code></pre>
+<pre class="docs">Try to queue `buffer` for writing to child stdin.
+Returns 1 when fully written, 0 while pending, -1 on error.</pre>
+</div>
+<div class="member">
+<h4>flush_bytes <span class="kind">method</span></h4>
+<pre><code>fn flush_bytes(&amp;self) -&gt; i32 !{Process}</code></pre>
+<pre class="docs">Flush bytes queued by `try_write_bytes`.</pre>
+</div>
+<div class="member">
+<h4>write_bytes <span class="kind">method</span></h4>
+<pre><code>async fn write_bytes(&amp;self, buffer: &amp;ByteBuf) -&gt; bool !{Process}</code></pre>
+<pre class="docs">Cooperatively write all bytes in `buffer` to child stdin.</pre>
 </div>
 <div class="member">
 <h4>close_stdin <span class="kind">method</span></h4>
@@ -2928,66 +3023,86 @@ a signal.</pre>
 <pre><code>fn free(self) !{Process}</code></pre>
 </div>
 </section>
-<section id="item-240">
+<section id="item-242">
 <h2>process_read_line <span class="kind">function</span></h2>
 <pre><code>async fn process_read_line(child: Child) -&gt; ProcessLine !{Process}</code></pre>
 <pre class="docs">Free-function async process line read for cross-module use.</pre>
 </section>
-<section id="item-241">
+<section id="item-243">
 <h2>process_write_line <span class="kind">function</span></h2>
 <pre><code>async fn process_write_line(child: Child, line: String) -&gt; bool !{Process}</code></pre>
 <pre class="docs">Free-function async process line write for cross-module use.</pre>
 </section>
-<section id="item-242">
+<section id="item-244">
 <h2>process_wait <span class="kind">function</span></h2>
 <pre><code>async fn process_wait(child: Child) -&gt; i32 !{Process}</code></pre>
 <pre class="docs">Free-function async process wait for cross-module use.</pre>
 </section>
-<section id="item-243">
+<section id="item-245">
 <h2>process_read_stderr_line <span class="kind">function</span></h2>
 <pre><code>async fn process_read_stderr_line(child: Child) -&gt; ProcessLine !{Process}</code></pre>
 <pre class="docs">Free-function async stderr read for cross-module use.</pre>
 </section>
-<section id="item-244">
+<section id="item-246">
+<h2>process_read_bytes <span class="kind">function</span></h2>
+<pre><code>async fn process_read_bytes(child: Child, buffer: &amp;ByteBuf) -&gt; i32 !{Process}</code></pre>
+<pre class="docs">Free-function raw process stdout read for cross-module use.</pre>
+</section>
+<section id="item-247">
+<h2>process_read_stderr_bytes <span class="kind">function</span></h2>
+<pre><code>async fn process_read_stderr_bytes(child: Child, buffer: &amp;ByteBuf) -&gt; i32 !{Process}</code></pre>
+<pre class="docs">Free-function raw process stderr read for cross-module use.</pre>
+</section>
+<section id="item-248">
+<h2>process_write_bytes <span class="kind">function</span></h2>
+<pre><code>async fn process_write_bytes(child: Child, buffer: &amp;ByteBuf) -&gt; bool !{Process}</code></pre>
+<pre class="docs">Free-function raw process stdin write for cross-module use.</pre>
+</section>
+<section id="item-249">
+<h2>process_flush_bytes <span class="kind">function</span></h2>
+<pre><code>fn process_flush_bytes(child: Child) -&gt; i32 !{Process}</code></pre>
+<pre class="docs">Free-function raw process stdin flush for cross-module use.</pre>
+</section>
+<section id="item-250">
 <h2>string_len <span class="kind">function</span></h2>
 <pre><code>fn string_len(value: String) -&gt; i32</code></pre>
 <pre class="docs">String length helper for line-oriented protocols and tests.</pre>
 </section>
-<section id="item-245">
+<section id="item-251">
 <h2>string_eq <span class="kind">function</span></h2>
 <pre><code>fn string_eq(left: String, right: String) -&gt; bool</code></pre>
 <pre class="docs">String equality helper for line-oriented protocols and tests.</pre>
 </section>
-<section id="item-246">
+<section id="item-252">
 <h2>double <span class="kind">function</span></h2>
 <pre><code>async fn double(value: i32) -&gt; i32</code></pre>
 <pre class="docs">A reusable async task: yield once, then double the input.</pre>
 </section>
-<section id="item-247">
+<section id="item-253">
 <h2>spawn_double_handle <span class="kind">function</span></h2>
 <pre><code>fn spawn_double_handle(value: i32) -&gt; JoinHandle&lt;i32&gt;</code></pre>
 <pre class="docs">Spawn one task and wrap it in a `JoinHandle`.</pre>
 </section>
-<section id="item-248">
+<section id="item-254">
 <h2>spawn_double <span class="kind">function</span></h2>
 <pre><code>async fn spawn_double(value: i32) -&gt; i32</code></pre>
 <pre class="docs">Spawn one concrete task and join it.</pre>
 </section>
-<section id="item-249">
+<section id="item-255">
 <h2>spawn_sum <span class="kind">function</span></h2>
 <pre><code>async fn spawn_sum(a: i32, b: i32) -&gt; i32</code></pre>
 <pre class="docs">Spawn two tasks, let them run concurrently and join both.</pre>
 </section>
-<section id="item-250">
+<section id="item-256">
 <h2>cancel_double <span class="kind">function</span></h2>
 <pre><code>async fn cancel_double(value: i32)</code></pre>
 <pre class="docs">Spawn a concrete task and request cancellation.</pre>
 </section>
-<section id="item-251">
+<section id="item-257">
 <h2>impl Gate for Fixed <span class="kind">impl</span></h2>
 <pre><code>impl Gate for Fixed</code></pre>
 </section>
-<section id="item-252">
+<section id="item-258">
 <h2>Msg <span class="kind">struct</span></h2>
 <pre><code>struct Msg</code></pre>
 <pre class="docs">Copy payload used to exercise generic mpsc instantiations.</pre>
@@ -3000,11 +3115,11 @@ a signal.</pre>
 <pre><code>pub b: i32</code></pre>
 </div>
 </section>
-<section id="item-253">
+<section id="item-259">
 <h2>impl Drop for DropProbe <span class="kind">impl</span></h2>
 <pre><code>impl Drop for DropProbe</code></pre>
 </section>
-<section id="item-254">
+<section id="item-260">
 <h2>impl Clone for DropProbe <span class="kind">impl</span></h2>
 <pre><code>impl Clone for DropProbe</code></pre>
 </section>

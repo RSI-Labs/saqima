@@ -887,7 +887,8 @@ entry:
              declare i32 @saq_executor_workers()\n\
              declare i32 @saq_executor_pending()\n\
              declare i32 @saq_executor_dropped()\n\
-             declare i32 @saq_executor_shutdown()\ndeclare ptr @saq_scope_begin()\ndeclare void @saq_scope_add(ptr, ptr)\ndeclare void @saq_scope_cancel(ptr)\ndeclare void @saq_scope_end(ptr)\ndeclare ptr @saq_process_scope_begin()\ndeclare void @saq_process_scope_add(ptr, i64)\ndeclare void @saq_process_scope_end(ptr)\n\
+             declare i32 @saq_executor_shutdown()\n\
+             declare void @saq_timer_sleep_ms(i32)\ndeclare ptr @saq_scope_begin()\ndeclare void @saq_scope_add(ptr, ptr)\ndeclare void @saq_scope_cancel(ptr)\ndeclare void @saq_scope_end(ptr)\ndeclare ptr @saq_process_scope_begin()\ndeclare void @saq_process_scope_add(ptr, i64)\ndeclare void @saq_process_scope_end(ptr)\n\
              declare i64 @saq_process_spawn(ptr, ptr)\n\
              declare i64 @saq_process_spawn_argv(ptr, ptr, ptr, ptr)\n\
              declare i64 @saq_process_spawn_vectors(ptr, i64, ptr, i64)\n\
@@ -915,6 +916,8 @@ entry:
              declare i64 @saq_unix_connect_start(ptr)\n\
              declare i32 @saq_unix_connect_status(i64)\n\
              declare i32 @saq_unix_stream_try_read_line(i64)\n\
+             declare i32 @saq_unix_stream_wait_readable(i64, i32)\n\
+             declare i32 @saq_unix_stream_wait_writable(i64, i32)\n\
              declare ptr @saq_unix_stream_line(i64)\n\
              declare i32 @saq_unix_stream_write_line(i64, ptr)\n\
              declare i32 @saq_unix_stream_flush(i64)\n\
@@ -926,6 +929,8 @@ entry:
              declare i64 @saq_tcp_connect_start(ptr, i32)\n\
              declare i32 @saq_tcp_connect_status(i64)\n\
              declare i32 @saq_tcp_stream_try_read_line(i64)\n\
+             declare i32 @saq_tcp_stream_wait_readable(i64, i32)\n\
+             declare i32 @saq_tcp_stream_wait_writable(i64, i32)\n\
              declare ptr @saq_tcp_stream_line(i64)\n\
              declare i32 @saq_tcp_stream_write_line(i64, ptr)\n\
              declare i32 @saq_tcp_stream_flush(i64)\n\
@@ -5527,6 +5532,60 @@ entry:
                 self.out.push_str(&format!(
                     "  {status} = call i32 @saq_tcp_connect_status(i64 {})\n",
                     handle.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "timer_sleep_ms" => {
+                let millis = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing millis".into()))?;
+                self.out.push_str(&format!(
+                    "  call void @saq_timer_sleep_ms(i32 {})\n",
+                    millis.operand
+                ));
+                Ok(Value::unit())
+            }
+            "tcp_stream_wait_readable" | "tcp_stream_wait_writable" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing stream handle".into()))?;
+                let millis = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing timeout".into()))?;
+                let symbol = if name == "tcp_stream_wait_readable" {
+                    "saq_tcp_stream_wait_readable"
+                } else {
+                    "saq_tcp_stream_wait_writable"
+                };
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @{symbol}(i64 {}, i32 {})\n",
+                    handle.operand, millis.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "unix_stream_wait_readable" | "unix_stream_wait_writable" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing stream handle".into()))?;
+                let millis = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing timeout".into()))?;
+                let symbol = if name == "unix_stream_wait_readable" {
+                    "saq_unix_stream_wait_readable"
+                } else {
+                    "saq_unix_stream_wait_writable"
+                };
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @{symbol}(i64 {}, i32 {})\n",
+                    handle.operand, millis.operand
                 ));
                 Ok(Value {
                     operand: status,
@@ -10267,6 +10326,18 @@ mod tests {
 
     fn canonical(source: &str) -> CanonicalModule {
         CanonicalModule::from_typed(&typed(source))
+    }
+
+    #[test]
+    fn timer_primitive_waits_for_the_requested_duration() {
+        let program = typed("module demo; fn main() -> i32 { timer_sleep_ms(120); 42 }");
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("timer");
+        compile_to_executable(&program, &options(), &output).unwrap();
+        let start = std::time::Instant::now();
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+        assert!(start.elapsed() >= std::time::Duration::from_millis(100));
     }
 
     #[cfg(unix)]

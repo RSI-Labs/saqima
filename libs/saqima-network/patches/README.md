@@ -286,9 +286,9 @@ compiler/runtime work. Later compiler changes, including the parser-level
 scope-body `await` lowering and mid-suspension cancellation, are already present
 in the current `HEAD`; if a snapshot no longer applies, treat the current source
 as authoritative. No additional incremental patch is needed for the scope-await,
-scope-body `if`/`match`/`for` lowering or byte-oriented socket work; the current
-runtime helpers, FFI declarations, implementation and regression tests are in
-the working tree/`HEAD`.
+scope-body `if`/`match`/`for` lowering or byte-oriented socket/file/process
+work; the current runtime helpers, FFI declarations, implementation and
+regression tests are in the working tree/`HEAD`.
 
 ## Verified
 
@@ -336,6 +336,7 @@ test network::udp_try_recv_empty ... ok
 test network::udp_loopback_line ... ok
 test network::udp_reply_line ... ok
 test network::fs_write_read_lines ... ok
+test network::fs_byte_roundtrip_reuses_buffer ... ok
 test network::fs_exists_and_remove ... ok
 test network::fs_open_missing ... ok
 test network::unix_connect_timeout_success ... ok
@@ -348,6 +349,8 @@ test network::unix_loopback_line ... ok
 test network::unix_missing_connect ... ok
 test network::process_echo_line ... ok
 test network::process_cat_stdin_line ... ok
+test network::process_byte_stdio_roundtrip ... ok
+test network::process_byte_stderr_read ... ok
 test network::process_missing_program ... ok
 test network::owned_mpsc_drop_on_free ... ok
 test network::owned_mpsc_recv_noncopy ... ok
@@ -393,7 +396,7 @@ test network::try_join2_i32_becomes_ready ... ok
 test network::oneshot_i32_works ... ok
 test network::sleep_ms_waits ... ok
 ...
-test result: ok. 135 passed; 0 failed; 0 cached
+test result: ok. 138 passed; 0 failed; 0 cached
 ```
 
 Cross-module driver tests:
@@ -429,6 +432,7 @@ test project::tests::builds_and_runs_cross_module_scope_branches ... ok
 test project::tests::builds_and_runs_cross_module_tcp_timeouts ... ok
 test project::tests::builds_and_runs_cross_module_udp_unix_timeouts ... ok
 test project::tests::builds_and_runs_cross_module_byte_io ... ok
+test project::tests::builds_and_runs_cross_module_file_process_byte_io ... ok
 test project::tests::builds_and_runs_cross_module_scope_await_cancel ... ok
 ```
 
@@ -437,6 +441,7 @@ real library; the dedicated UDP driver test exercises cross-module bind,
 `send_to`, `recv_from` and reply traffic; the UDP/Unix timeout driver test
 covers timeout expiry, UDP send success, Unix connect/read/write timeouts and
 recovery; the byte-I/O driver test covers reusable buffers, TCP/UDP/Unix byte
-round-trips and TCP/Unix half-close; the FS driver test exercises cross-module
-open/write/read/remove; the task-timeout driver test covers both completion and
-expiry.
+round-trips and TCP/Unix half-close; the file/process byte-I/O driver test
+covers raw file bytes plus child stdin/stdout/stderr; the FS driver test exercises
+cross-module open/write/read/remove; the task-timeout driver test covers both
+completion and expiry.

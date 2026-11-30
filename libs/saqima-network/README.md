@@ -2,7 +2,7 @@
 
 An async runtime library for Saqima, modeled on Tokio's API shape.
 
-**Status: v0.34 runtime subset, not a full Tokio port.** Saqima implements
+**Status: v0.35 runtime subset, not a full Tokio port.** Saqima implements
 `async fn`, `await`, `spawn`, `cancel`, `yield_now`, a work-stealing executor
 and async drop in the language/runtime. This package adds a runtime facade,
 task handles, channels, synchronization primitives, timers and fixed-arity
@@ -135,6 +135,9 @@ working tree). See [`GAP.md`](GAP.md) for the Tokio feature comparison.
 | `open_file(path, mode)` / `File` | Line-oriented async file handle (`r`, `w`, `a`) |
 | `File::read_line()` / `try_read_line()` | Cooperative / polled line read |
 | `File::write_line(line)` / `try_write_line(line)` | Cooperative / polled line write |
+| `File::read_bytes_into(&ByteBuf)` / `try_read_bytes(&ByteBuf)` | Raw file read; async result is count, 0 EOF or -1 error |
+| `File::write_bytes(&ByteBuf)` / `try_write_bytes(&ByteBuf)` | Raw file write; async result is success/failure |
+| `read_file_bytes` / `write_file_bytes` | Cross-module raw file byte helpers |
 | `File::flush()` / `free()` | Flush buffered writes / close |
 | `file_exists(path)` / `remove_file(path)` | Filesystem helpers |
 | `unix_listen(path)` / `UnixListener` | Nonblocking Unix-domain listener |
@@ -152,6 +155,10 @@ working tree). See [`GAP.md`](GAP.md) for the Tokio feature comparison.
 | `spawn_process_argv(program, args, cwd, env)` | Spawn with exact argv lines, working directory and environment |
 | `Child::read_line()` / `write_line(line)` | Cooperative stdio line I/O |
 | `Child::read_stderr_line()` / `try_read_stderr_line()` | Cooperative / polled stderr line reads |
+| `Child::read_bytes_into(&ByteBuf)` / `try_read_bytes(&ByteBuf)` | Raw stdout read; async result is count, 0 EOF or -1 error |
+| `Child::read_stderr_bytes_into(&ByteBuf)` / `try_read_stderr_bytes(&ByteBuf)` | Raw stderr read into a byte buffer |
+| `Child::write_bytes(&ByteBuf)` / `try_write_bytes(&ByteBuf)` | Raw stdin write; async result is success/failure |
+| `process_read_bytes` / `process_read_stderr_bytes` / `process_write_bytes` | Cross-module raw process stdio helpers |
 | `Child::close_stdin()` / `wait()` / `try_wait_into()` | stdin close and exit status |
 | `Child::cancel(grace_ms)` / `kill()` / `exit_code()` / `termination_signal()` | Lifecycle and signal status |
 | `string_len(s)` / `string_eq(a, b)` | String helpers for line protocols |
@@ -282,7 +289,7 @@ cache root.
 
 ## Tests
 
-The library has 135 tests. Representative output:
+The library has 138 tests. Representative output:
 
 ```text
 $ saq test libs/saqima-network/src/network.sqi --no-cache --jobs 1
@@ -356,6 +363,7 @@ test network::udp_try_recv_empty ... ok
 test network::udp_loopback_line ... ok
 test network::udp_reply_line ... ok
 test network::fs_write_read_lines ... ok
+test network::fs_byte_roundtrip_reuses_buffer ... ok
 test network::fs_exists_and_remove ... ok
 test network::fs_open_missing ... ok
 test network::unix_connect_timeout_success ... ok
@@ -368,6 +376,8 @@ test network::unix_loopback_line ... ok
 test network::unix_missing_connect ... ok
 test network::process_echo_line ... ok
 test network::process_cat_stdin_line ... ok
+test network::process_byte_stdio_roundtrip ... ok
+test network::process_byte_stderr_read ... ok
 test network::process_missing_program ... ok
 test network::string_helpers_work ... ok
 test network::sync_bound_accepts_i32 ... ok
@@ -382,7 +392,7 @@ test network::scope_cancels_child_while_parent_suspended ... ok
 test network::select2_recv_i32_picks_ready ... ok
 test network::sleep_ms_waits ... ok
 ...
-test result: ok. 135 passed; 0 failed; 0 cached
+test result: ok. 138 passed; 0 failed; 0 cached
 ```
 
 The async tests are never result-cached by the runner; `--no-cache` makes that
@@ -403,6 +413,7 @@ test project::tests::builds_and_runs_cross_module_scope_branches ... ok
 test project::tests::builds_and_runs_cross_module_tcp_timeouts ... ok
 test project::tests::builds_and_runs_cross_module_udp_unix_timeouts ... ok
 test project::tests::builds_and_runs_cross_module_byte_io ... ok
+test project::tests::builds_and_runs_cross_module_file_process_byte_io ... ok
 test project::tests::builds_and_runs_cross_module_scope_await_cancel ... ok
 ```
 
@@ -503,9 +514,10 @@ saq doc libs/saqima-network/src/network.sqi --html \
   a timed-out send may leave the datagram queued for a later flush.
 - `UdpPacket.host` / `UdpPacket.line` point into the socket's internal buffers,
   so use them before the next receive or `free`.
-- `File` is a line-oriented async file handle. `read_line` yields when a chunk
-  does not yet contain a newline; `write_line` buffers and flushes a line.
-  Files are limited to 4 KiB line/write buffers.
+- `File` is a line- and byte-oriented async handle. `read_line` yields when a
+  chunk does not yet contain a newline; `write_line` buffers and flushes a line.
+  Line APIs are limited to 4 KiB buffers. `read_bytes_into` / `write_bytes`
+  use `ByteBuf` for raw binary data and are not limited by the line buffer.
 - `FileLine.line` points into the file handle's internal read buffer, so use it
   before the next read or `free`.
 - `UnixListener` / `UnixStream` use nonblocking AF_UNIX sockets with the same
@@ -514,12 +526,13 @@ saq doc libs/saqima-network/src/network.sqi --html \
   half-close paths. `unix_connect_timeout`, `read_line_timeout` and
   `write_line_timeout` add cooperative wall-clock deadlines. The socket path is
   not automatically unlinked; call `remove_file(path)` when done.
-- `Child` spawns a program with piped stdin/stdout/stderr, nonblocking line
-  reads/writes and `waitpid`-based exit status. `spawn_process` uses
+- `Child` spawns a program with piped stdin/stdout/stderr, nonblocking line and
+  raw byte reads/writes, and `waitpid`-based exit status. `spawn_process` uses
   whitespace-separated arguments; `spawn_process_argv` accepts exact argv lines,
   a working directory and an environment. `cancel`/`kill` implement graceful
-  termination and SIGKILL. There is no shell quoting, PTY or arbitrary signal
-  delivery API yet.
+  termination and SIGKILL. Do not interleave line and byte reads or writes on the
+  same child stream. There is no shell quoting, PTY or arbitrary signal delivery
+  API yet.
 - `string_len` / `string_eq` operate on the runtime's C-string `String`
   representation.
 - Effects work inside tasks, but handlers are thread-local and are **not**
@@ -552,7 +565,6 @@ This is not a drop-in Tokio replacement. Missing today:
 - timer wheel, repeatable `interval`, general `timeout(future)`;
 - macro `select!` / `join!` (fixed-arity helpers and generic `JoinSet<T>` exist);
 - general `select!` over non-i32 task results and arbitrary branch bodies;
-- raw byte-buffer file/process I/O;
 - shell quoting, PTY and arbitrary signal delivery for child processes;
 - `spawn_blocking`, task-local storage, tracing.
 - raw-pointer / fn-pointer `Sync` and precise `Send` reference rules.

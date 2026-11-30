@@ -220,14 +220,32 @@ executor_shutdown()  -> i32   stop/cancel/join; returns dropped states
 | work-stealing pool / global executor shutdown | implemented |
 | async cancellation / task spawn | implemented (cooperative at poll boundaries) |
 | multi-thread executor | implemented (work-stealing pool) |
-| reactor/timer | planned |
+| reactor/timer | implemented: `poll(2)` readiness for TCP/Unix streams + millisecond timer primitive |
 | task-level async drop | implemented (cancel/await/shutdown destroys state) |
 | user-defined async destructors (`impl Drop { async fn drop }`) | implemented for live parameters/locals/results (path-insensitive move analysis) |
-| stdlib modules | facade only |
+| stdlib modules | `std.math` has a real Rust implementation and a compiled `.sqi` module; other modules remain facades |
 | panic strategy | planned |
 | allocator interface | planned |
 | process APIs + structured process scopes | implemented |
 | language-level Thread API | planned |
+
+## Reactor and timer
+
+- `tcp_stream_wait_readable(handle, millis)` / `wait_writable` use `poll(2)`
+  with `POLLIN`/`POLLOUT` and return `1` ready, `0` timeout, `-1` invalid.
+- `unix_stream_wait_readable` / `wait_writable` mirror this for Unix streams.
+- `timer_sleep_ms(millis)` is a clamped millisecond timer primitive. The
+  network module's `sleep_ns` provides a cooperative clock-polling timer for
+  async code; the primitive is intended for coarse deadlines and FFI edges.
+- Wrappers: `TcpStream::wait_readable/wait_writable`,
+  `UnixStream::wait_readable/wait_writable`.
+
+## Standard library modules
+
+`crates/saqima-std/src/math.rs` and `libs/saqima-std/src/math.sqi` provide real
+`gcd`, `lcm`, `is_prime`, `clamp` and `abs` implementations. A project-level
+test imports the compiled math module and exercises every function. Other std
+modules (`collections`, `io`, `time`, ...) remain facade surfaces.
 
 ## Structured concurrency scopes
 

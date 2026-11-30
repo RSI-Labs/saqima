@@ -6,6 +6,8 @@
 
 pub use saqima_runtime::{block_on, CapabilitySet, EffectContext, Runtime};
 
+pub mod math;
+
 pub mod prelude {
     pub use crate::{block_on, CapabilitySet, EffectContext, Runtime};
 }

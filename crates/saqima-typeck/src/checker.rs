@@ -7024,6 +7024,7 @@ fn builtin_signature(name: &str) -> Option<FnSig> {
         "print_str" | "println_str" => (vec![Ty::String], Ty::Unit),
         "assert" => (vec![Ty::Bool], Ty::Unit),
         "yield_now" => (Vec::new(), Ty::Unit),
+        "timer_sleep_ms" => (vec![Ty::I32], Ty::Unit),
         "executor_workers" | "executor_pending" | "executor_dropped" | "executor_shutdown" => {
             (Vec::new(), Ty::I32)
         }
@@ -7109,6 +7110,9 @@ fn builtin_signature(name: &str) -> Option<FnSig> {
         "unix_connect_start" => (vec![Ty::String], Ty::U64),
         "unix_connect_status" => (vec![Ty::U64], Ty::I32),
         "unix_stream_try_read_line" => (vec![Ty::U64], Ty::I32),
+        "unix_stream_wait_readable" | "unix_stream_wait_writable" => {
+            (vec![Ty::U64, Ty::I32], Ty::I32)
+        }
         "unix_stream_line" => (vec![Ty::U64], Ty::String),
         "unix_stream_write_line" => (vec![Ty::U64, Ty::String], Ty::I32),
         "unix_stream_flush" => (vec![Ty::U64], Ty::I32),
@@ -7120,6 +7124,9 @@ fn builtin_signature(name: &str) -> Option<FnSig> {
         "tcp_connect_start" => (vec![Ty::String, Ty::I32], Ty::U64),
         "tcp_connect_status" => (vec![Ty::U64], Ty::I32),
         "tcp_stream_try_read_line" => (vec![Ty::U64], Ty::I32),
+        "tcp_stream_wait_readable" | "tcp_stream_wait_writable" => {
+            (vec![Ty::U64, Ty::I32], Ty::I32)
+        }
         "tcp_stream_line" => (vec![Ty::U64], Ty::String),
         "tcp_stream_write_line" => (vec![Ty::U64, Ty::String], Ty::I32),
         "tcp_stream_flush" => (vec![Ty::U64], Ty::I32),

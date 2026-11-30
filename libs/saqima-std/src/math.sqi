@@ -1,0 +1,41 @@
+module math;
+
+/// Greatest common divisor for non-negative integers.
+pub fn gcd(a: i32, b: i32) -> i32 {
+    var left = a;
+    var right = b;
+    if left < 0 { left = -left; }
+    if right < 0 { right = -right; }
+    while right != 0 {
+        let remainder = left % right;
+        left = right;
+        right = remainder;
+    }
+    left
+}
+
+pub fn is_prime(value: i32) -> bool {
+    if value < 2 { return false; }
+    if value == 2 { return true; }
+    if value % 2 == 0 { return false; }
+    var divisor = 3;
+    while divisor * divisor <= value {
+        if value % divisor == 0 { return false; }
+        divisor = divisor + 2;
+    }
+    true
+}
+
+pub fn clamp(value: i32, low: i32, high: i32) -> i32 {
+    if value < low {
+        low
+    } else if value > high {
+        high
+    } else {
+        value
+    }
+}
+
+pub fn abs(value: i32) -> i32 {
+    if value < 0 { -value } else { value }
+}

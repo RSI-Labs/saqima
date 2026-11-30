@@ -67,6 +67,22 @@ extern "C" fn saq_process_try_read_stderr_bytes(ptr: u64, buf: u64) -> i32;
 extern "C" fn saq_process_write_bytes(ptr: u64, buf: u64) -> i32;
 #[ffi(C)]
 extern "C" fn saq_process_flush_bytes(ptr: u64) -> i32;
+#[ffi(C)]
+extern "C" fn saq_timer_after_ns(delay_ns: i64) -> u64;
+#[ffi(C)]
+extern "C" fn saq_timer_ready(ptr: u64) -> i32;
+#[ffi(C)]
+extern "C" fn saq_timer_remaining_ns(ptr: u64) -> i64;
+#[ffi(C)]
+extern "C" fn saq_timer_free(ptr: u64);
+#[ffi(C)]
+extern "C" fn saq_timer_active_count() -> i32;
+#[ffi(C)]
+extern "C" fn saq_timer_created_count() -> i64;
+#[ffi(C)]
+extern "C" fn saq_timer_expired_count() -> i64;
+#[ffi(C)]
+extern "C" fn saq_timer_next_ns() -> i64;
 
 /// A reusable, growable byte buffer for binary payloads.
 pub struct ByteBuf {
@@ -223,16 +239,71 @@ pub fn now_ns() -> i64 {
  ts.tv_sec * 1000000000 + ts.tv_nsec
 }
 
-/// Sleep for `ns` nanoseconds by polling the clock and yielding (non-negative).
-///
-/// This is a cooperative polling timer, not a timer wheel: the task wakes on
-/// executor turns and re-checks the clock.
+/// A handle to a deadline in the runtime's cooperative monotonic timer queue.
+pub struct Timer {
+ ptr: u64,
+}
+
+/// Create a timer that fires after `ns` nanoseconds (negative values fire now).
+pub fn timer_after_ns(ns: i64) -> Timer {
+ Timer { ptr: saq_timer_after_ns(ns) }
+}
+
+/// Create a timer that fires after `ms` milliseconds.
+pub fn timer_after_ms(ms: i32) -> Timer {
+ let ns = if ms < 0 { 0 as i64 } else { (ms as i64) * 1000000 };
+ Timer { ptr: saq_timer_after_ns(ns) }
+}
+
+impl Timer {
+ pub fn is_valid(&self) -> bool {
+  self.ptr != (0 as u64)
+ }
+
+ /// Whether the timer has reached its deadline and left the active heap.
+ pub fn is_ready(&self) -> bool {
+  saq_timer_ready(self.ptr) == 1
+ }
+
+ /// Remaining time in nanoseconds, 0 when expired, -1 for an invalid handle.
+ pub fn remaining_ns(&self) -> i64 {
+  saq_timer_remaining_ns(self.ptr)
+ }
+
+ /// Remove the timer from the queue and release its handle.
+ pub fn free(self) {
+  saq_timer_free(self.ptr);
+ }
+}
+
+/// Number of timers currently waiting in the runtime heap.
+pub fn timer_active_count() -> i32 {
+ saq_timer_active_count()
+}
+
+/// Total timers created since process start.
+pub fn timer_created_count() -> i64 {
+ saq_timer_created_count()
+}
+
+/// Total timers that reached their deadline.
+pub fn timer_expired_count() -> i64 {
+ saq_timer_expired_count()
+}
+
+/// Nanoseconds until the earliest active timer, or -1 when the heap is empty.
+pub fn timer_next_ns() -> i64 {
+ saq_timer_next_ns()
+}
+
+/// Sleep for `ns` nanoseconds using the runtime timer queue (non-negative).
 pub async fn sleep_ns(ns: i64) {
- let start = now_ns();
- var now = start;
- while now - start < ns {
-  yield_now().await;
-  now = now_ns();
+ if ns > 0 {
+  let timer = timer_after_ns(ns);
+  while !timer.is_ready() {
+   yield_now().await;
+  }
+  timer.free();
  }
 }
 
@@ -295,24 +366,27 @@ async fn slow(value: i32, ms: i32) -> i32 {
 
 /// Join an `i32` task with a millisecond timeout; returns -1 on timeout.
 pub async fn join_timeout_i32(h: JoinHandle<i32>, ms: i32) -> i32 {
- let start = now_ns();
+ let timer = timer_after_ms(ms);
  var finished = false;
  var timed_out = false;
  while !finished && !timed_out {
   if h.is_finished() {
    finished = true;
-  } else if now_ns() - start >= (ms as i64) * 1000000 {
+  } else if timer.is_ready() {
    timed_out = true;
   } else {
    await yield_now();
   }
  }
+ var result = 0;
  if timed_out {
   h.abort();
-  -1
+  result = -1;
  } else {
-  h.join().await
+  result = h.join().await;
  }
+ timer.free();
+ result
 }
 
 /// Wait up to `ms` milliseconds for a task and copy its result into `out`.
@@ -320,13 +394,13 @@ pub async fn join_timeout_i32(h: JoinHandle<i32>, ms: i32) -> i32 {
 /// Returns `true` when the task completed and `out` was written, or `false`
 /// when the timeout expired; the task is aborted in both cases.
 pub async fn timeout_into<T>(h: JoinHandle<T>, ms: i32, out: &mut T) -> bool {
- let start = now_ns();
+ let timer = timer_after_ms(ms);
  var finished = false;
  var timed_out = false;
  while !finished && !timed_out {
   if h.is_finished() {
    finished = true;
-  } else if now_ns() - start >= (ms as i64) * 1000000 {
+  } else if timer.is_ready() {
    timed_out = true;
   } else {
    await yield_now();
@@ -339,6 +413,7 @@ pub async fn timeout_into<T>(h: JoinHandle<T>, ms: i32, out: &mut T) -> bool {
   completed = h.try_result_into(out);
   h.abort();
  }
+ timer.free();
  completed
 }
 
@@ -713,7 +788,7 @@ impl ReceiverI32 {
 
 /// Receive with a millisecond timeout.
 pub async fn mpsc_recv_timeout(rx: ReceiverI32, ms: i32) -> RecvI32 {
- let start = now_ns();
+ let timer = timer_after_ms(ms);
  var result = RecvI32 { status: 1, value: 0 };
  var done = false;
  while !done {
@@ -721,13 +796,14 @@ pub async fn mpsc_recv_timeout(rx: ReceiverI32, ms: i32) -> RecvI32 {
   if r.status != 1 {
    result = r;
    done = true;
-  } else if now_ns() - start >= (ms as i64) * 1000000 {
+  } else if timer.is_ready() {
    result = RecvI32 { status: 3, value: 0 };
    done = true;
   } else {
    await yield_now();
   }
  }
+ timer.free();
  result
 }
 
@@ -2385,6 +2461,7 @@ impl TcpLine {
 }
 
 /// A nonblocking TCP listener.
+/// A blocking reactor readiness primitive for a TCP stream.
 pub struct TcpListener {
  ptr: u64,
 }
@@ -2465,11 +2542,10 @@ pub async fn tcp_connect_timeout(host: String, port: i32, ms: i32) -> TcpStream 
  var stream = TcpStream { ptr: 0 };
  if ptr != (0 as u64) {
   stream = TcpStream { ptr };
-  let start = now_ns();
-  let limit = if ms < 0 { 0 as i64 } else { (ms as i64) * 1000000 };
+  let timer = timer_after_ms(ms);
   var status = tcp_connect_status(ptr);
   while status == 0 {
-   if now_ns() - start >= limit {
+   if timer.is_ready() {
     stream.free();
     stream = TcpStream { ptr: 0 };
     status = -1;
@@ -2482,6 +2558,7 @@ pub async fn tcp_connect_timeout(host: String, port: i32, ms: i32) -> TcpStream 
    stream.free();
    stream = TcpStream { ptr: 0 };
   }
+  timer.free();
  }
  stream
 }
@@ -2504,6 +2581,14 @@ impl TcpStream {
  }
 
  /// Cooperatively wait for one line. Status 2 means EOF or failure.
+ pub fn wait_readable(&self, millis: i32) -> bool {
+  tcp_stream_wait_readable(self.ptr, millis) == 1
+ }
+
+ pub fn wait_writable(&self, millis: i32) -> bool {
+  tcp_stream_wait_writable(self.ptr, millis) == 1
+ }
+
  pub async fn read_line(&self) -> TcpLine {
   var result = TcpLine { status: 0, line: "" };
   var done = false;
@@ -2554,8 +2639,7 @@ impl TcpStream {
  /// Status 3 means the timeout expired.
  pub async fn read_line_timeout(&self, ms: i32) -> TcpLine {
   var result = TcpLine { status: 0, line: "" };
-  let start = now_ns();
-  let limit = if ms < 0 { 0 as i64 } else { (ms as i64) * 1000000 };
+  let timer = timer_after_ms(ms);
   var done = false;
   while !done {
    let status = tcp_stream_try_read_line(self.ptr);
@@ -2565,21 +2649,21 @@ impl TcpStream {
    } else if status == -1 {
     result = TcpLine { status: 2, line: "" };
     done = true;
-   } else if now_ns() - start >= limit {
+   } else if timer.is_ready() {
     result = TcpLine { status: 3, line: "" };
     done = true;
    } else {
     await yield_now();
    }
   }
+  timer.free();
   result
  }
 
  /// Cooperatively write one line with a millisecond timeout.
  /// Returns 1 on success, 0 on timeout (the line may remain queued), -1 on error.
  pub async fn write_line_timeout(&self, line: String, ms: i32) -> i32 {
-  let start = now_ns();
-  let limit = if ms < 0 { 0 as i64 } else { (ms as i64) * 1000000 };
+  let timer = timer_after_ms(ms);
   let first = tcp_stream_write_line(self.ptr, line);
   var result = 0;
   if first == 1 {
@@ -2596,7 +2680,7 @@ impl TcpStream {
     } else if status == -1 {
      result = -1;
      done = true;
-    } else if now_ns() - start >= limit {
+    } else if timer.is_ready() {
      result = 0;
      done = true;
     } else {
@@ -2604,6 +2688,7 @@ impl TcpStream {
     }
    }
   }
+  timer.free();
   result
  }
 
@@ -2814,8 +2899,7 @@ impl UdpSocket {
  /// Status 3 means the timeout expired.
  pub async fn recv_from_timeout(&self, ms: i32) -> UdpPacket {
   var packet = UdpPacket { status: 0, line: "", host: "", port: 0 };
-  let start = now_ns();
-  let limit = if ms < 0 { 0 as i64 } else { (ms as i64) * 1000000 };
+  let timer = timer_after_ms(ms);
   var done = false;
   while !done {
    let status = udp_socket_try_recv(self.ptr);
@@ -2830,13 +2914,14 @@ impl UdpSocket {
    } else if status == -1 {
     packet = UdpPacket { status: 2, line: "", host: "", port: 0 };
     done = true;
-   } else if now_ns() - start >= limit {
+   } else if timer.is_ready() {
     packet = UdpPacket { status: 3, line: "", host: "", port: 0 };
     done = true;
    } else {
     await yield_now();
    }
   }
+  timer.free();
   packet
  }
 
@@ -2871,8 +2956,7 @@ impl UdpSocket {
  /// Cooperatively send one datagram with a millisecond timeout.
  /// Returns 1 on success, 0 on timeout, -1 on error.
  pub async fn send_to_timeout(&self, host: String, port: i32, line: String, ms: i32) -> i32 {
-  let start = now_ns();
-  let limit = if ms < 0 { 0 as i64 } else { (ms as i64) * 1000000 };
+  let timer = timer_after_ms(ms);
   let first = udp_socket_send_to(self.ptr, host, port, line);
   var result = 0;
   if first == 1 {
@@ -2889,7 +2973,7 @@ impl UdpSocket {
     } else if status == -1 {
      result = -1;
      done = true;
-    } else if now_ns() - start >= limit {
+    } else if timer.is_ready() {
      result = 0;
      done = true;
     } else {
@@ -2897,6 +2981,7 @@ impl UdpSocket {
     }
    }
   }
+  timer.free();
   result
  }
 
@@ -3292,11 +3377,10 @@ pub async fn unix_connect_timeout(path: String, ms: i32) -> UnixStream {
  var stream = UnixStream { ptr: 0 };
  if ptr != (0 as u64) {
   stream = UnixStream { ptr };
-  let start = now_ns();
-  let limit = if ms < 0 { 0 as i64 } else { (ms as i64) * 1000000 };
+  let timer = timer_after_ms(ms);
   var status = unix_connect_status(ptr);
   while status == 0 {
-   if now_ns() - start >= limit {
+   if timer.is_ready() {
     stream.free();
     stream = UnixStream { ptr: 0 };
     status = -1;
@@ -3309,6 +3393,7 @@ pub async fn unix_connect_timeout(path: String, ms: i32) -> UnixStream {
    stream.free();
    stream = UnixStream { ptr: 0 };
   }
+  timer.free();
  }
  stream
 }
@@ -3331,6 +3416,14 @@ impl UnixStream {
  }
 
  /// Cooperatively wait for one line.
+ pub fn wait_readable(&self, millis: i32) -> bool {
+  unix_stream_wait_readable(self.ptr, millis) == 1
+ }
+
+ pub fn wait_writable(&self, millis: i32) -> bool {
+  unix_stream_wait_writable(self.ptr, millis) == 1
+ }
+
  pub async fn read_line(&self) -> UnixLine {
   var result = UnixLine { status: 0, line: "" };
   var done = false;
@@ -3353,8 +3446,7 @@ impl UnixStream {
  /// Status 3 means the timeout expired.
  pub async fn read_line_timeout(&self, ms: i32) -> UnixLine {
   var result = UnixLine { status: 0, line: "" };
-  let start = now_ns();
-  let limit = if ms < 0 { 0 as i64 } else { (ms as i64) * 1000000 };
+  let timer = timer_after_ms(ms);
   var done = false;
   while !done {
    let status = unix_stream_try_read_line(self.ptr);
@@ -3364,13 +3456,14 @@ impl UnixStream {
    } else if status == -1 {
     result = UnixLine { status: 2, line: "" };
     done = true;
-   } else if now_ns() - start >= limit {
+   } else if timer.is_ready() {
     result = UnixLine { status: 3, line: "" };
     done = true;
    } else {
     await yield_now();
    }
   }
+  timer.free();
   result
  }
 
@@ -3405,8 +3498,7 @@ impl UnixStream {
  /// Cooperatively write one line with a millisecond timeout.
  /// Returns 1 on success, 0 on timeout (the line may remain queued), -1 on error.
  pub async fn write_line_timeout(&self, line: String, ms: i32) -> i32 {
-  let start = now_ns();
-  let limit = if ms < 0 { 0 as i64 } else { (ms as i64) * 1000000 };
+  let timer = timer_after_ms(ms);
   let first = unix_stream_write_line(self.ptr, line);
   var result = 0;
   if first == 1 {
@@ -3423,7 +3515,7 @@ impl UnixStream {
     } else if status == -1 {
      result = -1;
      done = true;
-    } else if now_ns() - start >= limit {
+    } else if timer.is_ready() {
      result = 0;
      done = true;
     } else {
@@ -3431,6 +3523,7 @@ impl UnixStream {
     }
    }
   }
+  timer.free();
   result
  }
 
@@ -4039,6 +4132,48 @@ async fn sleep_ms_waits() {
  sleep_ms(20).await;
  let b = now_ns();
  assert(b - a >= 15000000);
+}
+
+#[test]
+async fn timer_queue_expires_and_cancels() {
+ let active_before = timer_active_count();
+ let created_before = timer_created_count();
+ let expired_before = timer_expired_count();
+ let timer = timer_after_ms(20);
+ assert(timer.is_valid());
+ assert(timer_active_count() >= active_before + 1);
+ assert(timer.remaining_ns() > 0);
+ assert(timer_next_ns() >= 0);
+ var ready = false;
+ while !ready {
+  ready = timer.is_ready();
+  if !ready {
+   await yield_now();
+  }
+ }
+ assert(timer.is_ready());
+ assert(timer_expired_count() >= expired_before + 1);
+ timer.free();
+ assert(timer_active_count() <= active_before);
+ let immediate = timer_after_ns(0);
+ assert(immediate.is_ready());
+ immediate.free();
+ let canceled = timer_after_ms(1000);
+ assert(timer_active_count() >= active_before + 1);
+ canceled.free();
+ assert(timer_active_count() <= active_before);
+ assert(timer_created_count() >= created_before + 2);
+}
+
+#[test]
+async fn sleep_uses_timer_queue() {
+ let active_before = timer_active_count();
+ let created_before = timer_created_count();
+ let expired_before = timer_expired_count();
+ sleep_ms(5).await;
+ assert(timer_created_count() >= created_before + 1);
+ assert(timer_expired_count() >= expired_before + 1);
+ assert(timer_active_count() <= active_before);
 }
 
 async fn mpsc_producer(tx: SenderI32) {
@@ -4927,6 +5062,43 @@ async fn process_cat_stdin_line() !{Process} {
 }
 
 #[test]
+async fn process_byte_stdio_roundtrip() !{Process} {
+ let child = spawn_process("/bin/cat", "");
+ assert(child.is_valid());
+ let input = byte_buf(5);
+ assert(input.push(0));
+ assert(input.push(1));
+ assert(input.push(2));
+ assert(input.push(254));
+ assert(input.push(255));
+ assert(child.write_bytes(&input));
+ child.close_stdin();
+ let output = byte_buf(8);
+ assert_eq_i32(child.read_bytes_into(&output), 5);
+ assert_eq_i32(output.get(0), 0);
+ assert_eq_i32(output.get(1), 1);
+ assert_eq_i32(output.get(3), 254);
+ assert_eq_i32(output.get(4), 255);
+ assert_eq_i32(child.read_bytes_into(&output), 0);
+ input.free();
+ output.free();
+ assert_eq_i32(child.wait().await, 0);
+ child.free();
+}
+
+#[test]
+async fn process_byte_stderr_read() !{Process} {
+ let child = spawn_process("/bin/cat", "/tmp/saqima-network-process-missing-file");
+ assert(child.is_valid());
+ let error = byte_buf(256);
+ let count = child.read_stderr_bytes_into(&error).await;
+ assert(count > 0);
+ assert(error.get(0) != -1);
+ error.free();
+ child.free();
+}
+
+#[test]
 async fn process_missing_program() !{Process} {
  let child = spawn_process("/tmp/saqima-network-no-such-binary", "");
  assert(child.is_valid());
@@ -5094,6 +5266,35 @@ async fn fs_write_read_lines() {
  reader.free();
  assert(remove_file("/tmp/saqima-network-fs-basic.txt"));
  assert(!file_exists("/tmp/saqima-network-fs-basic.txt"));
+}
+
+#[test]
+async fn fs_byte_roundtrip_reuses_buffer() {
+ let _ = remove_file("/tmp/saqima-network-fs-bytes.bin");
+ let writer = open_file("/tmp/saqima-network-fs-bytes.bin", "w");
+ assert(writer.is_valid());
+ let outbound = byte_buf(5000);
+ assert(outbound.resize(5000));
+ var i = 0;
+ while i < 5000 {
+  assert(outbound.set(i, i % 251));
+  i = i + 1;
+ }
+ assert(writer.write_bytes(&outbound));
+ writer.free();
+ let reader = open_file("/tmp/saqima-network-fs-bytes.bin", "r");
+ assert(reader.is_valid());
+ let inbound = byte_buf(5000);
+ assert_eq_i32(reader.read_bytes_into(&inbound), 5000);
+ assert_eq_i32(inbound.get(0), 0);
+ assert_eq_i32(inbound.get(250), 250);
+ assert_eq_i32(inbound.get(251), 0);
+ assert_eq_i32(inbound.get(4999), 230);
+ assert_eq_i32(reader.read_bytes_into(&inbound), 0);
+ outbound.free();
+ inbound.free();
+ reader.free();
+ assert(remove_file("/tmp/saqima-network-fs-bytes.bin"));
 }
 
 #[test]

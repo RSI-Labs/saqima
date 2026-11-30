@@ -2746,6 +2746,118 @@ mod tests {
     }
 
     #[test]
+    fn builds_and_runs_cross_module_timer_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn main() -> i32 {
+                let active_before = timer_active_count();
+                let created_before = timer_created_count();
+                let expired_before = timer_expired_count();
+                let timer = timer_after_ms(20);
+                let active_ok = timer_active_count() >= active_before + 1;
+                let pending_ok = timer.remaining_ns() > 0;
+                var ready = false;
+                while !ready {
+                    ready = timer.is_ready();
+                    if !ready {
+                        await yield_now();
+                    }
+                }
+                let expired_ok = timer_expired_count() >= expired_before + 1;
+                timer.free();
+                let active_after = timer_active_count() <= active_before;
+                let sleep_before = timer_created_count();
+                sleep_ms(2).await;
+                let sleep_ok = timer_created_count() >= sleep_before + 1;
+                let created_ok = timer_created_count() >= created_before + 2;
+                if active_ok && pending_ok && expired_ok && active_after && sleep_ok && created_ok {
+                    42
+                } else {
+                    1
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_file_process_byte_io() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn main() -> i32 !{Process} {
+                let _ = remove_file("/tmp/saqima-network-driver-fs-bytes.bin");
+                let writer = open_file("/tmp/saqima-network-driver-fs-bytes.bin", "w");
+                let payload = byte_buf(4);
+                let built = payload.push(0) && payload.push(1) && payload.push(254) && payload.push(255);
+                let file_written = write_file_bytes(writer, &payload);
+                writer.free();
+                let reader = open_file("/tmp/saqima-network-driver-fs-bytes.bin", "r");
+                let file_in = byte_buf(8);
+                let file_len = read_file_bytes(reader, &file_in);
+                let file_bytes = file_in.get(0) == 0 && file_in.get(1) == 1 && file_in.get(2) == 254 && file_in.get(3) == 255;
+                let file_eof = read_file_bytes(reader, &file_in) == 0;
+                reader.free();
+                let _ = remove_file("/tmp/saqima-network-driver-fs-bytes.bin");
+
+                let child = spawn_process("/bin/cat", "");
+                let process_written = process_write_bytes(child, &payload);
+                child.close_stdin();
+                let process_in = byte_buf(8);
+                let process_len = process_read_bytes(child, &process_in);
+                let process_bytes = process_in.get(0) == 0 && process_in.get(1) == 1 && process_in.get(2) == 254 && process_in.get(3) == 255;
+                let process_eof = process_read_bytes(child, &process_in) == 0;
+                let process_status = process_wait(child).await;
+                child.free();
+
+                let err_child = spawn_process("/bin/cat", "/tmp/saqima-network-driver-missing-file");
+                let stderr_buf = byte_buf(256);
+                let stderr_len = process_read_stderr_bytes(err_child, &stderr_buf);
+                let stderr_ok = stderr_len > 0 && stderr_buf.get(0) != -1;
+                stderr_buf.free();
+                err_child.free();
+
+                payload.free();
+                file_in.free();
+                process_in.free();
+                let file_ok = built && file_written && file_len == 4 && file_bytes && file_eof;
+                let process_ok = process_written && process_len == 4 && process_bytes && process_eof && process_status == 0;
+                if file_ok && process_ok && stderr_ok { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
     fn builds_and_runs_cross_module_byte_io() {
         let dir = tempfile::tempdir().unwrap();
         let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3816,6 +3928,77 @@ mod tests {
                 } else {
                     1
                 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_tcp_reactor_readiness() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn main() -> i32 {
+                let listener = tcp_listen("127.0.0.1", 0);
+                let port = listener.port();
+                let client = tcp_connect_timeout("127.0.0.1", port, 1000).await;
+                let server = tcp_accept(listener).await;
+                let no_data = !server.wait_readable(5);
+                let writable = client.wait_writable(1000);
+                let sent = tcp_write_line(client, "reactor").await;
+                let readable = server.wait_readable(1000);
+                let line = tcp_read_line(server).await;
+                let line_has = line.is_line();
+                let line_text = line.line;
+                let line_ok = line_has && string_eq(line_text, "reactor");
+                client.free();
+                server.free();
+                listener.free();
+                if no_data && writable && sent && readable && line_ok { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_std_math_module() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-std/src/math.sqi");
+        std::fs::copy(library, dir.path().join("math.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import math;
+
+            fn main() -> i32 {
+                let gcd_ok = gcd(54, 24) == 6 && gcd(-54, 24) == 6;
+                let prime_ok = is_prime(2) && is_prime(97) && !is_prime(1) && !is_prime(91);
+                let clamp_ok = clamp(15, 0, 10) == 10 && clamp(-5, 0, 10) == 0;
+                let abs_ok = abs(-9) == 9;
+                if gcd_ok && prime_ok && clamp_ok && abs_ok { 42 } else { 1 }
             }
             "#,
         )

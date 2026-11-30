@@ -5162,3 +5162,52 @@ requires a Windows target with `--debug-format pdb`.
 Limitations: the process summary requires the runtime `saq_process` type from a
 PDB build; `Child` member metadata is shallow, so pass a raw handle if the
 wrapper cannot be inspected.
+
+## 4bh. Reactor/timer runtime and real `std.math`
+
+Reactor readiness:
+
+```text
+tcp_stream_wait_readable(handle, millis) -> 1 ready / 0 timeout / -1 invalid
+tcp_stream_wait_writable(handle, millis)
+unix_stream_wait_readable / wait_writable
+```
+
+They use `poll(2)` with `POLLIN`/`POLLOUT` (plus HUP/ERR) and are exposed as
+`TcpStream::wait_readable/wait_writable` and Unix equivalents. The timer
+primitive `timer_sleep_ms(millis)` clamps the duration and uses `nanosleep`.
+
+`std.math` is a real module now:
+
+- Rust: `crates/saqima-std/src/math.rs` (`gcd`, `lcm`, `is_prime`, `clamp`);
+- Saqima: `libs/saqima-std/src/math.sqi` (`gcd`, `is_prime`, `clamp`, `abs`).
+
+### Evidence
+
+```text
+$ cargo test -p saqima-codegen-llvm --quiet timer_primitive
+running 1 test
+.
+test result: ok. 1 passed  (elapsed >= 100 ms for a 120 ms timer)
+
+$ cargo test -p saqima-driver --quiet builds_and_runs_tcp_reactor
+running 1 test
+.
+test result: ok. 1 passed  (no-data timeout, writable, readable, line read)
+
+$ cargo test -p saqima-driver --quiet builds_and_runs_std_math
+running 1 test
+.
+test result: ok. 1 passed  (gcd/prime/clamp/abs return 42)
+
+$ cargo test -p saqima-std --quiet
+running 2 tests
+..
+test result: ok. 2 passed
+```
+
+Limitations: the reactor covers TCP/Unix stream readiness; UDP/files/process
+readiness use their existing polling helpers. `timer_sleep_ms` blocks the
+calling worker, while async `sleep_ns` remains clock-polling. `panic` strategy
+and allocator interfaces remain planned.
+
