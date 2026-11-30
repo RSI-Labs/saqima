@@ -11534,12 +11534,12 @@ fn main() -> i32 {
         let source = r#"
             module demo;
             fn main() -> i32 {
-                let handle = alloc(16);
-                if handle == 0 { return 1; }
-                ptr_store_i32(handle, 42);
+                let block = alloc(16);
+                if block == 0 { return 1; }
+                ptr_store_i32(block, 42);
                 let first_count = allocator_live_count();
                 let first_bytes = allocator_live_bytes();
-                let grown = realloc(handle, 32);
+                let grown = realloc(block, 32);
                 if grown == 0 { return 2; }
                 let value = ptr_load_i32(grown);
                 let second_bytes = allocator_live_bytes();
@@ -11580,7 +11580,7 @@ fn main() -> i32 {
             }
         "#;
         let mut options = options();
-        options.allocator = saqima_codegen_llvm::AllocatorOptions {
+        options.allocator = crate::AllocatorOptions {
             mode: AllocatorMode::Tracking,
             fail_after: Some(1),
         };
@@ -11593,12 +11593,12 @@ fn main() -> i32 {
         let source = r#"
             module demo;
             fn main() -> i32 {
-                let handle = alloc(8);
-                if handle == 0 { return 1; }
-                ptr_store_i32(handle, 7);
-                let value = ptr_load_i32(handle);
+                let block = alloc(8);
+                if block == 0 { return 1; }
+                ptr_store_i32(block, 7);
+                let value = ptr_load_i32(block);
                 let untracked = allocator_live_count() == 0 && allocator_live_bytes() == 0;
-                dealloc(handle);
+                dealloc(block);
                 if value == 7 && untracked { 42 } else { 2 }
             }
         "#;

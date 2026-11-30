@@ -5808,6 +5808,79 @@ mod tests {
     }
 
     #[test]
+    fn allocator_cli_arguments_parse() {
+        let cli = Cli::try_parse_from([
+            "saq",
+            "build",
+            "app.sqi",
+            "--allocator",
+            "tracking",
+            "--allocator-fail-after",
+            "3",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Build {
+                allocator,
+                allocator_fail_after,
+                ..
+            } => {
+                assert!(matches!(allocator, AllocatorArg::Tracking));
+                assert_eq!(allocator_fail_after, Some(3));
+            }
+            _ => panic!("expected build command"),
+        }
+    }
+
+    #[test]
+    fn allocator_cli_options_track_and_fail_allocations() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("alloc.sqi");
+        std::fs::write(
+            &source,
+            r#"module demo;
+fn main() -> i32 {
+    let block = alloc(8);
+    if block == 0 { return 1; }
+    ptr_store_i32(block, 42);
+    let tracked = allocator_live_count() == 1 && allocator_live_bytes() == 8;
+    let failed = alloc(8) == 0;
+    dealloc(block);
+    if tracked && failed && allocator_live_count() == 0 { 42 } else { 2 }
+}
+"#,
+        )
+        .unwrap();
+        let output = directory.path().join("alloc-bin");
+        run_build(
+            &source,
+            "debug",
+            false,
+            saqima_codegen_llvm::DebugInfoFormat::Dwarf,
+            false,
+            saqima_codegen_llvm::AllocatorOptions {
+                mode: saqima_codegen_llvm::AllocatorMode::Tracking,
+                fail_after: Some(1),
+            },
+            &ActionRequirements::default(),
+            ActionPriority::Foreground,
+            None,
+            BackendArg::Llvm,
+            Some(&output),
+            false,
+            false,
+            None,
+            false,
+            &directory.path().join("cache"),
+            None,
+            &[],
+        )
+        .unwrap();
+        let result = std::process::Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
     fn thin_lto_cli_rejects_debug_and_stub_backends() {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("hello.sqi");

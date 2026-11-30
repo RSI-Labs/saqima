@@ -29,6 +29,24 @@ property of a **boundary**, not of every function.
 A module can be compatible at one layer and incompatible at another. The
 compatibility manifest records all four.
 
+## Allocator ABI
+
+The runtime allocator boundary is the hook table:
+
+```c
+typedef void *(*saq_alloc_hook)(size_t);
+typedef void (*saq_free_hook)(void *);
+typedef void *(*saq_realloc_hook)(void *, size_t);
+void saq_allocator_set_hooks(saq_alloc_hook, saq_free_hook, saq_realloc_hook);
+```
+
+Allocations returned to Saqima code must be released by the same configured
+allocator. The language passes opaque `u64` handles across the stable boundary;
+the executable's runtime owns the pointer representation. Tracking mode adds
+a private header before the payload and therefore MUST NOT be mixed with
+system-mode frees across allocator boundaries. Arena handles are owned by their
+creating module and are released with `arena_reset`/`arena_free`.
+
 ## Debug information is not ABI
 
 Debug info is an internal, non-semantic artifact. It may contain absolute source

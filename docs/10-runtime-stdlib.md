@@ -66,8 +66,24 @@ EffectContext
 
 ## Memory
 
-- Default allocator: system allocator with an optional arena layer.
-- Custom allocators implement a stable allocator interface.
+- Language allocation builtins: `alloc(size) -> u64`, `dealloc(handle)` and
+  `realloc(handle, size) -> u64`. A zero handle means allocation failure.
+- `ptr_store_i32`/`ptr_load_i32` are low-level access helpers for allocated or
+  arena memory; they are intended for tests, FFI edges and explicit low-level
+  code, not ordinary application logic.
+- `--allocator system|tracking` selects the default allocator.
+  `system` delegates to `malloc`/`free`/`realloc`; `tracking` stores a header
+  per allocation and exposes `allocator_live_bytes()` and
+  `allocator_live_count()`. Only tracking mode records counters.
+- `--allocator-fail-after N` injects allocation failure: the first `N`
+  allocation calls succeed and every later call returns `0` until reconfiguration.
+- Arena allocation: `arena_new()`, `arena_alloc(arena, size)`,
+  `arena_used_bytes(arena)`, `arena_reset(arena)` and `arena_free(arena)`.
+  Blocks grow geometrically at 4096 bytes; reset releases every block and
+  keeps the arena handle usable.
+- Custom allocators register through the runtime ABI hook table:
+  `saq_allocator_set_hooks(alloc, free, realloc)`. Language allocation
+  builtins route through these hooks.
 - `Box`, `Rc`, `Arc`, `Weak`, `Cell`, `Mutex`, `RwLock` are library types.
 - Stack allocation, heap allocation, arena allocation and explicit
   deallocation are all available.
@@ -225,9 +241,33 @@ executor_shutdown()  -> i32   stop/cancel/join; returns dropped states
 | user-defined async destructors (`impl Drop { async fn drop }`) | implemented for live parameters/locals/results (path-insensitive move analysis) |
 | stdlib modules | `std.math` has a real Rust implementation and a compiled `.sqi` module; other modules remain facades |
 | panic strategy | `--panic unwind` (exit 101) and `--panic abort` (SIGABRT), including worker-task propagation |
-| allocator interface | planned |
+| allocator interface | implemented: system/tracking modes, fail-after injection, hook table, arena and pointer access helpers |
 | process APIs + structured process scopes | implemented |
 | language-level Thread API | planned |
+
+## Allocator
+
+The main wrapper calls `saq_allocator_configure(mode, fail_after)` before the
+program entry point. `mode` is `0` for system and `1` for tracking; `fail_after`
+is `-1` when unlimited. Runtime functions:
+
+```text
+saq_allocator_set_hooks(alloc, free, realloc)
+saq_alloc(size) / saq_dealloc(pointer) / saq_realloc(pointer, size)
+saq_allocator_live_bytes() / saq_allocator_live_count()
+saq_ptr_store_i32(pointer, value) / saq_ptr_load_i32(pointer)
+saq_arena_new() / saq_arena_alloc(arena, size) / saq_arena_used_bytes(arena)
+saq_arena_reset(arena) / saq_arena_free(arena)
+```
+
+Tracking mode detects invalid or double frees through the allocation magic and
+aborts. System mode performs no bookkeeping and reports zero live values.
+Fault injection is active in both modes and counters reset on reconfiguration.
+
+Limitations: live-byte/count tracking covers allocations made through the
+language allocator, not every internal runtime allocation (the executor, timer
+and process tables use the system allocator directly). The hook table is
+process-global, not per-task or per-arena.
 
 ## Panic strategy
 
@@ -251,8 +291,9 @@ Assertions still use their existing `exit(1)` path.
 - The runtime provides a monotonic min-heap timer queue (`saq_timer_after_ns`,
   readiness/remaining/free and counters) plus a timer thread. The network
   module's `Timer::wait`, `sleep_ns`/`sleep_ms` and task timeouts park the
-  current task and are woken by the timer thread. Channel/socket timeout loops
-  still poll timer readiness cooperatively.
+  current task and are woken by the timer thread. TCP/UDP/Unix and mpsc timeout
+  waits additionally park on a poll(2) reactor and are woken by fd readiness or
+  a channel wake pipe; normal non-timeout receives still poll cooperatively.
 - `timer_sleep_ms(millis)` is a clamped blocking millisecond primitive for
   coarse deadlines and FFI edges, separate from the cooperative queue.
 - Wrappers: `TcpStream::wait_readable/wait_writable`,

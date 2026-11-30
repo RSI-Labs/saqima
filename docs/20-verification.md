@@ -5208,8 +5208,8 @@ test result: ok. 2 passed
 
 Limitations: the reactor covers TCP/Unix stream readiness; UDP/files/process
 readiness use their existing polling helpers. `timer_sleep_ms` blocks the
-calling worker, while async `sleep_ns` remains clock-polling. `panic` strategy
-and allocator interfaces remain planned.
+calling worker, while async `sleep_ns` remains clock-polling. Panic strategy is
+covered in 4bi and the allocator interface in 4bj.
 
 ## 4bi. Panic strategy: unwind and abort
 
@@ -5250,4 +5250,82 @@ propagating to exit 101.
 Limitations: assertions retain `exit(1)` rather than entering the panic
 strategy; unwinding is implemented with `setjmp`/`longjmp` at process/task
 boundaries, not a resumable language-level `catch`.
+
+## 4bj. Allocator interface: modes, tracking, failure injection and arenas
+
+`saq build/run` accepts:
+
+```text
+--allocator system|tracking
+--allocator-fail-after N
+```
+
+`CodegenOptions.allocator` carries the selection into the generated main
+wrapper, which calls `saq_allocator_configure(mode, fail_after)` before the
+entry point. Language builtins:
+
+```text
+alloc(size) -> u64
+dealloc(handle)
+realloc(handle, size) -> u64
+ptr_store_i32(handle, value)
+ptr_load_i32(handle) -> i32
+allocator_live_bytes() -> i64
+allocator_live_count() -> i64
+arena_new() / arena_alloc(arena, size) / arena_used_bytes(arena)
+arena_reset(arena) / arena_free(arena)
+```
+
+System mode delegates to `malloc`/`free`/`realloc` and reports zero live
+counters. Tracking mode stores an allocation header, counts live bytes and
+allocations, and aborts on invalid/double frees. `fail_after = N` allows the
+first `N` allocation calls and returns `0` for subsequent calls. Custom
+allocators register through `saq_allocator_set_hooks`.
+
+### Evidence
+
+```text
+$ saq build --help | grep -A3 -- '--allocator'
+      --allocator <ALLOCATOR>
+          Allocator: system or tracking
+
+          Possible values:
+      --allocator-fail-after <ALLOCATOR_FAIL_AFTER>
+          Fail allocation calls at or after this zero-based index (testing)
+
+$ saq build /tmp/alloc-demo.sqi --allocator tracking ...
+build=0
+$ /tmp/alloc-demo-bin
+run=42            # tracked 1 live block/16 bytes, realloc to 64 preserved 42, arena worked
+
+$ saq build /tmp/alloc-fail.sqi --allocator tracking --allocator-fail-after 2 ...
+build=0
+$ /tmp/alloc-fail-bin
+run=42            # first two allocations succeeded, third returned 0
+
+$ cargo test -p saqima-codegen-llvm --quiet allocator
+running 3 tests
+...
+test result: ok. 3 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet arena_allocation
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-cli --quiet allocator
+running 2 tests
+..
+test result: ok. 2 passed
+```
+
+The codegen tests cover tracking plus realloc content preservation, failure
+injection with cleanup, system-mode read/write without counters, and arena
+reset/reuse. The CLI tests cover flag parsing and a real tracking plus
+fail-after executable.
+
+Limitations: tracking covers the language allocation builtins, not every
+internal runtime allocation; the hook table is process-global. Explicit
+`dealloc` does not change the static ownership model (there is no linear/unique
+pointer type yet).
 
