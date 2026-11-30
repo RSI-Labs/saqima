@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 732
+total tests: 737
 ```
 
 Coverage includes:
@@ -5431,9 +5431,9 @@ running 3 tests
 test result: ok. 3 passed   # core, io and time project tests
 
 $ cargo test -p saqima-typeck --quiet
-running 147 tests
+running 149 tests
 ...
-test result: ok. 147 passed
+test result: ok. 149 passed
 
 $ cargo test -p saqima-codegen-llvm --quiet
 running 119 tests
