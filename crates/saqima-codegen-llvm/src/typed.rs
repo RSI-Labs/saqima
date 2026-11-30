@@ -888,7 +888,15 @@ entry:
              declare i32 @saq_executor_pending()\n\
              declare i32 @saq_executor_dropped()\n\
              declare i32 @saq_executor_shutdown()\n\
-             declare void @saq_timer_sleep_ms(i32)\ndeclare ptr @saq_scope_begin()\ndeclare void @saq_scope_add(ptr, ptr)\ndeclare void @saq_scope_cancel(ptr)\ndeclare void @saq_scope_end(ptr)\ndeclare ptr @saq_process_scope_begin()\ndeclare void @saq_process_scope_add(ptr, i64)\ndeclare void @saq_process_scope_end(ptr)\n\
+             declare void @saq_timer_sleep_ms(i32)\n\
+             declare i32 @saq_task_park_timer(i64)\n\
+             declare void @saq_panic(ptr)\n\
+             declare void @saq_panic_abort(ptr)\n\
+             declare i32 @saq_panic_guard(ptr)\n\
+             declare i32 @saq_panic_guard_void(ptr)\n\
+             declare i32 @saq_panicked()\n\
+             declare i32 @saq_panic_guard_async_i32(ptr, ptr, ptr)\n\
+             declare i32 @saq_panic_guard_async_void(ptr, ptr)\ndeclare ptr @saq_scope_begin()\ndeclare void @saq_scope_add(ptr, ptr)\ndeclare void @saq_scope_cancel(ptr)\ndeclare void @saq_scope_end(ptr)\ndeclare ptr @saq_process_scope_begin()\ndeclare void @saq_process_scope_add(ptr, i64)\ndeclare void @saq_process_scope_end(ptr)\n\
              declare i64 @saq_process_spawn(ptr, ptr)\n\
              declare i64 @saq_process_spawn_argv(ptr, ptr, ptr, ptr)\n\
              declare i64 @saq_process_spawn_vectors(ptr, i64, ptr, i64)\n\
@@ -2583,6 +2591,28 @@ entry:
                 self.terminated = false;
                 return Ok(None);
             }
+            if name == "timer_park" {
+                let site = ctx.next_site + 1;
+                ctx.next_site += 1;
+                let resume = ctx.resume_labels[site - 1].clone();
+                let parked_label = self.new_label();
+                let timer = args
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing timer handle".into()))?;
+                let value = self.gen_expr(timer)?;
+                let parked = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {parked} = call i32 @saq_task_park_timer(i64 {})\n",
+                    value.operand
+                ));
+                let did_park = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {did_park} = icmp eq i32 {parked}, 1\n  br i1 {did_park}, label %{parked_label}, label %{resume}\n{parked_label}:\n  store i32 {site}, ptr {}\n  ret i32 2\n{resume}:\n",
+                    ctx.state_field
+                ));
+                self.terminated = false;
+                return Ok(None);
+            }
         }
 
         if let IrExprKind::Call {
@@ -2622,9 +2652,11 @@ entry:
                     "  {status} = call i32 @{base}_poll(ptr {child_loaded})\n"
                 ));
                 let ready = self.new_temp();
+                let parked = self.new_temp();
+                let parked_label = self.new_label();
                 self.out.push_str(&format!(
-                    "  {ready} = icmp eq i32 {status}, 1\n  br i1 {ready}, label %{resume}, label %{pending}\n{pending}:\n  store i32 {site}, ptr {}\n  ret i32 0\n{resume}:\n",
-                    ctx.state_field
+                    "  {ready} = icmp eq i32 {status}, 1\n  {parked} = icmp eq i32 {status}, 2\n  br i1 {ready}, label %{resume}, label %{parked_label}\n{parked_label}:\n  br i1 {parked}, label %{parked_label}_park, label %{pending}\n{parked_label}_park:\n  store i32 {site}, ptr {}\n  ret i32 2\n{pending}:\n  store i32 {site}, ptr {}\n  ret i32 0\n{resume}:\n",
+                    ctx.state_field, ctx.state_field
                 ));
                 self.terminated = false;
                 let result = if ret_ty == Ty::Unit {
@@ -3424,6 +3456,39 @@ entry:
         }
         let symbol = symbol(&self.program.module, &entry);
         if main.is_async {
+            if !self.options.panic_abort {
+                self.out.push_str("define i32 @main() {\n");
+                self.out
+                    .push_str(&format!("  %saq_main_task = call ptr @{symbol}_create()\n"));
+                match &main.ret {
+                    Ty::I32 => {
+                        self.out.push_str(&format!(
+                            "  %saq_main_value = call i32 @saq_panic_guard_async_i32(ptr %saq_main_task, ptr @{symbol}_poll, ptr @{symbol}_result)\n"
+                        ));
+                    }
+                    _ => {
+                        self.out.push_str(&format!(
+                            "  %saq_main_guard = call i32 @saq_panic_guard_async_void(ptr %saq_main_task, ptr @{symbol}_poll)\n"
+                        ));
+                    }
+                }
+                self.out.push_str(&format!(
+                    "  call void @{symbol}_destroy(ptr %saq_main_task)\n  call i32 @saq_executor_shutdown()\n  %saq_panicked = call i32 @saq_panicked()\n  %saq_did_panic = icmp ne i32 %saq_panicked, 0\n"
+                ));
+                match &main.ret {
+                    Ty::I32 => {
+                        self.out.push_str(
+                            "  %saq_final = select i1 %saq_did_panic, i32 101, i32 %saq_main_value\n  ret i32 %saq_final\n}\n\n",
+                        );
+                    }
+                    _ => {
+                        self.out.push_str(
+                            "  %saq_final = select i1 %saq_did_panic, i32 101, i32 0\n  ret i32 %saq_final\n}\n\n",
+                        );
+                    }
+                }
+                return Ok(());
+            }
             let poll_label = self.new_label();
             let ready_label = self.new_label();
             self.out.push_str("define i32 @main() {\n");
@@ -3442,17 +3507,17 @@ entry:
                         "  %saq_main_value = call i32 @{symbol}_result(ptr %saq_main_task)\n"
                     ));
                     self.out.push_str(&format!(
-                        "  call void @{symbol}_destroy(ptr %saq_main_task)\n  call i32 @saq_executor_shutdown()\n  ret i32 %saq_main_value\n}}\n\n"
+                        "  call void @{symbol}_destroy(ptr %saq_main_task)\n  call i32 @saq_executor_shutdown()\n  %saq_panicked = call i32 @saq_panicked()\n  %saq_did_panic = icmp ne i32 %saq_panicked, 0\n  %saq_final = select i1 %saq_did_panic, i32 101, i32 %saq_main_value\n  ret i32 %saq_final\n}}\n\n"
                     ));
                 }
                 Ty::Unit => {
                     self.out.push_str(&format!(
-                        "  call void @{symbol}_destroy(ptr %saq_main_task)\n  call i32 @saq_executor_shutdown()\n  ret i32 0\n}}\n\n"
+                        "  call void @{symbol}_destroy(ptr %saq_main_task)\n  call i32 @saq_executor_shutdown()\n  %saq_panicked = call i32 @saq_panicked()\n  %saq_did_panic = icmp ne i32 %saq_panicked, 0\n  %saq_final = select i1 %saq_did_panic, i32 101, i32 0\n  ret i32 %saq_final\n}}\n\n"
                     ));
                 }
                 _ => {
                     self.out.push_str(&format!(
-                        "  call void @{symbol}_destroy(ptr %saq_main_task)\n  call i32 @saq_executor_shutdown()\n  ret i32 0\n}}\n\n"
+                        "  call void @{symbol}_destroy(ptr %saq_main_task)\n  call i32 @saq_executor_shutdown()\n  %saq_panicked = call i32 @saq_panicked()\n  %saq_did_panic = icmp ne i32 %saq_panicked, 0\n  %saq_final = select i1 %saq_did_panic, i32 101, i32 0\n  ret i32 %saq_final\n}}\n\n"
                     ));
                 }
             }
@@ -3462,17 +3527,35 @@ entry:
         match &main.ret {
             Ty::I32 => {
                 self.out.push_str("define i32 @main() {\n");
-                self.out
-                    .push_str(&format!("  %saq_main_result = call i32 @{symbol}()\n"));
-                self.out.push_str(
-                    "  call i32 @saq_executor_shutdown()\n  ret i32 %saq_main_result\n}\n\n",
-                );
+                if self.options.panic_abort {
+                    self.out
+                        .push_str(&format!("  %saq_main_result = call i32 @{symbol}()\n"));
+                    self.out.push_str(
+                        "  call i32 @saq_executor_shutdown()\n  ret i32 %saq_main_result\n}\n\n",
+                    );
+                } else {
+                    self.out.push_str(&format!(
+                        "  %saq_main_result = call i32 @saq_panic_guard(ptr @{symbol})\n"
+                    ));
+                    self.out.push_str(
+                        "  call i32 @saq_executor_shutdown()\n  %saq_panicked = call i32 @saq_panicked()\n  %saq_did_panic = icmp ne i32 %saq_panicked, 0\n  %saq_final = select i1 %saq_did_panic, i32 101, i32 %saq_main_result\n  ret i32 %saq_final\n}\n\n",
+                    );
+                }
             }
             Ty::Unit => {
                 self.out.push_str("define i32 @main() {\n");
-                self.out.push_str(&format!("  call void @{symbol}()\n"));
-                self.out
-                    .push_str("  call i32 @saq_executor_shutdown()\n  ret i32 0\n}\n\n");
+                if self.options.panic_abort {
+                    self.out.push_str(&format!("  call void @{symbol}()\n"));
+                    self.out
+                        .push_str("  call i32 @saq_executor_shutdown()\n  ret i32 0\n}\n\n");
+                } else {
+                    self.out.push_str(&format!(
+                        "  %saq_main_guard = call i32 @saq_panic_guard_void(ptr @{symbol})\n"
+                    ));
+                    self.out.push_str(
+                        "  call i32 @saq_executor_shutdown()\n  %saq_panicked = call i32 @saq_panicked()\n  %saq_child_panic = icmp ne i32 %saq_panicked, 0\n  %saq_guard_panic = icmp eq i32 %saq_main_guard, 101\n  %saq_did_panic = or i1 %saq_child_panic, %saq_guard_panic\n  %saq_final = select i1 %saq_did_panic, i32 101, i32 0\n  ret i32 %saq_final\n}\n\n",
+                    );
+                }
             }
             _ => {}
         }
@@ -7601,12 +7684,14 @@ entry:
                 let value = values
                     .first()
                     .ok_or_else(|| CodegenError::Unsupported("missing panic argument".into()))?;
-                self.out.push_str(&format!(
-                    "  call i32 (ptr, ...) @printf(ptr @.fmt_str_nl, ptr {})\n",
-                    value.operand
-                ));
+                let symbol = if self.options.panic_abort {
+                    "saq_panic_abort"
+                } else {
+                    "saq_panic"
+                };
                 self.out
-                    .push_str("  call void @exit(i32 1)\n  unreachable\n");
+                    .push_str(&format!("  call void @{symbol}(ptr {})\n", value.operand));
+                self.out.push_str("  unreachable\n");
                 self.terminated = true;
                 Ok(Value::unit())
             }
@@ -10198,7 +10283,7 @@ fn count_scopes_expr(expr: &IrExpr) -> usize {
 }
 
 fn is_yield_inner(expr: &IrExpr) -> bool {
-    matches!(&expr.kind, IrExprKind::Builtin { name, .. } if name == "yield_now")
+    matches!(&expr.kind, IrExprKind::Builtin { name, .. } if name == "yield_now" || name == "timer_park")
 }
 
 fn is_yield_await(function: &IrFunction, index: usize) -> bool {
@@ -10601,6 +10686,21 @@ mod tests {
         (
             result.status.code().unwrap_or(-1),
             String::from_utf8_lossy(&result.stdout).to_string(),
+        )
+    }
+
+    fn run_with_stderr(
+        source: &str,
+        options: &CodegenOptions,
+    ) -> (std::process::ExitStatus, String) {
+        let program = typed(source);
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("program");
+        compile_to_executable(&program, options, &output).expect("compile");
+        let result = Command::new(&output).output().expect("run");
+        (
+            result.status,
+            String::from_utf8_lossy(&result.stderr).to_string(),
         )
     }
 
@@ -11163,9 +11263,39 @@ fn main() -> i32 {
         let (code, _) = run("module demo; fn main() -> i32 { assert(1 == 2); 42 }");
         assert_eq!(code, 1);
 
-        let (code, stdout) = run("module demo; fn main() -> i32 { panic(\"boom\"); 42 }");
-        assert_eq!(code, 1);
-        assert!(stdout.contains("boom"));
+        let (status, stderr) = run_with_stderr(
+            "module demo; fn main() -> i32 { panic(\"boom\"); 42 }",
+            &options(),
+        );
+        assert_eq!(status.code(), Some(101));
+        assert!(stderr.contains("boom"), "{stderr}");
+
+        let mut abort_options = options();
+        abort_options.panic_abort = true;
+        let (status, stderr) = run_with_stderr(
+            "module demo; fn main() -> i32 { panic(\"abort\"); 42 }",
+            &abort_options,
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(status.signal(), Some(6));
+        }
+        assert!(stderr.contains("abort"), "{stderr}");
+
+        let (status, stderr) = run_with_stderr(
+            "module demo; async fn main() -> i32 { panic(\"async\") }",
+            &options(),
+        );
+        assert_eq!(status.code(), Some(101));
+        assert!(stderr.contains("async"), "{stderr}");
+
+        let (status, stderr) = run_with_stderr(
+            "module demo; async fn child() -> i32 { panic(\"child\") } async fn main() -> i32 { let t = spawn(child()); let _ = await t; 42 }",
+            &options(),
+        );
+        assert_eq!(status.code(), Some(101));
+        assert!(stderr.contains("child"), "{stderr}");
     }
 
     #[test]

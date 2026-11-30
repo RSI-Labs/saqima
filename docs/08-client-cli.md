@@ -90,7 +90,7 @@ ship as the standalone `saqfmt`, `saqlint`, `saqtest`, `saqdoc` and `saqdbg` bin
 ```text
 saq check <path> [--json] [--query-db <db>] [--functions]
 saq ir <path> [--json] [--functions]
-saq build <path> [--optimization] [--thin-lto] [--debug-format dwarf|split-dwarf|pdb] [--backend llvm|stub] [--output]
+saq build <path> [--optimization] [--thin-lto] [--debug-format dwarf|split-dwarf|pdb] [--panic unwind|abort] [--backend llvm|stub] [--output]
                  [--emit-ir] [--run] [--server URL] [--remote] [--root DIR]
                  [--query-db <db>] [--offline] [--lockfile <lock>]
                  [--vendor <dir>] [--package-cache <dir>] [--require-signature]

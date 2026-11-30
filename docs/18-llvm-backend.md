@@ -290,6 +290,15 @@ macOS specifics:
 - Frame/local values are visible through `frame variable`; `dwarf` variable
   locations use frame-base offsets under `-O0`.
 
+### Panic strategy
+
+`CodegenOptions.panic_abort` (CLI `--panic abort|unwind`) changes the `panic`
+lowering:
+
+- unwind: calls `saq_panic`, caught by `saq_panic_guard`, `saq_panic_guard_void`
+  or `task_poll_guarded`; exit code 101;
+- abort: calls `saq_panic_abort`, which prints and aborts (SIGABRT).
+
 ### Debug containers
 
 `CodegenOptions.debug_format` (CLI `--debug-format`) selects the container:

@@ -7024,6 +7024,7 @@ fn builtin_signature(name: &str) -> Option<FnSig> {
         "print_str" | "println_str" => (vec![Ty::String], Ty::Unit),
         "assert" => (vec![Ty::Bool], Ty::Unit),
         "yield_now" => (Vec::new(), Ty::Unit),
+        "timer_park" => (vec![Ty::U64], Ty::Unit),
         "timer_sleep_ms" => (vec![Ty::I32], Ty::Unit),
         "executor_workers" | "executor_pending" | "executor_dropped" | "executor_shutdown" => {
             (Vec::new(), Ty::I32)

@@ -2,7 +2,8 @@
 
 This document records what a Tokio-style library can and cannot do on Saqima
 v0.1 + the compiler/runtime patches. P0/P1, i32 mpsc/mutex/rwlock/semaphore,
-split oneshot, Copy-payload mpsc/broadcast/watch/mutex/rwlock, polling timers,
+split oneshot, Copy-payload mpsc/broadcast/watch/mutex/rwlock, a monotonic
+min-heap timer queue with cooperative sleep/timeout integration,
 bounded interval, fixed-arity/collection join/select, generic task timeouts,
 line- and byte-oriented TCP/UDP/Unix, file and child-process I/O with network
 timeouts, byte buffers and TCP/Unix half-close, filesystem handles, child
@@ -49,13 +50,13 @@ The compiler patch `patches/0001-task-handles.patch` adds:
 | `JoinHandle` / task handle | ✅ with patch | `JoinHandle<T>` + generic `join_task` / `abort_task` + `is_finished` |
 | Cross-module generic async | ✅ with patch | `async_call_target` resolves imported monomorphized symbols |
 | `yield_now` | ✅ | Language builtin |
-| `sleep_ms` / `sleep_ns` | ⚠️ polling timer | CLOCK_REALTIME + `yield_now`; no timer wheel |
-| `mpsc_recv_timeout` | ⚠️ channel timeout | Polls `try_recv` + clock; not a general future timeout |
-| `join_timeout_i32` | ⚠️ task timeout | Polls task-done + clock; i32 result only |
+| `Timer` / `sleep_ms` / `sleep_ns` | ✅ runtime timer queue | Monotonic min-heap deadlines, stats, cooperative `yield_now` polling |
+| `mpsc_recv_timeout` | ⚠️ channel timeout | Polls `try_recv` + runtime timer; not a general future timeout |
+| `join_timeout_i32` | ⚠️ task timeout | Polls task-done + runtime timer; i32 result only |
 | `interval_i32` | ⚠️ bounded stream | Producer task + mpsc; fixed tick count, no repeatable stream type |
 | `timeout_into<T>(h, ms, &mut out)` | ✅ generic task timeout | Polls task-done; copies result into caller storage; aborts on expiry |
 | `timeout!(async_call, ms, &mut out)` | ✅ parser expansion | Spawns a direct async call and applies generic task timeout; any Copy result |
-| `timeout(future)` over arbitrary Future objects | ❌ blocked | No arbitrary `Future` trait or timer queue |
+| `timeout(future)` over arbitrary Future objects | ❌ blocked | No arbitrary `Future` trait; timers exist but cannot wrap arbitrary futures |
 | `join2` / `join3` | ✅ fixed arity | Join two / three handles after tasks are spawned |
 | `select2_recv_i32` / `select2_join_i32` | ✅ fixed arity | Poll two receivers / task-done flags |
 | `select3_join_i32` | ✅ fixed arity | Poll three task-done flags and abort the losers |
@@ -98,7 +99,7 @@ The compiler patch `patches/0001-task-handles.patch` adds:
 
 ### Task handles work
 
-`libs/saqima-network/src/network.sqi` has 138 passing tests, including:
+`libs/saqima-network/src/network.sqi` has 140 passing tests, including:
 
 ```text
 test network::join2_works ... ok
@@ -209,7 +210,7 @@ test network::task_is_finished_eventually ... ok
 test network::abort_handle_works ... ok
 test network::spawn_double_handle_works ... ok
 test network::spawn_method_works ... ok
-test result: ok. 138 passed; 0 failed; 0 cached
+test result: ok. 140 passed; 0 failed; 0 cached
 ```
 
 ### Cross-module channels, broadcast/watch and select work
@@ -319,9 +320,12 @@ layer.
 
 ### 3. Timer and reactor
 
-`sleep_ms`/`sleep_ns` now poll CLOCK_REALTIME and yield, so a wall-clock sleep
-exists. There is still no timer wheel or reactor, and `interval`/`timeout` need
-a timer queue plus task racing. epoll/kqueue/IOCP is still absent.
+`sleep_ms`/`sleep_ns` and timeout loops use handles in a runtime monotonic
+min-heap timer queue (`timer_after_ns`, `Timer`, stats). The queue is
+cooperative: tasks still yield between readiness checks. There is still no
+waker-driven timer wheel, repeatable interval stream or general
+`timeout(future)`; reactor readiness uses `poll(2)` wrappers, not epoll/kqueue/
+IOCP.
 
 ### 4. Async I/O surface
 
@@ -349,7 +353,7 @@ values or async blocks/closures.
 | P0 | Runtime facade, yield/sleep_ticks, concrete spawn patterns, tests, docs | done |
 | P1 | Surface `Task<T>`, `JoinHandle<T>`, generic join/abort, cross-module generic async | done |
 | P2 | Runtime-backed i32 mpsc/mutex/rwlock/semaphore/broadcast/watch; generic channels/sync | partial: i32 primitives + split oneshot + Copy mpsc<T>/broadcast<T>/watch<T>/Mutex<T>/RwLock<T> |
-| P3 | Timer wheel + reactor + async TCP/UDP/Unix/fs/process | partial: polling `sleep_ms`, channel timeout, bounded `interval_i32`, line/byte TCP/UDP/Unix/fs/process, TCP/Unix half-close, network timeouts; reactor/PTY/arbitrary signals blocked |
+| P3 | Timer queue + reactor + async TCP/UDP/Unix/fs/process | partial: monotonic timer queue + Timer handles, channel/task/network timeouts, bounded `interval_i32`, line/byte TCP/UDP/Unix/fs/process, TCP/Unix half-close; waker/reactor/PTY/arbitrary signals blocked |
 | P4 | `Future`/variadic `select!`/`join!`, `Sync`, structured concurrency | partial: literal `join!`/`select!`/`timeout!`, generic `JoinSet<T>`, direct generic/method `spawn`, reference-aware `Send`/`Sync`, scope await persistence in `if`/`match`/array-`for` and mid-suspension cancel; arbitrary futures and non-array async iteration blocked |
 
 ## Bottom line
@@ -357,15 +361,17 @@ values or async blocks/closures.
 P0, P1, split/oneshot channels, Copy-payload `mpsc<T>`/`broadcast<T>`/
 `watch<T>`/`Mutex<T>`/`RwLock<T>`, i32 mpsc/mutex/rwlock/semaphore/broadcast/
 watch, fixed select/join (two and three tasks), dynamic `JoinSetI32` and generic
-`JoinSet<T>` arbitrary-count collections, generic task timeouts, polling timers,
-bounded interval, line- and byte-oriented TCP/UDP/Unix, filesystem and
-child-process I/O with network timeouts and TCP/Unix half-close, piped child
+`JoinSet<T>` arbitrary-count collections, generic task timeouts, bounded
+interval, a cooperative timer queue, line- and byte-oriented
+TCP/UDP/Unix, filesystem and child-process I/O with network timeouts and
+TCP/Unix half-close, piped child
 processes, non-Copy mpsc/broadcast/watch/mutex/rwlock, a
 general i64 `Semaphore` with sync-drop guard RAII, reference-aware `Sync`
 checking, literal `join!`/`select!`/`timeout!` parser expansions, direct
 generic/method `spawn` and structured `scope { ... }` scopes are implemented,
 tested and documented, including generic Copy-result `select!` via an out slot.
 A feature-complete Tokio port is still not possible in Saqima v0.1 alone: a
-timer wheel, timeout over arbitrary existing `Future` objects, spawn of async
-blocks/closures, general branch-body `select!`, non-array async iteration and
-process PTY/arbitrary signal delivery require P2–P4 compiler/runtime work.
+waker-driven timer wheel, timeout over arbitrary existing `Future` objects,
+spawn of async blocks/closures, general branch-body `select!`, non-array async
+iteration and process PTY/arbitrary signal delivery require P2–P4
+compiler/runtime work.

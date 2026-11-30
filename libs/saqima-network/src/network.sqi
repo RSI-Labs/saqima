@@ -82,7 +82,13 @@ extern "C" fn saq_timer_created_count() -> i64;
 #[ffi(C)]
 extern "C" fn saq_timer_expired_count() -> i64;
 #[ffi(C)]
+extern "C" fn saq_timer_park_count() -> i64;
+#[ffi(C)]
+extern "C" fn saq_timer_wake_count() -> i64;
+#[ffi(C)]
 extern "C" fn saq_timer_next_ns() -> i64;
+#[ffi(C)]
+extern "C" fn saq_timer_cancel_task(timer: u64, task: u64);
 
 /// A reusable, growable byte buffer for binary payloads.
 pub struct ByteBuf {
@@ -270,9 +276,24 @@ impl Timer {
   saq_timer_remaining_ns(self.ptr)
  }
 
+ /// Park the current task until this timer fires (blocking fallback outside a task).
+ pub async fn wait(self) {
+  timer_park(self.ptr).await;
+  self.free();
+ }
+
  /// Remove the timer from the queue and release its handle.
  pub fn free(self) {
-  saq_timer_free(self.ptr);
+  let _ = self;
+ }
+}
+
+impl Drop for Timer {
+ fn drop(&mut self) {
+  if self.ptr != (0 as u64) {
+   saq_timer_free(self.ptr);
+   self.ptr = 0 as u64;
+  }
  }
 }
 
@@ -291,6 +312,16 @@ pub fn timer_expired_count() -> i64 {
  saq_timer_expired_count()
 }
 
+/// Total cooperative parks performed by tasks waiting on timers.
+pub fn timer_park_count() -> i64 {
+ saq_timer_park_count()
+}
+
+/// Total task wakeups performed by timer expiry.
+pub fn timer_wake_count() -> i64 {
+ saq_timer_wake_count()
+}
+
 /// Nanoseconds until the earliest active timer, or -1 when the heap is empty.
 pub fn timer_next_ns() -> i64 {
  saq_timer_next_ns()
@@ -300,9 +331,7 @@ pub fn timer_next_ns() -> i64 {
 pub async fn sleep_ns(ns: i64) {
  if ns > 0 {
   let timer = timer_after_ns(ns);
-  while !timer.is_ready() {
-   yield_now().await;
-  }
+  timer_park(timer.ptr).await;
   timer.free();
  }
 }
@@ -367,26 +396,11 @@ async fn slow(value: i32, ms: i32) -> i32 {
 /// Join an `i32` task with a millisecond timeout; returns -1 on timeout.
 pub async fn join_timeout_i32(h: JoinHandle<i32>, ms: i32) -> i32 {
  let timer = timer_after_ms(ms);
- var finished = false;
- var timed_out = false;
- while !finished && !timed_out {
-  if h.is_finished() {
-   finished = true;
-  } else if timer.is_ready() {
-   timed_out = true;
-  } else {
-   await yield_now();
-  }
- }
- var result = 0;
- if timed_out {
-  h.abort();
-  result = -1;
- } else {
-  result = h.join().await;
- }
+ saq_timer_cancel_task(timer.ptr, task_handle_u64(&h.task));
+ let value = h.join().await;
+ let timed_out = timer.is_ready();
  timer.free();
- result
+ if timed_out { -1 } else { value }
 }
 
 /// Wait up to `ms` milliseconds for a task and copy its result into `out`.
@@ -395,26 +409,16 @@ pub async fn join_timeout_i32(h: JoinHandle<i32>, ms: i32) -> i32 {
 /// when the timeout expired; the task is aborted in both cases.
 pub async fn timeout_into<T>(h: JoinHandle<T>, ms: i32, out: &mut T) -> bool {
  let timer = timer_after_ms(ms);
- var finished = false;
- var timed_out = false;
- while !finished && !timed_out {
-  if h.is_finished() {
-   finished = true;
-  } else if timer.is_ready() {
-   timed_out = true;
-  } else {
-   await yield_now();
-  }
- }
- var completed = false;
- if timed_out {
-  h.abort();
- } else {
-  completed = h.try_result_into(out);
-  h.abort();
- }
+ saq_timer_cancel_task(timer.ptr, task_handle_u64(&h.task));
+ let value = h.join().await;
+ let timed_out = timer.is_ready();
  timer.free();
- completed
+ if timed_out {
+  false
+ } else {
+  *out = value;
+  true
+ }
 }
 
 /// Abort a `JoinHandle<T>`.
@@ -4163,6 +4167,53 @@ async fn timer_queue_expires_and_cancels() {
  canceled.free();
  assert(timer_active_count() <= active_before);
  assert(timer_created_count() >= created_before + 2);
+}
+
+async fn waker_sleep_task(flag: MutexI32) -> i32 {
+ sleep_ms(20).await;
+ flag.set(1);
+ 0
+}
+
+#[test]
+fn sleep_wakes_parked_task_from_timer_thread() {
+ let parks_before = timer_park_count();
+ let wakes_before = timer_wake_count();
+ let flag = mutex_i32(0);
+ let task = spawn(waker_sleep_task(flag));
+ while flag.get() == 0 {
+ }
+ var value = -1;
+ while value < 0 {
+  value = task_try_result_i32(&task) as i32;
+ }
+ assert_eq_i32(value, 0);
+ assert(timer_park_count() >= parks_before + 1);
+ assert(timer_wake_count() >= wakes_before + 1);
+ flag.free();
+}
+
+async fn parked_sleep_task(flag: MutexI32) -> i32 {
+ flag.set(1);
+ sleep_ms(10000).await;
+ flag.set(2);
+ 0
+}
+
+#[test]
+fn cancel_wakes_parked_timer_task() {
+ let active_before = timer_active_count();
+ let flag = mutex_i32(0);
+ let task = spawn(parked_sleep_task(flag));
+ while flag.get() == 0 {
+ }
+ let started = now_ns();
+ cancel(task);
+ let elapsed = now_ns() - started;
+ assert_eq_i32(flag.get(), 1);
+ assert(elapsed < 2000000000);
+ assert(timer_active_count() <= active_before);
+ flag.free();
 }
 
 #[test]

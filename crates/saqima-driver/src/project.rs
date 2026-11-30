@@ -2746,6 +2746,52 @@ mod tests {
     }
 
     #[test]
+    fn builds_and_runs_cross_module_waker_timer() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn sleeper(flag: MutexI32) -> i32 {
+                sleep_ms(20).await;
+                flag.set(1);
+                0
+            }
+
+            fn main() -> i32 {
+                let parks_before = timer_park_count();
+                let wakes_before = timer_wake_count();
+                let flag = mutex_i32(0);
+                let task = spawn(sleeper(flag));
+                while flag.get() == 0 {
+                }
+                var value = -1;
+                while value < 0 {
+                    value = task_try_result_i32(&task) as i32;
+                }
+                let ok = value == 0
+                    && timer_park_count() >= parks_before + 1
+                    && timer_wake_count() >= wakes_before + 1;
+                flag.free();
+                if ok { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
     fn builds_and_runs_cross_module_timer_queue() {
         let dir = tempfile::tempdir().unwrap();
         let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

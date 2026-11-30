@@ -224,19 +224,36 @@ executor_shutdown()  -> i32   stop/cancel/join; returns dropped states
 | task-level async drop | implemented (cancel/await/shutdown destroys state) |
 | user-defined async destructors (`impl Drop { async fn drop }`) | implemented for live parameters/locals/results (path-insensitive move analysis) |
 | stdlib modules | `std.math` has a real Rust implementation and a compiled `.sqi` module; other modules remain facades |
-| panic strategy | planned |
+| panic strategy | `--panic unwind` (exit 101) and `--panic abort` (SIGABRT), including worker-task propagation |
 | allocator interface | planned |
 | process APIs + structured process scopes | implemented |
 | language-level Thread API | planned |
+
+## Panic strategy
+
+`saq build/run --panic unwind|abort` selects process panic behavior:
+
+- `unwind` (default): `panic("msg")` prints `panic: msg` to stderr and longjmps
+  to the main/worker guard; the process exits 101, including panics in spawned
+  tasks (the main wrapper checks a process-wide panic flag).
+- `abort`: prints the message and calls `abort()`; the process terminates with
+  SIGABRT (shell status 134 on Unix).
+
+Runtime handlers use `setjmp`/`longjmp`; async main is driven through a guarded
+poll loop and worker tasks are polled through a guarded `task_poll`.
+Assertions still use their existing `exit(1)` path.
 
 ## Reactor and timer
 
 - `tcp_stream_wait_readable(handle, millis)` / `wait_writable` use `poll(2)`
   with `POLLIN`/`POLLOUT` and return `1` ready, `0` timeout, `-1` invalid.
 - `unix_stream_wait_readable` / `wait_writable` mirror this for Unix streams.
-- `timer_sleep_ms(millis)` is a clamped millisecond timer primitive. The
-  network module's `sleep_ns` provides a cooperative clock-polling timer for
-  async code; the primitive is intended for coarse deadlines and FFI edges.
+- The runtime provides a monotonic min-heap timer queue (`saq_timer_after_ns`,
+  readiness/remaining/free and counters). The network module's `Timer`,
+  `sleep_ns`/`sleep_ms` and timeout helpers create queue entries and yield
+  cooperatively until their deadline.
+- `timer_sleep_ms(millis)` is a clamped blocking millisecond primitive for
+  coarse deadlines and FFI edges, separate from the cooperative queue.
 - Wrappers: `TcpStream::wait_readable/wait_writable`,
   `UnixStream::wait_readable/wait_writable`.
 

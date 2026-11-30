@@ -5211,3 +5211,43 @@ readiness use their existing polling helpers. `timer_sleep_ms` blocks the
 calling worker, while async `sleep_ns` remains clock-polling. `panic` strategy
 and allocator interfaces remain planned.
 
+## 4bi. Panic strategy: unwind and abort
+
+`saq build/run --panic unwind|abort` maps to `CodegenOptions.panic_abort`.
+
+- `unwind` (default): `panic("msg")` calls `saq_panic`, which longjmps to the
+  active guard. Sync main uses `saq_panic_guard`/`_void`; async main uses
+  `saq_panic_guard_async_i32`/`_void`; worker tasks use `task_poll_guarded`.
+  Panics in spawned tasks set a process-wide flag and make main exit 101.
+- `abort`: calls `saq_panic_abort`; stderr gets `panic: msg` and the process
+  aborts with SIGABRT.
+
+### Evidence
+
+```text
+$ saq build --help | grep -A1 -- --panic
+--panic <PANIC>
+    Panic strategy: unwind (exit 101) or abort (SIGABRT)
+
+$ saq build /tmp/panic.sqi --panic unwind ... && /tmp/panic-unwind
+unwind=101
+panic: cli-boom
+
+$ saq build /tmp/panic.sqi --panic abort ... && /tmp/panic-abort
+abort=134
+panic: cli-boom
+
+$ cargo test -p saqima-codegen-llvm --quiet compiles_assertions_and_panic
+running 1 test
+.
+test result: ok. 1 passed
+```
+
+The test covers: normal assert/no panic, sync unwind exit 101, sync abort
+SIGABRT, async-main panic exit 101, and a panic inside a spawned worker task
+propagating to exit 101.
+
+Limitations: assertions retain `exit(1)` rather than entering the panic
+strategy; unwinding is implemented with `setjmp`/`longjmp` at process/task
+boundaries, not a resumable language-level `catch`.
+

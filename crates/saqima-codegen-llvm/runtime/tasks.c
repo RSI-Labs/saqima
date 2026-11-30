@@ -33,6 +33,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <setjmp.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -46,6 +47,61 @@ typedef struct saq_task saq_task;
 typedef struct saq_scope saq_scope;
 typedef struct saq_process_scope saq_process_scope;
 static __thread saq_process_scope *g_process_scope;
+static atomic_int g_panicked;
+static __thread jmp_buf *g_panic_jump = NULL;
+static __thread const char *g_panic_message = NULL;
+
+void saq_panic(const char *message) {
+    g_panic_message = message;
+    if (g_panic_jump) {
+        longjmp(*g_panic_jump, 1);
+    }
+    fprintf(stderr, "panic: %s\n", message ? message : "unknown");
+    fflush(stderr);
+    abort();
+}
+
+void saq_panic_abort(const char *message) {
+    fprintf(stderr, "panic: %s\n", message ? message : "unknown");
+    fflush(stderr);
+    abort();
+}
+
+int32_t saq_panicked(void) {
+    return atomic_load(&g_panicked);
+}
+
+int saq_panic_guard(int (*entry)(void)) {
+    jmp_buf environment;
+    jmp_buf *previous = g_panic_jump;
+    g_panic_jump = &environment;
+    if (setjmp(environment) == 0) {
+        int result = entry();
+        g_panic_jump = previous;
+        return result;
+    }
+    g_panic_jump = previous;
+    fprintf(stderr, "panic: %s\n", g_panic_message ? g_panic_message : "unknown");
+    fflush(stderr);
+    return 101;
+}
+
+int saq_panic_guard_void(void (*entry)(void)) {
+    jmp_buf environment;
+    jmp_buf *previous = g_panic_jump;
+    g_panic_jump = &environment;
+    if (setjmp(environment) == 0) {
+        entry();
+        g_panic_jump = previous;
+        return 0;
+    }
+    g_panic_jump = previous;
+    fprintf(stderr, "panic: %s\n", g_panic_message ? g_panic_message : "unknown");
+    fflush(stderr);
+    return 101;
+}
+
+
 static void saq_process_scope_retain(saq_process_scope *scope);
 static void saq_process_scope_release(saq_process_scope *scope);
 int32_t saq_process_cancel(uint64_t handle, int32_t grace_ms);
@@ -61,6 +117,9 @@ struct saq_task {
     atomic_int refs;
     pthread_mutex_t lock;
     pthread_cond_t done_cond;
+    pthread_mutex_t wait_lock;
+    int wait_running;
+    int wait_parked;
     saq_task *all_next;
     saq_scope *scopes;
     saq_process_scope *process_scope;
@@ -91,6 +150,11 @@ static saq_task *g_all_tasks;
 
 static __thread int g_worker_index = -1;
 static __thread saq_task *g_current_task = NULL;
+
+static void task_wake(saq_task *task);
+static void saq_timer_thread_start(void);
+static void saq_timer_thread_shutdown(void);
+static void saq_timer_cancel_waiters(saq_task *task);
 
 static void deque_init(saq_deque *deque) {
     pthread_mutex_init(&deque->lock, NULL);
@@ -168,18 +232,111 @@ static void task_finish(saq_task *task) {
     }
 }
 
+static void task_wake(saq_task *task) {
+    if (!task || atomic_load(&task->done)) {
+        return;
+    }
+    int enqueue = 0;
+    pthread_mutex_lock(&task->wait_lock);
+    if (task->wait_running) {
+        task->wait_parked = 2;
+    } else if (task->wait_parked == 1) {
+        task->wait_parked = 0;
+        enqueue = 1;
+    } else if (task->wait_parked == 2) {
+        task->wait_parked = 0;
+        enqueue = 1;
+    }
+    pthread_mutex_unlock(&task->wait_lock);
+    if (enqueue) {
+        task_enqueue(task);
+    }
+}
+
+int saq_panic_guard_async_i32(void *task, int (*poll)(void *),
+                             int (*result)(void *)) {
+    jmp_buf environment;
+    jmp_buf *previous = g_panic_jump;
+    g_panic_jump = &environment;
+    if (setjmp(environment) == 0) {
+        while (poll(task) != 1) {
+        }
+        int value = result(task);
+        g_panic_jump = previous;
+        return value;
+    }
+    g_panic_jump = previous;
+    fprintf(stderr, "panic: %s\n", g_panic_message ? g_panic_message : "unknown");
+    fflush(stderr);
+    return 101;
+}
+
+int saq_panic_guard_async_void(void *task, int (*poll)(void *)) {
+    jmp_buf environment;
+    jmp_buf *previous = g_panic_jump;
+    g_panic_jump = &environment;
+    if (setjmp(environment) == 0) {
+        while (poll(task) != 1) {
+        }
+        g_panic_jump = previous;
+        return 0;
+    }
+    g_panic_jump = previous;
+    fprintf(stderr, "panic: %s\n", g_panic_message ? g_panic_message : "unknown");
+    fflush(stderr);
+    return 101;
+}
+
+static int task_poll_guarded(saq_task *task) {
+    jmp_buf environment;
+    jmp_buf *previous = g_panic_jump;
+    g_panic_jump = &environment;
+    if (setjmp(environment) == 0) {
+        int status = task->poll(task->state);
+        g_panic_jump = previous;
+        return status;
+    }
+    g_panic_jump = previous;
+    return -1;
+}
+
 static void task_run_on_worker(saq_task *task) {
     if (atomic_load(&task->cancel)) {
         task_finish(task);
         return;
     }
+    pthread_mutex_lock(&task->wait_lock);
+    task->wait_running = 1;
+    pthread_mutex_unlock(&task->wait_lock);
     saq_task *previous = g_current_task;
     saq_process_scope *previous_scope = g_process_scope;
     g_current_task = task;
     g_process_scope = task->process_scope;
-    int status = task->poll(task->state);
+    int status = task_poll_guarded(task);
     g_process_scope = previous_scope;
     g_current_task = previous;
+    int enqueue = 0;
+    pthread_mutex_lock(&task->wait_lock);
+    task->wait_running = 0;
+    if (status == 0) {
+        if (task->wait_parked == 2) {
+            task->wait_parked = 0;
+        }
+        enqueue = 1;
+    } else if (status == 2) {
+        if (task->wait_parked == 2) {
+            task->wait_parked = 0;
+            enqueue = 1;
+        }
+    }
+    pthread_mutex_unlock(&task->wait_lock);
+    if (status < 0) {
+        fprintf(stderr, "panic: %s\n", g_panic_message ? g_panic_message : "unknown");
+        fflush(stderr);
+        atomic_store(&g_panicked, 1);
+        task_finish(task);
+        return;
+    }
     if (status == 1 || atomic_load(&task->cancel)) {
         task_finish(task);
         return;
@@ -188,9 +345,10 @@ static void task_run_on_worker(saq_task *task) {
         task_finish(task);
         return;
     }
-    /* Requeue at the front/tail and let another worker steal it. */
-    task_enqueue(task);
-    sched_yield();
+    if (enqueue) {
+        task_enqueue(task);
+        sched_yield();
+    }
 }
 
 static void *worker_main(void *argument) {
@@ -257,6 +415,7 @@ static void ensure_started(void) {
         }
     }
     g_worker_count = (int)hw;
+    saq_timer_thread_start();
     for (int i = 0; i < g_worker_count; i++) {
         int rc = pthread_create(&g_worker_threads[i], NULL, worker_main,
                                 (void *)(intptr_t)i);
@@ -298,6 +457,7 @@ void *saq_task_spawn(void *state, void *poll, void *result, void *destroy) {
     task->destroy = (void (*)(void *))destroy;
     pthread_mutex_init(&task->lock, NULL);
     pthread_cond_init(&task->done_cond, NULL);
+    pthread_mutex_init(&task->wait_lock, NULL);
     atomic_init(&task->cancel, 0);
     atomic_init(&task->done, 0);
     atomic_init(&task->destroyed, 0);
@@ -375,6 +535,7 @@ static void task_release(saq_task *task) {
         atomic_fetch_add(&g_dropped, 1);
     }
     task_unlink(task);
+    pthread_mutex_destroy(&task->wait_lock);
     pthread_mutex_destroy(&task->lock);
     pthread_cond_destroy(&task->done_cond);
     free(task);
@@ -394,6 +555,17 @@ void saq_task_destroy(void *handle) {
     }
     atomic_store(&task->cancel, 1);
     task_cancel_scopes(task);
+    saq_timer_cancel_waiters(task);
+    int wake = 0;
+    pthread_mutex_lock(&task->wait_lock);
+    if (!task->wait_running && task->wait_parked == 1) {
+        task->wait_parked = 0;
+        wake = 1;
+    }
+    pthread_mutex_unlock(&task->wait_lock);
+    if (wake) {
+        task_enqueue(task);
+    }
     task_wait_done(task);
     task_release(task);
 }
@@ -581,6 +753,12 @@ int32_t saq_executor_shutdown(void) {
     pthread_mutex_lock(&g_all_lock);
     for (saq_task *task = g_all_tasks; task; task = task->all_next) {
         atomic_store(&task->cancel, 1);
+    }
+    pthread_mutex_unlock(&g_all_lock);
+    saq_timer_thread_shutdown();
+    pthread_mutex_lock(&g_all_lock);
+    for (saq_task *task = g_all_tasks; task; task = task->all_next) {
+        task_wake(task);
     }
     pthread_mutex_unlock(&g_all_lock);
     pthread_mutex_lock(&g_wait_lock);
@@ -1958,10 +2136,12 @@ int32_t saq_byte_buf_load_string(uint64_t handle, const char **value_ref) {
 /* Cooperative timer queue: monotonic min-heap of deadline handles.          */
 /* ------------------------------------------------------------------------- */
 
-typedef struct {
+typedef struct saq_timer {
     int64_t deadline_ns;
     int active;
     int expired;
+    saq_task *waiter;
+    saq_task *cancel_task;
 } saq_timer;
 
 static saq_timer **g_timers;
@@ -1969,7 +2149,13 @@ static size_t g_timer_len;
 static size_t g_timer_cap;
 static int64_t g_timer_created;
 static int64_t g_timer_expired;
+static int64_t g_timer_parks;
+static int64_t g_timer_wakes;
 static pthread_mutex_t g_timer_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_timer_cond = PTHREAD_COND_INITIALIZER;
+static pthread_t g_timer_thread;
+static int g_timer_thread_started;
+static atomic_int g_timer_thread_stop;
 
 static int64_t saq_timer_now_ns(void) {
     struct timespec ts;
@@ -2078,6 +2264,7 @@ uint64_t saq_timer_after_ns(int64_t delay_ns) {
     g_timer_len += 1;
     saq_timer_sift_up(g_timer_len - 1);
     g_timer_created += 1;
+    pthread_cond_signal(&g_timer_cond);
     pthread_mutex_unlock(&g_timer_lock);
     return (uint64_t)(uintptr_t)timer;
 }
@@ -2103,7 +2290,22 @@ int32_t saq_timer_ready(uint64_t handle) {
         saq_timer_remove(index);
     }
     g_timer_expired += 1;
+    saq_task *waiter = timer->waiter;
+    saq_task *cancel = timer->cancel_task;
+    timer->waiter = NULL;
+    timer->cancel_task = NULL;
+    if (waiter) {
+        g_timer_wakes += 1;
+    }
     pthread_mutex_unlock(&g_timer_lock);
+    if (waiter) {
+        task_wake(waiter);
+    }
+    if (cancel) {
+        atomic_store(&cancel->cancel, 1);
+        task_wake(cancel);
+        task_release(cancel);
+    }
     return 1;
 }
 
@@ -2138,8 +2340,178 @@ void saq_timer_free(uint64_t handle) {
         }
         timer->active = 0;
     }
+    saq_task *waiter = timer->waiter;
+    saq_task *cancel = timer->cancel_task;
+    timer->waiter = NULL;
+    timer->cancel_task = NULL;
     pthread_mutex_unlock(&g_timer_lock);
+    if (waiter) {
+        task_wake(waiter);
+    }
+    if (cancel) {
+        task_release(cancel);
+    }
     free(timer);
+}
+
+void saq_timer_cancel_task(uint64_t handle, uint64_t task_handle) {
+    saq_timer *timer = (saq_timer *)(uintptr_t)handle;
+    saq_task *task = (saq_task *)(uintptr_t)task_handle;
+    if (!timer || !task) {
+        return;
+    }
+    int immediate = 0;
+    pthread_mutex_lock(&g_timer_lock);
+    if (timer->expired || !timer->active) {
+        immediate = 1;
+    } else {
+        if (timer->cancel_task) {
+            task_release(timer->cancel_task);
+        }
+        timer->cancel_task = task;
+        saq_task_retain(task);
+    }
+    pthread_mutex_unlock(&g_timer_lock);
+    if (immediate) {
+        atomic_store(&task->cancel, 1);
+        task_wake(task);
+    }
+}
+
+int32_t saq_task_park_timer(uint64_t handle) {
+    saq_timer *timer = (saq_timer *)(uintptr_t)handle;
+    if (!timer) {
+        return 0;
+    }
+    saq_task *task = g_current_task;
+    if (!task) {
+        while (!saq_timer_ready(handle)) {
+            struct timespec pause;
+            pause.tv_sec = 0;
+            pause.tv_nsec = 1000000L;
+            nanosleep(&pause, NULL);
+        }
+        return 0;
+    }
+    pthread_mutex_lock(&task->wait_lock);
+    task->wait_parked = 1;
+    pthread_mutex_unlock(&task->wait_lock);
+    pthread_mutex_lock(&g_timer_lock);
+    if (timer->expired || !timer->active) {
+        pthread_mutex_unlock(&g_timer_lock);
+        pthread_mutex_lock(&task->wait_lock);
+        task->wait_parked = 0;
+        pthread_mutex_unlock(&task->wait_lock);
+        return 0;
+    }
+    timer->waiter = task;
+    g_timer_parks += 1;
+    pthread_mutex_unlock(&g_timer_lock);
+    return 1;
+}
+
+void saq_timer_cancel_waiters(saq_task *task) {
+    if (!task) {
+        return;
+    }
+    saq_timer *free_list[64];
+    size_t free_count = 0;
+    pthread_mutex_lock(&g_timer_lock);
+    size_t index = 0;
+    while (index < g_timer_len) {
+        saq_timer *timer = g_timers[index];
+        if (timer->waiter == task) {
+            timer->waiter = NULL;
+            timer->active = 0;
+            saq_timer_remove(index);
+            if (free_count < sizeof(free_list) / sizeof(free_list[0])) {
+                free_list[free_count++] = timer;
+            } else {
+                free(timer);
+            }
+            continue;
+        }
+        index += 1;
+    }
+    pthread_mutex_unlock(&g_timer_lock);
+    for (size_t i = 0; i < free_count; i++) {
+        free(free_list[i]);
+    }
+}
+
+static void *saq_timer_thread_main(void *argument) {
+    (void)argument;
+    for (;;) {
+        pthread_mutex_lock(&g_timer_lock);
+        if (atomic_load(&g_timer_thread_stop)) {
+            pthread_mutex_unlock(&g_timer_lock);
+            break;
+        }
+        if (g_timer_len == 0) {
+            pthread_cond_wait(&g_timer_cond, &g_timer_lock);
+            pthread_mutex_unlock(&g_timer_lock);
+            continue;
+        }
+        int64_t now = saq_timer_now_ns();
+        if (g_timers[0]->deadline_ns > now) {
+            int64_t delta = g_timers[0]->deadline_ns - now;
+            struct timespec deadline;
+            clock_gettime(CLOCK_REALTIME, &deadline);
+            deadline.tv_sec += (time_t)(delta / 1000000000LL);
+            deadline.tv_nsec += (long)(delta % 1000000000LL);
+            if (deadline.tv_nsec >= 1000000000L) {
+                deadline.tv_nsec -= 1000000000L;
+                deadline.tv_sec += 1;
+            }
+            pthread_cond_timedwait(&g_timer_cond, &g_timer_lock, &deadline);
+            pthread_mutex_unlock(&g_timer_lock);
+            continue;
+        }
+        saq_timer *timer = g_timers[0];
+        saq_timer_remove(0);
+        timer->active = 0;
+        timer->expired = 1;
+        g_timer_expired += 1;
+        saq_task *waiter = timer->waiter;
+        saq_task *cancel = timer->cancel_task;
+        timer->waiter = NULL;
+        timer->cancel_task = NULL;
+        if (waiter) {
+            g_timer_wakes += 1;
+        }
+        pthread_mutex_unlock(&g_timer_lock);
+        if (waiter) {
+            task_wake(waiter);
+        }
+        if (cancel) {
+            atomic_store(&cancel->cancel, 1);
+            task_wake(cancel);
+            task_release(cancel);
+        }
+    }
+    return NULL;
+}
+
+static void saq_timer_thread_start(void) {
+    if (g_timer_thread_started) {
+        return;
+    }
+    atomic_store(&g_timer_thread_stop, 0);
+    if (pthread_create(&g_timer_thread, NULL, saq_timer_thread_main, NULL) == 0) {
+        g_timer_thread_started = 1;
+    }
+}
+
+static void saq_timer_thread_shutdown(void) {
+    if (!g_timer_thread_started) {
+        return;
+    }
+    atomic_store(&g_timer_thread_stop, 1);
+    pthread_mutex_lock(&g_timer_lock);
+    pthread_cond_broadcast(&g_timer_cond);
+    pthread_mutex_unlock(&g_timer_lock);
+    pthread_join(g_timer_thread, NULL);
+    g_timer_thread_started = 0;
 }
 
 int32_t saq_timer_active_count(void) {
@@ -2159,6 +2531,20 @@ int64_t saq_timer_created_count(void) {
 int64_t saq_timer_expired_count(void) {
     pthread_mutex_lock(&g_timer_lock);
     int64_t count = g_timer_expired;
+    pthread_mutex_unlock(&g_timer_lock);
+    return count;
+}
+
+int64_t saq_timer_park_count(void) {
+    pthread_mutex_lock(&g_timer_lock);
+    int64_t count = g_timer_parks;
+    pthread_mutex_unlock(&g_timer_lock);
+    return count;
+}
+
+int64_t saq_timer_wake_count(void) {
+    pthread_mutex_lock(&g_timer_lock);
+    int64_t count = g_timer_wakes;
     pthread_mutex_unlock(&g_timer_lock);
     return count;
 }

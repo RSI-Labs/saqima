@@ -2,7 +2,7 @@
 
 An async runtime library for Saqima, modeled on Tokio's API shape.
 
-**Status: v0.35 runtime subset, not a full Tokio port.** Saqima implements
+**Status: v0.36 runtime subset, not a full Tokio port.** Saqima implements
 `async fn`, `await`, `spawn`, `cancel`, `yield_now`, a work-stealing executor
 and async drop in the language/runtime. This package adds a runtime facade,
 task handles, channels, synchronization primitives, timers and fixed-arity
@@ -43,7 +43,10 @@ working tree). See [`GAP.md`](GAP.md) for the Tokio feature comparison.
 | `byte_buf_from_string(s)` | Create a byte buffer containing a string's bytes |
 | `ByteBuf::push` / `get` / `set` / `resize` / `reserve` / `clear` | Build, inspect and reuse buffer storage |
 | `task_yield()` | Yield once to the executor |
-| `now_ns()` / `sleep_ns(n)` / `sleep_ms(n)` | Polling wall-clock timer |
+| `now_ns()` / `sleep_ns(n)` / `sleep_ms(n)` | Wall-clock helper and cooperative runtime timer sleep |
+| `Timer` / `timer_after_ns(n)` / `timer_after_ms(ms)` | Handle to a monotonic deadline in the runtime timer queue |
+| `Timer::is_ready()` / `remaining_ns()` / `free()` | Poll/read/remove a timer |
+| `timer_active_count()` / `timer_created_count()` / `timer_expired_count()` / `timer_next_ns()` | Timer queue statistics and next deadline |
 | `sleep_ticks(n)` | Yield `n` times |
 | `JoinHandle<T>` | Task handle: `join()`, `abort()`, `is_finished()` |
 | `spawn(async_call)` | Spawn any direct async function/method call; generic/imported calls supported |
@@ -289,7 +292,7 @@ cache root.
 
 ## Tests
 
-The library has 138 tests. Representative output:
+The library has 140 tests. Representative output:
 
 ```text
 $ saq test libs/saqima-network/src/network.sqi --no-cache --jobs 1
@@ -391,8 +394,10 @@ test network::scope_cancels_child_inside_for ... ok
 test network::scope_cancels_child_while_parent_suspended ... ok
 test network::select2_recv_i32_picks_ready ... ok
 test network::sleep_ms_waits ... ok
+test network::sleep_uses_timer_queue ... ok
+test network::timer_queue_expires_and_cancels ... ok
 ...
-test result: ok. 138 passed; 0 failed; 0 cached
+test result: ok. 140 passed; 0 failed; 0 cached
 ```
 
 The async tests are never result-cached by the runner; `--no-cache` makes that
@@ -414,6 +419,7 @@ test project::tests::builds_and_runs_cross_module_tcp_timeouts ... ok
 test project::tests::builds_and_runs_cross_module_udp_unix_timeouts ... ok
 test project::tests::builds_and_runs_cross_module_byte_io ... ok
 test project::tests::builds_and_runs_cross_module_file_process_byte_io ... ok
+test project::tests::builds_and_runs_cross_module_timer_queue ... ok
 test project::tests::builds_and_runs_cross_module_scope_await_cancel ... ok
 ```
 
@@ -467,8 +473,8 @@ saq doc libs/saqima-network/src/network.sqi --html \
   field/generic structure; `&T` / `&mut T` are `Sync` exactly when `T` is
   `Sync`. `Send` follows Rust's reference rules too: `&T: Send` when `T: Sync`,
   and `&mut T: Send` when `T: Send`. Raw/function pointers remain conservative.
-- `sleep_ticks` is a cooperative yield loop. `sleep_ms`/`sleep_ns` poll
-  CLOCK_REALTIME; this is not a timer wheel and can burn CPU while waiting.
+- `sleep_ticks` is a cooperative yield loop. `sleep_ms`/`sleep_ns` create a
+  handle in the runtime's monotonic timer queue and yield until it reports ready.
 - `broadcast_i32` / `broadcast<T>` keep messages until the hub is freed; each
   subscriber has its own cursor. `watch_i32` / `watch<T>` only keep the latest
   version.
@@ -491,7 +497,10 @@ saq doc libs/saqima-network/src/network.sqi --html \
   It is not a timeout over an already-created arbitrary `Future` object.
 - `timeout_into` is a general task-result timeout: it polls `is_finished`,
   copies the result into a caller-provided `&mut T`, and aborts the task on
-  expiry. It requires the result type to be Copy/plain-data.
+  expiry. It requires the result type to be Copy/plain-data. Sleeps and timeout
+  loops create handles in the runtime's monotonic min-heap timer queue; the
+  task still yields between readiness checks, so this is cooperative scheduling,
+  not a waker-driven timer wheel.
 - `ByteBuf` is a reusable runtime-backed byte buffer. `read_bytes_into` replaces
   its contents with the next chunk; `write_bytes` consumes its current contents.
   `resize`, `reserve`, `push`, `get` and `set` support binary payloads including
@@ -502,15 +511,15 @@ saq doc libs/saqima-network/src/network.sqi --html \
   `read_bytes_into` / `write_bytes` are the raw byte path and do not impose the
   line buffer limit. `shutdown_write` performs a TCP half-close. Do not
   interleave an unfinished line write with a byte write on the same stream.
-  `tcp_connect_timeout`, `read_line_timeout` and `write_line_timeout` poll the
-  wall clock cooperatively; DNS resolution is not covered by the connect
-  timeout. A timed-out write may leave the line queued and available for a later
-  flush. The returned `TcpLine.line` points into the stream's line buffer, so use
-  it before the next read or `free`.
+  `tcp_connect_timeout`, `read_line_timeout` and `write_line_timeout` use
+  runtime timer handles; DNS resolution is not covered by the connect timeout.
+  A timed-out write may leave the line queued and available for a later flush.
+  The returned `TcpLine.line` points into the stream's line buffer, so use it
+  before the next read or `free`.
 - `UdpSocket` is a nonblocking datagram socket. `send_to` / `recv_from` yield
   while waiting; line payloads are limited to a 4 KiB internal buffer.
   `recv_from_bytes` / `send_bytes_to` use `ByteBuf` for binary datagrams.
-  `recv_from_timeout` and `send_to_timeout` poll the wall clock cooperatively;
+  `recv_from_timeout` and `send_to_timeout` use runtime timer handles;
   a timed-out send may leave the datagram queued for a later flush.
 - `UdpPacket.host` / `UdpPacket.line` point into the socket's internal buffers,
   so use them before the next receive or `free`.
@@ -524,8 +533,8 @@ saq doc libs/saqima-network/src/network.sqi --html \
   4 KiB line buffer and cooperative accept/connect/read/write behavior as TCP.
   `read_bytes_into` / `write_bytes` and `shutdown_write` provide the raw byte and
   half-close paths. `unix_connect_timeout`, `read_line_timeout` and
-  `write_line_timeout` add cooperative wall-clock deadlines. The socket path is
-  not automatically unlinked; call `remove_file(path)` when done.
+  `write_line_timeout` add runtime timer deadlines. The socket path is not
+  automatically unlinked; call `remove_file(path)` when done.
 - `Child` spawns a program with piped stdin/stdout/stderr, nonblocking line and
   raw byte reads/writes, and `waitpid`-based exit status. `spawn_process` uses
   whitespace-separated arguments; `spawn_process_argv` accepts exact argv lines,
@@ -562,7 +571,7 @@ This is not a drop-in Tokio replacement. Missing today:
 
 - `Runtime::new` / builder / pluggable runtimes;
 - generic `spawn`, generic `block_on`;
-- timer wheel, repeatable `interval`, general `timeout(future)`;
+- repeatable `interval`, general `timeout(future)`;
 - macro `select!` / `join!` (fixed-arity helpers and generic `JoinSet<T>` exist);
 - general `select!` over non-i32 task results and arbitrary branch bodies;
 - shell quoting, PTY and arbitrary signal delivery for child processes;

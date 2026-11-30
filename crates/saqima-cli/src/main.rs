@@ -150,6 +150,21 @@ impl DebugFormatArg {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, ValueEnum)]
+enum PanicArg {
+    /// Unwind to the main/worker panic handler; exit 101 on panic.
+    #[default]
+    Unwind,
+    /// Print the panic message and abort with SIGABRT.
+    Abort,
+}
+
+impl PanicArg {
+    fn is_abort(self) -> bool {
+        matches!(self, Self::Abort)
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Parse a source file, extract its interface and report syntax diagnostics.
@@ -183,6 +198,9 @@ enum Command {
         /// Debug info container: dwarf, split-dwarf or pdb.
         #[arg(long, value_enum, default_value_t = DebugFormatArg::Dwarf)]
         debug_format: DebugFormatArg,
+        /// Panic strategy: unwind (exit 101) or abort (SIGABRT).
+        #[arg(long, value_enum, default_value_t = PanicArg::Unwind)]
+        panic: PanicArg,
         #[arg(long, value_enum, default_value_t = BackendArg::Llvm)]
         backend: BackendArg,
         #[arg(long)]
@@ -228,6 +246,9 @@ enum Command {
         /// Debug info container: dwarf, split-dwarf or pdb.
         #[arg(long, value_enum, default_value_t = DebugFormatArg::Dwarf)]
         debug_format: DebugFormatArg,
+        /// Panic strategy: unwind (exit 101) or abort (SIGABRT).
+        #[arg(long, value_enum, default_value_t = PanicArg::Unwind)]
+        panic: PanicArg,
         #[arg(long)]
         query_db: Option<PathBuf>,
         /// Build a project offline from a lockfile and local package cache.
@@ -1015,6 +1036,7 @@ async fn main() -> Result<()> {
             optimization,
             thin_lto,
             debug_format,
+            panic,
             backend,
             output,
             emit_ir,
@@ -1034,6 +1056,7 @@ async fn main() -> Result<()> {
             &optimization,
             thin_lto,
             debug_format.into_codegen(),
+            panic.is_abort(),
             &requirements.to_requirements()?,
             requirements.priority(),
             requirements.callback_url.as_deref(),
@@ -1059,6 +1082,7 @@ async fn main() -> Result<()> {
             optimization,
             thin_lto,
             debug_format,
+            panic,
             query_db,
             offline,
             lockfile,
@@ -1072,6 +1096,7 @@ async fn main() -> Result<()> {
             &optimization,
             thin_lto,
             debug_format.into_codegen(),
+            panic.is_abort(),
             &requirements.to_requirements()?,
             requirements.priority(),
             requirements.callback_url.as_deref(),
@@ -1676,6 +1701,7 @@ fn run_project_build(
     optimization: &str,
     thin_lto: bool,
     debug_format: saqima_codegen_llvm::DebugInfoFormat,
+    panic_abort: bool,
     output_path: Option<&std::path::Path>,
     run: bool,
     root: &std::path::Path,
@@ -1708,6 +1734,7 @@ fn run_project_build(
         target: "host".to_string(),
         thin_lto,
         debug_format,
+        panic_abort,
         ..CodegenOptions::default()
     };
     let executable = output_path
@@ -2111,6 +2138,7 @@ fn run_build_with_dependencies(
     optimization: &str,
     thin_lto: bool,
     debug_format: saqima_codegen_llvm::DebugInfoFormat,
+    panic_abort: bool,
     requirements: &ActionRequirements,
     priority: ActionPriority,
     callback_url: Option<&str>,
@@ -2134,6 +2162,7 @@ fn run_build_with_dependencies(
             optimization,
             thin_lto,
             debug_format,
+            panic_abort,
             requirements,
             priority,
             callback_url,
@@ -2172,6 +2201,7 @@ fn run_build_with_dependencies(
         optimization,
         thin_lto,
         debug_format,
+        panic_abort,
         Some(&output),
         run,
         root,
@@ -2187,6 +2217,7 @@ fn run_build(
     optimization: &str,
     thin_lto: bool,
     debug_format: saqima_codegen_llvm::DebugInfoFormat,
+    panic_abort: bool,
     requirements: &ActionRequirements,
     priority: ActionPriority,
     callback_url: Option<&str>,
@@ -2228,6 +2259,7 @@ fn run_build(
             optimization,
             thin_lto,
             debug_format,
+            panic_abort,
             output_path,
             run,
             root,
@@ -2262,6 +2294,7 @@ fn run_build(
         target: compiler.fingerprint.target.triple.clone(),
         thin_lto,
         debug_format,
+        panic_abort,
         ..CodegenOptions::default()
     };
     let source = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
@@ -5103,6 +5136,7 @@ mod tests {
                 "debug",
                 false,
                 format,
+                false,
                 &ActionRequirements::default(),
                 ActionPriority::Foreground,
                 None,
@@ -5600,6 +5634,7 @@ mod tests {
             "release",
             false,
             saqima_codegen_llvm::DebugInfoFormat::Dwarf,
+            false,
             &ActionRequirements::default(),
             ActionPriority::Foreground,
             None,
@@ -5671,6 +5706,7 @@ mod tests {
             "release",
             false,
             saqima_codegen_llvm::DebugInfoFormat::Dwarf,
+            false,
             &ActionRequirements::default(),
             ActionPriority::Foreground,
             None,
@@ -5734,6 +5770,7 @@ mod tests {
             "debug",
             true,
             saqima_codegen_llvm::DebugInfoFormat::Dwarf,
+            false,
             &ActionRequirements::default(),
             ActionPriority::Foreground,
             None,
@@ -5753,6 +5790,7 @@ mod tests {
             "release",
             true,
             saqima_codegen_llvm::DebugInfoFormat::Dwarf,
+            false,
             &ActionRequirements::default(),
             ActionPriority::Foreground,
             None,
@@ -6104,6 +6142,7 @@ mod tests {
                 "release",
                 false,
                 saqima_codegen_llvm::DebugInfoFormat::Dwarf,
+                false,
                 &ActionRequirements::default(),
                 ActionPriority::Foreground,
                 None,
