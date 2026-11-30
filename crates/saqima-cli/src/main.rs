@@ -388,6 +388,21 @@ enum Command {
         /// Development escape hatch: accept publishes without signatures.
         #[arg(long)]
         allow_unsigned_packages: bool,
+        /// Do not pin the first key seen for a publisher.
+        #[arg(long)]
+        no_pin_first_use: bool,
+        /// Preconfigured pin as `PUBLISHER=PUBLIC_KEY` (repeatable).
+        #[arg(long = "pin", value_name = "PUBLISHER=KEY")]
+        pins: Vec<String>,
+        /// Preconfigured revoked publisher (repeatable).
+        #[arg(long = "revoke-publisher")]
+        revoked_publishers: Vec<String>,
+        /// Preconfigured revoked public key (repeatable).
+        #[arg(long = "revoke-key")]
+        revoked_keys: Vec<String>,
+        /// Bearer token required by pin/revoke admin endpoints.
+        #[arg(long, env = "SAQIMA_REGISTRY_ADMIN_TOKEN")]
+        registry_admin_token: Option<String>,
     },
     /// Run the language server over stdin/stdout.
     Lsp,
@@ -533,6 +548,29 @@ enum PackageCommand {
         /// Allow unsigned packages during vendoring.
         #[arg(long)]
         allow_unsigned: bool,
+    },
+    /// Pin a publisher to an Ed25519 public key in a running registry.
+    Pin {
+        #[arg(long, default_value = "http://127.0.0.1:7879")]
+        registry_url: String,
+        #[arg(long)]
+        publisher: String,
+        #[arg(long)]
+        public_key: String,
+        #[arg(long, env = "SAQIMA_REGISTRY_ADMIN_TOKEN")]
+        admin_token: Option<String>,
+    },
+    /// Revoke a publisher, or one publisher key, in a running registry.
+    Revoke {
+        #[arg(long, default_value = "http://127.0.0.1:7879")]
+        registry_url: String,
+        #[arg(long)]
+        publisher: String,
+        /// Revoke only this public key instead of the whole publisher.
+        #[arg(long)]
+        public_key: Option<String>,
+        #[arg(long, env = "SAQIMA_REGISTRY_ADMIN_TOKEN")]
+        admin_token: Option<String>,
     },
     /// Print persistent package cache statistics.
     CacheStats {
@@ -808,12 +846,38 @@ async fn main() -> Result<()> {
             index,
             bind,
             allow_unsigned_packages,
+            no_pin_first_use,
+            pins,
+            revoked_publishers,
+            revoked_keys,
+            registry_admin_token,
         } => {
             let text = std::fs::read_to_string(&index)
                 .with_context(|| format!("reading {}", index.display()))?;
             let registry = RegistryIndex::parse(&text)?;
+            let mut pinned = std::collections::BTreeMap::new();
+            for pin in pins {
+                let (publisher, key) = pin.split_once('=').ok_or_else(|| {
+                    anyhow::anyhow!("--pin must be PUBLISHER=PUBLIC_KEY, got `{pin}`")
+                })?;
+                if publisher.trim().is_empty() || key.trim().is_empty() {
+                    anyhow::bail!("--pin must not contain empty publisher/key");
+                }
+                pinned.insert(
+                    publisher.trim().to_string(),
+                    key.trim().to_ascii_lowercase(),
+                );
+            }
             let policy = saqima_registry::RegistryPolicy {
                 require_signatures: !allow_unsigned_packages,
+                pin_first_use: !no_pin_first_use,
+                pinned,
+                revoked_publishers: revoked_publishers.into_iter().collect(),
+                revoked_keys: revoked_keys
+                    .into_iter()
+                    .map(|key| key.trim().to_ascii_lowercase())
+                    .collect(),
+                admin_token: registry_admin_token,
             };
             saqima_registry::run_with_policy(&bind, registry, policy).await
         }
@@ -2509,6 +2573,42 @@ fn run_package(command: PackageCommand) -> Result<()> {
             println!("vendor root: {}", output.display());
             println!("vendor lockfile: {}", output.join("saqima.lock").display());
             println!("cache root: {}", cache.root().display());
+        }
+        PackageCommand::Pin {
+            registry_url,
+            publisher,
+            public_key,
+            admin_token,
+        } => {
+            let client = saqima_registry::RegistryClient::new(&registry_url);
+            let policy = client
+                .pin_publisher(&publisher, &public_key, admin_token.as_deref())
+                .map_err(|error| anyhow::anyhow!(error))?;
+            println!(
+                "pinned publisher `{publisher}` to {}",
+                policy.pinned.get(&publisher).cloned().unwrap_or_default()
+            );
+        }
+        PackageCommand::Revoke {
+            registry_url,
+            publisher,
+            public_key,
+            admin_token,
+        } => {
+            let client = saqima_registry::RegistryClient::new(&registry_url);
+            let policy = client
+                .revoke_publisher(&publisher, public_key.as_deref(), admin_token.as_deref())
+                .map_err(|error| anyhow::anyhow!(error))?;
+            match public_key {
+                Some(key) => println!("revoked publisher `{publisher}` key {key}"),
+                None => println!("revoked publisher `{publisher}`"),
+            }
+            println!(
+                "registry: pinned={} revoked_publishers={} revoked_keys={}",
+                policy.pinned.len(),
+                policy.revoked_publishers.len(),
+                policy.revoked_keys.len()
+            );
         }
         PackageCommand::CacheStats { cache_dir } => {
             let cache = PackageCache::open(&cache_dir)?;

@@ -234,9 +234,42 @@ saq package verify --registry registry.signed.toml [--allow-unsigned]
   `RegistryIndex::verify_signatures(require)` or
   `RegistryClient::fetch_verified_index(true)`.
 
-Provenance (compiler fingerprint/target/account) and key pinning are not yet
-stored in an account record; the embedded public key is trust-on-first-use. This
-is the next security step, not a claimed complete PKI.
+### Publisher key pinning and revocation
+
+The registry pins publisher keys and refuses later key changes:
+
+- first successful publish for a publisher pins its embedded key by default
+  (`pin_first_use`);
+- a later package from the same publisher with a different key is rejected;
+- pins can be preconfigured with `--pin PUBLISHER=KEY`, and first-use pinning
+  can be disabled with `--no-pin-first-use`;
+- `--revoke-publisher NAME` rejects every package from that publisher;
+- `--revoke-key KEY` rejects that key regardless of publisher;
+- `--registry-admin-token` protects live pin/revoke endpoints.
+
+CLI:
+
+```text
+saq package pin --registry-url URL --publisher alice --public-key KEY \
+  [--admin-token TOKEN]
+saq package revoke --registry-url URL --publisher mallory \
+  [--public-key KEY] [--admin-token TOKEN]
+saq registry ... [--pin alice=KEY] [--no-pin-first-use] \
+  [--revoke-publisher NAME] [--revoke-key KEY] \
+  [--registry-admin-token TOKEN]
+```
+
+Registry endpoints:
+
+```text
+GET  /v1/publishers
+POST /v1/publishers/{name}/pin     {"public_key":"..."}
+POST /v1/publishers/{name}/revoke  {} | {"public_key":"..."}
+```
+
+Limitations: pins live in registry memory unless supplied as startup flags; there
+is no durable publisher account database, rotation grace period, transparency
+log or cross-registry key distribution.
 
 ### Persistent package cache
 
@@ -334,6 +367,8 @@ so those extensions do not change the existing keys.
 | HTTP registry client/server | implemented prototype (`saq registry`) |
 | Ed25519 package signing/verification | implemented (`keygen`/`sign`/`verify`) |
 | registry publish signature enforcement | implemented (dev bypass flag) |
+| publisher key pinning/revocation | implemented (startup pins, live admin endpoints) |
+| durable publisher account/rotation log | planned |
 | persistent package cache (locks/graphs/packages/indexes) | implemented |
 | vendoring + offline resolution | implemented (signed metadata + lockfile + embedded source snapshots) |
 | binary artifact vendoring | planned (registry blob transport) |

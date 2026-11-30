@@ -127,7 +127,9 @@ saq server [--bind] [--db] [--cas] [--lease-ttl] [--gc-grace]
 saq client register [--server] [--path] [--kind] [--endpoint]
 saq client heartbeat [--server] [--client-id]
 saq registry [--index registry.toml] [--bind 127.0.0.1:7879]
-                  [--allow-unsigned-packages]
+                  [--allow-unsigned-packages] [--no-pin-first-use]
+                  [--pin PUBLISHER=KEY]... [--revoke-publisher NAME]...
+                  [--revoke-key KEY]... [--registry-admin-token TOKEN]
 saq lsp
 saq package check <manifest>
 saq package resolve <manifest> [--registry <registry.toml>] [--offline]
@@ -142,6 +144,10 @@ saq package verify --registry <index> [--allow-unsigned]
 saq package vendor --manifest <manifest> --lockfile <lock> --registry <index>
                   --output <dir> [--cache-dir <dir>] [--allow-unsigned]
 saq package cache-stats [--cache-dir <dir>]
+saq package pin --registry-url <url> --publisher <name> --public-key <hex>
+                  [--admin-token <token>]
+saq package revoke --registry-url <url> --publisher <name>
+                  [--public-key <hex>] [--admin-token <token>]
 saq action-key <path> [--action] [--optimization]
 saq version
 ```
@@ -243,6 +249,8 @@ saq package keygen --output /tmp/publisher.key --public-output /tmp/publisher.pu
 saq package sign --registry examples/registry.toml --key /tmp/publisher.key \
   --publisher alice --output /tmp/registry.signed.toml
 saq package verify --registry /tmp/registry.signed.toml
+saq package pin --registry-url http://127.0.0.1:7879 \
+  --publisher alice --public-key 503a9c8b...b2d9
 saq package vendor --manifest examples/saqima.toml --lockfile saqima.lock \
   --registry /tmp/registry.signed.toml --output /tmp/vendor
 saq package resolve examples/saqima.toml --offline --vendor /tmp/vendor \

@@ -4,12 +4,13 @@
 //! `RegistryIndex` and accepts immutable package metadata. Artifact blobs live
 //! in the Global Manager CAS; the registry records their checksums.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use saqima_package::{RegistryIndex, RegistryPackage};
 use serde_json::json;
@@ -19,20 +20,43 @@ use tracing::info;
 pub struct RegistryPolicy {
     /// Reject publishes without a valid Ed25519 publisher signature.
     pub require_signatures: bool,
+    /// Pin the first key seen for a publisher and reject later key changes.
+    pub pin_first_use: bool,
+    /// Preconfigured publisher -> public key pins.
+    pub pinned: BTreeMap<String, String>,
+    /// Publishers whose packages must never be accepted.
+    pub revoked_publishers: BTreeSet<String>,
+    /// Public keys that must never be accepted.
+    pub revoked_keys: BTreeSet<String>,
+    /// Optional bearer token required by pin/revoke admin endpoints.
+    pub admin_token: Option<String>,
 }
 
 impl Default for RegistryPolicy {
     fn default() -> Self {
         Self {
             require_signatures: true,
+            pin_first_use: true,
+            pinned: BTreeMap::new(),
+            revoked_publishers: BTreeSet::new(),
+            revoked_keys: BTreeSet::new(),
+            admin_token: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PublisherPolicy {
+    pub pinned: BTreeMap<String, String>,
+    pub revoked_publishers: BTreeSet<String>,
+    pub revoked_keys: BTreeSet<String>,
 }
 
 #[derive(Clone)]
 pub struct RegistryState {
     index: Arc<RwLock<RegistryIndex>>,
     policy: RegistryPolicy,
+    publishers: Arc<RwLock<PublisherPolicy>>,
 }
 
 pub fn router(index: RegistryIndex) -> Router {
@@ -40,15 +64,24 @@ pub fn router(index: RegistryIndex) -> Router {
 }
 
 pub fn router_with_policy(index: RegistryIndex, policy: RegistryPolicy) -> Router {
+    let publishers = PublisherPolicy {
+        pinned: policy.pinned.clone(),
+        revoked_publishers: policy.revoked_publishers.clone(),
+        revoked_keys: policy.revoked_keys.clone(),
+    };
     let state = RegistryState {
         index: Arc::new(RwLock::new(index)),
         policy,
+        publishers: Arc::new(RwLock::new(publishers)),
     };
     Router::new()
         .route("/health", get(health))
         .route("/v1/index", get(get_index))
         .route("/v1/packages", get(get_index).post(publish))
         .route("/v1/packages/{name}/{version}", get(get_package))
+        .route("/v1/publishers", get(list_publishers))
+        .route("/v1/publishers/{name}/pin", post(pin_publisher))
+        .route("/v1/publishers/{name}/revoke", post(revoke_publisher))
         .with_state(state)
 }
 
@@ -132,6 +165,42 @@ async fn publish(
             status: StatusCode::BAD_REQUEST,
             message: error.to_string(),
         })?;
+    if let Some(signature) = &package.signature {
+        let mut publishers = state.publishers.write().map_err(|_| RegistryError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: "publisher lock poisoned".to_string(),
+        })?;
+        if publishers.revoked_publishers.contains(&signature.publisher) {
+            return Err(RegistryError {
+                status: StatusCode::BAD_REQUEST,
+                message: format!("publisher `{}` is revoked", signature.publisher),
+            });
+        }
+        if publishers.revoked_keys.contains(&signature.public_key) {
+            return Err(RegistryError {
+                status: StatusCode::BAD_REQUEST,
+                message: "publisher key is revoked".to_string(),
+            });
+        }
+        match publishers.pinned.get(&signature.publisher) {
+            Some(pinned) if pinned != &signature.public_key => {
+                return Err(RegistryError {
+                    status: StatusCode::BAD_REQUEST,
+                    message: format!(
+                        "publisher `{}` is pinned to a different public key",
+                        signature.publisher
+                    ),
+                });
+            }
+            Some(_) => {}
+            None if state.policy.pin_first_use => {
+                publishers
+                    .pinned
+                    .insert(signature.publisher.clone(), signature.public_key.clone());
+            }
+            None => {}
+        }
+    }
 
     let mut index = state.index.write().map_err(|_| RegistryError {
         status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -148,6 +217,110 @@ async fn publish(
     }
     index.packages.push(package.clone());
     Ok((StatusCode::CREATED, Json(package)))
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct PinPublisherRequest {
+    pub public_key: String,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct RevokePublisherRequest {
+    #[serde(default)]
+    pub public_key: Option<String>,
+}
+
+fn authorize_admin(state: &RegistryState, headers: &HeaderMap) -> Result<(), RegistryError> {
+    let Some(expected) = state
+        .policy
+        .admin_token
+        .as_deref()
+        .filter(|token| !token.is_empty())
+    else {
+        return Ok(());
+    };
+    let provided = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::trim)
+        .unwrap_or_default();
+    let matches = provided.len() == expected.len()
+        && provided
+            .bytes()
+            .zip(expected.bytes())
+            .fold(0u8, |difference, (left, right)| difference | (left ^ right))
+            == 0;
+    if matches {
+        Ok(())
+    } else {
+        Err(RegistryError {
+            status: StatusCode::UNAUTHORIZED,
+            message: "registry admin token is missing or invalid".to_string(),
+        })
+    }
+}
+
+async fn list_publishers(
+    State(state): State<RegistryState>,
+) -> Result<Json<PublisherPolicy>, RegistryError> {
+    let publishers = state.publishers.read().map_err(|_| RegistryError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: "publisher lock poisoned".to_string(),
+    })?;
+    Ok(Json(publishers.clone()))
+}
+
+async fn pin_publisher(
+    State(state): State<RegistryState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<PinPublisherRequest>,
+) -> Result<Json<PublisherPolicy>, RegistryError> {
+    authorize_admin(&state, &headers)?;
+    let key = request.public_key.trim().to_ascii_lowercase();
+    if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(RegistryError {
+            status: StatusCode::BAD_REQUEST,
+            message: "public_key must be 32 bytes of lowercase/uppercase hex".to_string(),
+        });
+    }
+    let mut publishers = state.publishers.write().map_err(|_| RegistryError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: "publisher lock poisoned".to_string(),
+    })?;
+    if publishers.revoked_publishers.contains(&name) {
+        return Err(RegistryError {
+            status: StatusCode::BAD_REQUEST,
+            message: format!("publisher `{name}` is revoked"),
+        });
+    }
+    publishers.pinned.insert(name, key);
+    Ok(Json(publishers.clone()))
+}
+
+async fn revoke_publisher(
+    State(state): State<RegistryState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    request: Option<Json<RevokePublisherRequest>>,
+) -> Result<Json<PublisherPolicy>, RegistryError> {
+    authorize_admin(&state, &headers)?;
+    let mut publishers = state.publishers.write().map_err(|_| RegistryError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: "publisher lock poisoned".to_string(),
+    })?;
+    match request.and_then(|Json(request)| request.public_key) {
+        Some(key) => {
+            publishers
+                .revoked_keys
+                .insert(key.trim().to_ascii_lowercase());
+        }
+        None => {
+            publishers.revoked_publishers.insert(name);
+        }
+    }
+    Ok(Json(publishers.clone()))
 }
 
 /// Blocking HTTP client for the registry.
@@ -198,14 +371,62 @@ impl RegistryClient {
             .map_err(|error| error.to_string())?;
         response.into_json().map_err(|error| error.to_string())
     }
+
+    pub fn publishers(&self) -> Result<PublisherPolicy, String> {
+        let response = ureq::get(&format!("{}/v1/publishers", self.base_url))
+            .call()
+            .map_err(|error| error.to_string())?;
+        response.into_json().map_err(|error| error.to_string())
+    }
+
+    pub fn pin_publisher(
+        &self,
+        publisher: &str,
+        public_key: &str,
+        admin_token: Option<&str>,
+    ) -> Result<PublisherPolicy, String> {
+        let mut request = ureq::post(&format!("{}/v1/publishers/{publisher}/pin", self.base_url));
+        if let Some(token) = admin_token {
+            request = request.set("authorization", &format!("Bearer {token}"));
+        }
+        let response = request
+            .send_json(serde_json::json!({ "public_key": public_key }))
+            .map_err(|error| error.to_string())?;
+        response.into_json().map_err(|error| error.to_string())
+    }
+
+    pub fn revoke_publisher(
+        &self,
+        publisher: &str,
+        public_key: Option<&str>,
+        admin_token: Option<&str>,
+    ) -> Result<PublisherPolicy, String> {
+        let mut request = ureq::post(&format!(
+            "{}/v1/publishers/{publisher}/revoke",
+            self.base_url
+        ));
+        if let Some(token) = admin_token {
+            request = request.set("authorization", &format!("Bearer {token}"));
+        }
+        let response = request
+            .send_json(serde_json::json!({ "public_key": public_key }))
+            .map_err(|error| error.to_string())?;
+        response.into_json().map_err(|error| error.to_string())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use axum::body::Body;
     use axum::http::Request;
+    use axum::response::Response;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
+
+    async fn body_json<T: for<'de> serde::Deserialize<'de>>(response: Response) -> T {
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
 
     use saqima_package::PackageSigner;
 
@@ -353,6 +574,7 @@ mod tests {
             index(),
             RegistryPolicy {
                 require_signatures: false,
+                ..RegistryPolicy::default()
             },
         );
         let unsigned = package("unsigned", "1.0.0", "unsigned-1");
@@ -395,5 +617,144 @@ mod tests {
         .await;
         server.abort();
         result.unwrap();
+    }
+    fn publish_request(package: &RegistryPackage) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/packages")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(package).unwrap()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn publish_pins_the_first_key_and_rejects_key_changes() {
+        let app = router(index());
+        let mut first = package("alpha", "1.0.0", "alpha-1");
+        signer().sign_package(&mut first).unwrap();
+        let response = app.clone().oneshot(publish_request(&first)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        let mut second = package("alpha", "1.1.0", "alpha-2");
+        PackageSigner::from_seed("alice", [4u8; 32])
+            .unwrap()
+            .sign_package(&mut second)
+            .unwrap();
+        let response = app.clone().oneshot(publish_request(&second)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&body).contains("pinned"));
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/publishers")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let publishers: PublisherPolicy = body_json(response).await;
+        assert_eq!(
+            publishers.pinned.get("alice"),
+            Some(&signer().public_key_hex())
+        );
+    }
+
+    #[tokio::test]
+    async fn revoked_publishers_and_keys_are_rejected() {
+        let revoked_key = signer().public_key_hex();
+        let policy = RegistryPolicy {
+            revoked_publishers: std::collections::BTreeSet::from(["mallory".to_string()]),
+            revoked_keys: std::collections::BTreeSet::from([revoked_key]),
+            ..RegistryPolicy::default()
+        };
+        let app = router_with_policy(index(), policy);
+
+        let mut mallory = package("mallory-pkg", "1.0.0", "mallory-1");
+        PackageSigner::from_seed("mallory", [5u8; 32])
+            .unwrap()
+            .sign_package(&mut mallory)
+            .unwrap();
+        let response = app
+            .clone()
+            .oneshot(publish_request(&mallory))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let mut revoked = package("alpha", "1.0.0", "alpha-1");
+        signer().sign_package(&mut revoked).unwrap();
+        let response = app.oneshot(publish_request(&revoked)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn admin_pin_and_revoke_require_a_token() {
+        let policy = RegistryPolicy {
+            admin_token: Some("admin-secret".to_string()),
+            pin_first_use: false,
+            ..RegistryPolicy::default()
+        };
+        let app = router_with_policy(index(), policy);
+        let pin_body = serde_json::json!({ "public_key": signer().public_key_hex() });
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/publishers/alice/pin")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&pin_body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/publishers/alice/pin")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer admin-secret")
+                    .body(Body::from(serde_json::to_vec(&pin_body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let mut other_key = package("alpha", "1.0.0", "alpha-1");
+        PackageSigner::from_seed("alice", [6u8; 32])
+            .unwrap()
+            .sign_package(&mut other_key)
+            .unwrap();
+        let response = app
+            .clone()
+            .oneshot(publish_request(&other_key))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/publishers/mallory/revoke")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer admin-secret")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let publishers: PublisherPolicy = body_json(response).await;
+        assert!(publishers.revoked_publishers.contains("mallory"));
     }
 }

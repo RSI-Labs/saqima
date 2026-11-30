@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 555
+total tests: 558
 ```
 
 Coverage includes:
@@ -98,8 +98,9 @@ Coverage includes:
 - process-level worker sandboxing with isolated directories, environment
   allowlists, OS limits and retained failure logs;
 - optional worker bearer-token authentication for the control plane;
-- Ed25519 package signing, registry publish verification, a persistent package
-  metadata cache and verified offline vendor bundles;
+- Ed25519 package signing, registry publish verification, publisher key
+  pinning/revocation, a persistent package metadata cache and verified offline
+  vendor bundles;
 - path-sensitive async drop with recursive field and generic destructor glue;
 - versioned cross-compiler ABI admission and a real old-artifact/current-module
   stable-boundary link and run;
@@ -3642,7 +3643,7 @@ running 1 test
 test result: ok. 1 passed
 
 $ cargo test --workspace --quiet
-tests=555
+tests=558
 ```
 
 Coverage:
@@ -3785,6 +3786,61 @@ Limitations: pressure uses a host-wide load average and available-memory
 snapshot; cgroup limits, disk I/O, per-action CPU time and priority preemption
 are not implemented. Quotas count running action rows, not OS processes.
 
+## 4ap. Publisher key pinning and revocation
+
+The registry now pins Ed25519 publisher keys:
+
+- first successful publish pins the embedded key (`pin_first_use`, default);
+- a later package from the same publisher with another key is rejected;
+- startup pins can be fixed with `--pin PUBLISHER=KEY`;
+- `--revoke-publisher` / `--revoke-key` reject identities;
+- `--registry-admin-token` protects live pin/revoke endpoints.
+
+### CLI evidence
+
+```text
+$ saq registry --index examples/registry.toml --bind 127.0.0.1:18992 \
+    --no-pin-first-use --registry-admin-token admin-secret
+
+$ saq package pin --registry-url http://127.0.0.1:18992 \
+    --publisher alice --public-key abab...ab --admin-token admin-secret
+pinned publisher `alice` to abab...ab
+
+$ saq package pin --registry-url http://127.0.0.1:18992 \
+    --publisher alice --public-key abab...ab
+Error: http://127.0.0.1:18992/v1/publishers/alice/pin: status code 401
+
+$ saq package revoke --registry-url http://127.0.0.1:18992 \
+    --publisher mallory --admin-token admin-secret
+revoked publisher `mallory`
+registry: pinned=1 revoked_publishers=1 revoked_keys=0
+```
+
+### Publish policy tests
+
+```text
+$ cargo test -p saqima-registry --quiet
+running 8 tests
+........
+test result: ok. 8 passed
+```
+
+Coverage:
+
+- `publish_pins_the_first_key_and_rejects_key_changes`
+- `revoked_publishers_and_keys_are_rejected`
+- `admin_pin_and_revoke_require_a_token`
+
+The first test publishes with key A, then re-signs the same publisher with key B
+and asserts HTTP 400 plus the pinned key in `GET /v1/publishers`. The second
+checks revoked publisher and revoked key rejection. The third checks 401
+without the admin token, successful pin with it, key-mismatch rejection, and
+live revocation visibility.
+
+Limitations: pins and revocations are process-local unless supplied at startup;
+there is no durable publisher account database, rotation grace period,
+transparency log, or cross-registry key distribution.
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -3888,7 +3944,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 27 workspace crates
-~56,000 lines of Rust
+~56,500 lines of Rust
 ```
 
 ## 7. What this does not prove

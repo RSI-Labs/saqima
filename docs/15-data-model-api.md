@@ -365,6 +365,19 @@ host load or available-memory rejection. Capability tags are lowercased,
 trimmed, sorted and deduplicated; requirements are merged conservatively when
 the same action is queued again.
 
+### Publisher keys
+
+```http
+GET  /v1/publishers
+POST /v1/publishers/{name}/pin     {"public_key":"64-hex"}
+POST /v1/publishers/{name}/revoke  {} | {"public_key":"64-hex"}
+```
+
+Pin/revoke endpoints require `Authorization: Bearer <token>` when the registry
+was started with `--registry-admin-token`. Publish first pins the embedded key
+unless `--no-pin-first-use` is set; a pinned-key mismatch or revoked
+publisher/key is rejected with 400.
+
 ### Reconciliation
 
 ```http
