@@ -2,7 +2,7 @@
 
 use std::process::Command;
 
-use saqima_codegen_llvm::{CodegenOptions, OptLevel};
+use saqima_codegen_llvm::{AllocatorMode, CodegenOptions, OptLevel};
 use saqima_driver::Project;
 
 fn options() -> CodegenOptions {
@@ -101,6 +101,74 @@ fn builds_and_runs_std_core_module() {
     assert!(checked.is_ok(), "{:?}", checked.diagnostics);
     let result = Command::new(&output).output().unwrap();
     assert_eq!(result.status.code(), Some(42));
+}
+
+#[test]
+fn builds_and_runs_std_collections_module() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../libs/saqima-std/src/collections.sqi");
+    std::fs::copy(library, dir.path().join("collections.sqi")).unwrap();
+    std::fs::write(
+        dir.path().join("main.sqi"),
+        r#"
+        module app.main;
+        import collections;
+
+        fn main() -> i32 {
+            let mut vec = i32_vec_new();
+            var ok = true;
+            var i = 0;
+            while i < 40 {
+                if !vec.push(i * 3) { ok = false; }
+                i = i + 1;
+            }
+            let len_ok = vec.len() == 40 && vec.capacity() >= 40;
+            let get_ok = vec.get(0) == 0 && vec.get(20) == 60 && vec.get(39) == 117;
+            let set_done = vec.set(20, 777);
+            let set_ok = set_done && vec.get(20) == 777;
+            let popped = vec.pop();
+            let pop_ok = popped == 117 && vec.len() == 39;
+            vec.clear();
+            let clear_ok = vec.is_empty();
+            vec.free();
+
+            let mut queue = i32_queue_new();
+            var qok = true;
+            var j = 0;
+            while j < 10 {
+                if !queue.push(j) { qok = false; }
+                j = j + 1;
+            }
+            let q1 = queue.pop();
+            let q2 = queue.pop();
+            let q3 = queue.pop();
+            let qlen = queue.len();
+            queue.push(10);
+            let q4 = queue.pop();
+            let q_ok = q1 == 0 && q2 == 1 && q3 == 2
+                && qlen == 7 && q4 == 3 && queue.len() == 7;
+            queue.free();
+
+            let live_free = allocator_live_count() == 0;
+            if ok && len_ok && get_ok && set_ok && pop_ok && clear_ok && qok && q_ok && live_free {
+                42
+            } else {
+                1
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let project = Project::load(dir.path()).unwrap();
+    let output = dir.path().join("app");
+    let mut options = options();
+    options.allocator.mode = AllocatorMode::Tracking;
+    let checked = project.build(&output, &options).unwrap();
+    assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+    let result = Command::new(&output).output().unwrap();
+    assert_eq!(result.status.code(), Some(42));
+    assert!(result.stderr.is_empty(), "{:?}", result.stderr);
 }
 
 #[test]

@@ -239,7 +239,7 @@ executor_shutdown()  -> i32   stop/cancel/join; returns dropped states
 | reactor/timer | implemented: `poll(2)` readiness for TCP/Unix streams + millisecond timer primitive |
 | task-level async drop | implemented (cancel/await/shutdown destroys state) |
 | user-defined async destructors (`impl Drop { async fn drop }`) | implemented for live parameters/locals/results (path-insensitive move analysis) |
-| stdlib modules | `std.core`, `std.math`, `std.io` and `std.time` have real Rust implementations and compiled `.sqi` modules; `collections` remains planned |
+| stdlib modules | `std.collections`, `std.core`, `std.math`, `std.io` and `std.time` have real Rust implementations and compiled `.sqi` modules |
 | panic strategy | `--panic unwind` (exit 101) and `--panic abort` (SIGABRT), including worker-task propagation |
 | allocator interface | implemented: system/tracking modes, fail-after injection, hook table, arena and pointer access helpers |
 | process APIs + structured process scopes | implemented |
@@ -311,6 +311,13 @@ so they exit 101 in unwind mode and abort in abort mode.
   checker/codegen path as struct methods. The Rust surface re-exports
   `Option`/`Result` plus `option_is_some`, `option_unwrap_or`,
   `result_is_ok` and `result_unwrap_or`.
+- `collections`: `libs/saqima-std/src/collections.sqi` provides growable
+  `I32Vec` and `I32Queue` values backed by `alloc`/`realloc`/`dealloc`.
+  `I32Vec` doubles its capacity from 4; `I32Queue` compacts or doubles when
+  the tail reaches the end. Both expose `len`, `capacity`, `is_empty`,
+  `push`, `pop`, `clear` and an explicit `free`. The Rust surface wraps
+  `Vec<i32>`/`VecDeque<i32>` with the same names. These are i32-specialized;
+  generic `Vec<T>` is still planned.
 - `math`: `crates/saqima-std/src/math.rs` and
   `libs/saqima-std/src/math.sqi` provide `gcd`, `lcm`, `is_prime`, `clamp`
   and `abs`.
@@ -324,9 +331,10 @@ so they exit 101 in unwind mode and abort in abort mode.
   async `sleep_ms` backed by the timer queue. The Rust surface provides the
   same clock helpers plus `measure_ns`.
 
-Project-level tests import and exercise each compiled module. Other std
-modules (`collections`, ...) remain planned. Consecutive file/TCP line reads
-keep the four most recent payloads stable; older payloads are overwritten.
+Project-level tests import and exercise each compiled module. Consecutive
+file/TCP line reads keep the four most recent payloads stable; older payloads
+are overwritten. Generic containers beyond the i32 specializations remain
+planned.
 
 Limitations: `Option`/`Result` methods consume `self`, so a value cannot be
 checked and then unwrapped; matching through `&Option<T>`/`&Result<T, E>` is

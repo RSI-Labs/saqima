@@ -5448,3 +5448,50 @@ Limitations: methods consume `self` (reference-receiver matching on generic
 enums is not lowered yet), so a value cannot be checked and then unwrapped;
 `?` propagation and `ok`/`err` conversions are not implemented.
 
+## 4bm. Growable `std.collections` (`I32Vec`, `I32Queue`)
+
+`libs/saqima-std/src/collections.sqi` adds real growable collections backed by
+the language allocator:
+
+```text
+I32Vec:   i32_vec_new, len, capacity, is_empty, get, set, push, pop, clear, free
+I32Queue: i32_queue_new, len, capacity, is_empty, front, push, pop, clear, free
+```
+
+`I32Vec` starts at capacity 4 and doubles with `realloc`. `I32Queue` grows by
+allocating a fresh buffer, copying live entries at `head..head+len`, then
+freeing the old buffer; a non-wrapping `head` index keeps FIFO order. Both use
+`alloc`/`realloc`/`dealloc`, so tracking mode reports zero live allocations
+after `free`.
+
+`crates/saqima-std/src/collections.rs` mirrors the surface with `Vec<i32>` and
+`VecDeque<i32>`.
+
+### Evidence
+
+```text
+$ cargo test -p saqima-std --quiet
+running 10 tests
+..........
+test result: ok. 10 passed
+
+$ cargo test -p saqima-driver --test std_modules --quiet
+running 4 tests
+....
+test result: ok. 4 passed   # collections, core, io, time
+
+$ saq build /tmp/collproj --allocator tracking ...
+$ /tmp/collproj/app
+run=42    # 40 vec pushes across 5 growth steps, set/pop/clear,
+          # 10 queue pushes across 2 growth steps, FIFO pops,
+          # allocator_live_count() == 0 after free
+```
+
+The compiled test pushes 40 values (capacity 4 → 8 → 16 → 32 → 64), checks
+`get`/`set`/`pop`/`clear`, then exercises queue growth and FIFO ordering. The
+driver test runs it with `AllocatorMode::Tracking` and asserts no stderr.
+
+Limitations: both collections are i32-specialized; generic `Vec<T>`/`Queue<T>`
+and iterators are still planned. `free` is explicit; there is no `Drop` glue
+for these handles yet.
+

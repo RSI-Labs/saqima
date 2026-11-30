@@ -1,0 +1,174 @@
+module collections;
+
+/// A growable vector of `i32` values.
+pub struct I32Vec {
+    ptr: u64,
+    len: i32,
+    cap: i32,
+}
+
+/// Create an empty vector; no allocation happens until the first push.
+pub fn i32_vec_new() -> I32Vec {
+    I32Vec { ptr: 0, len: 0, cap: 0 }
+}
+
+impl I32Vec {
+    pub fn len(&self) -> i32 {
+        self.len
+    }
+
+    pub fn capacity(&self) -> i32 {
+        self.cap
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Read an element. The index must satisfy `0 <= index < len`.
+    pub fn get(&self, index: i32) -> i32 {
+        ptr_load_i32(self.ptr + (index as u64) * 4)
+    }
+
+    /// Write an element. Returns false for an out-of-range index.
+    pub fn set(&mut self, index: i32, value: i32) -> bool {
+        if index < 0 || index >= self.len {
+            return false;
+        }
+        ptr_store_i32(self.ptr + (index as u64) * 4, value);
+        true
+    }
+
+    /// Append a value, growing the buffer geometrically.
+    pub fn push(&mut self, value: i32) -> bool {
+        if self.len == self.cap {
+            let next = if self.cap == 0 { 4 } else { self.cap * 2 };
+            let resized = realloc(self.ptr, (next as i64) * 4);
+            if resized == 0 {
+                return false;
+            }
+            self.ptr = resized;
+            self.cap = next;
+        }
+        ptr_store_i32(self.ptr + (self.len as u64) * 4, value);
+        self.len = self.len + 1;
+        true
+    }
+
+    /// Remove and return the last value, or 0 when empty.
+    pub fn pop(&mut self) -> i32 {
+        if self.len == 0 {
+            return 0;
+        }
+        self.len = self.len - 1;
+        ptr_load_i32(self.ptr + (self.len as u64) * 4)
+    }
+
+    /// Drop every element while keeping the allocated buffer.
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    /// Release the backing buffer. The value is consumed.
+    pub fn free(self) {
+        if self.ptr != 0 {
+            dealloc(self.ptr);
+        }
+    }
+}
+
+/// A growable FIFO queue of `i32` values.
+pub struct I32Queue {
+    ptr: u64,
+    head: i32,
+    len: i32,
+    cap: i32,
+}
+
+/// Create an empty queue; no allocation happens until the first push.
+pub fn i32_queue_new() -> I32Queue {
+    I32Queue { ptr: 0, head: 0, len: 0, cap: 0 }
+}
+
+impl I32Queue {
+    pub fn len(&self) -> i32 {
+        self.len
+    }
+
+    pub fn capacity(&self) -> i32 {
+        self.cap
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Read the front value without removing it, or 0 when empty.
+    pub fn front(&self) -> i32 {
+        if self.len == 0 {
+            return 0;
+        }
+        ptr_load_i32(self.ptr + (self.head as u64) * 4)
+    }
+
+    /// Append a value. The queue compacts or grows when the tail reaches the
+    /// end of the backing buffer.
+    pub fn push(&mut self, value: i32) -> bool {
+        if self.head + self.len == self.cap {
+            if self.cap == 0 {
+                let fresh = alloc(16);
+                if fresh == 0 {
+                    return false;
+                }
+                self.ptr = fresh;
+                self.cap = 4;
+            } else {
+                let next = self.cap * 2;
+                let fresh = alloc((next as i64) * 4);
+                if fresh == 0 {
+                    return false;
+                }
+                var index = 0;
+                while index < self.len {
+                    let source = self.ptr + ((self.head + index) as u64) * 4;
+                    ptr_store_i32(fresh + (index as u64) * 4, ptr_load_i32(source));
+                    index = index + 1;
+                }
+                dealloc(self.ptr);
+                self.ptr = fresh;
+                self.cap = next;
+                self.head = 0;
+            }
+        }
+        ptr_store_i32(self.ptr + ((self.head + self.len) as u64) * 4, value);
+        self.len = self.len + 1;
+        true
+    }
+
+    /// Remove and return the front value, or 0 when empty.
+    pub fn pop(&mut self) -> i32 {
+        if self.len == 0 {
+            return 0;
+        }
+        let value = ptr_load_i32(self.ptr + (self.head as u64) * 4);
+        self.head = self.head + 1;
+        self.len = self.len - 1;
+        if self.len == 0 {
+            self.head = 0;
+        }
+        value
+    }
+
+    /// Drop every element while keeping the allocated buffer.
+    pub fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+
+    /// Release the backing buffer. The value is consumed.
+    pub fn free(self) {
+        if self.ptr != 0 {
+            dealloc(self.ptr);
+        }
+    }
+}
