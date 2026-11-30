@@ -819,16 +819,6 @@ entry:
         for function in self.resolved.values() {
             collect_function_types(function, &mut queue);
         }
-        for function in self
-            .program
-            .external_function_bodies
-            .values()
-            .chain(self.program.external_method_bodies.values())
-        {
-            if function.generic_params.is_empty() {
-                collect_function_types(function, &mut queue);
-            }
-        }
         for signature in self
             .program
             .externals
@@ -957,27 +947,83 @@ entry:
         Ok(())
     }
 
-    fn async_call_info(&self, module: &str, function: &str) -> Option<Ty> {
-        if let Some(definition) = self.resolved.values().find(|candidate| {
-            candidate.module == module && candidate.name == function && candidate.is_async
-        }) {
-            return Some(definition.ret.clone());
+    fn async_call_target(&self, module: &str, function: &str) -> Option<(String, String, Ty)> {
+        let resolved = self
+            .resolved
+            .values()
+            .find(|candidate| {
+                candidate.module == module && candidate.name == function && candidate.is_async
+            })
+            .or_else(|| {
+                if function.starts_with("imported_") || function.contains("::") {
+                    self.resolved
+                        .values()
+                        .find(|candidate| {
+                            candidate.name == function
+                                && candidate.is_async
+                                && candidate.module != module
+                        })
+                        .or_else(|| {
+                            self.resolved
+                                .values()
+                                .find(|candidate| candidate.name == function && candidate.is_async)
+                        })
+                } else {
+                    None
+                }
+            });
+        if let Some(definition) = resolved {
+            return Some((
+                definition.module.clone(),
+                definition.name.clone(),
+                definition.ret.clone(),
+            ));
         }
-        if let Some(definition) = self
+        let body = self
             .program
             .external_function_bodies
             .values()
             .find(|candidate| {
                 candidate.module == module && candidate.name == function && candidate.is_async
             })
-        {
-            return Some(definition.ret.clone());
+            .or_else(|| {
+                if function.starts_with("imported_") || function.contains("::") {
+                    self.program
+                        .external_function_bodies
+                        .values()
+                        .find(|candidate| {
+                            candidate.name == function
+                                && candidate.is_async
+                                && candidate.module != module
+                        })
+                        .or_else(|| {
+                            self.program
+                                .external_function_bodies
+                                .values()
+                                .find(|candidate| candidate.name == function && candidate.is_async)
+                        })
+                } else {
+                    None
+                }
+            });
+        if let Some(definition) = body {
+            return Some((
+                definition.module.clone(),
+                definition.name.clone(),
+                definition.ret.clone(),
+            ));
         }
         self.program
             .externals
             .get(function)
             .filter(|signature| signature.module == module && signature.is_async)
-            .map(|signature| signature.ret.clone())
+            .map(|signature| {
+                (
+                    signature.module.clone(),
+                    signature.name.clone(),
+                    signature.ret.clone(),
+                )
+            })
     }
 
     fn async_state_type(&self, function: &IrFunction) -> Result<String, CodegenError> {

@@ -320,6 +320,19 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// A read of a Copy field only uses its owner; it does not move it.
+    fn emit_read(&mut self, expr: &TypedExpr) {
+        match &expr.kind {
+            TypedExprKind::Local(id) => {
+                self.emit(NodeKind::Use { local: *id }, expr.span);
+            }
+            TypedExprKind::Field { base, .. } | TypedExprKind::Index { base, .. } => {
+                self.emit_read(base)
+            }
+            _ => self.emit_value(expr),
+        }
+    }
+
     fn emit_value(&mut self, expr: &TypedExpr) {
         match &expr.kind {
             TypedExprKind::Local(id) => {
@@ -389,7 +402,13 @@ impl<'a> Builder<'a> {
             TypedExprKind::Assign { target, value } => {
                 self.emit_assign(target, value, expr.span);
             }
-            TypedExprKind::Field { base, .. } => self.emit_value(base),
+            TypedExprKind::Field { base, .. } => {
+                if self.is_copy(&expr.ty) {
+                    self.emit_read(base);
+                } else {
+                    self.emit_value(base);
+                }
+            }
             TypedExprKind::Index { base, index, .. } => {
                 self.emit_value(base);
                 self.emit_value(index);
