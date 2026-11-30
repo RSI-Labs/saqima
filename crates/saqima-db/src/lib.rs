@@ -155,6 +155,24 @@ pub struct PackageReference {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientModuleRecord {
+    pub client_id: String,
+    pub module: String,
+    pub content_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_hash: Option<String>,
+    pub created_at: Timestamp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleReference {
+    pub module: String,
+    pub clients: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionRecord {
     pub action_key: String,
     pub state: String,
@@ -324,8 +342,8 @@ impl Database {
         )?;
         self.ensure_column("build_actions", "priority", "INTEGER NOT NULL DEFAULT 1")?;
         self.conn.execute(
-            "INSERT INTO schema_meta(key, value) VALUES('schema_version', '6')
-             ON CONFLICT(key) DO UPDATE SET value = '6'",
+            "INSERT INTO schema_meta(key, value) VALUES('schema_version', '7')
+             ON CONFLICT(key) DO UPDATE SET value = '7'",
             [],
         )?;
         Ok(())
@@ -548,6 +566,119 @@ impl Database {
             .map_err(DbError::from)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_client_module(
+        &mut self,
+        client_id: &str,
+        module: &str,
+        content_hash: &str,
+        interface_hash: Option<&str>,
+        binary_hash: Option<&str>,
+        now: Timestamp,
+    ) -> Result<ClientModuleRecord> {
+        if module.trim().is_empty() {
+            return Err(DbError::Invalid(
+                "module name must not be empty".to_string(),
+            ));
+        }
+        for hash in [Some(content_hash), interface_hash, binary_hash]
+            .into_iter()
+            .flatten()
+        {
+            saqima_common::ContentHash::from_hex(hash)
+                .map_err(|error| DbError::Invalid(format!("invalid hash `{hash}`: {error}")))?;
+        }
+        if self.client(client_id)?.is_none() {
+            return Err(DbError::ClientNotFound(client_id.to_string()));
+        }
+        self.conn.execute(
+            "INSERT INTO client_modules(
+                 client_id, module, content_hash, interface_hash, binary_hash, created_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(client_id, module) DO UPDATE SET
+                 content_hash = excluded.content_hash,
+                 interface_hash = excluded.interface_hash,
+                 binary_hash = excluded.binary_hash",
+            params![
+                client_id,
+                module,
+                content_hash,
+                interface_hash,
+                binary_hash,
+                now
+            ],
+        )?;
+        self.client_module(client_id, module)?
+            .ok_or_else(|| DbError::Invalid("module reference was not stored".to_string()))
+    }
+
+    pub fn remove_client_module(&mut self, client_id: &str, module: &str) -> Result<bool> {
+        let removed = self.conn.execute(
+            "DELETE FROM client_modules WHERE client_id = ?1 AND module = ?2",
+            params![client_id, module],
+        )?;
+        Ok(removed > 0)
+    }
+
+    pub fn client_module(
+        &self,
+        client_id: &str,
+        module: &str,
+    ) -> Result<Option<ClientModuleRecord>> {
+        self.conn
+            .query_row(
+                "SELECT client_id, module, content_hash, interface_hash, binary_hash, created_at
+                 FROM client_modules WHERE client_id = ?1 AND module = ?2",
+                params![client_id, module],
+                client_module_from_row,
+            )
+            .optional()
+            .map_err(DbError::from)
+    }
+
+    pub fn client_modules(&self, client_id: &str) -> Result<Vec<ClientModuleRecord>> {
+        let mut statement = self.conn.prepare(
+            "SELECT client_id, module, content_hash, interface_hash, binary_hash, created_at
+             FROM client_modules WHERE client_id = ?1 ORDER BY module",
+        )?;
+        let rows = statement.query_map(params![client_id], client_module_from_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(DbError::from)
+    }
+
+    pub fn module_references(&self) -> Result<Vec<ModuleReference>> {
+        let mut statement = self.conn.prepare(
+            "SELECT module, COUNT(*) FROM client_modules
+             GROUP BY module ORDER BY module",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(ModuleReference {
+                module: row.get(0)?,
+                clients: row.get::<_, i64>(1)? as u64,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(DbError::from)
+    }
+
+    /// Release clients that have stayed suspect past the grace period.
+    pub fn release_suspect_clients(&mut self, now: Timestamp, grace_secs: i64) -> Result<usize> {
+        let cutoff = now - grace_secs;
+        let ids = {
+            let mut statement = self.conn.prepare(
+                "SELECT id FROM clients
+                 WHERE state = 'suspect' AND last_seen < ?1
+                 ORDER BY id",
+            )?;
+            let rows = statement.query_map(params![cutoff], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for id in &ids {
+            self.release_client(id)?;
+        }
+        Ok(ids.len())
+    }
+
     /// Release every root owned by a client. Used when a repo is deleted or a
     /// client is explicitly removed. Client rows are retained for audit.
     pub fn release_client(&mut self, client_id: &str) -> Result<usize> {
@@ -559,6 +690,10 @@ impl Database {
         )?;
         tx.execute(
             "DELETE FROM client_packages WHERE client_id = ?1",
+            params![client_id],
+        )?;
+        tx.execute(
+            "DELETE FROM client_modules WHERE client_id = ?1",
             params![client_id],
         )?;
         tx.execute(
@@ -1499,6 +1634,17 @@ fn client_package_from_row(row: &Row<'_>) -> rusqlite::Result<ClientPackageRecor
     })
 }
 
+fn client_module_from_row(row: &Row<'_>) -> rusqlite::Result<ClientModuleRecord> {
+    Ok(ClientModuleRecord {
+        client_id: row.get(0)?,
+        module: row.get(1)?,
+        content_hash: row.get(2)?,
+        interface_hash: row.get(3)?,
+        binary_hash: row.get(4)?,
+        created_at: row.get(5)?,
+    })
+}
+
 fn artifact_from_row(row: &Row<'_>) -> rusqlite::Result<ArtifactRecord> {
     Ok(ArtifactRecord {
         id: row.get(0)?,
@@ -1544,6 +1690,16 @@ CREATE TABLE IF NOT EXISTS client_packages (
     interface_hash TEXT,
     created_at INTEGER NOT NULL,
     PRIMARY KEY(client_id, name, version)
+);
+
+CREATE TABLE IF NOT EXISTS client_modules (
+    client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+    module TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    interface_hash TEXT,
+    binary_hash TEXT,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(client_id, module)
 );
 
 CREATE TABLE IF NOT EXISTS repos (
@@ -1903,6 +2059,69 @@ mod tests {
         assert!(db
             .add_client_package(&first.id, "x", "1.0.0", "", Some("not-hex"), None, 106)
             .is_err());
+    }
+
+    #[test]
+    fn client_module_references_are_counted_and_released() {
+        let mut db = Database::open_in_memory().unwrap();
+        let first = db
+            .register_client(ClientKind::Native, None, "/repo-a", 100, 60)
+            .unwrap();
+        let second = db
+            .register_client(ClientKind::Native, None, "/repo-b", 101, 60)
+            .unwrap();
+        let content = "22".repeat(32);
+        let interface = "33".repeat(32);
+        db.add_client_module(&first.id, "lib.math", &content, Some(&interface), None, 102)
+            .unwrap();
+        db.add_client_module(&second.id, "lib.math", &content, None, None, 103)
+            .unwrap();
+        let reference = db
+            .module_references()
+            .unwrap()
+            .into_iter()
+            .find(|reference| reference.module == "lib.math")
+            .unwrap();
+        assert_eq!(reference.clients, 2);
+        assert_eq!(db.client_modules(&first.id).unwrap().len(), 1);
+
+        db.release_client(&second.id).unwrap();
+        let reference = db
+            .module_references()
+            .unwrap()
+            .into_iter()
+            .find(|reference| reference.module == "lib.math")
+            .unwrap();
+        assert_eq!(reference.clients, 1);
+        assert!(db.remove_client_module(&first.id, "lib.math").unwrap());
+        assert!(db.module_references().unwrap().is_empty());
+        assert!(db
+            .add_client_module(&first.id, "bad", "not-hex", None, None, 104)
+            .is_err());
+    }
+
+    #[test]
+    fn suspect_clients_are_released_after_grace() {
+        let mut db = Database::open_in_memory().unwrap();
+        let client = db
+            .register_client(ClientKind::Native, None, "/repo", 100, 60)
+            .unwrap();
+        db.add_client_package(
+            &client.id,
+            "math",
+            "1.2.0",
+            "registry+test",
+            None,
+            None,
+            101,
+        )
+        .unwrap();
+        assert_eq!(db.mark_suspect_clients(200, 60).unwrap(), 1);
+        assert_eq!(db.release_suspect_clients(200, 100).unwrap(), 0);
+        assert_eq!(db.client_packages(&client.id).unwrap().len(), 1);
+        assert_eq!(db.release_suspect_clients(200, 0).unwrap(), 1);
+        assert!(db.client_packages(&client.id).unwrap().is_empty());
+        assert_eq!(db.client(&client.id).unwrap().unwrap().state, "offline");
     }
 
     #[test]

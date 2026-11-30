@@ -100,7 +100,7 @@ CREATE TABLE workers (
 );
 ```
 
-`schema_meta` records `schema_version = 6`; opening an earlier database adds the
+`schema_meta` records `schema_version = 7`; opening an earlier database adds the
 new worker/action columns with their conservative defaults.
 
 Indexes cover content hash, artifact state, root artifact/owner/expiry, reverse
@@ -392,6 +392,19 @@ GET    /v1/package-references
 validated; `source_hash`/`interface_hash` are optional. Deleting a client
 removes all of its package references.
 
+### Client module references
+
+```http
+POST   /v1/clients/{id}/modules
+GET    /v1/clients/{id}/modules
+DELETE /v1/clients/{id}/modules/{module}
+GET    /v1/module-references
+```
+
+`POST` body: `{ "module": "lib.math", "content_hash": "blake3-hex",
+"interface_hash": "...", "binary_hash": "..." }`. Hashes are validated.
+Deleting a client removes all module references.
+
 ### Publisher keys
 
 ```http
@@ -408,7 +421,7 @@ publisher/key is rejected with 400.
 ### Reconciliation
 
 ```http
-POST /v1/reconcile
+POST /v1/reconcile     -> {suspect_clients, released_clients, expired_leases, requeued_actions}
 {"suspect_clients":0,"expired_leases":0}
 ```
 

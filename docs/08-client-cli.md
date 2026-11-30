@@ -123,13 +123,17 @@ saq query prune <kind> [--db <db>]
 saq query clear [--db <db>]
 saq server [--bind] [--db] [--cas] [--lease-ttl] [--gc-grace]
                   [--worker-token TOKEN] [--max-actions-per-host N]
-                  [--enforce-pressure]
+                  [--enforce-pressure] [--suspect-grace SECS]
 saq client register [--server] [--path] [--kind] [--endpoint]
 saq client heartbeat [--server] [--client-id]
 saq client package-add --client-id ID --package NAME --version V
                        [--source S] [--source-hash H] [--interface-hash H]
 saq client package-remove --client-id ID --package NAME --version V
 saq client package-list [--client-id ID] [--json]
+saq client module-add --client-id ID --module NAME --content-hash H
+                       [--interface-hash H] [--binary-hash H]
+saq client module-remove --client-id ID --module NAME
+saq client module-list [--client-id ID] [--json]
 saq registry [--index registry.toml] [--bind 127.0.0.1:7879]
                   [--allow-unsigned-packages] [--no-pin-first-use]
                   [--pin PUBLISHER=KEY]... [--revoke-publisher NAME]...

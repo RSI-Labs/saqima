@@ -18,9 +18,9 @@ use saqima_common::{
     hash_bytes, ActionPriority, ActionRequirements, ContentHash, WorkerPressure, WorkerResources,
 };
 use saqima_db::{
-    now_unix, ActionRecord, ArtifactRecord, ClaimReport, ClientKind, ClientPackageRecord,
-    ClientRecord, Database, GcReport, PackageReference, QueueOutcome, RootKind, Stats,
-    WorkerRecord,
+    now_unix, ActionRecord, ArtifactRecord, ClaimReport, ClientKind, ClientModuleRecord,
+    ClientPackageRecord, ClientRecord, Database, GcReport, ModuleReference, PackageReference,
+    QueueOutcome, RootKind, Stats, WorkerRecord,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -43,6 +43,8 @@ pub struct ServerConfig {
     pub max_actions_per_host: Option<u32>,
     /// Whether live load/memory pressure blocks claims.
     pub enforce_pressure: bool,
+    /// Grace after a client becomes suspect before its references are released.
+    pub suspect_grace_secs: i64,
 }
 
 impl Default for ServerConfig {
@@ -59,6 +61,7 @@ impl Default for ServerConfig {
             worker_token: None,
             max_actions_per_host: None,
             enforce_pressure: false,
+            suspect_grace_secs: 300,
         }
     }
 }
@@ -108,6 +111,15 @@ pub fn router(state: AppState) -> Router {
             delete(remove_client_package),
         )
         .route("/v1/package-references", get(package_references))
+        .route(
+            "/v1/clients/{id}/modules",
+            get(list_client_modules).post(add_client_module),
+        )
+        .route(
+            "/v1/clients/{id}/modules/{module}",
+            delete(remove_client_module),
+        )
+        .route("/v1/module-references", get(module_references))
         .route("/v1/clients/{id}", delete(remove_client))
         .route("/v1/artifacts/by-action/{key}", get(artifact_by_action))
         .route("/v1/artifacts/{hash}", put(put_artifact).get(get_artifact))
@@ -347,6 +359,16 @@ pub struct AddClientPackageRequest {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct AddClientModuleRequest {
+    pub module: String,
+    pub content_hash: String,
+    #[serde(default)]
+    pub interface_hash: Option<String>,
+    #[serde(default)]
+    pub binary_hash: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct StartActionRequest {
     pub worker_id: String,
 }
@@ -424,6 +446,7 @@ fn default_success() -> bool {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ReconcileResponse {
     pub suspect_clients: usize,
+    pub released_clients: usize,
     pub expired_leases: usize,
     pub requeued_actions: usize,
 }
@@ -948,6 +971,70 @@ async fn complete_action(
     Ok(Json(action))
 }
 
+async fn add_client_module(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(request): Json<AddClientModuleRequest>,
+) -> Result<(StatusCode, Json<ClientModuleRecord>), ApiError> {
+    if request.module.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_module",
+            "module name must not be empty",
+        ));
+    }
+    for hash in [
+        Some(request.content_hash.as_str()),
+        request.interface_hash.as_deref(),
+        request.binary_hash.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        ContentHash::from_hex(hash)
+            .map_err(|error| ApiError::bad_request("invalid_hash", error.to_string()))?;
+    }
+    let mut db = lock_db(&state)?;
+    let record = db.add_client_module(
+        &id,
+        &request.module,
+        &request.content_hash,
+        request.interface_hash.as_deref(),
+        request.binary_hash.as_deref(),
+        now_unix(),
+    )?;
+    Ok((StatusCode::CREATED, Json(record)))
+}
+
+async fn list_client_modules(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<ClientModuleRecord>>, ApiError> {
+    let db = lock_db(&state)?;
+    if db.client(&id)?.is_none() {
+        return Err(ApiError::not_found(
+            "client_not_found",
+            format!("client `{id}`"),
+        ));
+    }
+    Ok(Json(db.client_modules(&id)?))
+}
+
+async fn remove_client_module(
+    State(state): State<AppState>,
+    Path((id, module)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let mut db = lock_db(&state)?;
+    let removed = db.remove_client_module(&id, &module)?;
+    Ok(Json(serde_json::json!({ "removed": removed })))
+}
+
+async fn module_references(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<ModuleReference>>, ApiError> {
+    let db = lock_db(&state)?;
+    Ok(Json(db.module_references()?))
+}
+
 async fn add_client_package(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1182,10 +1269,12 @@ async fn reconcile(State(state): State<AppState>) -> Result<Json<ReconcileRespon
     let now = now_unix();
     let mut db = lock_db(&state)?;
     let suspect_clients = db.mark_suspect_clients(now, state.config.lease_ttl_secs)?;
+    let released_clients = db.release_suspect_clients(now, state.config.suspect_grace_secs)?;
     let expired_leases = db.expire_leases(now)?;
     let requeued_actions = db.requeue_expired_actions(now)?;
     Ok(Json(ReconcileResponse {
         suspect_clients,
+        released_clients,
         expired_leases,
         requeued_actions,
     }))
@@ -1256,6 +1345,7 @@ mod tests {
             worker_token: None,
             max_actions_per_host: None,
             enforce_pressure: false,
+            suspect_grace_secs: 300,
         };
         let state = AppState::new(config).unwrap();
         (dir, state)
@@ -2235,6 +2325,82 @@ mod tests {
             .await
             .unwrap();
         let references: Vec<PackageReference> = body_json(response).await;
+        assert!(references.is_empty());
+    }
+
+    #[tokio::test]
+    async fn client_module_references_are_reported_and_released() {
+        let (_dir, state) = test_state();
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/clients")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"kind":"native","root_path":"/repo"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let registered: RegisterClientResponse = body_json(response).await;
+        let body = r#"{"module":"lib.math","content_hash":"2222222222222222222222222222222222222222222222222222222222222222","interface_hash":"3333333333333333333333333333333333333333333333333333333333333333"}"#;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/clients/{}/modules", registered.client_id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let record: ClientModuleRecord = body_json(response).await;
+        assert_eq!(record.module, "lib.math");
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/module-references")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let references: Vec<ModuleReference> = body_json(response).await;
+        assert_eq!(references[0].clients, 1);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!(
+                        "/v1/clients/{}/modules/lib.math",
+                        registered.client_id
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let removed: serde_json::Value = body_json(response).await;
+        assert_eq!(removed["removed"], true);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/module-references")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let references: Vec<ModuleReference> = body_json(response).await;
         assert!(references.is_empty());
     }
 

@@ -195,6 +195,10 @@ POST   /v1/clients/{id}/packages              {name,version,source?,source_hash?
 GET    /v1/clients/{id}/packages
 DELETE /v1/clients/{id}/packages/{name}/{version}
 GET    /v1/package-references                 [{name,version,clients}]
+POST   /v1/clients/{id}/modules               {module,content_hash?,interface_hash?,binary_hash?}
+GET    /v1/clients/{id}/modules
+DELETE /v1/clients/{id}/modules/{module}
+GET    /v1/module-references                  [{module,clients}]
 ```
 
 - The manager stores one row per `(client, name, version)` with optional
@@ -203,8 +207,14 @@ GET    /v1/package-references                 [{name,version,clients}]
 - Removing a reference is explicit; deleting/releasing a client removes all of
   its package rows together with its lease and pin roots. A pin owned by that
   client therefore disappears automatically.
-- Package references are metadata only: they do not yet trigger source/binary
-  fetching or package-level GC.
+- `POST /v1/reconcile` marks clients whose last heartbeat is older than the
+  lease TTL as `suspect`, then releases clients that remain suspect past
+  `--suspect-grace` (default 300 s): package rows, pins/roots and leases are
+  removed and the client becomes `offline`.
+- Module references store the module name plus content/interface/binary hashes
+  and aggregate clients per module.
+- Package/module references are metadata only: they do not yet trigger
+  source/binary fetching or package-level GC.
 
 ## Scheduler
 

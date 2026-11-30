@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 571
+total tests: 574
 ```
 
 Coverage includes:
@@ -3650,7 +3650,7 @@ running 2 tests
 test result: ok. 2 passed
 
 $ cargo test --workspace --quiet
-tests=571
+tests=574
 ```
 
 `old-trait-lib.smi.json` (producer `0.0.9`) declares `Point`, trait `Show`
@@ -4013,10 +4013,20 @@ running 17 tests
 test result: ok. 17 passed
 ```
 
+Module references use `POST/GET/DELETE /v1/clients/{id}/modules` with
+`content_hash`/`interface_hash`/`binary_hash`; `GET /v1/module-references`
+aggregates clients per module. A second pass releases clients that stay suspect
+past `--suspect-grace`:
+package rows, pins/roots and leases are removed and the client becomes
+`offline`. Coverage includes `suspect_clients_are_released_after_grace`.
+
 Coverage:
 
 - `client_package_references_are_counted_and_released`
 - `client_package_references_are_reported_and_released`
+- `suspect_clients_are_released_after_grace`
+- `client_module_references_are_counted_and_released`
+- `client_module_references_are_reported_and_released`
 
 The server test registers a client, adds a package, checks aggregate usage,
 rejects a bad hash, removes the reference, re-adds it, deletes the client, and
@@ -4155,7 +4165,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 27 workspace crates
-~58,500 lines of Rust
+~58,900 lines of Rust
 ```
 
 ## 7. What this does not prove

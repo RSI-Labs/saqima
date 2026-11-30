@@ -12,7 +12,10 @@ use saqima_cas::{CasError, ContentAddressedStore};
 use saqima_common::{
     ActionPriority, ActionRequirements, ContentHash, WorkerPressure, WorkerResources,
 };
-use saqima_db::{ActionRecord, ClaimReport, ClientKind, ClientPackageRecord, PackageReference};
+use saqima_db::{
+    ActionRecord, ClaimReport, ClientKind, ClientModuleRecord, ClientPackageRecord,
+    ModuleReference, PackageReference,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -378,6 +381,42 @@ impl HttpGlobalManager {
 
     pub fn package_references(&self) -> Result<Vec<PackageReference>, ClientError> {
         let response = ureq::get(&self.url("/v1/package-references")).call()?;
+        Ok(response.into_json()?)
+    }
+
+    pub fn add_client_module(
+        &self,
+        client_id: &str,
+        module: &str,
+        content_hash: &str,
+        interface_hash: Option<&str>,
+        binary_hash: Option<&str>,
+    ) -> Result<ClientModuleRecord, ClientError> {
+        let payload = serde_json::json!({
+            "module": module,
+            "content_hash": content_hash,
+            "interface_hash": interface_hash,
+            "binary_hash": binary_hash,
+        });
+        let response = ureq::post(&self.url(&format!("/v1/clients/{client_id}/modules")))
+            .send_json(payload)?;
+        Ok(response.into_json()?)
+    }
+
+    pub fn remove_client_module(&self, client_id: &str, module: &str) -> Result<bool, ClientError> {
+        let response =
+            ureq::delete(&self.url(&format!("/v1/clients/{client_id}/modules/{module}"))).call()?;
+        let value: serde_json::Value = response.into_json()?;
+        Ok(value["removed"].as_bool().unwrap_or(false))
+    }
+
+    pub fn client_modules(&self, client_id: &str) -> Result<Vec<ClientModuleRecord>, ClientError> {
+        let response = ureq::get(&self.url(&format!("/v1/clients/{client_id}/modules"))).call()?;
+        Ok(response.into_json()?)
+    }
+
+    pub fn module_references(&self) -> Result<Vec<ModuleReference>, ClientError> {
+        let response = ureq::get(&self.url("/v1/module-references")).call()?;
         Ok(response.into_json()?)
     }
 }

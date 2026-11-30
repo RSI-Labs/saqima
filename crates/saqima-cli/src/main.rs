@@ -315,6 +315,9 @@ enum Command {
         /// Let live load/memory pressure block worker claims.
         #[arg(long)]
         enforce_pressure: bool,
+        /// Grace before suspect clients lose their references.
+        #[arg(long, default_value_t = 300)]
+        suspect_grace: i64,
     },
     /// Register as a remote compiling worker and execute claimed actions.
     Worker {
@@ -510,6 +513,39 @@ enum ClientCommand {
         package: String,
         #[arg(long)]
         version: String,
+    },
+    /// Report a module reference for a client.
+    ModuleAdd {
+        #[arg(long, default_value = "http://127.0.0.1:7878")]
+        server: String,
+        #[arg(long)]
+        client_id: String,
+        #[arg(long)]
+        module: String,
+        #[arg(long)]
+        content_hash: String,
+        #[arg(long)]
+        interface_hash: Option<String>,
+        #[arg(long)]
+        binary_hash: Option<String>,
+    },
+    /// Remove a module reference report.
+    ModuleRemove {
+        #[arg(long, default_value = "http://127.0.0.1:7878")]
+        server: String,
+        #[arg(long)]
+        client_id: String,
+        #[arg(long)]
+        module: String,
+    },
+    /// List module reference reports.
+    ModuleList {
+        #[arg(long, default_value = "http://127.0.0.1:7878")]
+        server: String,
+        #[arg(long)]
+        client_id: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
     /// List package dependency reports.
     PackageList {
@@ -868,6 +904,7 @@ async fn main() -> Result<()> {
             worker_token,
             max_actions_per_host,
             enforce_pressure,
+            suspect_grace,
         } => {
             init_tracing();
             let config = ServerConfig {
@@ -879,6 +916,7 @@ async fn main() -> Result<()> {
                 worker_token,
                 max_actions_per_host,
                 enforce_pressure,
+                suspect_grace_secs: suspect_grace,
                 ..ServerConfig::default()
             };
             saqima_server::run(config).await
@@ -2379,6 +2417,68 @@ fn run_client(command: ClientCommand) -> Result<()> {
             let manager = HttpGlobalManager::new(server);
             let removed = manager.remove_client_package(&client_id, &package, &version)?;
             println!("removed: {removed}");
+        }
+        ClientCommand::ModuleAdd {
+            server,
+            client_id,
+            module,
+            content_hash,
+            interface_hash,
+            binary_hash,
+        } => {
+            let manager = HttpGlobalManager::new(server);
+            let record = manager.add_client_module(
+                &client_id,
+                &module,
+                &content_hash,
+                interface_hash.as_deref(),
+                binary_hash.as_deref(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&record)?);
+        }
+        ClientCommand::ModuleRemove {
+            server,
+            client_id,
+            module,
+        } => {
+            let manager = HttpGlobalManager::new(server);
+            let removed = manager.remove_client_module(&client_id, &module)?;
+            println!("removed: {removed}");
+        }
+        ClientCommand::ModuleList {
+            server,
+            client_id,
+            json,
+        } => {
+            let manager = HttpGlobalManager::new(server);
+            match client_id {
+                Some(client_id) => {
+                    let modules = manager.client_modules(&client_id)?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&modules)?);
+                    } else {
+                        for module in modules {
+                            println!(
+                                "{} content_hash={} interface_hash={:?} binary_hash={:?}",
+                                module.module,
+                                module.content_hash,
+                                module.interface_hash,
+                                module.binary_hash
+                            );
+                        }
+                    }
+                }
+                None => {
+                    let references = manager.module_references()?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&references)?);
+                    } else {
+                        for reference in references {
+                            println!("{} clients={}", reference.module, reference.clients);
+                        }
+                    }
+                }
+            }
         }
         ClientCommand::PackageList {
             server,
