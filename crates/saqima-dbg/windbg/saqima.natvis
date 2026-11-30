@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<AutoVisualizer xmlns="http://schemas.microsoft.com/vstudio/debugger/natvis/2010">
+  <Type Name="async.*">
+    <DisplayString>Saqima async state={state} flags={flags}</DisplayString>
+    <Expand>
+      <Item Name="state">state</Item>
+      <Item Name="flags">flags</Item>
+      <Item Name="result" Optional="true">result</Item>
+      <Item Name="child0" Optional="true">child0</Item>
+      <Item Name="child1" Optional="true">child1</Item>
+      <Item Name="child2" Optional="true">child2</Item>
+      <Item Name="child3" Optional="true">child3</Item>
+      <Item Name="child4" Optional="true">child4</Item>
+      <Item Name="child5" Optional="true">child5</Item>
+      <Item Name="child6" Optional="true">child6</Item>
+      <Item Name="child7" Optional="true">child7</Item>
+    </Expand>
+  </Type>
+
+  <Type Name="saq_process">
+    <DisplayString>Saqima process pid={pid} {exited ? "exited" : "running"} status={status} signal={term_signal}</DisplayString>
+    <Expand>
+      <Item Name="pid">pid</Item>
+      <Item Name="state">{exited ? "exited" : "running"}</Item>
+      <Item Name="status">status</Item>
+      <Item Name="termination signal">term_signal</Item>
+      <Item Name="stdin fd">stdin_fd</Item>
+      <Item Name="stdout fd">stdout_fd</Item>
+      <Item Name="references">refs</Item>
+      <Item Name="user freed">user_freed</Item>
+    </Expand>
+  </Type>
+
+  <Type Name="Child">
+    <DisplayString>Saqima process handle 0x{ptr,x}</DisplayString>
+    <Expand>
+      <Item Name="handle">ptr</Item>
+    </Expand>
+  </Type>
+</AutoVisualizer>

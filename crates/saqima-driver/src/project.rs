@@ -2746,6 +2746,66 @@ mod tests {
     }
 
     #[test]
+    fn builds_and_runs_cross_module_scope_await_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn child(flag: MutexI32) {
+                flag.set(1);
+                var i = 0;
+                while i < 1000 {
+                    await yield_now();
+                    i = i + 1;
+                }
+                flag.set(2);
+            }
+
+            async fn parent(ready: MutexI32, flag: MutexI32) -> i32 {
+                scope {
+                    let _task = spawn(child(flag));
+                    ready.set(1);
+                    await yield_now();
+                    0
+                }
+            }
+
+            fn main() -> i32 {
+                let ready = mutex_i32(0);
+                let flag = mutex_i32(0);
+                let task = spawn(parent(ready, flag));
+                while ready.get() == 0 {
+                }
+                while flag.get() == 0 {
+                }
+                cancel(task);
+                var spin = 0;
+                while spin < 5000000 {
+                    spin = spin + 1;
+                }
+                let ok = flag.get() == 1;
+                flag.free();
+                ready.free();
+                if ok { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
     fn builds_and_runs_cross_module_scope_join() {
         let dir = tempfile::tempdir().unwrap();
         let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2764,6 +2824,7 @@ mod tests {
             async fn parent(m: MutexI32) -> i32 {
                 scope {
                     let task = spawn(increment(m));
+                    await yield_now();
                     0
                 }
             }

@@ -4244,6 +4244,65 @@ fn scope_cancels_child_on_parent_cancel() {
  flag.free();
 }
 
+async fn scope_await_join_task(m: MutexI32) -> i32 {
+ scope {
+  let _task = spawn(scope_increment_task(m));
+  await yield_now();
+  0
+ }
+}
+
+#[test]
+fn scope_await_joins_spawned_tasks() {
+ let m = mutex_i32(0);
+ let parent = spawn(scope_await_join_task(m));
+ var value = -1;
+ while value < 0 {
+  value = task_try_result_i32(&parent) as i32;
+ }
+ assert_eq_i32(value, 0);
+ assert_eq_i32(m.get(), 10);
+ m.free();
+}
+
+async fn scope_await_child(flag: MutexI32) {
+ flag.set(1);
+ var i = 0;
+ while i < 1000 {
+  await yield_now();
+  i = i + 1;
+ }
+ flag.set(2);
+}
+
+async fn scope_await_parent(ready: MutexI32, flag: MutexI32) -> i32 {
+ scope {
+  let _task = spawn(scope_await_child(flag));
+  ready.set(1);
+  await yield_now();
+  0
+ }
+}
+
+#[test]
+fn scope_cancels_child_while_parent_suspended() {
+ let ready = mutex_i32(0);
+ let flag = mutex_i32(0);
+ let parent = spawn(scope_await_parent(ready, flag));
+ while ready.get() == 0 {
+ }
+ while flag.get() == 0 {
+ }
+ cancel(parent);
+ var spin = 0;
+ while spin < 5000000 {
+  spin = spin + 1;
+ }
+ assert_eq_i32(flag.get(), 1);
+ flag.free();
+ ready.free();
+}
+
 #[test]
 async fn mutex_i32_concurrent() {
  let m = mutex_i32(0);

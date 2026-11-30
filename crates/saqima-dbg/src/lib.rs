@@ -12,6 +12,9 @@ use saqima_driver::{debug_map_from_program, Compiler, Project};
 use thiserror::Error;
 
 pub const LLDB_SCRIPT: &str = include_str!("../lldb/saqima.py");
+pub const WINDBG_SCRIPT: &str = include_str!("../windbg/saqima.js");
+pub const WINDBG_NATVIS: &str = include_str!("../windbg/saqima.natvis");
+pub const WINDBG_README: &str = include_str!("../windbg/README.md");
 
 #[derive(Debug, Error)]
 pub enum DbgError {
@@ -328,6 +331,58 @@ mod tests {
             .lldb_args()
             .iter()
             .any(|arg| arg.contains("breakpoint set -n saq_demo_add")));
+    }
+
+    fn balanced(text: &str, open: char, close: char) -> bool {
+        let mut depth = 0i32;
+        for ch in text.chars() {
+            if ch == open {
+                depth += 1;
+            } else if ch == close {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+        }
+        depth == 0
+    }
+
+    #[test]
+    fn windbg_assets_cover_async_state_and_process_handles() {
+        for needle in [
+            "initializeScript",
+            "host.functionAlias",
+            "__saqima_deref",
+            "__saqima_state",
+            "__saqima_process",
+            "saq_process",
+            r#""child" + index"#,
+            "term_signal",
+            "user_freed",
+        ] {
+            assert!(WINDBG_SCRIPT.contains(needle), "missing `{needle}`");
+        }
+        assert!(balanced(WINDBG_SCRIPT, '{', '}'));
+        assert!(balanced(WINDBG_SCRIPT, '(', ')'));
+        assert_eq!(WINDBG_SCRIPT.matches('"').count() % 2, 0);
+
+        for needle in [
+            "<AutoVisualizer",
+            "async.*",
+            "saq_process",
+            "<DisplayString>",
+            "term_signal",
+            "Optional=\"true\"",
+        ] {
+            assert!(WINDBG_NATVIS.contains(needle), "missing `{needle}`");
+        }
+        assert!(balanced(WINDBG_NATVIS, '<', '>'));
+        assert!(WINDBG_NATVIS.contains("</AutoVisualizer>"));
+
+        for needle in [".scriptload", ".natvis", "!saqima_state", "!saqima_process"] {
+            assert!(WINDBG_README.contains(needle), "missing `{needle}`");
+        }
     }
 
     #[test]

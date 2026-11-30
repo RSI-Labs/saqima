@@ -1252,8 +1252,7 @@ entry:
                 definition.ret.clone(),
             ));
         }
-        let result = self
-            .program
+        self.program
             .externals
             .get(function)
             .filter(|signature| signature.module == module && signature.is_async)
@@ -1263,18 +1262,7 @@ entry:
                     signature.name.clone(),
                     signature.ret.clone(),
                 )
-            });
-        if std::env::var("SAQ_DEBUG_AWAIT").is_ok() && function.contains("acquire") {
-            eprintln!(
-                "async_call_target module={module} function={function} result={result:?} resolved_names={:?}",
-                self.resolved
-                    .values()
-                    .filter(|candidate| candidate.name.contains("Semaphore"))
-                    .map(|candidate| (candidate.module.clone(), candidate.name.clone(), candidate.is_async))
-                    .collect::<Vec<_>>()
-            );
-        }
-        result
+            })
     }
 
     fn async_state_type(&self, function: &IrFunction) -> Result<String, CodegenError> {
@@ -1835,9 +1823,6 @@ entry:
         base: &str,
         state_ty: &str,
     ) -> Result<(), CodegenError> {
-        if std::env::var("SAQ_DEBUG_IR").is_ok() {
-            eprintln!("ASYNC BODY {}: {:#?}", function.name, function.body);
-        }
         let sites = count_async_awaits(&function.body);
         let flags_index =
             1 + function.locals.len() + usize::from(!matches!(function.ret, Ty::Unit | Ty::Never));
@@ -2317,7 +2302,22 @@ entry:
             }
         }
 
-        Ok(Some(self.gen_expr(inner)?))
+        let value = self.gen_expr(inner)?;
+        // An `await` that cannot be lowered to a state-machine suspension
+        // (for example an imported async method whose body is not visible)
+        // still consumes its site; define the resume label as a fallthrough so
+        // the state dispatch stays well-formed.
+        let site = ctx.next_site + 1;
+        if site <= ctx.resume_labels.len() {
+            ctx.next_site += 1;
+            let poll = ctx.poll_labels[site - 1].clone();
+            let resume = ctx.resume_labels[site - 1].clone();
+            self.out.push_str(&format!(
+                "  br label %{poll}\n{poll}:\n  br label %{resume}\n{resume}:\n"
+            ));
+            self.terminated = false;
+        }
+        Ok(Some(value))
     }
 
     fn gen_spawn_task(&mut self, call: &IrExpr, result_ty: &Ty) -> Result<Value, CodegenError> {
@@ -11908,6 +11908,50 @@ fn main() -> i32 {
             ),
             "{stdout:?}"
         );
+    }
+
+    #[test]
+    fn structured_scope_await_and_mid_suspension_cancel() {
+        let (code, _) = run(r#"
+            module demo;
+            async fn child(flag: u64) -> i32 {
+                mutex_i32_set(flag, 1);
+                var i = 0;
+                while i < 1000 {
+                    await yield_now();
+                    i = i + 1;
+                }
+                mutex_i32_set(flag, 2);
+                0
+            }
+            async fn work(ready: u64, flag: u64) -> i32 {
+                scope {
+                    let _task = spawn(child(flag));
+                    mutex_i32_set(ready, 1);
+                    await yield_now();
+                    0
+                }
+            }
+            fn main() -> i32 {
+                let ready = mutex_i32_new(0);
+                let flag = mutex_i32_new(0);
+                let task = spawn(work(ready, flag));
+                while mutex_i32_get(ready) == 0 {
+                }
+                while mutex_i32_get(flag) == 0 {
+                }
+                cancel(task);
+                var spin = 0;
+                while spin < 5000000 {
+                    spin = spin + 1;
+                }
+                let value = mutex_i32_get(flag);
+                mutex_i32_free(flag);
+                mutex_i32_free(ready);
+                value
+            }
+            "#);
+        assert_eq!(code, 1);
     }
 
     #[test]

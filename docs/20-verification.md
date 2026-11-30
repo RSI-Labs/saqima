@@ -2383,8 +2383,8 @@ source paths are not remapped; async helper prologues map to the function line,
 so stepping from a helper breakpoint may require `next` before locals are
 visible; the `saqima-state` command shows state/flags/result/child pointers but
 not a decoded cancellation token or await source location; PDB/split-DWARF
-containers are implemented and platform-validated; WinDbg pretty-printer
-scripts are not; the final static link still
+containers are implemented and platform-validated; WinDbg NatVis/JS helpers are
+provided (execution requires a Windows target); the final static link still
 reads module objects/bundles.
 
 ## 4ad. ThinLTO
@@ -5018,3 +5018,44 @@ migrate between executor workers; stderr is inherited rather than piped;
 environment/cwd/argv-vector APIs and a compile-time `Process` effect check are
 not implemented.
 
+
+## 4bg. WinDbg async/process pretty printers
+
+`crates/saqima-dbg/windbg/` contains:
+
+- `saqima.natvis`: `async.*` state/flags/result/children, `Child` handle and
+  `saq_process` pid/state/status/signal/refs summaries;
+- `saqima.js`: `!saqima_state <task>` and `!saqima_process <child-or-handle>`
+  function aliases;
+- `README.md`: `.natvis`/`.scriptload` loading and usage.
+
+```text
+0:000> .scriptload C:\saqima\crates\saqima-dbg\windbg\saqima.js
+0:000> !saqima_state task
+Saqima async state=2 flags=1 result=0 children=[0x...]
+0:000> !saqima_process child
+Saqima process pid=8124 state=running status=0 signal=0 refs=1 user_freed=0
+```
+
+### Evidence
+
+```text
+$ cargo test -p saqima-dbg --quiet windbg
+running 1 test
+.
+test result: ok. 1 passed
+
+$ node --check crates/saqima-dbg/windbg/saqima.js
+node_check=0
+
+$ python3 -c "import xml.etree.ElementTree as ET; ET.parse('crates/saqima-dbg/windbg/saqima.natvis')"
+natvis_xml=ok
+```
+
+The Rust test checks the JS aliases and fields, balanced delimiters/strings,
+NatVis types and optional children, and README commands. Actual WinDbg execution
+requires a Windows target with `--debug-format pdb`.
+
+Limitations: the process summary requires the runtime `saq_process` type from a
+PDB build; `Child` member metadata is shallow, so pass a raw handle if the
+wrapper cannot be inspected.

@@ -305,8 +305,10 @@ Current debug information:
 - source mapping is statement-level for normal functions and await-level for
   async poll bodies; sub-expression locations within one statement share the
   statement line;
-- PDB/split-DWARF containers are codegen options; WinDbg pretty-printer scripts
-  are not implemented.
+- PDB/split-DWARF containers are codegen options;
+- WinDbg support is provided by `crates/saqima-dbg/windbg/saqima.natvis`
+  (automatic `async.*`, `Child` and `saq_process` summaries) and
+  `saqima.js` (`!saqima_state`, `!saqima_process`).
 
 ## Agent interface
 
