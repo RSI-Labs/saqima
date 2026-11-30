@@ -570,6 +570,13 @@ struct Emitter<'a> {
     sync_drop_locals: Option<Vec<(LocalId, Ty)>>,
     sync_initialized: Option<BTreeSet<LocalId>>,
     sync_moved: Option<BTreeSet<LocalId>>,
+    debug_subprogram: Option<usize>,
+    debug_statement_lines: Vec<u32>,
+    debug_await_lines: Vec<u32>,
+    debug_statement_cursor: usize,
+    debug_await_cursor: usize,
+    debug_locations: BTreeMap<(usize, u32), usize>,
+    debug_async: bool,
 }
 
 impl<'a> Emitter<'a> {
@@ -606,6 +613,13 @@ impl<'a> Emitter<'a> {
             sync_drop_locals: None,
             sync_initialized: None,
             sync_moved: None,
+            debug_subprogram: None,
+            debug_statement_lines: Vec::new(),
+            debug_await_lines: Vec::new(),
+            debug_statement_cursor: 0,
+            debug_await_cursor: 0,
+            debug_locations: BTreeMap::new(),
+            debug_async: false,
         }
     }
 
@@ -855,7 +869,7 @@ entry:
              declare i32 @saq_executor_workers()\n\
              declare i32 @saq_executor_pending()\n\
              declare i32 @saq_executor_dropped()\n\
-             declare i32 @saq_executor_shutdown()\ndeclare ptr @saq_scope_begin()\ndeclare void @saq_scope_add(ptr, ptr)\ndeclare void @saq_scope_end(ptr)\n\
+             declare i32 @saq_executor_shutdown()\ndeclare ptr @saq_scope_begin()\ndeclare void @saq_scope_add(ptr, ptr)\ndeclare void @saq_scope_cancel(ptr)\ndeclare void @saq_scope_end(ptr)\n\
              declare i64 @saq_process_spawn(ptr, ptr)\n\
              declare i32 @saq_process_pid(i64)\n\
              declare i32 @saq_process_try_read_line(i64)\n\
@@ -1806,6 +1820,8 @@ entry:
             .as_ref()
             .map(|(subprogram, _, _)| format!(" !dbg !{subprogram}"))
             .unwrap_or_default();
+        let debug_subprogram = debug.as_ref().map(|(subprogram, _, _)| *subprogram);
+        self.begin_debug_lines(&function.name, true, debug_subprogram);
         let start = self.out.len();
         self.out.push_str(&format!(
             "define i32 @{base}_poll(ptr %task){dbg} {{\nentry:\n"
@@ -1921,6 +1937,8 @@ entry:
             if self.terminated {
                 break;
             }
+            let debug_start = self.out.len();
+            let debug_line = self.next_async_statement_line();
             match stmt {
                 IrStmt::Let { local, init, .. } => {
                     if let Some(init) = init {
@@ -2014,6 +2032,7 @@ entry:
                     ));
                 }
             }
+            self.attach_statement_debug(debug_start, debug_line);
         }
         if self.terminated {
             return Ok(());
@@ -2040,6 +2059,22 @@ entry:
     }
 
     fn emit_async_await(
+        &mut self,
+        inner: &IrExpr,
+        ctx: &mut AsyncCtx,
+    ) -> Result<Option<Value>, CodegenError> {
+        let debug_start = self.out.len();
+        let debug_line = if matches!(inner.ty, Ty::Task(_)) {
+            None
+        } else {
+            self.next_await_line()
+        };
+        let result = self.emit_async_await_inner(inner, ctx);
+        self.attach_statement_debug(debug_start, debug_line);
+        result
+    }
+
+    fn emit_async_await_inner(
         &mut self,
         inner: &IrExpr,
         ctx: &mut AsyncCtx,
@@ -2271,6 +2306,105 @@ entry:
         id
     }
 
+    fn begin_debug_lines(
+        &mut self,
+        function_name: &str,
+        is_async: bool,
+        subprogram: Option<usize>,
+    ) {
+        self.debug_subprogram = subprogram;
+        self.debug_async = is_async;
+        self.debug_statement_cursor = 0;
+        self.debug_await_cursor = 0;
+        self.debug_statement_lines = self
+            .options
+            .debug_map
+            .as_ref()
+            .and_then(|map| map.statements.get(function_name))
+            .cloned()
+            .unwrap_or_default();
+        self.debug_await_lines = self
+            .options
+            .debug_map
+            .as_ref()
+            .and_then(|map| map.awaits.get(function_name))
+            .cloned()
+            .unwrap_or_default();
+    }
+
+    fn next_statement_line(&mut self) -> Option<u32> {
+        if self.debug_async {
+            return None;
+        }
+        let line = self
+            .debug_statement_lines
+            .get(self.debug_statement_cursor)
+            .copied();
+        self.debug_statement_cursor += 1;
+        line
+    }
+
+    fn next_async_statement_line(&mut self) -> Option<u32> {
+        if !self.debug_async {
+            return None;
+        }
+        let line = self
+            .debug_statement_lines
+            .get(self.debug_statement_cursor)
+            .copied();
+        self.debug_statement_cursor += 1;
+        line
+    }
+
+    fn next_await_line(&mut self) -> Option<u32> {
+        let line = self.debug_await_lines.get(self.debug_await_cursor).copied();
+        self.debug_await_cursor += 1;
+        line
+    }
+
+    fn debug_location(&mut self, line: u32) -> Option<usize> {
+        let subprogram = self.debug_subprogram?;
+        if let Some(id) = self.debug_locations.get(&(subprogram, line)) {
+            return Some(*id);
+        }
+        let id = self.new_metadata(format!(
+            "!DILocation(line: {line}, column: 0, scope: !{subprogram})"
+        ));
+        self.debug_locations.insert((subprogram, line), id);
+        Some(id)
+    }
+
+    fn attach_statement_debug(&mut self, start: usize, line: Option<u32>) {
+        let Some(location) = line.and_then(|line| self.debug_location(line)) else {
+            return;
+        };
+        self.attach_debug_range(start, location);
+    }
+
+    fn attach_debug_range(&mut self, start: usize, location: usize) {
+        let text = self.out[start..].to_string();
+        let mut updated = String::with_capacity(text.len());
+        for line in text.split_inclusive('\n') {
+            let trimmed = line.trim();
+            let instruction = line.starts_with("  ")
+                && !trimmed.starts_with('#')
+                && !trimmed.starts_with('}')
+                && !trimmed.starts_with(';')
+                && !trimmed.starts_with("i32 ")
+                && !trimmed.ends_with('[')
+                && !trimmed.starts_with(']')
+                && !trimmed.is_empty();
+            if instruction && !line.contains("!dbg") {
+                updated.push_str(line.trim_end_matches('\n'));
+                updated.push_str(&format!(", !dbg !{location}\n"));
+            } else {
+                updated.push_str(line);
+            }
+        }
+        self.out.truncate(start);
+        self.out.push_str(&updated);
+    }
+
     fn emit_debug_header(&mut self, map: &crate::DebugMap) {
         let file = map.file.replace('\\', "\\\\").replace('"', "\\\"");
         let file_id = self.new_metadata(format!("!DIFile(filename: \"{file}\", directory: \"\")"));
@@ -2396,9 +2530,13 @@ entry:
         let location = self.new_metadata(format!(
             "!DILocation(line: {line}, column: 0, scope: !{subprogram})"
         ));
-        let body_location = self.new_metadata(format!(
-            "!DILocation(line: {}, column: 0, scope: !{subprogram})",
+        let body_line = if suffix == "poll" {
             line.saturating_add(1)
+        } else {
+            line
+        };
+        let body_location = self.new_metadata(format!(
+            "!DILocation(line: {body_line}, column: 0, scope: !{subprogram})"
         ));
         Ok(Some((subprogram, location, body_location)))
     }
@@ -2590,6 +2728,19 @@ entry:
         Ok(())
     }
 
+    fn emit_scope_cleanup(&mut self, cancel: bool) -> Result<(), CodegenError> {
+        let scopes = std::mem::take(&mut self.scope_stack);
+        for scope in scopes.iter().rev() {
+            if cancel {
+                self.out
+                    .push_str(&format!("  call void @saq_scope_cancel(ptr {scope})\n"));
+            }
+            self.out
+                .push_str(&format!("  call void @saq_scope_end(ptr {scope})\n"));
+        }
+        Ok(())
+    }
+
     fn emit_function(&mut self, function: &IrFunction) -> Result<(), CodegenError> {
         self.locals.clear();
         self.break_targets.clear();
@@ -2621,6 +2772,8 @@ entry:
             Some(BTreeSet::new())
         };
         let debug = self.debug_function_metadata(function)?;
+        let debug_subprogram = debug.as_ref().map(|(subprogram, _, _)| *subprogram);
+        self.begin_debug_lines(&function.name, false, debug_subprogram);
         let debug_entry = debug.as_ref().map(|(_, location, _)| *location);
         let debug_body = debug.as_ref().map(|(_, _, location)| *location);
         let function_start = self.out.len();
@@ -2862,6 +3015,8 @@ entry:
             if self.terminated {
                 break;
             }
+            let debug_start = self.out.len();
+            let debug_line = self.next_statement_line();
             match stmt {
                 IrStmt::Let { local, init, .. } => {
                     if let Some(init) = init {
@@ -2896,6 +3051,7 @@ entry:
                         }
                         None => None,
                     };
+                    self.emit_scope_cleanup(true)?;
                     self.emit_sync_drops()?;
                     match result {
                         Some(value) => {
@@ -2920,6 +3076,7 @@ entry:
                     self.terminated = true;
                 }
             }
+            self.attach_statement_debug(debug_start, debug_line);
         }
 
         if self.terminated {
@@ -3409,8 +3566,10 @@ entry:
                 self.scope_stack.push(scope.clone());
                 let value = self.emit_block_value(block);
                 self.scope_stack.pop();
-                self.out
-                    .push_str(&format!("  call void @saq_scope_end(ptr {scope})\n"));
+                if !self.terminated {
+                    self.out
+                        .push_str(&format!("  call void @saq_scope_end(ptr {scope})\n"));
+                }
                 Ok(value?.unwrap_or_else(Value::unit))
             }
             IrExprKind::Cast { expr: inner } => self.gen_cast(inner, &expr.ty),
@@ -3456,9 +3615,17 @@ entry:
             }
             IrExprKind::Try { expr: inner } => self.gen_try(inner, &expr.ty),
             IrExprKind::Return(value) => {
-                match value {
+                let result = match value {
                     Some(value) => {
                         let value = self.gen_expr(value)?;
+                        Some(value)
+                    }
+                    None => None,
+                };
+                self.emit_scope_cleanup(true)?;
+                self.emit_sync_drops()?;
+                match result {
+                    Some(value) => {
                         let ty = self.llvm_ty(&value.ty)?;
                         self.out
                             .push_str(&format!("  ret {ty} {}\n", value.operand));
@@ -9326,6 +9493,7 @@ mod tests {
                     line: 1,
                 },
             )]),
+            ..Default::default()
         });
         compile_to_executable(&program, &options, &output).unwrap();
         assert!(
@@ -9394,6 +9562,7 @@ mod tests {
         let mut map = crate::DebugMap {
             file: "async.sqi".to_string(),
             functions: std::collections::BTreeMap::new(),
+            ..Default::default()
         };
         for (name, line) in [("step", 2), ("pipeline", 6), ("main", 11)] {
             map.functions.insert(
@@ -9422,6 +9591,122 @@ mod tests {
     }
 
     #[test]
+    fn statements_use_their_own_source_lines() {
+        let program = typed("module demo; fn twice(v: i32) -> i32 { let d = v * 2; d } fn main() -> i32 { let r = twice(21); r }");
+        let map = crate::DebugMap {
+            file: "statements.sqi".to_string(),
+            functions: std::collections::BTreeMap::from([
+                (
+                    "twice".to_string(),
+                    crate::DebugFunction {
+                        name: "twice".to_string(),
+                        line: 1,
+                    },
+                ),
+                (
+                    "main".to_string(),
+                    crate::DebugFunction {
+                        name: "main".to_string(),
+                        line: 1,
+                    },
+                ),
+            ]),
+            statements: std::collections::BTreeMap::from([
+                ("twice".to_string(), vec![3]),
+                ("main".to_string(), vec![5]),
+            ]),
+            awaits: std::collections::BTreeMap::new(),
+        };
+        let options = CodegenOptions {
+            debug_info: true,
+            debug_map: Some(map),
+            ..options()
+        };
+        let ir = emit_llvm_ir(&program, &options).unwrap();
+        for line in [3, 5] {
+            assert!(
+                ir.contains(&format!("!DILocation(line: {line}, column: 0")),
+                "missing statement line {line}:
+{ir}"
+            );
+        }
+    }
+
+    #[test]
+    fn async_awaits_use_distinct_source_locations() {
+        let source = r#"
+module demo;
+async fn step(value: i32) -> i32 {
+    await yield_now();
+    value + 1
+}
+async fn pipeline() -> i32 {
+    let first = await step(40);
+    let second = await step(first);
+    second
+}
+fn main() -> i32 {
+    pipeline()
+}
+"#;
+        let program = typed(source);
+        let mut map = crate::DebugMap {
+            file: "async-lines.sqi".to_string(),
+            functions: std::collections::BTreeMap::from([
+                (
+                    "step".to_string(),
+                    crate::DebugFunction {
+                        name: "step".to_string(),
+                        line: 3,
+                    },
+                ),
+                (
+                    "pipeline".to_string(),
+                    crate::DebugFunction {
+                        name: "pipeline".to_string(),
+                        line: 7,
+                    },
+                ),
+                (
+                    "main".to_string(),
+                    crate::DebugFunction {
+                        name: "main".to_string(),
+                        line: 12,
+                    },
+                ),
+            ]),
+            statements: std::collections::BTreeMap::from([
+                ("step".to_string(), vec![4]),
+                ("pipeline".to_string(), vec![8, 9, 10]),
+            ]),
+            awaits: std::collections::BTreeMap::from([
+                ("step".to_string(), vec![4]),
+                ("pipeline".to_string(), vec![8, 9]),
+            ]),
+        };
+        map.functions
+            .entry("step".to_string())
+            .or_insert(crate::DebugFunction {
+                name: "step".to_string(),
+                line: 3,
+            });
+        let options = CodegenOptions {
+            debug_info: true,
+            debug_map: Some(map),
+            ..options()
+        };
+        let ir = emit_llvm_ir(&program, &options).unwrap();
+        for line in [4, 8, 9] {
+            assert!(
+                ir.contains(&format!("!DILocation(line: {line}, column: 0")),
+                "missing await location line {line}:
+{ir}"
+            );
+        }
+        assert!(ir.contains("DISubprogram(name: \"pipeline::poll\""));
+    }
+
+    #[test]
     fn debug_info_emits_dwarf_metadata_and_locations() {
         let source = r#"
             module demo;
@@ -9438,6 +9723,7 @@ mod tests {
         let mut map = crate::DebugMap {
             file: "demo.sqi".to_string(),
             functions: std::collections::BTreeMap::new(),
+            ..Default::default()
         };
         map.functions.insert(
             "twice".to_string(),

@@ -2,7 +2,7 @@
 
 An async runtime library for Saqima, modeled on Tokio's API shape.
 
-**Status: v0.25 runtime subset, not a full Tokio port.** Saqima implements
+**Status: v0.28 runtime subset, not a full Tokio port.** Saqima implements
 `async fn`, `await`, `spawn`, `cancel`, `yield_now`, a work-stealing executor
 and async drop in the language/runtime. This package adds a runtime facade,
 task handles, channels, synchronization primitives, timers and fixed-arity
@@ -43,11 +43,13 @@ working tree). See [`GAP.md`](GAP.md) for the Tokio feature comparison.
 | `now_ns()` / `sleep_ns(n)` / `sleep_ms(n)` | Polling wall-clock timer |
 | `sleep_ticks(n)` | Yield `n` times |
 | `JoinHandle<T>` | Task handle: `join()`, `abort()`, `is_finished()` |
+| `spawn(async_call)` | Spawn any direct async function/method call; generic/imported calls supported |
 | `join_handle(task)` / `join_task(h)` / `abort_task(h)` | Task helpers |
 | `join2(a, b) -> Pair<T>` | Join two tasks |
 | `join3(a, b, c) -> Triple<T>` | Join three tasks |
 | `join!(a, b, c, ...)` | Literal variadic join; returns `[T; N]` |
 | `select!(a, b, c, ...)` | Literal variadic select over i32 task handles; returns first result |
+| `select!(a, b, c, ..., &mut out)` | Generic Copy-result select; writes the first result into `out` |
 | `select3_join_i32(a, b, c)` | First finished of three i32 tasks; abort the other two |
 | `JoinSetI32` / `join_set_i32()` | Runtime-backed task set accepting any number of i32 handles |
 | `JoinSetI32::join_sum()` / `select_first()` | Variadic-by-collection join/select over the set |
@@ -57,6 +59,7 @@ working tree). See [`GAP.md`](GAP.md) for the Tokio feature comparison.
 | `try_join2_i32(a, b) -> TryJoin2I32` | Non-blocking result read; returns handles if pending |
 | `JoinHandle::try_result_into(&mut out)` | Copy a finished task result without consuming the handle |
 | `timeout_into(h, ms, &mut out)` | General task timeout; aborts on expiry and returns `false` |
+| `timeout!(async_call, ms, &mut out)` | Parser expansion: spawn any direct async call, then time it out generically |
 | `require_sync<T: Sync>(v)` | Assert/check the compiler's `Sync` auto-trait bound |
 | `oneshot(value)` / `recv(h)` | Pre-filled task-backed one-shot |
 | `oneshot_i32()` | Split one-shot: `sender()` / `receiver()` |
@@ -166,6 +169,8 @@ join! total:
 42
 select!:
 42
+select!<T>:
+42
 join set total:
 42
 select set:
@@ -179,6 +184,8 @@ join_timeout:
 try_join2:
 42
 timeout<T>:
+42
+timeout! total:
 42
 spawn_sum(20, 1):
 42
@@ -247,7 +254,7 @@ cache root.
 
 ## Tests
 
-The library has 107 tests. Representative output:
+The library has 113 tests. Representative output:
 
 ```text
 $ saq test libs/saqima-network/src/network.sqi --no-cache --jobs 1
@@ -256,6 +263,8 @@ test network::join2_works ... ok
 test network::join3_works ... ok
 test network::join_bang_variadic ... ok
 test network::select_bang_variadic ... ok
+test network::select_bang_generic_struct ... ok
+test network::select_bang_generic_i32_out ... ok
 test network::select3_join_i32_picks_first ... ok
 test network::join_set_i32_variadic ... ok
 test network::select_set_i32_variadic ... ok
@@ -269,6 +278,9 @@ test network::task_result_into_works ... ok
 test network::timeout_completes ... ok
 test network::timeout_expires ... ok
 test network::timeout_into_struct ... ok
+test network::timeout_bang_completes ... ok
+test network::timeout_bang_expires ... ok
+test network::timeout_bang_struct ... ok
 test network::oneshot_i32_split ... ok
 test network::mpsc_i32_concurrent ... ok
 test network::mpsc_generic_i32 ... ok
@@ -320,7 +332,7 @@ test network::sync_bound_accepts_references ... ok
 test network::select2_recv_i32_picks_ready ... ok
 test network::sleep_ms_waits ... ok
 ...
-test result: ok. 107 passed; 0 failed; 0 cached
+test result: ok. 113 passed; 0 failed; 0 cached
 ```
 
 The async tests are never result-cached by the runner; `--no-cache` makes that
@@ -352,8 +364,8 @@ saq doc libs/saqima-network/src/network.sqi --html \
   work-stealing executor.
 - `JoinHandle<T>` stores `Task<T>`. The compiler patch makes `Task<T>` a
   nameable surface type and fixes imported monomorphized async symbols.
-- `spawn` still requires a direct async function call; `spawn_double_handle`
-  wraps a concrete task.
+- `spawn` requires a direct async call (function, method, generic or imported);
+  async blocks/closures and arbitrary `Future` values are not supported.
 - `oneshot_i32` is a true split sender/receiver; `oneshot<T>` is a pre-filled
   task-backed one-shot.
 - `mpsc<T>`, `broadcast<T>`, `watch<T>`, `Mutex<T>` and `RwLock<T>` use runtime
@@ -377,9 +389,9 @@ saq doc libs/saqima-network/src/network.sqi --html \
   `SemaphorePermit` releases on synchronous local-scope Drop; `release()` is
   available for explicit early release.
 - `Send` and `Sync` are compiler-provided auto traits. `Sync` mirrors
-  field/generic structure and follows Rust's reference rule: `&T` / `&mut T` are
-  `Sync` exactly when `T` is `Sync`. Raw pointers and function pointers are
-  conservatively non-`Sync`.
+  field/generic structure; `&T` / `&mut T` are `Sync` exactly when `T` is
+  `Sync`. `Send` follows Rust's reference rules too: `&T: Send` when `T: Sync`,
+  and `&mut T: Send` when `T: Send`. Raw/function pointers remain conservative.
 - `sleep_ticks` is a cooperative yield loop. `sleep_ms`/`sleep_ns` poll
   CLOCK_REALTIME; this is not a timer wheel and can burn CPU while waiting.
 - `broadcast_i32` / `broadcast<T>` keep messages until the hub is freed; each
@@ -395,8 +407,13 @@ saq doc libs/saqima-network/src/network.sqi --html \
   `select_first_into` returns the first finished result and aborts the rest.
 - Literal `join!(...)` / `select!(...)` are parser-level expansions, not a
   general macro system. `join!` expands to an array of awaited `join_task`
-  results. `select!` expands to a `JoinSetI32` block and currently accepts only
-  `JoinHandle<i32>` arguments.
+  results. `select!` without an out slot expands to a `JoinSetI32` block and
+  accepts only `JoinHandle<i32>` arguments; `select!(..., &mut out)` expands to
+  generic `JoinSet<T>` + `join_set_select_first` and writes any Copy result into
+  `out`.
+- `timeout!(call, ms, &mut out)` spawns a direct async function call, wraps it in
+  `JoinHandle`, and calls `timeout_into`; it works for any Copy task result type.
+  It is not a timeout over an already-created arbitrary `Future` object.
 - `timeout_into` is a general task-result timeout: it polls `is_finished`,
   copies the result into a caller-provided `&mut T`, and aborts the task on
   expiry. It requires the result type to be Copy/plain-data.

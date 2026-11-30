@@ -42,7 +42,8 @@ use saqima_parser::parse_module;
 use saqima_query::{QueryDatabase, QueryError, QueryKey};
 use saqima_typeck::{
     CachedFunctionBody, EnumInfo, Externals, FieldInfo, FnSig, FunctionBodyCache, FunctionBodyKey,
-    StructInfo, Ty, TypeChecker, TypedProgram, VariantInfo,
+    StructInfo, Ty, TypeChecker, TypedBlock, TypedExpr, TypedExprKind, TypedProgram, TypedStmt,
+    VariantInfo,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -55,6 +56,8 @@ pub fn debug_map_from_program(
     file: impl Into<String>,
 ) -> DebugMap {
     let mut functions = std::collections::BTreeMap::new();
+    let mut statements = std::collections::BTreeMap::new();
+    let mut awaits = std::collections::BTreeMap::new();
     for function in program.functions.values().chain(program.methods.values()) {
         functions.insert(
             function.name.clone(),
@@ -63,10 +66,84 @@ pub fn debug_map_from_program(
                 line: source_line(source, function.span.start),
             },
         );
+        let mut lines = Vec::new();
+        if function.is_async {
+            for stmt in &function.body.stmts {
+                lines.push(source_line(source, statement_span(stmt).start));
+            }
+            let mut await_lines = Vec::new();
+            collect_await_lines(&function.body, source, &mut await_lines);
+            if !await_lines.is_empty() {
+                awaits.insert(function.name.clone(), await_lines);
+            }
+        } else {
+            collect_statement_lines(&function.body, source, &mut lines);
+        }
+        if !lines.is_empty() {
+            statements.insert(function.name.clone(), lines);
+        }
     }
     DebugMap {
         file: file.into(),
         functions,
+        statements,
+        awaits,
+    }
+}
+
+fn statement_span(stmt: &TypedStmt) -> saqima_common::Span {
+    match stmt {
+        TypedStmt::Let { span, .. }
+        | TypedStmt::While { span, .. }
+        | TypedStmt::Loop { span, .. }
+        | TypedStmt::For { span, .. } => *span,
+        TypedStmt::Expr(expr) => expr.span,
+        TypedStmt::Return(_, span) | TypedStmt::Break(span) | TypedStmt::Continue(span) => *span,
+    }
+}
+
+fn collect_statement_lines(block: &TypedBlock, source: &str, out: &mut Vec<u32>) {
+    for stmt in &block.stmts {
+        out.push(source_line(source, statement_span(stmt).start));
+        match stmt {
+            TypedStmt::While { body, .. }
+            | TypedStmt::Loop { body, .. }
+            | TypedStmt::For { body, .. } => collect_statement_lines(body, source, out),
+            _ => {}
+        }
+    }
+}
+
+fn collect_await_lines(block: &TypedBlock, source: &str, out: &mut Vec<u32>) {
+    for stmt in &block.stmts {
+        let await_expr = match stmt {
+            TypedStmt::Let {
+                init: Some(expr), ..
+            }
+            | TypedStmt::Expr(expr)
+            | TypedStmt::Return(Some(expr), _) => Some(expr),
+            _ => None,
+        };
+        if let Some(TypedExpr {
+            kind: TypedExprKind::Await { expr },
+            span,
+            ..
+        }) = await_expr
+        {
+            if !matches!(expr.ty, Ty::Task(_)) {
+                out.push(source_line(source, span.start));
+            }
+        }
+    }
+    if let Some(TypedExpr {
+        kind: TypedExprKind::Await { expr },
+        span,
+        ..
+    }) = block.tail.as_deref()
+    {
+        if !matches!(expr.ty, Ty::Task(_)) {
+            out.push(source_line(source, span.start));
+        }
     }
 }
 
@@ -2162,6 +2239,43 @@ mod tests {
         assert!(output.is_ok());
         assert_eq!(output.module, "hello");
     }
+    #[test]
+    fn debug_map_records_statement_and_await_lines() {
+        let source = "module demo;
+fn add(a: i32, b: i32) -> i32 {
+    let sum = a + b;
+    sum
+}
+async fn step(value: i32) -> i32 {
+    await yield_now();
+    value + 1
+}
+async fn pipeline() -> i32 {
+    let first = await step(40);
+    let second = await step(first);
+    second
+}
+fn main() -> i32 { pipeline() }
+";
+        let compiler = Compiler::new();
+        let output = compiler.check_source(source, "lines.sqi");
+        assert!(output.is_ok(), "{:?}", output.diagnostics);
+        let program = output.typed.expect("typed program");
+        let map = debug_map_from_program(&program, source, "lines.sqi");
+        println!(
+            "statements={:?} awaits={:?} functions={:?}",
+            map.statements,
+            map.awaits,
+            map.functions.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(map.statements.get("add"), Some(&vec![3]));
+        assert_eq!(map.statements.get("step"), Some(&vec![7]));
+        assert_eq!(map.awaits.get("step"), Some(&vec![7]));
+        assert_eq!(map.statements.get("pipeline"), Some(&vec![11, 12]));
+        assert_eq!(map.awaits.get("pipeline"), Some(&vec![11, 12]));
+        assert_eq!(map.functions.get("pipeline").unwrap().line, 10);
+    }
+
     #[test]
     fn cross_version_smi_interface_import_typechecks() {
         use saqima_interface::{InterfaceArtifact, InterfaceHost};

@@ -1,0 +1,79 @@
+--- a/crates/saqima-typeck/src/checker.rs
++++ b/crates/saqima-typeck/src/checker.rs
+@@ -1508,7 +1508,14 @@
+             | Ty::Never
+             | Ty::Error => true,
+             Ty::Array(element, _) => self.is_send_depth(element, depth + 1),
+-            Ty::Ptr { .. } | Ty::Ref { .. } | Ty::Fn { .. } => false,
++            Ty::Ref { inner, mutable } => {
++                if *mutable {
++                    self.is_send_depth(inner, depth + 1)
++                } else {
++                    self.is_sync_depth(inner, depth + 1)
++                }
++            }
++            Ty::Ptr { .. } | Ty::Fn { .. } => false,
+             Ty::Dyn { traits, .. } => traits.iter().any(|trait_name| trait_name == "Send"),
+             Ty::Param(name) => self
+                 .current_bounds
+@@ -4265,6 +4272,34 @@
+         )
+     }
+ 
++    fn typed_call_is_async(&self, call: &TypedExpr) -> bool {
++        let TypedExprKind::Call { function, .. } = &call.kind else {
++            return false;
++        };
++        if let Some(signature) = self.functions.get(function) {
++            return signature.is_async;
++        }
++        if let Some((definition, _)) = self.method_defs.get(function) {
++            return definition.is_async;
++        }
++        if let Some(definition) = self.fn_defs.get(function) {
++            return definition.is_async;
++        }
++        if let Some(signature) = self.externals.functions.get(function) {
++            return signature.is_async;
++        }
++        if let Some(signature) = self.externals.methods.get(function) {
++            return signature.is_async;
++        }
++        if let Some(function) = self.externals.generic_functions.get(function) {
++            return function.is_async;
++        }
++        if let Some(function) = self.externals.generic_methods.get(function) {
++            return function.is_async;
++        }
++        false
++    }
++
+     fn check_spawn(&mut self, args: &[Expr], span: Span) -> TypedExpr {
+         if args.len() != 1 {
+             self.error(
+@@ -4287,15 +4322,8 @@
+             );
+             return TypedExpr::error(span);
+         };
+-        let mut is_async = false;
+-        if let Expr::Path(path) = callee.as_ref() {
+-            if path.segments.len() == 1 {
+-                if let Some(signature) = self.functions.get(&path.segments[0].name) {
+-                    is_async = signature.is_async;
+-                }
+-            }
+-        }
+-        if !is_async {
++        let call = self.check_call(callee, call_args, *call_span, None);
++        if !self.typed_call_is_async(&call) {
+             self.error(
+                 "SAQ1027",
+                 "`spawn` requires a direct call to an async function",
+@@ -4312,7 +4340,6 @@
+                 }
+             }
+         }
+-        let call = self.check_call(callee, call_args, *call_span, None);
+         if let TypedExprKind::Call { args, .. } = &call.kind {
+             for arg in args {
+                 if !self.is_send(&arg.ty) {

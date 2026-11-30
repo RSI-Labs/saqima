@@ -332,21 +332,23 @@ pub fn join_set_push_i32(set: JoinSetI32, h: JoinHandle<i32>) {
 /// written into caller-provided `&mut T` slots.
 pub struct JoinSet<T> {
  ptr: u64,
- sample: T,
 }
 
 /// Create an empty generic task set.
 pub fn join_set<T>(sample: T) -> JoinSet<T> {
- JoinSet<T> { ptr: joinset_generic_new(), sample }
+ let _ = sample;
+ JoinSet<T> { ptr: joinset_generic_new() }
+}
+
+/// Create an empty generic task set borrowing a sample only for type inference.
+pub fn join_set_for<T>(sample: &mut T) -> JoinSet<T> {
+ let _ = sample;
+ JoinSet<T> { ptr: joinset_generic_new() }
 }
 
 impl<T> JoinSet<T> {
  pub fn len(&self) -> i32 {
   joinset_generic_len(self.ptr)
- }
-
- pub fn sample_value(&self) -> T {
-  self.sample
  }
 
  /// Add a task handle to the set. The set owns and destroys it.
@@ -433,9 +435,29 @@ pub async fn join_set_select_first<T>(set: JoinSet<T>, out: &mut T) -> bool {
  set.select_first_into(out).await
 }
 
+/// Free-function generic push used by the generic `select!` expansion.
+pub fn join_set_push<T>(set: JoinSet<T>, h: JoinHandle<T>) {
+ set.push(h);
+}
+
 /// Require a `Sync` type; primarily a compiler auto-trait check.
 pub fn require_sync<T: Sync>(value: T) -> T {
  value
+}
+
+/// Generic async identity used to exercise generic spawn.
+pub async fn passthrough<T>(value: T) -> T {
+ value
+}
+
+struct SpawnMethod {
+ value: i32,
+}
+
+impl SpawnMethod {
+ async fn compute(&self, delta: i32) -> i32 {
+  self.value + delta
+ }
 }
 
 async fn produce<T>(value: T) -> T {
@@ -3724,6 +3746,13 @@ async fn tcp_client_line(port: i32) -> i32 {
 }
 
 #[test]
+async fn spawn_method_works() {
+ let worker = SpawnMethod { value: 40 };
+ let task = spawn(worker.compute(2));
+ assert_eq_i32(await task, 42);
+}
+
+#[test]
 fn sync_bound_accepts_i32() {
  assert_eq_i32(require_sync(42), 42);
 }
@@ -3997,6 +4026,30 @@ async fn timeout_expires() {
 }
 
 #[test]
+async fn timeout_bang_completes() {
+ var out = 0;
+ let completed = timeout!(slow(42, 1), 100, &mut out);
+ assert(completed);
+ assert_eq_i32(out, 42);
+}
+
+#[test]
+async fn timeout_bang_expires() {
+ var out = -1;
+ let completed = timeout!(slow(42, 50), 5, &mut out);
+ assert(!completed);
+ assert_eq_i32(out, -1);
+}
+
+#[test]
+async fn timeout_bang_struct() {
+ var msg = Msg { a: 0, b: 0 };
+ let completed = timeout!(slow_msg(1), 100, &mut msg);
+ assert(completed);
+ assert_eq_i32(msg.a + msg.b, 42);
+}
+
+#[test]
 fn mutex_generic_i32() {
  let m = mutex(1);
  assert(m.try_lock());
@@ -4171,6 +4224,32 @@ async fn select_bang_variadic() {
   join_handle(spawn(slow(9, 60))),
   join_handle(spawn(slow(11, 45)))
  );
+ assert_eq_i32(value, 42);
+}
+
+#[test]
+async fn select_bang_generic_struct() {
+ var msg = Msg { a: 0, b: 0 };
+ let got = select!(
+  join_handle(spawn(slow_msg_pair(7, 0, 30))),
+  join_handle(spawn(slow_msg_pair(20, 22, 1))),
+  join_handle(spawn(slow_msg_pair(9, 0, 60))),
+  &mut msg
+ );
+ assert(got);
+ assert_eq_i32(msg.a + msg.b, 42);
+}
+
+#[test]
+async fn select_bang_generic_i32_out() {
+ var value = -1;
+ let got = select!(
+  join_handle(spawn(slow(7, 30))),
+  join_handle(spawn(slow(42, 1))),
+  join_handle(spawn(slow(9, 60))),
+  &mut value
+ );
+ assert(got);
  assert_eq_i32(value, 42);
 }
 

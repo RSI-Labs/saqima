@@ -54,6 +54,11 @@ async fn generic_sem_worker(sem: Semaphore, count: i32) {
     }
 }
 
+async fn delayed_msg(a: i32, b: i32, ms: i32) -> Msg {
+    sleep_ms(ms).await;
+    Msg { a, b }
+}
+
 async fn main() -> i32 {
     let rt = runtime();
     println_str("workers:");
@@ -107,6 +112,18 @@ async fn main() -> i32 {
     println_str("select!:");
     println_i32(macro_selected);
     assert_eq_i32(macro_selected, 42);
+
+    var macro_msg = Msg { a: 0, b: 0 };
+    let macro_got = select!(
+        join_handle(spawn(delayed_msg(7, 0, 30))),
+        join_handle(spawn(delayed_msg(20, 22, 1))),
+        join_handle(spawn(delayed_msg(9, 0, 60))),
+        &mut macro_msg
+    );
+    println_str("select!<T>:");
+    println_i32(macro_msg.a + macro_msg.b);
+    assert(macro_got);
+    assert_eq_i32(macro_msg.a + macro_msg.b, 42);
 
     let join_set = join_set_i32();
     join_set.push(spawn_double_handle(10));
@@ -189,6 +206,13 @@ async fn main() -> i32 {
     println_i32(timeout_value);
     assert(timeout_ok);
     assert_eq_i32(timeout_value, 42);
+
+    var timeout_macro_value = 0;
+    let timeout_macro_ok = timeout!(delayed(42, 1), 100, &mut timeout_macro_value);
+    println_str("timeout! total:");
+    println_i32(timeout_macro_value);
+    assert(timeout_macro_ok);
+    assert_eq_i32(timeout_macro_value, 42);
 
     let sum = spawn_sum(20, 1).await;
     println_str("spawn_sum(20, 1):");

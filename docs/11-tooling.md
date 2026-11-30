@@ -302,9 +302,11 @@ Current debug information:
   `task` parameter and a generated `async.<symbol>` state type;
 - `saqima-state task` prints the async state tag, initialization flags, result
   and child task pointers; LLDB also installs an `async.*` type summary;
-- source mapping remains function-granular: async helper bodies map to
-  `line`/`line + 1`, not per-statement/await locations;
-- PDB/split-DWARF containers are codegen options; the WinDbg pretty-printer scripts and per-statement/await source mapping are not implemented.
+- source mapping is statement-level for normal functions and await-level for
+  async poll bodies; sub-expression locations within one statement share the
+  statement line;
+- PDB/split-DWARF containers are codegen options; WinDbg pretty-printer scripts
+  are not implemented.
 
 ## Agent interface
 

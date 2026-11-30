@@ -55,10 +55,17 @@ pub struct DebugFunction {
 }
 
 /// Optional source map supplied when debug info is requested.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DebugMap {
     pub file: String,
     pub functions: std::collections::BTreeMap<String, DebugFunction>,
+    /// Source line for every statement in declaration/emission order, for
+    /// non-async functions.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub statements: std::collections::BTreeMap<String, Vec<u32>>,
+    /// Source line for every non-task `await`, in async emission order.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub awaits: std::collections::BTreeMap<String, Vec<u32>>,
 }
 
 /// Debug information container emitted by the backend.

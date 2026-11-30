@@ -263,8 +263,13 @@ produces:
 !llvm.dbg.cu and !llvm.module.flags
 ```
 
-- Function entry and prologue use `DISubprogram.line`; body instructions use
-  `line + 1` so a source-line breakpoint lands after parameters are stored.
+- Function entry/prologue use `DISubprogram.line`. A `DebugMap.statements`
+  table gives each statement its own source line; the emitter attaches a
+  `DILocation` to the instruction range of every statement.
+- Async poll bodies use `DebugMap.awaits`: every non-task `await` gets its own
+  source line, so a breakpoint lands on the await rather than only the function
+  prologue. `create`/`destroy` helpers map to the declaration line to avoid
+  colliding with await lines in the poll body.
 - `#dbg_declare` debug records (LLVM 18+) replace the legacy intrinsic.
 - Types are emitted for primitives, pointers/references, arrays, structs,
   enums, `dyn` objects, tasks and type parameters. Struct field/array element
@@ -311,9 +316,11 @@ The format is part of the action-key codegen flags and the project key, so
 switching formats cannot restore a stale executable. Remote actions currently
 accept only the default DWARF format.
 
-Lossless source spans are not in `IrProgram`: v0 maps at function granularity
-(`line` and `line + 1`), not per statement/expression. Per-statement/await
-mapping remains future work. A formal `saqdbg` wrapper is implemented in
+`IrProgram` does not carry spans. `debug_map_from_program` walks the typed
+program in the same pre-order the emitter uses and records statement lines and
+async await lines; the emitter consumes those tables by index. Statement-level
+locations cover statements, while sub-expression locations inside one statement
+share that statement's line. A formal `saqdbg` wrapper is implemented in
 `crates/saqima-dbg`.
 
 ## Target machine

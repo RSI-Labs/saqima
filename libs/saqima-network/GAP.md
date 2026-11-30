@@ -39,7 +39,7 @@ The compiler patch `patches/0001-task-handles.patch` adds:
 | Multi-thread runtime | ✅ built in | Global work-stealing pool, `SAQ_WORKERS` |
 | Runtime builder / `Runtime::new` | ⚠️ facade only | One global executor; no builder; static methods are not supported |
 | `Runtime::block_on` | ⚠️ bridge only | Sync `main` can call async code through the inline poll bridge; no generic `block_on` API |
-| `spawn` | ⚠️ built in, not generic | `spawn` requires a direct async function call |
+| `spawn` | ✅ direct calls | Functions, methods, imported/generic async calls; arbitrary `Future`/async blocks/closures blocked |
 | `JoinHandle` / task handle | ✅ with patch | `JoinHandle<T>` + generic `join_task` / `abort_task` + `is_finished` |
 | Cross-module generic async | ✅ with patch | `async_call_target` resolves imported monomorphized symbols |
 | `yield_now` | ✅ | Language builtin |
@@ -48,14 +48,15 @@ The compiler patch `patches/0001-task-handles.patch` adds:
 | `join_timeout_i32` | ⚠️ task timeout | Polls task-done + clock; i32 result only |
 | `interval_i32` | ⚠️ bounded stream | Producer task + mpsc; fixed tick count, no repeatable stream type |
 | `timeout_into<T>(h, ms, &mut out)` | ✅ generic task timeout | Polls task-done; copies result into caller storage; aborts on expiry |
-| `timeout(future)` | ❌ blocked | No arbitrary `Future` trait or timer queue |
+| `timeout!(async_call, ms, &mut out)` | ✅ parser expansion | Spawns a direct async call and applies generic task timeout; any Copy result |
+| `timeout(future)` over arbitrary Future objects | ❌ blocked | No arbitrary `Future` trait or timer queue |
 | `join2` / `join3` | ✅ fixed arity | Join two / three handles after tasks are spawned |
 | `select2_recv_i32` / `select2_join_i32` | ✅ fixed arity | Poll two receivers / task-done flags |
 | `select3_join_i32` | ✅ fixed arity | Poll three task-done flags and abort the losers |
 | `JoinSetI32` | ✅ variadic by collection | Runtime list of i32 task handles; `join_sum` / `select_first` accept any count |
 | `JoinSet<T>` | ✅ generic by collection | Runtime task list + codegen result copy; arbitrary-count `join_next_into` / `select_first_into` for Copy payloads |
 | `try_join2_i32` | ✅ fixed arity | Non-blocking result read; returns handles when pending |
-| `join!` / `select!` literal syntax | ✅ parser expansion | `join!` returns a result array; `select!` accepts i32 task handles and returns the first result |
+| `join!` / `select!` literal syntax | ✅ parser expansion | `join!` returns an array; `select!` returns first i32 result or writes any Copy result via an out slot |
 | `select!` over arbitrary futures/branches | ❌ blocked | No general `Future`/branch-body macro expansion |
 | `oneshot_i32` (split) | ✅ runtime-backed | Sender/receiver handles over a single runtime slot |
 | `oneshot<T>` (pre-filled) | ⚠️ partial | Task-backed one-value handoff |
@@ -83,19 +84,22 @@ The compiler patch `patches/0001-task-handles.patch` adds:
 | Task-local storage | ❌ blocked | No per-task map/heap storage |
 | `tracing` / instrumentation | ❌ blocked | No macro system or subscriber layer |
 | `Sync` auto-trait | ✅ reference-aware | Structural field/generic check; `&T`/`&mut T` recurse into `T`; raw/fn pointers are non-`Sync` |
+| `Send` reference rules | ✅ reference-aware | `&T: Send` when `T: Sync`; `&mut T: Send` when `T: Send` |
 | Stable cross-module async ABI | ✅ partially | Opaque handle protocol exists; library-level handles now work |
 
 ## Evidence
 
 ### Task handles work
 
-`libs/saqima-network/src/network.sqi` has 107 passing tests, including:
+`libs/saqima-network/src/network.sqi` has 113 passing tests, including:
 
 ```text
 test network::join2_works ... ok
 test network::join3_works ... ok
 test network::join_bang_variadic ... ok
 test network::select_bang_variadic ... ok
+test network::select_bang_generic_struct ... ok
+test network::select_bang_generic_i32_out ... ok
 test network::select3_join_i32_picks_first ... ok
 test network::join_set_i32_variadic ... ok
 test network::select_set_i32_variadic ... ok
@@ -166,10 +170,14 @@ test network::task_result_into_works ... ok
 test network::timeout_completes ... ok
 test network::timeout_expires ... ok
 test network::timeout_into_struct ... ok
+test network::timeout_bang_completes ... ok
+test network::timeout_bang_expires ... ok
+test network::timeout_bang_struct ... ok
 test network::task_is_finished_eventually ... ok
 test network::abort_handle_works ... ok
 test network::spawn_double_handle_works ... ok
-test result: ok. 107 passed; 0 failed; 0 cached
+test network::spawn_method_works ... ok
+test result: ok. 113 passed; 0 failed; 0 cached
 ```
 
 ### Cross-module channels, broadcast/watch and select work
@@ -293,9 +301,10 @@ stderr capture, PTY or signal API.
 ### 5. Combinators and safety
 
 No `Future` trait or user-defined futures; only fixed `select2_*`/`join2`/
-`try_join2_i32`. `Send` and reference-aware `Sync` checking exist; structured
+`try_join2_i32`. Reference-aware `Send`/`Sync` checking exists; structured
 concurrency and general branch-body `select!` are still missing. `spawn`
-requires a direct async function call.
+supports direct function/method/imported/generic async calls, but not arbitrary
+`Future` values or async blocks/closures.
 
 ## Roadmap
 
@@ -305,7 +314,7 @@ requires a direct async function call.
 | P1 | Surface `Task<T>`, `JoinHandle<T>`, generic join/abort, cross-module generic async | done |
 | P2 | Runtime-backed i32 mpsc/mutex/rwlock/semaphore/broadcast/watch; generic channels/sync | partial: i32 primitives + split oneshot + Copy mpsc<T>/broadcast<T>/watch<T>/Mutex<T>/RwLock<T> |
 | P3 | Timer wheel + reactor + async TCP/UDP/Unix/fs/process | partial: polling `sleep_ms`, channel timeout, bounded `interval_i32`, line TCP/UDP/Unix/fs and piped child stdio; reactor/PTY/signals blocked |
-| P4 | `Future`/variadic `select!`/`join!`, `Sync`, structured concurrency | partial: literal `join!`/`select!`, generic `JoinSet<T>`, timeout, reference-aware `Sync`; arbitrary futures/structured concurrency blocked |
+| P4 | `Future`/variadic `select!`/`join!`, `Sync`, structured concurrency | partial: literal `join!`/`select!`/`timeout!`, generic `JoinSet<T>`, direct generic/method `spawn`, reference-aware `Send`/`Sync`; arbitrary futures/structured concurrency blocked |
 
 ## Bottom line
 
@@ -316,8 +325,9 @@ watch, fixed select/join (two and three tasks), dynamic `JoinSetI32` and generic
 bounded interval, line-oriented TCP/UDP/Unix layers, line-oriented filesystem
 handles, piped child processes, non-Copy mpsc/broadcast/watch/mutex/rwlock, a
 general i64 `Semaphore` with sync-drop guard RAII, reference-aware `Sync`
-checking and literal `join!`/`select!` parser expansions are implemented,
-tested and documented. A feature-complete Tokio port is still not possible in
-Saqima v0.1 alone: a timer wheel, arbitrary-future timeout, general
-branch-body `select!` and process PTY/signals/stderr require P2–P4
-compiler/runtime work.
+checking, literal `join!`/`select!`/`timeout!` parser expansions and direct
+generic/method `spawn` are implemented, tested and documented, including
+generic Copy-result `select!` via an out slot. A feature-complete Tokio port is
+still not possible in Saqima v0.1 alone: a timer wheel, timeout over arbitrary
+existing `Future` objects, spawn of async blocks/closures, general branch-body
+`select!` and process PTY/signals/stderr require P2–P4 compiler/runtime work.

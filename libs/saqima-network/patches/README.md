@@ -210,6 +210,36 @@ handles could not move into spawned tasks now that `spawn` enforces `Send`.
   test.
 - This patch is incremental against `0017`.
 
+## `0019-timeout-macro.patch`
+
+- Adds parser-level `timeout!(async_call, ms, &mut out)` expansion:
+  - spawns the direct async call;
+  - wraps it in `JoinHandle`;
+  - calls `timeout_into`.
+- Works for any Copy task result type, but not for an already-created
+  arbitrary `Future` object.
+- This patch is incremental against the current `HEAD`.
+
+## `0020-select-generic.patch`
+
+- Extends literal `select!` with an optional final `&mut out` slot:
+  - expands to generic `JoinSet<T>` + `join_set_push` +
+    `join_set_select_first`;
+  - supports any Copy task result type.
+- The existing `select!(...)` form without an out slot remains i32-only.
+- This patch is incremental against `0019`.
+
+## `0021-generic-spawn.patch`
+
+- Extends `spawn` validation to resolve async status from the typed call:
+  - direct functions, imported/generic functions, and methods;
+  - avoids the old path-only async check.
+- Applies Rust-style `Send` reference rules:
+  - `&T: Send` when `T: Sync`;
+  - `&mut T: Send` when `T: Send`.
+- Enables spawning async methods and imported generic async functions.
+- This patch is incremental against the current `HEAD`.
+
 ## Apply
 
 ```text
@@ -232,6 +262,9 @@ handles could not move into spawned tasks now that `spawn` enforces `Send`.
 git apply libs/saqima-network/patches/0016-sync-drop.patch
 git apply libs/saqima-network/patches/0017-sync-trait.patch
 git apply libs/saqima-network/patches/0018-sync-refs.patch
+git apply libs/saqima-network/patches/0019-timeout-macro.patch
+git apply libs/saqima-network/patches/0020-select-generic.patch
+git apply libs/saqima-network/patches/0021-generic-spawn.patch
 cargo build -p saqima-cli --release
 ```
 
@@ -298,6 +331,9 @@ test network::task_result_into_works ... ok
 test network::timeout_completes ... ok
 test network::timeout_expires ... ok
 test network::timeout_into_struct ... ok
+test network::timeout_bang_completes ... ok
+test network::timeout_bang_expires ... ok
+test network::timeout_bang_struct ... ok
 test network::string_helpers_work ... ok
 test network::sync_bound_accepts_i32 ... ok
 test network::sync_bound_accepts_references ... ok
@@ -307,6 +343,8 @@ test network::join3_works ... ok
 test network::join_bang_variadic ... ok
 test network::select3_join_i32_picks_first ... ok
 test network::select_bang_variadic ... ok
+test network::select_bang_generic_struct ... ok
+test network::select_bang_generic_i32_out ... ok
 test network::join_set_i32_variadic ... ok
 test network::select_set_i32_variadic ... ok
 test network::join_set_i32_empty ... ok
@@ -317,7 +355,7 @@ test network::try_join2_i32_becomes_ready ... ok
 test network::oneshot_i32_works ... ok
 test network::sleep_ms_waits ... ok
 ...
-test result: ok. 107 passed; 0 failed; 0 cached
+test result: ok. 113 passed; 0 failed; 0 cached
 ```
 
 Cross-module driver tests:
@@ -342,6 +380,9 @@ test project::tests::builds_and_runs_cross_module_owned_sync ... ok
 test project::tests::builds_and_runs_cross_module_semaphore ... ok
 test project::tests::builds_and_runs_cross_module_sync_bound ... ok
 test project::tests::builds_and_runs_cross_module_sync_references ... ok
+test project::tests::builds_and_runs_cross_module_timeout_macro ... ok
+test project::tests::builds_and_runs_cross_module_select_generic ... ok
+test project::tests::builds_and_runs_cross_module_generic_spawn ... ok
 test project::tests::rejects_non_sync_bound ... ok
 test project::tests::builds_and_runs_cross_module_variadic_macros ... ok
 ```

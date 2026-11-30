@@ -94,7 +94,7 @@ Status values:
 | Part VIII | control flow/patterns/defer | docs/04, crates/saqima-parser | parser done; typeck planned |
 | Part IX | modules/packages | docs/04, 09, 22 | project multi-module builds, generic structs/enums/methods and receivers, trait bounds, enum struct payloads, imported bodies, private helper closure, manifest, resolver and registry done |
 | Part X | stable ABI | docs/05 | versioned descriptors, minor-range admission, cross-compiler fixtures, old-artifact link/run, async/effect/generic-dictionary contract matrix and `.smi` consumer trait/effect typechecking done; associated-type/impl metadata and Windows target conformance pending |
-| Part XI | compiler pipeline/LLVM | docs/03, 18, 23, crates/saqima-codegen-llvm | canonical IR v9, IR-native LLVM backend, DWARF/dSYM debug info, async debug mapping/pretty printers and persisted/distributed ThinLTO done; formal ABI pending |
+| Part XI | compiler pipeline/LLVM | docs/03, 18, 23, crates/saqima-codegen-llvm | canonical IR v9, IR-native LLVM backend, DWARF/dSYM debug info, per-statement/per-await source mapping, async pretty printers and persisted/distributed ThinLTO done; formal ABI pending |
 | Part XII | global artifact system | docs/06, 07, 24 | CAS/reference graph, artifact variants, dependency reverse lookup, periodic reconcile/GC and persistent query DB done |
 | Part XIII | standard library | docs/10, crates/saqima-std | facade |
 | Part XIV | contracts/verification/security | docs/04, 12 | deferred |

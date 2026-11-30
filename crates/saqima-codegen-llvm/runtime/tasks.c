@@ -81,6 +81,7 @@ static atomic_int g_dropped;
 static saq_task *g_all_tasks;
 
 static __thread int g_worker_index = -1;
+static __thread saq_task *g_current_task = NULL;
 
 static void deque_init(saq_deque *deque) {
     pthread_mutex_init(&deque->lock, NULL);
@@ -163,7 +164,10 @@ static void task_run_on_worker(saq_task *task) {
         task_finish(task);
         return;
     }
+    saq_task *previous = g_current_task;
+    g_current_task = task;
     int status = task->poll(task->state);
+    g_current_task = previous;
     if (status == 1 || atomic_load(&task->cancel)) {
         task_finish(task);
         return;
@@ -401,15 +405,50 @@ void saq_scope_add(void *handle, void *task_handle) {
     scope->head = entry;
 }
 
+void saq_scope_cancel(void *handle) {
+    saq_scope *scope = (saq_scope *)handle;
+    if (!scope) {
+        return;
+    }
+    for (saq_scope_entry *entry = scope->head; entry; entry = entry->next) {
+        atomic_store(&entry->task->cancel, 1);
+    }
+}
+
+static void task_wait_done_with_parent(saq_task *task, saq_task *parent) {
+    pthread_mutex_lock(&task->lock);
+    while (!atomic_load(&task->done)) {
+        if (parent && atomic_load(&parent->cancel)) {
+            atomic_store(&task->cancel, 1);
+        }
+        struct timespec deadline;
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_nsec += 1000000; /* 1 ms */
+        if (deadline.tv_nsec >= 1000000000) {
+            deadline.tv_nsec -= 1000000000;
+            deadline.tv_sec += 1;
+        }
+        pthread_cond_timedwait(&task->done_cond, &task->lock, &deadline);
+    }
+    pthread_mutex_unlock(&task->lock);
+}
+
 void saq_scope_end(void *handle) {
     saq_scope *scope = (saq_scope *)handle;
     if (!scope) {
         return;
     }
+    saq_task *parent = g_current_task;
+    if (parent && atomic_load(&parent->cancel)) {
+        saq_scope_cancel(scope);
+    }
     saq_scope_entry *entry = scope->head;
     while (entry) {
         saq_scope_entry *next = entry->next;
-        task_wait_done(entry->task);
+        if (parent && atomic_load(&parent->cancel)) {
+            atomic_store(&entry->task->cancel, 1);
+        }
+        task_wait_done_with_parent(entry->task, parent);
         task_release(entry->task);
         free(entry);
         entry = next;

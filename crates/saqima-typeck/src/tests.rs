@@ -2558,14 +2558,16 @@ fn rejects_non_send_spawn_arguments() {
     assert_error(
         r#"
         module demo;
-        struct Resource { value: i32 }
-        async fn read(resource: &Resource) -> i32 {
-            let _ = resource.value;
-            1
+        trait Marker { fn value(&self) -> i32; }
+        struct Item { value: i32 }
+        impl Marker for Item { fn value(&self) -> i32 { self.value } }
+        async fn read(resource: &dyn Marker) -> i32 {
+            resource.value()
         }
         async fn work() -> i32 {
-            let resource = Resource { value: 1 };
-            let task = spawn(read(&resource));
+            let item = Item { value: 1 };
+            let dynamic: &dyn Marker = &item;
+            let task = spawn(read(dynamic));
             await task
         }
         fn main() -> i32 { 0 }

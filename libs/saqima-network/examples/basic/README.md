@@ -25,6 +25,8 @@ join! total:
 42
 select!:
 42
+select!<T>:
+42
 join set total:
 42
 select set:
@@ -38,6 +40,8 @@ join_timeout:
 try_join2:
 42
 timeout<T>:
+42
+timeout! total:
 42
 spawn_sum(20, 1):
 42

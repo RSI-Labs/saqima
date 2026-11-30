@@ -1463,6 +1463,93 @@ impl Parser {
                 .collect();
             return Ok(Expr::Array { items, span });
         }
+        if name == "timeout" {
+            if args.len() != 3 {
+                return Err(ParseError::new(
+                    "`timeout!` expects an async call, milliseconds, and a &mut output slot",
+                    span,
+                ));
+            }
+            let mut args = args.into_iter();
+            let call = args.next().unwrap();
+            let millis = args.next().unwrap();
+            let out = args.next().unwrap();
+            let task_name = Ident::new("__saq_timeout_task", span);
+            let spawn_call = self.call_expr("spawn", vec![call], span);
+            let handle_call = self.call_expr("join_handle", vec![spawn_call], span);
+            let mut stmts = vec![Stmt::Let(LetStmt {
+                mutable: false,
+                name: task_name.clone(),
+                ty: None,
+                init: Some(handle_call),
+                span,
+            })];
+            let task_expr = Expr::Path(Path {
+                segments: vec![task_name],
+                args: Vec::new(),
+                span,
+            });
+            let timeout_call = self.call_expr("timeout_into", vec![task_expr, millis, out], span);
+            stmts.push(Stmt::Expr {
+                expr: Expr::Await {
+                    expr: Box::new(timeout_call),
+                    span,
+                },
+                semicolon: false,
+            });
+            return Ok(Expr::Block(Block { stmts, span }));
+        }
+        if name == "select"
+            && args.last().is_some_and(|arg| {
+                matches!(
+                    arg,
+                    Expr::Unary {
+                        op: UnOp::RefMut,
+                        ..
+                    }
+                )
+            })
+        {
+            if args.len() < 2 {
+                return Err(ParseError::new(
+                    "`select!` with an output slot requires at least one task handle",
+                    span,
+                ));
+            }
+            let out = args.pop().unwrap();
+            let set_name = Ident::new("__saq_select_set", span);
+            let set_expr = || {
+                Expr::Path(Path {
+                    segments: vec![set_name.clone()],
+                    args: Vec::new(),
+                    span,
+                })
+            };
+            let set_init = self.call_expr("join_set_for", vec![out.clone()], span);
+            let mut stmts = vec![Stmt::Let(LetStmt {
+                mutable: false,
+                name: set_name.clone(),
+                ty: None,
+                init: Some(set_init),
+                span,
+            })];
+            for arg in args {
+                let call = self.call_expr("join_set_push", vec![set_expr(), arg], span);
+                stmts.push(Stmt::Expr {
+                    expr: call,
+                    semicolon: true,
+                });
+            }
+            let select_call = self.call_expr("join_set_select_first", vec![set_expr(), out], span);
+            stmts.push(Stmt::Expr {
+                expr: Expr::Await {
+                    expr: Box::new(select_call),
+                    span,
+                },
+                semicolon: false,
+            });
+            return Ok(Expr::Block(Block { stmts, span }));
+        }
         let set_name = Ident::new("__saq_select_set", span);
         let set_expr = || {
             Expr::Path(Path {
@@ -1564,7 +1651,7 @@ impl Parser {
                 let path = self.parse_path(false)?;
                 if path.segments.len() == 1 && self.at(&TokenKind::Bang) {
                     let name = path.segments[0].name.clone();
-                    if name == "join" || name == "select" {
+                    if name == "join" || name == "select" || name == "timeout" {
                         self.bump();
                         return self.parse_variadic_combinator(&name, path.span.start);
                     }

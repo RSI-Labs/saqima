@@ -2746,6 +2746,122 @@ mod tests {
     }
 
     #[test]
+    fn builds_and_runs_cross_module_generic_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            struct Worker { value: i32 }
+
+            impl Worker {
+                async fn compute(&self, delta: i32) -> i32 {
+                    self.value + delta
+                }
+            }
+
+            async fn main() -> i32 {
+                let worker = Worker { value: 40 };
+                let method_task = spawn(worker.compute(2));
+                let generic_task = spawn(passthrough(42));
+                let method_value = await method_task;
+                let generic_value = await generic_task;
+                if method_value == 42 && generic_value == 42 { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_select_generic() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn delayed_msg(a: i32, b: i32, ms: i32) -> Msg {
+                sleep_ms(ms).await;
+                Msg { a, b }
+            }
+
+            async fn main() -> i32 {
+                var msg = Msg { a: 0, b: 0 };
+                let got = select!(
+                    join_handle(spawn(delayed_msg(7, 0, 30))),
+                    join_handle(spawn(delayed_msg(20, 22, 1))),
+                    join_handle(spawn(delayed_msg(9, 0, 60))),
+                    &mut msg
+                );
+                if got && msg.a + msg.b == 42 { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_timeout_macro() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn delayed(value: i32, ms: i32) -> i32 {
+                sleep_ms(ms).await;
+                value
+            }
+
+            async fn main() -> i32 {
+                var value = 0;
+                let completed = timeout!(delayed(42, 1), 100, &mut value);
+                var timed_value = -1;
+                let timed = timeout!(delayed(42, 50), 5, &mut timed_value);
+                if completed && value == 42 && !timed && timed_value == -1 {
+                    42
+                } else {
+                    1
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
     fn builds_and_runs_cross_module_sync_bound() {
         let dir = tempfile::tempdir().unwrap();
         let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

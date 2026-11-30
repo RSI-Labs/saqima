@@ -2340,14 +2340,51 @@ New coverage:
 checks `Breakpoint 1`, `hello.sqi:10` and DWARF `DW_TAG_subprogram` /
 `DW_TAG_variable` entries in the dSYM.
 
-Limitations: source locations are function-granular (`line` and `line + 1`),
-not per statement/await; struct member/array element DI metadata is shallow;
+Per-statement and per-await locations are emitted from typed spans. A normal
+function maps every statement; async poll bodies map every non-task `await`:
+
+```text
+$ grep -o 'DILocation(line: [0-9]*' /tmp/per-await2.ll | sort -u
+DILocation(line: 2
+DILocation(line: 3
+DILocation(line: 6
+DILocation(line: 7
+DILocation(line: 8
+...
+
+$ lldb --batch -o 'breakpoint set --file per-await.sqi --line 7'       -o run -o 'bt 3' /tmp/per-await2
+Breakpoint 1: where = per-await2`saq_demo_perawait_pipeline_poll + 20
+                at per-await.sqi:7
+* thread #9, stop reason = breakpoint 1.1
+  * frame #0: ... saq_demo_perawait_pipeline_poll at per-await.sqi:7
+
+$ lldb --batch -o 'breakpoint set --file per-await.sqi --line 8' ...
+Breakpoint 1: where = per-await2`saq_demo_perawait_pipeline_poll + 184
+                at per-await.sqi:8
+```
+
+Sync statement breakpoint:
+
+```text
+$ lldb ... -o 'breakpoint set --file hello.sqi --line 11' /tmp/hello-lines
+Breakpoint 1: where = hello-lines`saq_example_hello_add at hello.sqi:11
+-> 11        let result = a + b;
+(int) a = 40
+(int) b = 2
+```
+
+Coverage: `statements_use_their_own_source_lines`,
+`async_awaits_use_distinct_source_locations` and
+`debug_map_records_statement_and_await_lines`.
+
+Limitations: sub-expression locations within a statement share that statement's
+line; struct member/array element DI metadata is shallow;
 source paths are not remapped; async helper prologues map to the function line,
 so stepping from a helper breakpoint may require `next` before locals are
 visible; the `saqima-state` command shows state/flags/result/child pointers but
 not a decoded cancellation token or await source location; PDB/split-DWARF
-containers are implemented and platform-validated, but per-statement/await
-mapping and WinDbg pretty-printer scripts are not; the final static link still
+containers are implemented and platform-validated; WinDbg pretty-printer
+scripts are not; the final static link still
 reads module objects/bundles.
 
 ## 4ad. ThinLTO
