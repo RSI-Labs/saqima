@@ -14,7 +14,7 @@ Saqima already provides `async fn`, `await`, `spawn`, `cancel` and
 that can be built on top of those primitives today. See README.md and
 GAP.md for the supported surface and the Tokio features that are blocked
 by missing language/runtime support.</pre>
-<p class="kind">interface cdeacd74e0111cfb6c2315db9aa31fdedf8ea29d4e918ca44814b9118d4c3733</p>
+<p class="kind">interface 3a8baf2666e27ad4eac708704777fe6672f068fd8495ddb7dd6c30ef727a46e4</p>
 <section id="item-0">
 <h2>ByteBuf <span class="kind">struct</span></h2>
 <pre><code>struct ByteBuf</code></pre>
@@ -215,42 +215,61 @@ shutdown path, never from inside a running task.</pre>
 <pre class="docs">Remaining time in nanoseconds, 0 when expired, -1 for an invalid handle.</pre>
 </div>
 <div class="member">
+<h4>wait <span class="kind">method</span></h4>
+<pre><code>async fn wait(self)</code></pre>
+<pre class="docs">Park the current task until this timer fires (blocking fallback outside a task).</pre>
+</div>
+<div class="member">
 <h4>free <span class="kind">method</span></h4>
 <pre><code>fn free(self)</code></pre>
 <pre class="docs">Remove the timer from the queue and release its handle.</pre>
 </div>
 </section>
 <section id="item-17">
+<h2>impl Drop for Timer <span class="kind">impl</span></h2>
+<pre><code>impl Drop for Timer</code></pre>
+</section>
+<section id="item-18">
 <h2>timer_active_count <span class="kind">function</span></h2>
 <pre><code>fn timer_active_count() -&gt; i32</code></pre>
 <pre class="docs">Number of timers currently waiting in the runtime heap.</pre>
 </section>
-<section id="item-18">
+<section id="item-19">
 <h2>timer_created_count <span class="kind">function</span></h2>
 <pre><code>fn timer_created_count() -&gt; i64</code></pre>
 <pre class="docs">Total timers created since process start.</pre>
 </section>
-<section id="item-19">
+<section id="item-20">
 <h2>timer_expired_count <span class="kind">function</span></h2>
 <pre><code>fn timer_expired_count() -&gt; i64</code></pre>
 <pre class="docs">Total timers that reached their deadline.</pre>
 </section>
-<section id="item-20">
+<section id="item-21">
+<h2>timer_park_count <span class="kind">function</span></h2>
+<pre><code>fn timer_park_count() -&gt; i64</code></pre>
+<pre class="docs">Total cooperative parks performed by tasks waiting on timers.</pre>
+</section>
+<section id="item-22">
+<h2>timer_wake_count <span class="kind">function</span></h2>
+<pre><code>fn timer_wake_count() -&gt; i64</code></pre>
+<pre class="docs">Total task wakeups performed by timer expiry.</pre>
+</section>
+<section id="item-23">
 <h2>timer_next_ns <span class="kind">function</span></h2>
 <pre><code>fn timer_next_ns() -&gt; i64</code></pre>
 <pre class="docs">Nanoseconds until the earliest active timer, or -1 when the heap is empty.</pre>
 </section>
-<section id="item-21">
+<section id="item-24">
 <h2>sleep_ns <span class="kind">function</span></h2>
 <pre><code>async fn sleep_ns(ns: i64)</code></pre>
 <pre class="docs">Sleep for `ns` nanoseconds using the runtime timer queue (non-negative).</pre>
 </section>
-<section id="item-22">
+<section id="item-25">
 <h2>sleep_ms <span class="kind">function</span></h2>
 <pre><code>async fn sleep_ms(ms: i32)</code></pre>
 <pre class="docs">Sleep for `ms` milliseconds (non-negative).</pre>
 </section>
-<section id="item-23">
+<section id="item-26">
 <h2>JoinHandle <span class="kind">struct</span></h2>
 <pre><code>struct JoinHandle&lt;T&gt;</code></pre>
 <pre class="docs">A Tokio-style handle to a spawned task.</pre>
@@ -259,7 +278,7 @@ shutdown path, never from inside a running task.</pre>
 <pre><code>task: Task&lt;T&gt;</code></pre>
 </div>
 </section>
-<section id="item-24">
+<section id="item-27">
 <h2>impl&lt;T&gt; JoinHandle&lt;T&gt; <span class="kind">impl</span></h2>
 <pre><code>impl&lt;T&gt; JoinHandle&lt;T&gt;</code></pre>
 <div class="member">
@@ -289,22 +308,22 @@ shutdown path, never from inside a running task.</pre>
 Returns false while the task is still pending.</pre>
 </div>
 </section>
-<section id="item-25">
+<section id="item-28">
 <h2>join_handle <span class="kind">function</span></h2>
 <pre><code>fn join_handle&lt;T&gt;(task: Task&lt;T&gt;) -&gt; JoinHandle&lt;T&gt;</code></pre>
 <pre class="docs">Wrap a `Task&lt;T&gt;` in a `JoinHandle&lt;T&gt;`.</pre>
 </section>
-<section id="item-26">
+<section id="item-29">
 <h2>join_task <span class="kind">function</span></h2>
 <pre><code>async fn join_task&lt;T&gt;(h: JoinHandle&lt;T&gt;) -&gt; T</code></pre>
 <pre class="docs">Join a `JoinHandle&lt;T&gt;` without naming the handle method.</pre>
 </section>
-<section id="item-27">
+<section id="item-30">
 <h2>join_timeout_i32 <span class="kind">function</span></h2>
 <pre><code>async fn join_timeout_i32(h: JoinHandle&lt;i32&gt;, ms: i32) -&gt; i32</code></pre>
 <pre class="docs">Join an `i32` task with a millisecond timeout; returns -1 on timeout.</pre>
 </section>
-<section id="item-28">
+<section id="item-31">
 <h2>timeout_into <span class="kind">function</span></h2>
 <pre><code>async fn timeout_into&lt;T&gt;(h: JoinHandle&lt;T&gt;, ms: i32, out: &amp;mut T) -&gt; bool</code></pre>
 <pre class="docs">Wait up to `ms` milliseconds for a task and copy its result into `out`.
@@ -312,12 +331,12 @@ Returns false while the task is still pending.</pre>
 Returns `true` when the task completed and `out` was written, or `false`
 when the timeout expired; the task is aborted in both cases.</pre>
 </section>
-<section id="item-29">
+<section id="item-32">
 <h2>abort_task <span class="kind">function</span></h2>
 <pre><code>fn abort_task&lt;T&gt;(h: JoinHandle&lt;T&gt;)</code></pre>
 <pre class="docs">Abort a `JoinHandle&lt;T&gt;`.</pre>
 </section>
-<section id="item-30">
+<section id="item-33">
 <h2>Pair <span class="kind">struct</span></h2>
 <pre><code>struct Pair&lt;T&gt;</code></pre>
 <pre class="docs">Two joined task results.</pre>
@@ -330,12 +349,12 @@ when the timeout expired; the task is aborted in both cases.</pre>
 <pre><code>pub second: T</code></pre>
 </div>
 </section>
-<section id="item-31">
+<section id="item-34">
 <h2>join2 <span class="kind">function</span></h2>
 <pre><code>async fn join2&lt;T&gt;(a: JoinHandle&lt;T&gt;, b: JoinHandle&lt;T&gt;) -&gt; Pair&lt;T&gt;</code></pre>
 <pre class="docs">Join two handles after both tasks have been spawned.</pre>
 </section>
-<section id="item-32">
+<section id="item-35">
 <h2>Triple <span class="kind">struct</span></h2>
 <pre><code>struct Triple&lt;T&gt;</code></pre>
 <pre class="docs">Three joined task results.</pre>
@@ -352,12 +371,12 @@ when the timeout expired; the task is aborted in both cases.</pre>
 <pre><code>pub third: T</code></pre>
 </div>
 </section>
-<section id="item-33">
+<section id="item-36">
 <h2>join3 <span class="kind">function</span></h2>
 <pre><code>async fn join3&lt;T&gt;(a: JoinHandle&lt;T&gt;, b: JoinHandle&lt;T&gt;, c: JoinHandle&lt;T&gt;) -&gt; Triple&lt;T&gt;</code></pre>
 <pre class="docs">Join three handles after all tasks have been spawned.</pre>
 </section>
-<section id="item-34">
+<section id="item-37">
 <h2>JoinSetI32 <span class="kind">struct</span></h2>
 <pre><code>struct JoinSetI32</code></pre>
 <pre class="docs">A runtime-backed set of i32 task handles.
@@ -369,12 +388,12 @@ handles. It is not macro syntax; callers push handles explicitly.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-35">
+<section id="item-38">
 <h2>join_set_i32 <span class="kind">function</span></h2>
 <pre><code>fn join_set_i32() -&gt; JoinSetI32</code></pre>
 <pre class="docs">Create an empty task set.</pre>
 </section>
-<section id="item-36">
+<section id="item-39">
 <h2>impl JoinSetI32 <span class="kind">impl</span></h2>
 <pre><code>impl JoinSetI32</code></pre>
 <div class="member">
@@ -412,22 +431,22 @@ tasks.</pre>
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-37">
+<section id="item-40">
 <h2>join_set_sum <span class="kind">function</span></h2>
 <pre><code>async fn join_set_sum(set: JoinSetI32) -&gt; i32</code></pre>
 <pre class="docs">Free-function variadic join for cross-module use.</pre>
 </section>
-<section id="item-38">
+<section id="item-41">
 <h2>join_set_select <span class="kind">function</span></h2>
 <pre><code>async fn join_set_select(set: JoinSetI32) -&gt; i32</code></pre>
 <pre class="docs">Free-function variadic select for cross-module use.</pre>
 </section>
-<section id="item-39">
+<section id="item-42">
 <h2>join_set_push_i32 <span class="kind">function</span></h2>
 <pre><code>fn join_set_push_i32(set: JoinSetI32, h: JoinHandle&lt;i32&gt;)</code></pre>
 <pre class="docs">Free-function push used by the `select!` expansion.</pre>
 </section>
-<section id="item-40">
+<section id="item-43">
 <h2>JoinSet <span class="kind">struct</span></h2>
 <pre><code>struct JoinSet&lt;T&gt;</code></pre>
 <pre class="docs">A runtime-backed generic task set for Copy-like payloads.
@@ -439,17 +458,17 @@ written into caller-provided `&amp;mut T` slots.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-41">
+<section id="item-44">
 <h2>join_set <span class="kind">function</span></h2>
 <pre><code>fn join_set&lt;T&gt;(sample: T) -&gt; JoinSet&lt;T&gt;</code></pre>
 <pre class="docs">Create an empty generic task set.</pre>
 </section>
-<section id="item-42">
+<section id="item-45">
 <h2>join_set_for <span class="kind">function</span></h2>
 <pre><code>fn join_set_for&lt;T&gt;(sample: &amp;mut T) -&gt; JoinSet&lt;T&gt;</code></pre>
 <pre class="docs">Create an empty generic task set borrowing a sample only for type inference.</pre>
 </section>
-<section id="item-43">
+<section id="item-46">
 <h2>impl&lt;T&gt; JoinSet&lt;T&gt; <span class="kind">impl</span></h2>
 <pre><code>impl&lt;T&gt; JoinSet&lt;T&gt;</code></pre>
 <div class="member">
@@ -486,32 +505,32 @@ written into caller-provided `&amp;mut T` slots.</pre>
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-44">
+<section id="item-47">
 <h2>join_set_next <span class="kind">function</span></h2>
 <pre><code>async fn join_set_next&lt;T&gt;(set: JoinSet&lt;T&gt;, out: &amp;mut T) -&gt; bool</code></pre>
 <pre class="docs">Free-function generic join-next for cross-module use.</pre>
 </section>
-<section id="item-45">
+<section id="item-48">
 <h2>join_set_select_first <span class="kind">function</span></h2>
 <pre><code>async fn join_set_select_first&lt;T&gt;(set: JoinSet&lt;T&gt;, out: &amp;mut T) -&gt; bool</code></pre>
 <pre class="docs">Free-function generic select-first for cross-module use.</pre>
 </section>
-<section id="item-46">
+<section id="item-49">
 <h2>join_set_push <span class="kind">function</span></h2>
 <pre><code>fn join_set_push&lt;T&gt;(set: JoinSet&lt;T&gt;, h: JoinHandle&lt;T&gt;)</code></pre>
 <pre class="docs">Free-function generic push used by the generic `select!` expansion.</pre>
 </section>
-<section id="item-47">
+<section id="item-50">
 <h2>require_sync <span class="kind">function</span></h2>
 <pre><code>fn require_sync&lt;T: Sync&gt;(value: T) -&gt; T</code></pre>
 <pre class="docs">Require a `Sync` type; primarily a compiler auto-trait check.</pre>
 </section>
-<section id="item-48">
+<section id="item-51">
 <h2>passthrough <span class="kind">function</span></h2>
 <pre><code>async fn passthrough&lt;T&gt;(value: T) -&gt; T</code></pre>
 <pre class="docs">Generic async identity used to exercise generic spawn.</pre>
 </section>
-<section id="item-49">
+<section id="item-52">
 <h2>oneshot <span class="kind">function</span></h2>
 <pre><code>fn oneshot&lt;T: Send&gt;(value: T) -&gt; JoinHandle&lt;T&gt;</code></pre>
 <pre class="docs">Create a pre-filled one-shot channel.
@@ -520,12 +539,12 @@ The value is moved into a spawned task; `recv` awaits it. This covers the
 one-value handoff of `network::sync::oneshot` but not a split sender/receiver
 pair that can send later.</pre>
 </section>
-<section id="item-50">
+<section id="item-53">
 <h2>recv <span class="kind">function</span></h2>
 <pre><code>async fn recv&lt;T&gt;(rx: JoinHandle&lt;T&gt;) -&gt; T</code></pre>
 <pre class="docs">Receive the value from a one-shot channel.</pre>
 </section>
-<section id="item-51">
+<section id="item-54">
 <h2>ChannelI32 <span class="kind">struct</span></h2>
 <pre><code>struct ChannelI32</code></pre>
 <pre class="docs">A bounded-free (unbounded) mpsc channel for `i32` values.
@@ -537,7 +556,7 @@ so sender/receiver can move into spawned tasks.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-52">
+<section id="item-55">
 <h2>SenderI32 <span class="kind">struct</span></h2>
 <pre><code>struct SenderI32</code></pre>
 <pre class="docs">Sending half of an `i32` channel.</pre>
@@ -546,7 +565,7 @@ so sender/receiver can move into spawned tasks.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-53">
+<section id="item-56">
 <h2>ReceiverI32 <span class="kind">struct</span></h2>
 <pre><code>struct ReceiverI32</code></pre>
 <pre class="docs">Receiving half of an `i32` channel.</pre>
@@ -555,7 +574,7 @@ so sender/receiver can move into spawned tasks.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-54">
+<section id="item-57">
 <h2>RecvI32 <span class="kind">struct</span></h2>
 <pre><code>struct RecvI32</code></pre>
 <pre class="docs">Result of a non-blocking receive.
@@ -570,7 +589,7 @@ so sender/receiver can move into spawned tasks.</pre>
 <pre><code>pub value: i32</code></pre>
 </div>
 </section>
-<section id="item-55">
+<section id="item-58">
 <h2>impl RecvI32 <span class="kind">impl</span></h2>
 <pre><code>impl RecvI32</code></pre>
 <div class="member">
@@ -590,12 +609,12 @@ so sender/receiver can move into spawned tasks.</pre>
 <pre><code>fn is_timeout(&amp;self) -&gt; bool</code></pre>
 </div>
 </section>
-<section id="item-56">
+<section id="item-59">
 <h2>channel_i32 <span class="kind">function</span></h2>
 <pre><code>fn channel_i32() -&gt; ChannelI32</code></pre>
 <pre class="docs">Create an unbounded mpsc channel for `i32`.</pre>
 </section>
-<section id="item-57">
+<section id="item-60">
 <h2>impl ChannelI32 <span class="kind">impl</span></h2>
 <pre><code>impl ChannelI32</code></pre>
 <div class="member">
@@ -617,7 +636,7 @@ so sender/receiver can move into spawned tasks.</pre>
 <pre class="docs">Free the runtime queue. Only call after all sender/receiver tasks finish.</pre>
 </div>
 </section>
-<section id="item-58">
+<section id="item-61">
 <h2>impl SenderI32 <span class="kind">impl</span></h2>
 <pre><code>impl SenderI32</code></pre>
 <div class="member">
@@ -630,7 +649,7 @@ so sender/receiver can move into spawned tasks.</pre>
 <pre><code>fn close(&amp;self)</code></pre>
 </div>
 </section>
-<section id="item-59">
+<section id="item-62">
 <h2>impl ReceiverI32 <span class="kind">impl</span></h2>
 <pre><code>impl ReceiverI32</code></pre>
 <div class="member">
@@ -645,17 +664,17 @@ so sender/receiver can move into spawned tasks.</pre>
 Returns -1 if the channel closes without a value.</pre>
 </div>
 </section>
-<section id="item-60">
+<section id="item-63">
 <h2>mpsc_recv_timeout <span class="kind">function</span></h2>
 <pre><code>async fn mpsc_recv_timeout(rx: ReceiverI32, ms: i32) -&gt; RecvI32</code></pre>
 <pre class="docs">Receive with a millisecond timeout.</pre>
 </section>
-<section id="item-61">
+<section id="item-64">
 <h2>mpsc_recv <span class="kind">function</span></h2>
 <pre><code>async fn mpsc_recv(rx: ReceiverI32) -&gt; i32</code></pre>
 <pre class="docs">Free-function async receive for cross-module use.</pre>
 </section>
-<section id="item-62">
+<section id="item-65">
 <h2>Mutex <span class="kind">struct</span></h2>
 <pre><code>struct Mutex&lt;T&gt;</code></pre>
 <pre class="docs">Generic async-friendly mutex for Copy-like payloads.
@@ -672,12 +691,12 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>sample: T</code></pre>
 </div>
 </section>
-<section id="item-63">
+<section id="item-66">
 <h2>mutex <span class="kind">function</span></h2>
 <pre><code>fn mutex&lt;T&gt;(initial: T) -&gt; Mutex&lt;T&gt;</code></pre>
 <pre class="docs">Create a generic mutex with an initial payload.</pre>
 </section>
-<section id="item-64">
+<section id="item-67">
 <h2>impl&lt;T&gt; Mutex&lt;T&gt; <span class="kind">impl</span></h2>
 <pre><code>impl&lt;T&gt; Mutex&lt;T&gt;</code></pre>
 <div class="member">
@@ -726,17 +745,17 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre class="docs">Free the runtime mutex. Only call after all tasks finish.</pre>
 </div>
 </section>
-<section id="item-65">
+<section id="item-68">
 <h2>mutex_generic_lock <span class="kind">function</span></h2>
 <pre><code>async fn mutex_generic_lock&lt;T&gt;(m: Mutex&lt;T&gt;)</code></pre>
 <pre class="docs">Free-function async generic mutex lock for cross-module use.</pre>
 </section>
-<section id="item-66">
+<section id="item-69">
 <h2>mutex_generic_increment <span class="kind">function</span></h2>
 <pre><code>async fn mutex_generic_increment(m: Mutex&lt;i32&gt;, count: i32)</code></pre>
 <pre class="docs">Increment a generic mutex payload `count` times.</pre>
 </section>
-<section id="item-67">
+<section id="item-70">
 <h2>RwLock <span class="kind">struct</span></h2>
 <pre><code>struct RwLock&lt;T&gt;</code></pre>
 <pre class="docs">Generic async-friendly readers-writer lock for Copy-like payloads.</pre>
@@ -749,12 +768,12 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>sample: T</code></pre>
 </div>
 </section>
-<section id="item-68">
+<section id="item-71">
 <h2>rwlock <span class="kind">function</span></h2>
 <pre><code>fn rwlock&lt;T&gt;(initial: T) -&gt; RwLock&lt;T&gt;</code></pre>
 <pre class="docs">Create a generic rwlock with an initial payload.</pre>
 </section>
-<section id="item-69">
+<section id="item-72">
 <h2>impl&lt;T&gt; RwLock&lt;T&gt; <span class="kind">impl</span></h2>
 <pre><code>impl&lt;T&gt; RwLock&lt;T&gt;</code></pre>
 <div class="member">
@@ -808,22 +827,22 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre class="docs">Free the runtime rwlock. Only call after all tasks finish.</pre>
 </div>
 </section>
-<section id="item-70">
+<section id="item-73">
 <h2>rwlock_generic_read_lock <span class="kind">function</span></h2>
 <pre><code>async fn rwlock_generic_read_lock&lt;T&gt;(lock: RwLock&lt;T&gt;)</code></pre>
 <pre class="docs">Free-function async generic read lock for cross-module use.</pre>
 </section>
-<section id="item-71">
+<section id="item-74">
 <h2>rwlock_generic_write_lock <span class="kind">function</span></h2>
 <pre><code>async fn rwlock_generic_write_lock&lt;T&gt;(lock: RwLock&lt;T&gt;)</code></pre>
 <pre class="docs">Free-function async generic write lock for cross-module use.</pre>
 </section>
-<section id="item-72">
+<section id="item-75">
 <h2>rwlock_generic_increment <span class="kind">function</span></h2>
 <pre><code>async fn rwlock_generic_increment(lock: RwLock&lt;i32&gt;, count: i32)</code></pre>
 <pre class="docs">Increment a generic rwlock payload `count` times.</pre>
 </section>
-<section id="item-73">
+<section id="item-76">
 <h2>MutexI32 <span class="kind">struct</span></h2>
 <pre><code>struct MutexI32</code></pre>
 <pre class="docs">An async-friendly mutex around an `i32`.</pre>
@@ -832,12 +851,12 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-74">
+<section id="item-77">
 <h2>mutex_i32 <span class="kind">function</span></h2>
 <pre><code>fn mutex_i32(value: i32) -&gt; MutexI32</code></pre>
 <pre class="docs">Create a mutex with an initial value.</pre>
 </section>
-<section id="item-75">
+<section id="item-78">
 <h2>impl MutexI32 <span class="kind">impl</span></h2>
 <pre><code>impl MutexI32</code></pre>
 <div class="member">
@@ -876,22 +895,22 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre class="docs">Free the runtime mutex. Only call after all tasks finish.</pre>
 </div>
 </section>
-<section id="item-76">
+<section id="item-79">
 <h2>mutex_lock <span class="kind">function</span></h2>
 <pre><code>async fn mutex_lock(m: MutexI32)</code></pre>
 <pre class="docs">Free-function async lock for cross-module use.</pre>
 </section>
-<section id="item-77">
+<section id="item-80">
 <h2>mutex_increment <span class="kind">function</span></h2>
 <pre><code>async fn mutex_increment(m: MutexI32, count: i32)</code></pre>
 <pre class="docs">Increment a mutex payload `count` times.</pre>
 </section>
-<section id="item-78">
+<section id="item-81">
 <h2>interval_i32 <span class="kind">function</span></h2>
 <pre><code>fn interval_i32(ms: i32, ticks: i32) -&gt; ReceiverI32</code></pre>
 <pre class="docs">Create an interval-like receiver that yields `0..ticks` every `ms`.</pre>
 </section>
-<section id="item-79">
+<section id="item-82">
 <h2>RwLockI32 <span class="kind">struct</span></h2>
 <pre><code>struct RwLockI32</code></pre>
 <pre class="docs">An async-friendly readers-writer lock around an `i32`.</pre>
@@ -900,12 +919,12 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-80">
+<section id="item-83">
 <h2>rwlock_i32 <span class="kind">function</span></h2>
 <pre><code>fn rwlock_i32(value: i32) -&gt; RwLockI32</code></pre>
 <pre class="docs">Create an rwlock with an initial value.</pre>
 </section>
-<section id="item-81">
+<section id="item-84">
 <h2>impl RwLockI32 <span class="kind">impl</span></h2>
 <pre><code>impl RwLockI32</code></pre>
 <div class="member">
@@ -941,17 +960,17 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-82">
+<section id="item-85">
 <h2>rwlock_read_lock <span class="kind">function</span></h2>
 <pre><code>async fn rwlock_read_lock(lock: RwLockI32)</code></pre>
 <pre class="docs">Free-function async read lock for cross-module use.</pre>
 </section>
-<section id="item-83">
+<section id="item-86">
 <h2>rwlock_write_lock <span class="kind">function</span></h2>
 <pre><code>async fn rwlock_write_lock(lock: RwLockI32)</code></pre>
 <pre class="docs">Free-function async write lock for cross-module use.</pre>
 </section>
-<section id="item-84">
+<section id="item-87">
 <h2>SemaphoreI32 <span class="kind">struct</span></h2>
 <pre><code>struct SemaphoreI32</code></pre>
 <pre class="docs">A counting semaphore for `i32` workers.</pre>
@@ -960,12 +979,12 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-85">
+<section id="item-88">
 <h2>semaphore_i32 <span class="kind">function</span></h2>
 <pre><code>fn semaphore_i32(count: i32) -&gt; SemaphoreI32</code></pre>
 <pre class="docs">Create a counting semaphore with `count` permits.</pre>
 </section>
-<section id="item-86">
+<section id="item-89">
 <h2>impl SemaphoreI32 <span class="kind">impl</span></h2>
 <pre><code>impl SemaphoreI32</code></pre>
 <div class="member">
@@ -989,12 +1008,12 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-87">
+<section id="item-90">
 <h2>semaphore_acquire <span class="kind">function</span></h2>
 <pre><code>async fn semaphore_acquire(sem: SemaphoreI32)</code></pre>
 <pre class="docs">Free-function async acquire for cross-module use.</pre>
 </section>
-<section id="item-88">
+<section id="item-91">
 <h2>Broadcast <span class="kind">struct</span></h2>
 <pre><code>struct Broadcast&lt;T&gt;</code></pre>
 <pre class="docs">Generic broadcast channel for Copy-like payloads.</pre>
@@ -1007,7 +1026,7 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>sample: T</code></pre>
 </div>
 </section>
-<section id="item-89">
+<section id="item-92">
 <h2>BroadcastSender <span class="kind">struct</span></h2>
 <pre><code>struct BroadcastSender&lt;T&gt;</code></pre>
 <pre class="docs">Sending half of a generic broadcast channel.</pre>
@@ -1016,7 +1035,7 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-90">
+<section id="item-93">
 <h2>BroadcastReceiver <span class="kind">struct</span></h2>
 <pre><code>struct BroadcastReceiver&lt;T&gt;</code></pre>
 <pre class="docs">Receiving half of a generic broadcast channel.</pre>
@@ -1029,12 +1048,12 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>sample: T</code></pre>
 </div>
 </section>
-<section id="item-91">
+<section id="item-94">
 <h2>broadcast <span class="kind">function</span></h2>
 <pre><code>fn broadcast&lt;T&gt;(sample: T) -&gt; Broadcast&lt;T&gt;</code></pre>
 <pre class="docs">Create a generic broadcast channel; `sample` is the receive scratch slot.</pre>
 </section>
-<section id="item-92">
+<section id="item-95">
 <h2>impl&lt;T&gt; Broadcast&lt;T&gt; <span class="kind">impl</span></h2>
 <pre><code>impl&lt;T&gt; Broadcast&lt;T&gt;</code></pre>
 <div class="member">
@@ -1054,7 +1073,7 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-93">
+<section id="item-96">
 <h2>impl&lt;T&gt; BroadcastSender&lt;T&gt; <span class="kind">impl</span></h2>
 <pre><code>impl&lt;T&gt; BroadcastSender&lt;T&gt;</code></pre>
 <div class="member">
@@ -1066,7 +1085,7 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>fn close(&amp;self)</code></pre>
 </div>
 </section>
-<section id="item-94">
+<section id="item-97">
 <h2>impl&lt;T&gt; BroadcastReceiver&lt;T&gt; <span class="kind">impl</span></h2>
 <pre><code>impl&lt;T&gt; BroadcastReceiver&lt;T&gt;</code></pre>
 <div class="member">
@@ -1090,12 +1109,12 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-95">
+<section id="item-98">
 <h2>broadcast_generic_recv <span class="kind">function</span></h2>
 <pre><code>async fn broadcast_generic_recv&lt;T&gt;(rx: BroadcastReceiver&lt;T&gt;) -&gt; T</code></pre>
 <pre class="docs">Free-function async generic broadcast receive for cross-module use.</pre>
 </section>
-<section id="item-96">
+<section id="item-99">
 <h2>Watch <span class="kind">struct</span></h2>
 <pre><code>struct Watch&lt;T&gt;</code></pre>
 <pre class="docs">Generic watch channel for Copy-like payloads.</pre>
@@ -1108,7 +1127,7 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>sample: T</code></pre>
 </div>
 </section>
-<section id="item-97">
+<section id="item-100">
 <h2>WatchSender <span class="kind">struct</span></h2>
 <pre><code>struct WatchSender&lt;T&gt;</code></pre>
 <pre class="docs">Sending half of a generic watch channel.</pre>
@@ -1117,7 +1136,7 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-98">
+<section id="item-101">
 <h2>WatchReceiver <span class="kind">struct</span></h2>
 <pre><code>struct WatchReceiver&lt;T&gt;</code></pre>
 <pre class="docs">Receiving half of a generic watch channel.</pre>
@@ -1130,12 +1149,12 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>sample: T</code></pre>
 </div>
 </section>
-<section id="item-99">
+<section id="item-102">
 <h2>watch <span class="kind">function</span></h2>
 <pre><code>fn watch&lt;T&gt;(initial: T) -&gt; Watch&lt;T&gt;</code></pre>
 <pre class="docs">Create a generic watch channel with an initial value.</pre>
 </section>
-<section id="item-100">
+<section id="item-103">
 <h2>impl&lt;T&gt; Watch&lt;T&gt; <span class="kind">impl</span></h2>
 <pre><code>impl&lt;T&gt; Watch&lt;T&gt;</code></pre>
 <div class="member">
@@ -1155,7 +1174,7 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-101">
+<section id="item-104">
 <h2>impl&lt;T&gt; WatchSender&lt;T&gt; <span class="kind">impl</span></h2>
 <pre><code>impl&lt;T&gt; WatchSender&lt;T&gt;</code></pre>
 <div class="member">
@@ -1167,7 +1186,7 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>fn close(&amp;self)</code></pre>
 </div>
 </section>
-<section id="item-102">
+<section id="item-105">
 <h2>impl&lt;T&gt; WatchReceiver&lt;T&gt; <span class="kind">impl</span></h2>
 <pre><code>impl&lt;T&gt; WatchReceiver&lt;T&gt;</code></pre>
 <div class="member">
@@ -1191,12 +1210,12 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-103">
+<section id="item-106">
 <h2>watch_generic_recv <span class="kind">function</span></h2>
 <pre><code>async fn watch_generic_recv&lt;T&gt;(rx: WatchReceiver&lt;T&gt;) -&gt; T</code></pre>
 <pre class="docs">Free-function async generic watch receive for cross-module use.</pre>
 </section>
-<section id="item-104">
+<section id="item-107">
 <h2>OwnedBroadcast <span class="kind">struct</span></h2>
 <pre><code>struct OwnedBroadcast&lt;T&gt;</code></pre>
 <pre class="docs">An owned-payload broadcast channel for Clone + Drop values.</pre>
@@ -1213,7 +1232,7 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>clone_glue: u64</code></pre>
 </div>
 </section>
-<section id="item-105">
+<section id="item-108">
 <h2>OwnedBroadcastSender <span class="kind">struct</span></h2>
 <pre><code>struct OwnedBroadcastSender&lt;T&gt;</code></pre>
 <pre class="docs">Sending half of an owned broadcast channel.</pre>
@@ -1230,7 +1249,7 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>clone_glue: u64</code></pre>
 </div>
 </section>
-<section id="item-106">
+<section id="item-109">
 <h2>OwnedBroadcastReceiver <span class="kind">struct</span></h2>
 <pre><code>struct OwnedBroadcastReceiver&lt;T&gt;</code></pre>
 <pre class="docs">Receiving half of an owned broadcast channel.</pre>
@@ -1239,12 +1258,12 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-107">
+<section id="item-110">
 <h2>owned_broadcast <span class="kind">function</span></h2>
 <pre><code>fn owned_broadcast&lt;T&gt;(sample: &amp;T) -&gt; OwnedBroadcast&lt;T&gt;</code></pre>
 <pre class="docs">Create an owned broadcast channel; `sample` supplies clone/drop metadata.</pre>
 </section>
-<section id="item-108">
+<section id="item-111">
 <h2>impl&lt;T&gt; OwnedBroadcast&lt;T&gt; <span class="kind">impl</span></h2>
 <pre><code>impl&lt;T&gt; OwnedBroadcast&lt;T&gt;</code></pre>
 <div class="member">
@@ -1264,7 +1283,7 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-109">
+<section id="item-112">
 <h2>impl&lt;T&gt; OwnedBroadcastSender&lt;T&gt; <span class="kind">impl</span></h2>
 <pre><code>impl&lt;T&gt; OwnedBroadcastSender&lt;T&gt;</code></pre>
 <div class="member">
@@ -1276,7 +1295,7 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>fn close(&amp;self)</code></pre>
 </div>
 </section>
-<section id="item-110">
+<section id="item-113">
 <h2>impl&lt;T&gt; OwnedBroadcastReceiver&lt;T&gt; <span class="kind">impl</span></h2>
 <pre><code>impl&lt;T&gt; OwnedBroadcastReceiver&lt;T&gt;</code></pre>
 <div class="member">
@@ -1292,17 +1311,17 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-111">
+<section id="item-114">
 <h2>owned_broadcast_recv <span class="kind">function</span></h2>
 <pre><code>async fn owned_broadcast_recv&lt;T&gt;(rx: OwnedBroadcastReceiver&lt;T&gt;, out: &amp;mut T) -&gt; bool</code></pre>
 <pre class="docs">Free-function owned broadcast receive for cross-module use.</pre>
 </section>
-<section id="item-112">
+<section id="item-115">
 <h2>owned_broadcast_send <span class="kind">function</span></h2>
 <pre><code>fn owned_broadcast_send&lt;T&gt;(tx: OwnedBroadcastSender&lt;T&gt;, value: T) -&gt; i32</code></pre>
 <pre class="docs">Free-function owned broadcast send for cross-module use.</pre>
 </section>
-<section id="item-113">
+<section id="item-116">
 <h2>OwnedWatch <span class="kind">struct</span></h2>
 <pre><code>struct OwnedWatch&lt;T&gt;</code></pre>
 <pre class="docs">An owned-payload watch channel for Clone + Drop values.</pre>
@@ -1319,7 +1338,7 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>clone_glue: u64</code></pre>
 </div>
 </section>
-<section id="item-114">
+<section id="item-117">
 <h2>OwnedWatchSender <span class="kind">struct</span></h2>
 <pre><code>struct OwnedWatchSender&lt;T&gt;</code></pre>
 <pre class="docs">Sending half of an owned watch channel.</pre>
@@ -1336,7 +1355,7 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>clone_glue: u64</code></pre>
 </div>
 </section>
-<section id="item-115">
+<section id="item-118">
 <h2>OwnedWatchReceiver <span class="kind">struct</span></h2>
 <pre><code>struct OwnedWatchReceiver&lt;T&gt;</code></pre>
 <pre class="docs">Receiving half of an owned watch channel.</pre>
@@ -1345,12 +1364,12 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-116">
+<section id="item-119">
 <h2>owned_watch <span class="kind">function</span></h2>
 <pre><code>fn owned_watch&lt;T&gt;(sample: &amp;T) -&gt; OwnedWatch&lt;T&gt;</code></pre>
 <pre class="docs">Create an owned watch channel; `sample` supplies clone/drop metadata.</pre>
 </section>
-<section id="item-117">
+<section id="item-120">
 <h2>impl&lt;T&gt; OwnedWatch&lt;T&gt; <span class="kind">impl</span></h2>
 <pre><code>impl&lt;T&gt; OwnedWatch&lt;T&gt;</code></pre>
 <div class="member">
@@ -1370,7 +1389,7 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-118">
+<section id="item-121">
 <h2>impl&lt;T&gt; OwnedWatchSender&lt;T&gt; <span class="kind">impl</span></h2>
 <pre><code>impl&lt;T&gt; OwnedWatchSender&lt;T&gt;</code></pre>
 <div class="member">
@@ -1382,7 +1401,7 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>fn close(&amp;self)</code></pre>
 </div>
 </section>
-<section id="item-119">
+<section id="item-122">
 <h2>impl&lt;T&gt; OwnedWatchReceiver&lt;T&gt; <span class="kind">impl</span></h2>
 <pre><code>impl&lt;T&gt; OwnedWatchReceiver&lt;T&gt;</code></pre>
 <div class="member">
@@ -1398,17 +1417,17 @@ value for `get`. Payloads are byte-copied by the runtime; types with
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-120">
+<section id="item-123">
 <h2>owned_watch_recv <span class="kind">function</span></h2>
 <pre><code>async fn owned_watch_recv&lt;T&gt;(rx: OwnedWatchReceiver&lt;T&gt;, out: &amp;mut T) -&gt; bool</code></pre>
 <pre class="docs">Free-function owned watch receive for cross-module use.</pre>
 </section>
-<section id="item-121">
+<section id="item-124">
 <h2>owned_watch_send <span class="kind">function</span></h2>
 <pre><code>fn owned_watch_send&lt;T&gt;(tx: OwnedWatchSender&lt;T&gt;, value: T)</code></pre>
 <pre class="docs">Free-function owned watch send for cross-module use.</pre>
 </section>
-<section id="item-122">
+<section id="item-125">
 <h2>Mpsc <span class="kind">struct</span></h2>
 <pre><code>struct Mpsc&lt;T&gt;</code></pre>
 <pre class="docs">Generic mpsc channel for Copy-like payloads.
@@ -1425,7 +1444,7 @@ ownership are not supported yet.</pre>
 <pre><code>sample: T</code></pre>
 </div>
 </section>
-<section id="item-123">
+<section id="item-126">
 <h2>MpscSender <span class="kind">struct</span></h2>
 <pre><code>struct MpscSender&lt;T&gt;</code></pre>
 <pre class="docs">Sending half of a generic mpsc channel.</pre>
@@ -1434,7 +1453,7 @@ ownership are not supported yet.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-124">
+<section id="item-127">
 <h2>MpscReceiver <span class="kind">struct</span></h2>
 <pre><code>struct MpscReceiver&lt;T&gt;</code></pre>
 <pre class="docs">Receiving half of a generic mpsc channel.</pre>
@@ -1447,12 +1466,12 @@ ownership are not supported yet.</pre>
 <pre><code>sample: T</code></pre>
 </div>
 </section>
-<section id="item-125">
+<section id="item-128">
 <h2>mpsc <span class="kind">function</span></h2>
 <pre><code>fn mpsc&lt;T&gt;(sample: T) -&gt; Mpsc&lt;T&gt;</code></pre>
 <pre class="docs">Create a generic mpsc channel using `sample` as the receive scratch value.</pre>
 </section>
-<section id="item-126">
+<section id="item-129">
 <h2>impl&lt;T&gt; Mpsc&lt;T&gt; <span class="kind">impl</span></h2>
 <pre><code>impl&lt;T&gt; Mpsc&lt;T&gt;</code></pre>
 <div class="member">
@@ -1472,7 +1491,7 @@ ownership are not supported yet.</pre>
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-127">
+<section id="item-130">
 <h2>impl&lt;T&gt; MpscSender&lt;T&gt; <span class="kind">impl</span></h2>
 <pre><code>impl&lt;T&gt; MpscSender&lt;T&gt;</code></pre>
 <div class="member">
@@ -1484,7 +1503,7 @@ ownership are not supported yet.</pre>
 <pre><code>fn close(&amp;self)</code></pre>
 </div>
 </section>
-<section id="item-128">
+<section id="item-131">
 <h2>impl&lt;T&gt; MpscReceiver&lt;T&gt; <span class="kind">impl</span></h2>
 <pre><code>impl&lt;T&gt; MpscReceiver&lt;T&gt;</code></pre>
 <div class="member">
@@ -1504,12 +1523,12 @@ ownership are not supported yet.</pre>
 <pre><code>async fn recv(&amp;self) -&gt; T</code></pre>
 </div>
 </section>
-<section id="item-129">
+<section id="item-132">
 <h2>mpsc_generic_recv <span class="kind">function</span></h2>
 <pre><code>async fn mpsc_generic_recv&lt;T&gt;(rx: MpscReceiver&lt;T&gt;) -&gt; T</code></pre>
 <pre class="docs">Free-function async generic receive for cross-module use.</pre>
 </section>
-<section id="item-130">
+<section id="item-133">
 <h2>OwnedMpsc <span class="kind">struct</span></h2>
 <pre><code>struct OwnedMpsc&lt;T&gt;</code></pre>
 <pre class="docs">An owned-payload mpsc channel for non-Copy values.
@@ -1526,7 +1545,7 @@ when the channel is freed without receiving them.</pre>
 <pre><code>drop_glue: u64</code></pre>
 </div>
 </section>
-<section id="item-131">
+<section id="item-134">
 <h2>OwnedMpscSender <span class="kind">struct</span></h2>
 <pre><code>struct OwnedMpscSender&lt;T&gt;</code></pre>
 <pre class="docs">Sending half of an owned-payload channel.</pre>
@@ -1539,7 +1558,7 @@ when the channel is freed without receiving them.</pre>
 <pre><code>drop_glue: u64</code></pre>
 </div>
 </section>
-<section id="item-132">
+<section id="item-135">
 <h2>OwnedMpscReceiver <span class="kind">struct</span></h2>
 <pre><code>struct OwnedMpscReceiver&lt;T&gt;</code></pre>
 <pre class="docs">Receiving half of an owned-payload channel.</pre>
@@ -1548,12 +1567,12 @@ when the channel is freed without receiving them.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-133">
+<section id="item-136">
 <h2>owned_mpsc <span class="kind">function</span></h2>
 <pre><code>fn owned_mpsc&lt;T&gt;(sample: &amp;T) -&gt; OwnedMpsc&lt;T&gt;</code></pre>
 <pre class="docs">Create an owned-payload channel; `sample` only supplies type/drop metadata.</pre>
 </section>
-<section id="item-134">
+<section id="item-137">
 <h2>impl&lt;T&gt; OwnedMpsc&lt;T&gt; <span class="kind">impl</span></h2>
 <pre><code>impl&lt;T&gt; OwnedMpsc&lt;T&gt;</code></pre>
 <div class="member">
@@ -1573,7 +1592,7 @@ when the channel is freed without receiving them.</pre>
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-135">
+<section id="item-138">
 <h2>impl&lt;T&gt; OwnedMpscSender&lt;T&gt; <span class="kind">impl</span></h2>
 <pre><code>impl&lt;T&gt; OwnedMpscSender&lt;T&gt;</code></pre>
 <div class="member">
@@ -1585,7 +1604,7 @@ when the channel is freed without receiving them.</pre>
 <pre><code>fn close(&amp;self)</code></pre>
 </div>
 </section>
-<section id="item-136">
+<section id="item-139">
 <h2>impl&lt;T&gt; OwnedMpscReceiver&lt;T&gt; <span class="kind">impl</span></h2>
 <pre><code>impl&lt;T&gt; OwnedMpscReceiver&lt;T&gt;</code></pre>
 <div class="member">
@@ -1599,17 +1618,17 @@ when the channel is freed without receiving them.</pre>
 <pre class="docs">Cooperatively receive one message into `out`.</pre>
 </div>
 </section>
-<section id="item-137">
+<section id="item-140">
 <h2>owned_mpsc_recv <span class="kind">function</span></h2>
 <pre><code>async fn owned_mpsc_recv&lt;T&gt;(rx: OwnedMpscReceiver&lt;T&gt;, out: &amp;mut T) -&gt; bool</code></pre>
 <pre class="docs">Free-function async owned-channel receive for cross-module use.</pre>
 </section>
-<section id="item-138">
+<section id="item-141">
 <h2>owned_mpsc_send <span class="kind">function</span></h2>
 <pre><code>fn owned_mpsc_send&lt;T&gt;(tx: OwnedMpscSender&lt;T&gt;, value: T) -&gt; i32</code></pre>
 <pre class="docs">Free-function owned-channel send for cross-module use.</pre>
 </section>
-<section id="item-139">
+<section id="item-142">
 <h2>Semaphore <span class="kind">struct</span></h2>
 <pre><code>struct Semaphore</code></pre>
 <pre class="docs">A runtime-backed general counting semaphore.</pre>
@@ -1618,7 +1637,7 @@ when the channel is freed without receiving them.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-140">
+<section id="item-143">
 <h2>SemaphorePermit <span class="kind">struct</span></h2>
 <pre><code>struct SemaphorePermit</code></pre>
 <pre class="docs">A held semaphore permit that releases on drop.</pre>
@@ -1631,12 +1650,12 @@ when the channel is freed without receiving them.</pre>
 <pre><code>held: bool</code></pre>
 </div>
 </section>
-<section id="item-141">
+<section id="item-144">
 <h2>semaphore <span class="kind">function</span></h2>
 <pre><code>fn semaphore(count: i64) -&gt; Semaphore</code></pre>
 <pre class="docs">Create a semaphore with `count` permits.</pre>
 </section>
-<section id="item-142">
+<section id="item-145">
 <h2>impl Semaphore <span class="kind">impl</span></h2>
 <pre><code>impl Semaphore</code></pre>
 <div class="member">
@@ -1665,7 +1684,7 @@ when the channel is freed without receiving them.</pre>
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-143">
+<section id="item-146">
 <h2>impl SemaphorePermit <span class="kind">impl</span></h2>
 <pre><code>impl SemaphorePermit</code></pre>
 <div class="member">
@@ -1677,11 +1696,11 @@ when the channel is freed without receiving them.</pre>
 <pre><code>fn release(&amp;mut self)</code></pre>
 </div>
 </section>
-<section id="item-144">
+<section id="item-147">
 <h2>impl Drop for SemaphorePermit <span class="kind">impl</span></h2>
 <pre><code>impl Drop for SemaphorePermit</code></pre>
 </section>
-<section id="item-145">
+<section id="item-148">
 <h2>OwnedMutex <span class="kind">struct</span></h2>
 <pre><code>struct OwnedMutex&lt;T&gt;</code></pre>
 <pre class="docs">An owned-payload mutex for Clone + Drop values.</pre>
@@ -1698,12 +1717,12 @@ when the channel is freed without receiving them.</pre>
 <pre><code>clone_glue: u64</code></pre>
 </div>
 </section>
-<section id="item-146">
+<section id="item-149">
 <h2>owned_mutex <span class="kind">function</span></h2>
 <pre><code>fn owned_mutex&lt;T&gt;(sample: &amp;T) -&gt; OwnedMutex&lt;T&gt;</code></pre>
 <pre class="docs">Create an owned mutex; `sample` supplies clone/drop metadata.</pre>
 </section>
-<section id="item-147">
+<section id="item-150">
 <h2>impl&lt;T&gt; OwnedMutex&lt;T&gt; <span class="kind">impl</span></h2>
 <pre><code>impl&lt;T&gt; OwnedMutex&lt;T&gt;</code></pre>
 <div class="member">
@@ -1737,12 +1756,12 @@ when the channel is freed without receiving them.</pre>
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-148">
+<section id="item-151">
 <h2>owned_mutex_lock <span class="kind">function</span></h2>
 <pre><code>async fn owned_mutex_lock&lt;T&gt;(m: OwnedMutex&lt;T&gt;)</code></pre>
 <pre class="docs">Free-function owned mutex lock for cross-module use.</pre>
 </section>
-<section id="item-149">
+<section id="item-152">
 <h2>OwnedRwLock <span class="kind">struct</span></h2>
 <pre><code>struct OwnedRwLock&lt;T&gt;</code></pre>
 <pre class="docs">An owned-payload readers-writer lock for Clone + Drop values.</pre>
@@ -1759,12 +1778,12 @@ when the channel is freed without receiving them.</pre>
 <pre><code>clone_glue: u64</code></pre>
 </div>
 </section>
-<section id="item-150">
+<section id="item-153">
 <h2>owned_rwlock <span class="kind">function</span></h2>
 <pre><code>fn owned_rwlock&lt;T&gt;(sample: &amp;T) -&gt; OwnedRwLock&lt;T&gt;</code></pre>
 <pre class="docs">Create an owned rwlock; `sample` supplies clone/drop metadata.</pre>
 </section>
-<section id="item-151">
+<section id="item-154">
 <h2>impl&lt;T&gt; OwnedRwLock&lt;T&gt; <span class="kind">impl</span></h2>
 <pre><code>impl&lt;T&gt; OwnedRwLock&lt;T&gt;</code></pre>
 <div class="member">
@@ -1802,17 +1821,17 @@ when the channel is freed without receiving them.</pre>
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-152">
+<section id="item-155">
 <h2>owned_rwlock_read_lock <span class="kind">function</span></h2>
 <pre><code>async fn owned_rwlock_read_lock&lt;T&gt;(lock: OwnedRwLock&lt;T&gt;)</code></pre>
 <pre class="docs">Free-function owned read lock for cross-module use.</pre>
 </section>
-<section id="item-153">
+<section id="item-156">
 <h2>owned_rwlock_write_lock <span class="kind">function</span></h2>
 <pre><code>async fn owned_rwlock_write_lock&lt;T&gt;(lock: OwnedRwLock&lt;T&gt;)</code></pre>
 <pre class="docs">Free-function owned write lock for cross-module use.</pre>
 </section>
-<section id="item-154">
+<section id="item-157">
 <h2>OneshotI32 <span class="kind">struct</span></h2>
 <pre><code>struct OneshotI32</code></pre>
 <pre class="docs">Split one-shot channel for a single `i32`.</pre>
@@ -1821,7 +1840,7 @@ when the channel is freed without receiving them.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-155">
+<section id="item-158">
 <h2>OneshotSenderI32 <span class="kind">struct</span></h2>
 <pre><code>struct OneshotSenderI32</code></pre>
 <pre class="docs">Sending half of a split i32 one-shot channel.</pre>
@@ -1830,7 +1849,7 @@ when the channel is freed without receiving them.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-156">
+<section id="item-159">
 <h2>OneshotReceiverI32 <span class="kind">struct</span></h2>
 <pre><code>struct OneshotReceiverI32</code></pre>
 <pre class="docs">Receiving half of a split i32 one-shot channel.</pre>
@@ -1839,12 +1858,12 @@ when the channel is freed without receiving them.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-157">
+<section id="item-160">
 <h2>oneshot_i32 <span class="kind">function</span></h2>
 <pre><code>fn oneshot_i32() -&gt; OneshotI32</code></pre>
 <pre class="docs">Create a split one-shot channel for a single i32.</pre>
 </section>
-<section id="item-158">
+<section id="item-161">
 <h2>impl OneshotI32 <span class="kind">impl</span></h2>
 <pre><code>impl OneshotI32</code></pre>
 <div class="member">
@@ -1864,7 +1883,7 @@ when the channel is freed without receiving them.</pre>
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-159">
+<section id="item-162">
 <h2>impl OneshotSenderI32 <span class="kind">impl</span></h2>
 <pre><code>impl OneshotSenderI32</code></pre>
 <div class="member">
@@ -1877,7 +1896,7 @@ when the channel is freed without receiving them.</pre>
 <pre><code>fn close(&amp;self)</code></pre>
 </div>
 </section>
-<section id="item-160">
+<section id="item-163">
 <h2>impl OneshotReceiverI32 <span class="kind">impl</span></h2>
 <pre><code>impl OneshotReceiverI32</code></pre>
 <div class="member">
@@ -1889,12 +1908,12 @@ when the channel is freed without receiving them.</pre>
 <pre><code>async fn recv(&amp;self) -&gt; i32</code></pre>
 </div>
 </section>
-<section id="item-161">
+<section id="item-164">
 <h2>oneshot_recv <span class="kind">function</span></h2>
 <pre><code>async fn oneshot_recv(rx: OneshotReceiverI32) -&gt; i32</code></pre>
 <pre class="docs">Free-function async one-shot receive for cross-module use.</pre>
 </section>
-<section id="item-162">
+<section id="item-165">
 <h2>BroadcastI32 <span class="kind">struct</span></h2>
 <pre><code>struct BroadcastI32</code></pre>
 <pre class="docs">Broadcast channel: every subscriber receives every value sent after it
@@ -1904,7 +1923,7 @@ subscribes.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-163">
+<section id="item-166">
 <h2>BroadcastSenderI32 <span class="kind">struct</span></h2>
 <pre><code>struct BroadcastSenderI32</code></pre>
 <pre class="docs">Sending half of a broadcast channel.</pre>
@@ -1913,7 +1932,7 @@ subscribes.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-164">
+<section id="item-167">
 <h2>BroadcastReceiverI32 <span class="kind">struct</span></h2>
 <pre><code>struct BroadcastReceiverI32</code></pre>
 <pre class="docs">Receiving half of a broadcast channel.</pre>
@@ -1922,12 +1941,12 @@ subscribes.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-165">
+<section id="item-168">
 <h2>broadcast_i32 <span class="kind">function</span></h2>
 <pre><code>fn broadcast_i32() -&gt; BroadcastI32</code></pre>
 <pre class="docs">Create a multi-subscriber broadcast channel.</pre>
 </section>
-<section id="item-166">
+<section id="item-169">
 <h2>impl BroadcastI32 <span class="kind">impl</span></h2>
 <pre><code>impl BroadcastI32</code></pre>
 <div class="member">
@@ -1947,7 +1966,7 @@ subscribes.</pre>
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-167">
+<section id="item-170">
 <h2>impl BroadcastSenderI32 <span class="kind">impl</span></h2>
 <pre><code>impl BroadcastSenderI32</code></pre>
 <div class="member">
@@ -1959,7 +1978,7 @@ subscribes.</pre>
 <pre><code>fn close(&amp;self)</code></pre>
 </div>
 </section>
-<section id="item-168">
+<section id="item-171">
 <h2>impl BroadcastReceiverI32 <span class="kind">impl</span></h2>
 <pre><code>impl BroadcastReceiverI32</code></pre>
 <div class="member">
@@ -1975,12 +1994,12 @@ subscribes.</pre>
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-169">
+<section id="item-172">
 <h2>bcast_recv <span class="kind">function</span></h2>
 <pre><code>async fn bcast_recv(rx: BroadcastReceiverI32) -&gt; i32</code></pre>
 <pre class="docs">Free-function async broadcast receive for cross-module use.</pre>
 </section>
-<section id="item-170">
+<section id="item-173">
 <h2>WatchI32 <span class="kind">struct</span></h2>
 <pre><code>struct WatchI32</code></pre>
 <pre class="docs">Watch channel: subscribers observe the latest value.</pre>
@@ -1989,7 +2008,7 @@ subscribes.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-171">
+<section id="item-174">
 <h2>WatchSenderI32 <span class="kind">struct</span></h2>
 <pre><code>struct WatchSenderI32</code></pre>
 <pre class="docs">Sending half of a watch channel.</pre>
@@ -1998,7 +2017,7 @@ subscribes.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-172">
+<section id="item-175">
 <h2>WatchReceiverI32 <span class="kind">struct</span></h2>
 <pre><code>struct WatchReceiverI32</code></pre>
 <pre class="docs">Receiving half of a watch channel.</pre>
@@ -2007,12 +2026,12 @@ subscribes.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-173">
+<section id="item-176">
 <h2>watch_i32 <span class="kind">function</span></h2>
 <pre><code>fn watch_i32(initial: i32) -&gt; WatchI32</code></pre>
 <pre class="docs">Create a watch channel with an initial value.</pre>
 </section>
-<section id="item-174">
+<section id="item-177">
 <h2>impl WatchI32 <span class="kind">impl</span></h2>
 <pre><code>impl WatchI32</code></pre>
 <div class="member">
@@ -2032,7 +2051,7 @@ subscribes.</pre>
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-175">
+<section id="item-178">
 <h2>impl WatchSenderI32 <span class="kind">impl</span></h2>
 <pre><code>impl WatchSenderI32</code></pre>
 <div class="member">
@@ -2044,7 +2063,7 @@ subscribes.</pre>
 <pre><code>fn close(&amp;self)</code></pre>
 </div>
 </section>
-<section id="item-176">
+<section id="item-179">
 <h2>impl WatchReceiverI32 <span class="kind">impl</span></h2>
 <pre><code>impl WatchReceiverI32</code></pre>
 <div class="member">
@@ -2060,27 +2079,27 @@ subscribes.</pre>
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-177">
+<section id="item-180">
 <h2>watch_recv <span class="kind">function</span></h2>
 <pre><code>async fn watch_recv(rx: WatchReceiverI32) -&gt; i32</code></pre>
 <pre class="docs">Free-function async watch receive for cross-module use.</pre>
 </section>
-<section id="item-178">
+<section id="item-181">
 <h2>select2_recv_i32 <span class="kind">function</span></h2>
 <pre><code>async fn select2_recv_i32(a: ReceiverI32, b: ReceiverI32) -&gt; RecvI32</code></pre>
 <pre class="docs">Select the first ready value from two mpsc receivers.</pre>
 </section>
-<section id="item-179">
+<section id="item-182">
 <h2>select2_join_i32 <span class="kind">function</span></h2>
 <pre><code>async fn select2_join_i32(a: JoinHandle&lt;i32&gt;, b: JoinHandle&lt;i32&gt;) -&gt; i32</code></pre>
 <pre class="docs">Select the first finished i32 task and abort the other.</pre>
 </section>
-<section id="item-180">
+<section id="item-183">
 <h2>select3_join_i32 <span class="kind">function</span></h2>
 <pre><code>async fn select3_join_i32(a: JoinHandle&lt;i32&gt;, b: JoinHandle&lt;i32&gt;, c: JoinHandle&lt;i32&gt;) -&gt; i32</code></pre>
 <pre class="docs">Select the first finished i32 task from three and abort the other two.</pre>
 </section>
-<section id="item-181">
+<section id="item-184">
 <h2>TryJoin2I32 <span class="kind">struct</span></h2>
 <pre><code>struct TryJoin2I32</code></pre>
 <pre class="docs">Result of a non-blocking two-task join.</pre>
@@ -2105,7 +2124,7 @@ subscribes.</pre>
 <pre><code>b: JoinHandle&lt;i32&gt;</code></pre>
 </div>
 </section>
-<section id="item-182">
+<section id="item-185">
 <h2>impl TryJoin2I32 <span class="kind">impl</span></h2>
 <pre><code>impl TryJoin2I32</code></pre>
 <div class="member">
@@ -2126,13 +2145,13 @@ subscribes.</pre>
 <pre class="docs">Abort and destroy both task handles.</pre>
 </div>
 </section>
-<section id="item-183">
+<section id="item-186">
 <h2>try_join2_i32 <span class="kind">function</span></h2>
 <pre><code>fn try_join2_i32(a: JoinHandle&lt;i32&gt;, b: JoinHandle&lt;i32&gt;) -&gt; TryJoin2I32</code></pre>
 <pre class="docs">Read both task results if both have finished; otherwise return the handles
 unchanged with `ready == false`.</pre>
 </section>
-<section id="item-184">
+<section id="item-187">
 <h2>TcpLine <span class="kind">struct</span></h2>
 <pre><code>struct TcpLine</code></pre>
 <pre class="docs">Result of a TCP line read.</pre>
@@ -2148,7 +2167,7 @@ unchanged with `ready == false`.</pre>
 <pre class="docs">Line payload without the trailing newline.</pre>
 </div>
 </section>
-<section id="item-185">
+<section id="item-188">
 <h2>impl TcpLine <span class="kind">impl</span></h2>
 <pre><code>impl TcpLine</code></pre>
 <div class="member">
@@ -2164,7 +2183,7 @@ unchanged with `ready == false`.</pre>
 <pre><code>fn is_timeout(&amp;self) -&gt; bool</code></pre>
 </div>
 </section>
-<section id="item-186">
+<section id="item-189">
 <h2>TcpListener <span class="kind">struct</span></h2>
 <pre><code>struct TcpListener</code></pre>
 <pre class="docs">A nonblocking TCP listener.
@@ -2174,12 +2193,12 @@ A blocking reactor readiness primitive for a TCP stream.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-187">
+<section id="item-190">
 <h2>tcp_listen <span class="kind">function</span></h2>
 <pre><code>fn tcp_listen(host: String, port: i32) -&gt; TcpListener</code></pre>
 <pre class="docs">Bind a TCP listener. Port `0` asks the OS for an ephemeral port.</pre>
 </section>
-<section id="item-188">
+<section id="item-191">
 <h2>impl TcpListener <span class="kind">impl</span></h2>
 <pre><code>impl TcpListener</code></pre>
 <div class="member">
@@ -2205,7 +2224,7 @@ A blocking reactor readiness primitive for a TCP stream.</pre>
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-189">
+<section id="item-192">
 <h2>TcpStream <span class="kind">struct</span></h2>
 <pre><code>struct TcpStream</code></pre>
 <pre class="docs">A nonblocking TCP stream with line-oriented helpers.</pre>
@@ -2214,12 +2233,12 @@ A blocking reactor readiness primitive for a TCP stream.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-190">
+<section id="item-193">
 <h2>tcp_connect <span class="kind">function</span></h2>
 <pre><code>async fn tcp_connect(host: String, port: i32) -&gt; TcpStream</code></pre>
 <pre class="docs">Connect cooperatively to `host:port`.</pre>
 </section>
-<section id="item-191">
+<section id="item-194">
 <h2>tcp_connect_timeout <span class="kind">function</span></h2>
 <pre><code>async fn tcp_connect_timeout(host: String, port: i32, ms: i32) -&gt; TcpStream</code></pre>
 <pre class="docs">Connect cooperatively with a millisecond timeout.
@@ -2227,7 +2246,7 @@ A blocking reactor readiness primitive for a TCP stream.</pre>
 Returns an invalid stream on timeout or error. DNS resolution is not
 covered by the timeout.</pre>
 </section>
-<section id="item-192">
+<section id="item-195">
 <h2>impl TcpStream <span class="kind">impl</span></h2>
 <pre><code>impl TcpStream</code></pre>
 <div class="member">
@@ -2312,47 +2331,47 @@ Returns 1 when fully sent, 0 while pending, -1 on error.</pre>
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-193">
+<section id="item-196">
 <h2>tcp_accept <span class="kind">function</span></h2>
 <pre><code>async fn tcp_accept(listener: TcpListener) -&gt; TcpStream</code></pre>
 <pre class="docs">Free-function async accept for cross-module use.</pre>
 </section>
-<section id="item-194">
+<section id="item-197">
 <h2>tcp_read_line <span class="kind">function</span></h2>
 <pre><code>async fn tcp_read_line(stream: TcpStream) -&gt; TcpLine</code></pre>
 <pre class="docs">Free-function async line read for cross-module use.</pre>
 </section>
-<section id="item-195">
+<section id="item-198">
 <h2>tcp_write_line <span class="kind">function</span></h2>
 <pre><code>async fn tcp_write_line(stream: TcpStream, line: String) -&gt; bool</code></pre>
 <pre class="docs">Free-function async line write for cross-module use.</pre>
 </section>
-<section id="item-196">
+<section id="item-199">
 <h2>tcp_read_line_timeout <span class="kind">function</span></h2>
 <pre><code>async fn tcp_read_line_timeout(stream: TcpStream, ms: i32) -&gt; TcpLine</code></pre>
 <pre class="docs">Free-function async line read with timeout for cross-module use.</pre>
 </section>
-<section id="item-197">
+<section id="item-200">
 <h2>tcp_write_line_timeout <span class="kind">function</span></h2>
 <pre><code>async fn tcp_write_line_timeout(stream: TcpStream, line: String, ms: i32) -&gt; i32</code></pre>
 <pre class="docs">Free-function async line write with timeout for cross-module use.</pre>
 </section>
-<section id="item-198">
+<section id="item-201">
 <h2>tcp_read_bytes <span class="kind">function</span></h2>
 <pre><code>async fn tcp_read_bytes(stream: TcpStream, buffer: &amp;ByteBuf) -&gt; i32</code></pre>
 <pre class="docs">Free-function raw byte read for cross-module use.</pre>
 </section>
-<section id="item-199">
+<section id="item-202">
 <h2>tcp_write_bytes <span class="kind">function</span></h2>
 <pre><code>async fn tcp_write_bytes(stream: TcpStream, buffer: &amp;ByteBuf) -&gt; bool</code></pre>
 <pre class="docs">Free-function raw byte write for cross-module use.</pre>
 </section>
-<section id="item-200">
+<section id="item-203">
 <h2>tcp_shutdown_write <span class="kind">function</span></h2>
 <pre><code>fn tcp_shutdown_write(stream: TcpStream) -&gt; bool</code></pre>
 <pre class="docs">Free-function TCP half-close for cross-module use.</pre>
 </section>
-<section id="item-201">
+<section id="item-204">
 <h2>UdpPacket <span class="kind">struct</span></h2>
 <pre><code>struct UdpPacket</code></pre>
 <pre class="docs">Result of a UDP datagram receive.</pre>
@@ -2377,7 +2396,7 @@ Returns 1 when fully sent, 0 while pending, -1 on error.</pre>
 <pre class="docs">Peer port.</pre>
 </div>
 </section>
-<section id="item-202">
+<section id="item-205">
 <h2>impl UdpPacket <span class="kind">impl</span></h2>
 <pre><code>impl UdpPacket</code></pre>
 <div class="member">
@@ -2397,7 +2416,7 @@ Returns 1 when fully sent, 0 while pending, -1 on error.</pre>
 <pre><code>fn is_timeout(&amp;self) -&gt; bool</code></pre>
 </div>
 </section>
-<section id="item-203">
+<section id="item-206">
 <h2>UdpSocket <span class="kind">struct</span></h2>
 <pre><code>struct UdpSocket</code></pre>
 <pre class="docs">A nonblocking UDP socket.</pre>
@@ -2406,12 +2425,12 @@ Returns 1 when fully sent, 0 while pending, -1 on error.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-204">
+<section id="item-207">
 <h2>udp_bind <span class="kind">function</span></h2>
 <pre><code>fn udp_bind(host: String, port: i32) -&gt; UdpSocket</code></pre>
 <pre class="docs">Bind a UDP socket. Port `0` asks the OS for an ephemeral port.</pre>
 </section>
-<section id="item-205">
+<section id="item-208">
 <h2>impl UdpSocket <span class="kind">impl</span></h2>
 <pre><code>impl UdpSocket</code></pre>
 <div class="member">
@@ -2487,37 +2506,37 @@ Returns 1 when sent, 0 while pending, -1 on error.</pre>
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-206">
+<section id="item-209">
 <h2>udp_recv_from <span class="kind">function</span></h2>
 <pre><code>async fn udp_recv_from(socket: UdpSocket) -&gt; UdpPacket</code></pre>
 <pre class="docs">Free-function async UDP receive for cross-module use.</pre>
 </section>
-<section id="item-207">
+<section id="item-210">
 <h2>udp_send_to <span class="kind">function</span></h2>
 <pre><code>async fn udp_send_to(socket: UdpSocket, host: String, port: i32, line: String) -&gt; bool</code></pre>
 <pre class="docs">Free-function async UDP send for cross-module use.</pre>
 </section>
-<section id="item-208">
+<section id="item-211">
 <h2>udp_recv_from_timeout <span class="kind">function</span></h2>
 <pre><code>async fn udp_recv_from_timeout(socket: UdpSocket, ms: i32) -&gt; UdpPacket</code></pre>
 <pre class="docs">Free-function async UDP receive with timeout for cross-module use.</pre>
 </section>
-<section id="item-209">
+<section id="item-212">
 <h2>udp_send_to_timeout <span class="kind">function</span></h2>
 <pre><code>async fn udp_send_to_timeout(socket: UdpSocket, host: String, port: i32, line: String, ms: i32) -&gt; i32</code></pre>
 <pre class="docs">Free-function async UDP send with timeout for cross-module use.</pre>
 </section>
-<section id="item-210">
+<section id="item-213">
 <h2>udp_recv_bytes <span class="kind">function</span></h2>
 <pre><code>async fn udp_recv_bytes(socket: UdpSocket, buffer: &amp;ByteBuf) -&gt; i32</code></pre>
 <pre class="docs">Free-function raw datagram receive for cross-module use.</pre>
 </section>
-<section id="item-211">
+<section id="item-214">
 <h2>udp_send_bytes <span class="kind">function</span></h2>
 <pre><code>async fn udp_send_bytes(socket: UdpSocket, host: String, port: i32, buffer: &amp;ByteBuf) -&gt; bool</code></pre>
 <pre class="docs">Free-function raw datagram send for cross-module use.</pre>
 </section>
-<section id="item-212">
+<section id="item-215">
 <h2>FileLine <span class="kind">struct</span></h2>
 <pre><code>struct FileLine</code></pre>
 <pre class="docs">Result of a file line read.</pre>
@@ -2532,7 +2551,7 @@ Returns 1 when sent, 0 while pending, -1 on error.</pre>
 <pre class="docs">Line payload without the trailing newline.</pre>
 </div>
 </section>
-<section id="item-213">
+<section id="item-216">
 <h2>impl FileLine <span class="kind">impl</span></h2>
 <pre><code>impl FileLine</code></pre>
 <div class="member">
@@ -2548,7 +2567,7 @@ Returns 1 when sent, 0 while pending, -1 on error.</pre>
 <pre><code>fn is_eof(&amp;self) -&gt; bool</code></pre>
 </div>
 </section>
-<section id="item-214">
+<section id="item-217">
 <h2>File <span class="kind">struct</span></h2>
 <pre><code>struct File</code></pre>
 <pre class="docs">A line-oriented async file handle.</pre>
@@ -2557,12 +2576,12 @@ Returns 1 when sent, 0 while pending, -1 on error.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-215">
+<section id="item-218">
 <h2>open_file <span class="kind">function</span></h2>
 <pre><code>fn open_file(path: String, mode: String) -&gt; File</code></pre>
 <pre class="docs">Open a file. Mode is `&quot;r&quot;`, `&quot;w&quot;` or `&quot;a&quot;`.</pre>
 </section>
-<section id="item-216">
+<section id="item-219">
 <h2>impl File <span class="kind">impl</span></h2>
 <pre><code>impl File</code></pre>
 <div class="member">
@@ -2626,37 +2645,37 @@ Returns 1 when fully written, 0 while pending, -1 on error.</pre>
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-217">
+<section id="item-220">
 <h2>read_file_line <span class="kind">function</span></h2>
 <pre><code>async fn read_file_line(file: File) -&gt; FileLine</code></pre>
 <pre class="docs">Free-function async file line read for cross-module use.</pre>
 </section>
-<section id="item-218">
+<section id="item-221">
 <h2>write_file_line <span class="kind">function</span></h2>
 <pre><code>async fn write_file_line(file: File, line: String) -&gt; bool</code></pre>
 <pre class="docs">Free-function async file line write for cross-module use.</pre>
 </section>
-<section id="item-219">
+<section id="item-222">
 <h2>read_file_bytes <span class="kind">function</span></h2>
 <pre><code>async fn read_file_bytes(file: File, buffer: &amp;ByteBuf) -&gt; i32</code></pre>
 <pre class="docs">Free-function raw file byte read for cross-module use.</pre>
 </section>
-<section id="item-220">
+<section id="item-223">
 <h2>write_file_bytes <span class="kind">function</span></h2>
 <pre><code>async fn write_file_bytes(file: File, buffer: &amp;ByteBuf) -&gt; bool</code></pre>
 <pre class="docs">Free-function raw file byte write for cross-module use.</pre>
 </section>
-<section id="item-221">
+<section id="item-224">
 <h2>remove_file <span class="kind">function</span></h2>
 <pre><code>fn remove_file(path: String) -&gt; bool</code></pre>
 <pre class="docs">Remove a filesystem path.</pre>
 </section>
-<section id="item-222">
+<section id="item-225">
 <h2>file_exists <span class="kind">function</span></h2>
 <pre><code>fn file_exists(path: String) -&gt; bool</code></pre>
 <pre class="docs">Check whether a filesystem path exists.</pre>
 </section>
-<section id="item-223">
+<section id="item-226">
 <h2>UnixLine <span class="kind">struct</span></h2>
 <pre><code>struct UnixLine</code></pre>
 <pre class="docs">Result of a Unix-domain line read.</pre>
@@ -2672,7 +2691,7 @@ Returns 1 when fully written, 0 while pending, -1 on error.</pre>
 <pre class="docs">Line payload without the trailing newline.</pre>
 </div>
 </section>
-<section id="item-224">
+<section id="item-227">
 <h2>impl UnixLine <span class="kind">impl</span></h2>
 <pre><code>impl UnixLine</code></pre>
 <div class="member">
@@ -2688,7 +2707,7 @@ Returns 1 when fully written, 0 while pending, -1 on error.</pre>
 <pre><code>fn is_timeout(&amp;self) -&gt; bool</code></pre>
 </div>
 </section>
-<section id="item-225">
+<section id="item-228">
 <h2>UnixListener <span class="kind">struct</span></h2>
 <pre><code>struct UnixListener</code></pre>
 <pre class="docs">A nonblocking Unix-domain listener.</pre>
@@ -2697,12 +2716,12 @@ Returns 1 when fully written, 0 while pending, -1 on error.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-226">
+<section id="item-229">
 <h2>unix_listen <span class="kind">function</span></h2>
 <pre><code>fn unix_listen(path: String) -&gt; UnixListener</code></pre>
 <pre class="docs">Bind a Unix-domain socket path.</pre>
 </section>
-<section id="item-227">
+<section id="item-230">
 <h2>impl UnixListener <span class="kind">impl</span></h2>
 <pre><code>impl UnixListener</code></pre>
 <div class="member">
@@ -2724,7 +2743,7 @@ Returns 1 when fully written, 0 while pending, -1 on error.</pre>
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-228">
+<section id="item-231">
 <h2>UnixStream <span class="kind">struct</span></h2>
 <pre><code>struct UnixStream</code></pre>
 <pre class="docs">A nonblocking Unix-domain stream with line-oriented helpers.</pre>
@@ -2733,19 +2752,19 @@ Returns 1 when fully written, 0 while pending, -1 on error.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-229">
+<section id="item-232">
 <h2>unix_connect <span class="kind">function</span></h2>
 <pre><code>async fn unix_connect(path: String) -&gt; UnixStream</code></pre>
 <pre class="docs">Connect cooperatively to a Unix-domain socket path.</pre>
 </section>
-<section id="item-230">
+<section id="item-233">
 <h2>unix_connect_timeout <span class="kind">function</span></h2>
 <pre><code>async fn unix_connect_timeout(path: String, ms: i32) -&gt; UnixStream</code></pre>
 <pre class="docs">Connect cooperatively with a millisecond timeout.
 
 Returns an invalid stream on timeout or error.</pre>
 </section>
-<section id="item-231">
+<section id="item-234">
 <h2>impl UnixStream <span class="kind">impl</span></h2>
 <pre><code>impl UnixStream</code></pre>
 <div class="member">
@@ -2830,47 +2849,47 @@ Returns 1 when fully sent, 0 while pending, -1 on error.</pre>
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-232">
+<section id="item-235">
 <h2>unix_accept <span class="kind">function</span></h2>
 <pre><code>async fn unix_accept(listener: UnixListener) -&gt; UnixStream</code></pre>
 <pre class="docs">Free-function async Unix accept for cross-module use.</pre>
 </section>
-<section id="item-233">
+<section id="item-236">
 <h2>unix_read_line <span class="kind">function</span></h2>
 <pre><code>async fn unix_read_line(stream: UnixStream) -&gt; UnixLine</code></pre>
 <pre class="docs">Free-function async Unix line read for cross-module use.</pre>
 </section>
-<section id="item-234">
+<section id="item-237">
 <h2>unix_write_line <span class="kind">function</span></h2>
 <pre><code>async fn unix_write_line(stream: UnixStream, line: String) -&gt; bool</code></pre>
 <pre class="docs">Free-function async Unix line write for cross-module use.</pre>
 </section>
-<section id="item-235">
+<section id="item-238">
 <h2>unix_read_line_timeout <span class="kind">function</span></h2>
 <pre><code>async fn unix_read_line_timeout(stream: UnixStream, ms: i32) -&gt; UnixLine</code></pre>
 <pre class="docs">Free-function async Unix line read with timeout for cross-module use.</pre>
 </section>
-<section id="item-236">
+<section id="item-239">
 <h2>unix_write_line_timeout <span class="kind">function</span></h2>
 <pre><code>async fn unix_write_line_timeout(stream: UnixStream, line: String, ms: i32) -&gt; i32</code></pre>
 <pre class="docs">Free-function async Unix line write with timeout for cross-module use.</pre>
 </section>
-<section id="item-237">
+<section id="item-240">
 <h2>unix_read_bytes <span class="kind">function</span></h2>
 <pre><code>async fn unix_read_bytes(stream: UnixStream, buffer: &amp;ByteBuf) -&gt; i32</code></pre>
 <pre class="docs">Free-function raw Unix byte read for cross-module use.</pre>
 </section>
-<section id="item-238">
+<section id="item-241">
 <h2>unix_write_bytes <span class="kind">function</span></h2>
 <pre><code>async fn unix_write_bytes(stream: UnixStream, buffer: &amp;ByteBuf) -&gt; bool</code></pre>
 <pre class="docs">Free-function raw Unix byte write for cross-module use.</pre>
 </section>
-<section id="item-239">
+<section id="item-242">
 <h2>unix_shutdown_write <span class="kind">function</span></h2>
 <pre><code>fn unix_shutdown_write(stream: UnixStream) -&gt; bool</code></pre>
 <pre class="docs">Free-function Unix half-close for cross-module use.</pre>
 </section>
-<section id="item-240">
+<section id="item-243">
 <h2>ProcessLine <span class="kind">struct</span></h2>
 <pre><code>struct ProcessLine</code></pre>
 <pre class="docs">Result of a child-process line read.</pre>
@@ -2885,7 +2904,7 @@ Returns 1 when fully sent, 0 while pending, -1 on error.</pre>
 <pre class="docs">Line payload without the trailing newline.</pre>
 </div>
 </section>
-<section id="item-241">
+<section id="item-244">
 <h2>impl ProcessLine <span class="kind">impl</span></h2>
 <pre><code>impl ProcessLine</code></pre>
 <div class="member">
@@ -2897,12 +2916,12 @@ Returns 1 when fully sent, 0 while pending, -1 on error.</pre>
 <pre><code>fn is_closed(&amp;self) -&gt; bool</code></pre>
 </div>
 </section>
-<section id="item-242">
+<section id="item-245">
 <h2>new_process_vector <span class="kind">function</span></h2>
 <pre><code>fn new_process_vector() -&gt; ProcessVector !{Process}</code></pre>
 <pre class="docs">Create a length-prefixed vector builder.</pre>
 </section>
-<section id="item-243">
+<section id="item-246">
 <h2>ProcessVector <span class="kind">struct</span></h2>
 <pre><code>struct ProcessVector</code></pre>
 <pre class="docs">Length-prefixed vector builder for exact argv/environment entries.</pre>
@@ -2911,7 +2930,7 @@ Returns 1 when fully sent, 0 while pending, -1 on error.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-244">
+<section id="item-247">
 <h2>impl ProcessVector <span class="kind">impl</span></h2>
 <pre><code>impl ProcessVector</code></pre>
 <div class="member">
@@ -2927,14 +2946,14 @@ Returns 1 when fully sent, 0 while pending, -1 on error.</pre>
 <pre><code>fn free(self) !{Process}</code></pre>
 </div>
 </section>
-<section id="item-245">
+<section id="item-248">
 <h2>spawn_process_vectors <span class="kind">function</span></h2>
 <pre><code>fn spawn_process_vectors(program: String, argv: ProcessVector, cwd: String, env: ProcessVector) -&gt; Child !{Process}</code></pre>
 <pre class="docs">Spawn using length-prefixed argv/environment vectors. Entries may contain
 spaces, colons, quotes or newlines. `env` entries are `KEY=VALUE`; PATH is
 inherited when the vector does not set it.</pre>
 </section>
-<section id="item-246">
+<section id="item-249">
 <h2>Child <span class="kind">struct</span></h2>
 <pre><code>struct Child</code></pre>
 <pre class="docs">A spawned child process with piped stdio.</pre>
@@ -2943,19 +2962,19 @@ inherited when the vector does not set it.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-247">
+<section id="item-250">
 <h2>spawn_process <span class="kind">function</span></h2>
 <pre><code>fn spawn_process(program: String, args: String) -&gt; Child !{Process}</code></pre>
 <pre class="docs">Spawn `program` with a whitespace-separated argument string.</pre>
 </section>
-<section id="item-248">
+<section id="item-251">
 <h2>spawn_process_argv <span class="kind">function</span></h2>
 <pre><code>fn spawn_process_argv(program: String, args: String, cwd: String, env: String) -&gt; Child !{Process}</code></pre>
 <pre class="docs">Spawn with exact argv lines, an optional working directory and an
 optional newline-separated `KEY=VALUE` environment (replacing the inherited
 environment).</pre>
 </section>
-<section id="item-249">
+<section id="item-252">
 <h2>impl Child <span class="kind">impl</span></h2>
 <pre><code>impl Child</code></pre>
 <div class="member">
@@ -3082,86 +3101,86 @@ a signal.</pre>
 <pre><code>fn free(self) !{Process}</code></pre>
 </div>
 </section>
-<section id="item-250">
+<section id="item-253">
 <h2>process_read_line <span class="kind">function</span></h2>
 <pre><code>async fn process_read_line(child: Child) -&gt; ProcessLine !{Process}</code></pre>
 <pre class="docs">Free-function async process line read for cross-module use.</pre>
 </section>
-<section id="item-251">
+<section id="item-254">
 <h2>process_write_line <span class="kind">function</span></h2>
 <pre><code>async fn process_write_line(child: Child, line: String) -&gt; bool !{Process}</code></pre>
 <pre class="docs">Free-function async process line write for cross-module use.</pre>
 </section>
-<section id="item-252">
+<section id="item-255">
 <h2>process_wait <span class="kind">function</span></h2>
 <pre><code>async fn process_wait(child: Child) -&gt; i32 !{Process}</code></pre>
 <pre class="docs">Free-function async process wait for cross-module use.</pre>
 </section>
-<section id="item-253">
+<section id="item-256">
 <h2>process_read_stderr_line <span class="kind">function</span></h2>
 <pre><code>async fn process_read_stderr_line(child: Child) -&gt; ProcessLine !{Process}</code></pre>
 <pre class="docs">Free-function async stderr read for cross-module use.</pre>
 </section>
-<section id="item-254">
+<section id="item-257">
 <h2>process_read_bytes <span class="kind">function</span></h2>
 <pre><code>async fn process_read_bytes(child: Child, buffer: &amp;ByteBuf) -&gt; i32 !{Process}</code></pre>
 <pre class="docs">Free-function raw process stdout read for cross-module use.</pre>
 </section>
-<section id="item-255">
+<section id="item-258">
 <h2>process_read_stderr_bytes <span class="kind">function</span></h2>
 <pre><code>async fn process_read_stderr_bytes(child: Child, buffer: &amp;ByteBuf) -&gt; i32 !{Process}</code></pre>
 <pre class="docs">Free-function raw process stderr read for cross-module use.</pre>
 </section>
-<section id="item-256">
+<section id="item-259">
 <h2>process_write_bytes <span class="kind">function</span></h2>
 <pre><code>async fn process_write_bytes(child: Child, buffer: &amp;ByteBuf) -&gt; bool !{Process}</code></pre>
 <pre class="docs">Free-function raw process stdin write for cross-module use.</pre>
 </section>
-<section id="item-257">
+<section id="item-260">
 <h2>process_flush_bytes <span class="kind">function</span></h2>
 <pre><code>fn process_flush_bytes(child: Child) -&gt; i32 !{Process}</code></pre>
 <pre class="docs">Free-function raw process stdin flush for cross-module use.</pre>
 </section>
-<section id="item-258">
+<section id="item-261">
 <h2>string_len <span class="kind">function</span></h2>
 <pre><code>fn string_len(value: String) -&gt; i32</code></pre>
 <pre class="docs">String length helper for line-oriented protocols and tests.</pre>
 </section>
-<section id="item-259">
+<section id="item-262">
 <h2>string_eq <span class="kind">function</span></h2>
 <pre><code>fn string_eq(left: String, right: String) -&gt; bool</code></pre>
 <pre class="docs">String equality helper for line-oriented protocols and tests.</pre>
 </section>
-<section id="item-260">
+<section id="item-263">
 <h2>double <span class="kind">function</span></h2>
 <pre><code>async fn double(value: i32) -&gt; i32</code></pre>
 <pre class="docs">A reusable async task: yield once, then double the input.</pre>
 </section>
-<section id="item-261">
+<section id="item-264">
 <h2>spawn_double_handle <span class="kind">function</span></h2>
 <pre><code>fn spawn_double_handle(value: i32) -&gt; JoinHandle&lt;i32&gt;</code></pre>
 <pre class="docs">Spawn one task and wrap it in a `JoinHandle`.</pre>
 </section>
-<section id="item-262">
+<section id="item-265">
 <h2>spawn_double <span class="kind">function</span></h2>
 <pre><code>async fn spawn_double(value: i32) -&gt; i32</code></pre>
 <pre class="docs">Spawn one concrete task and join it.</pre>
 </section>
-<section id="item-263">
+<section id="item-266">
 <h2>spawn_sum <span class="kind">function</span></h2>
 <pre><code>async fn spawn_sum(a: i32, b: i32) -&gt; i32</code></pre>
 <pre class="docs">Spawn two tasks, let them run concurrently and join both.</pre>
 </section>
-<section id="item-264">
+<section id="item-267">
 <h2>cancel_double <span class="kind">function</span></h2>
 <pre><code>async fn cancel_double(value: i32)</code></pre>
 <pre class="docs">Spawn a concrete task and request cancellation.</pre>
 </section>
-<section id="item-265">
+<section id="item-268">
 <h2>impl Gate for Fixed <span class="kind">impl</span></h2>
 <pre><code>impl Gate for Fixed</code></pre>
 </section>
-<section id="item-266">
+<section id="item-269">
 <h2>Msg <span class="kind">struct</span></h2>
 <pre><code>struct Msg</code></pre>
 <pre class="docs">Copy payload used to exercise generic mpsc instantiations.</pre>
@@ -3174,11 +3193,11 @@ a signal.</pre>
 <pre><code>pub b: i32</code></pre>
 </div>
 </section>
-<section id="item-267">
+<section id="item-270">
 <h2>impl Drop for DropProbe <span class="kind">impl</span></h2>
 <pre><code>impl Drop for DropProbe</code></pre>
 </section>
-<section id="item-268">
+<section id="item-271">
 <h2>impl Clone for DropProbe <span class="kind">impl</span></h2>
 <pre><code>impl Clone for DropProbe</code></pre>
 </section>

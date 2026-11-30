@@ -21,7 +21,7 @@ use saqima_ir::{
 };
 use saqima_typeck::{AssocImpl, LocalId, Ty, TypedProgram};
 
-use crate::{CodegenError, CodegenOptions, DebugInfoFormat, OptLevel};
+use crate::{AllocatorMode, CodegenError, CodegenOptions, DebugInfoFormat, OptLevel};
 
 /// Stackful multi-shot continuation runtime, compiled by clang next to the
 /// emitted LLVM IR. It is an internal runtime, not a stable ABI.
@@ -664,7 +664,20 @@ impl<'a> Emitter<'a> {
         self.emit_async_type_defs()?;
 
         self.out.push_str(
-            "declare i32 @printf(ptr, ...)\ndeclare void @exit(i32)\ndeclare ptr @malloc(i64)\ndeclare void @free(ptr)\n",
+            "declare i32 @printf(ptr, ...)\ndeclare void @exit(i32)\ndeclare ptr @malloc(i64)\ndeclare void @free(ptr)\n\
+             declare ptr @saq_alloc(i64)\n\
+             declare void @saq_dealloc(ptr)\n\
+             declare ptr @saq_realloc(ptr, i64)\n\
+             declare void @saq_ptr_store_i32(ptr, i32)\n\
+             declare i32 @saq_ptr_load_i32(ptr)\n\
+             declare i64 @saq_allocator_live_bytes()\n\
+             declare i64 @saq_allocator_live_count()\n\
+             declare void @saq_allocator_configure(i32, i64)\n\
+             declare i64 @saq_arena_new()\n\
+             declare i64 @saq_arena_alloc(i64, i64)\n\
+             declare i64 @saq_arena_used_bytes(i64)\n\
+             declare void @saq_arena_reset(i64)\n\
+             declare void @saq_arena_free(i64)\n",
         );
         self.out.push('\n');
 
@@ -890,6 +903,8 @@ entry:
              declare i32 @saq_executor_shutdown()\n\
              declare void @saq_timer_sleep_ms(i32)\n\
              declare i32 @saq_task_park_timer(i64)\n\
+             declare i32 @saq_task_wait_io(i32, i64, i64)\n\
+             declare void @saq_timer_cancel_task(i64, i64)\n\
              declare void @saq_panic(ptr)\n\
              declare void @saq_panic_abort(ptr)\n\
              declare i32 @saq_panic_guard(ptr)\n\
@@ -2613,6 +2628,36 @@ entry:
                 self.terminated = false;
                 return Ok(None);
             }
+            if name == "wait_io" {
+                let site = ctx.next_site + 1;
+                ctx.next_site += 1;
+                let resume = ctx.resume_labels[site - 1].clone();
+                let parked_label = self.new_label();
+                let kind = args
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing wait kind".into()))?;
+                let handle = args
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing wait handle".into()))?;
+                let timeout = args
+                    .get(2)
+                    .ok_or_else(|| CodegenError::Unsupported("missing wait timeout".into()))?;
+                let kind = self.gen_expr(kind)?;
+                let handle = self.gen_expr(handle)?;
+                let timeout = self.gen_expr(timeout)?;
+                let parked = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {parked} = call i32 @saq_task_wait_io(i32 {}, i64 {}, i64 {})\n",
+                    kind.operand, handle.operand, timeout.operand
+                ));
+                let did_park = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {did_park} = icmp eq i32 {parked}, 1\n  br i1 {did_park}, label %{parked_label}, label %{resume}\n{parked_label}:\n  store i32 {site}, ptr {}\n  ret i32 2\n{resume}:\n",
+                    ctx.state_field
+                ));
+                self.terminated = false;
+                return Ok(None);
+            }
         }
 
         if let IrExprKind::Call {
@@ -3441,6 +3486,22 @@ entry:
         self.out.push_str(&updated);
     }
 
+    fn emit_allocator_configure(&mut self) {
+        let mode = match self.options.allocator.mode {
+            AllocatorMode::System => 0,
+            AllocatorMode::Tracking => 1,
+        };
+        let fail_after = self
+            .options
+            .allocator
+            .fail_after
+            .map(|value| value.min(i64::MAX as u64) as i64)
+            .unwrap_or(-1);
+        self.out.push_str(&format!(
+            "  call void @saq_allocator_configure(i32 {mode}, i64 {fail_after})\n"
+        ));
+    }
+
     fn emit_main_wrapper(&mut self) -> Result<(), CodegenError> {
         let entry = self
             .options
@@ -3458,6 +3519,7 @@ entry:
         if main.is_async {
             if !self.options.panic_abort {
                 self.out.push_str("define i32 @main() {\n");
+                self.emit_allocator_configure();
                 self.out
                     .push_str(&format!("  %saq_main_task = call ptr @{symbol}_create()\n"));
                 match &main.ret {
@@ -3492,6 +3554,7 @@ entry:
             let poll_label = self.new_label();
             let ready_label = self.new_label();
             self.out.push_str("define i32 @main() {\n");
+            self.emit_allocator_configure();
             self.out.push_str(&format!(
                 "  %saq_main_task = call ptr @{symbol}_create()\n  br label %{poll_label}\n{poll_label}:\n"
             ));
@@ -3527,6 +3590,7 @@ entry:
         match &main.ret {
             Ty::I32 => {
                 self.out.push_str("define i32 @main() {\n");
+                self.emit_allocator_configure();
                 if self.options.panic_abort {
                     self.out
                         .push_str(&format!("  %saq_main_result = call i32 @{symbol}()\n"));
@@ -3544,6 +3608,7 @@ entry:
             }
             Ty::Unit => {
                 self.out.push_str("define i32 @main() {\n");
+                self.emit_allocator_configure();
                 if self.options.panic_abort {
                     self.out.push_str(&format!("  call void @{symbol}()\n"));
                     self.out
@@ -5621,6 +5686,19 @@ entry:
                     ty: Ty::I32,
                 })
             }
+            "timer_cancel_task" => {
+                let timer = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing timer".into()))?;
+                let task = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing task".into()))?;
+                self.out.push_str(&format!(
+                    "  call void @saq_timer_cancel_task(i64 {}, i64 {})\n",
+                    timer.operand, task.operand
+                ));
+                Ok(Value::unit())
+            }
             "timer_sleep_ms" => {
                 let millis = values
                     .first()
@@ -7694,6 +7772,147 @@ entry:
                 self.out.push_str("  unreachable\n");
                 self.terminated = true;
                 Ok(Value::unit())
+            }
+            "alloc" => {
+                let size = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing allocation size".into()))?;
+                let pointer = self.new_temp();
+                let handle = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {pointer} = call ptr @saq_alloc(i64 {})\n  {handle} = ptrtoint ptr {pointer} to i64\n",
+                    size.operand
+                ));
+                Ok(Value {
+                    operand: handle,
+                    ty: Ty::U64,
+                })
+            }
+            "dealloc" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing allocation handle".into()))?;
+                let pointer = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {pointer} = inttoptr i64 {} to ptr\n  call void @saq_dealloc(ptr {pointer})\n",
+                    handle.operand
+                ));
+                Ok(Value::unit())
+            }
+            "realloc" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing allocation handle".into()))?;
+                let size = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing allocation size".into()))?;
+                let pointer = self.new_temp();
+                let replacement = self.new_temp();
+                let next = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {pointer} = inttoptr i64 {} to ptr\n  {replacement} = call ptr @saq_realloc(ptr {pointer}, i64 {})\n  {next} = ptrtoint ptr {replacement} to i64\n",
+                    handle.operand, size.operand
+                ));
+                Ok(Value {
+                    operand: next,
+                    ty: Ty::U64,
+                })
+            }
+            "ptr_store_i32" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing pointer".into()))?;
+                let value = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing value".into()))?;
+                let pointer = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {pointer} = inttoptr i64 {} to ptr\n  call void @saq_ptr_store_i32(ptr {pointer}, i32 {})\n",
+                    handle.operand, value.operand
+                ));
+                Ok(Value::unit())
+            }
+            "ptr_load_i32" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing pointer".into()))?;
+                let pointer = self.new_temp();
+                let value = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {pointer} = inttoptr i64 {} to ptr\n  {value} = call i32 @saq_ptr_load_i32(ptr {pointer})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::I32,
+                })
+            }
+            "allocator_live_bytes" | "allocator_live_count" => {
+                let symbol = if name == "allocator_live_bytes" {
+                    "saq_allocator_live_bytes"
+                } else {
+                    "saq_allocator_live_count"
+                };
+                let value = self.new_temp();
+                self.out
+                    .push_str(&format!("  {value} = call i64 @{symbol}()\n"));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::I64,
+                })
+            }
+            "arena_new" => {
+                let handle = self.new_temp();
+                self.out
+                    .push_str(&format!("  {handle} = call i64 @saq_arena_new()\n"));
+                Ok(Value {
+                    operand: handle,
+                    ty: Ty::U64,
+                })
+            }
+            "arena_alloc" => {
+                let arena = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing arena".into()))?;
+                let size = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing allocation size".into()))?;
+                let handle = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {handle} = call i64 @saq_arena_alloc(i64 {}, i64 {})\n",
+                    arena.operand, size.operand
+                ));
+                Ok(Value {
+                    operand: handle,
+                    ty: Ty::U64,
+                })
+            }
+            "arena_reset" | "arena_free" => {
+                let arena = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing arena".into()))?;
+                let symbol = if name == "arena_reset" {
+                    "saq_arena_reset"
+                } else {
+                    "saq_arena_free"
+                };
+                self.out
+                    .push_str(&format!("  call void @{symbol}(i64 {})\n", arena.operand));
+                Ok(Value::unit())
+            }
+            "arena_used_bytes" => {
+                let arena = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing arena".into()))?;
+                let value = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {value} = call i64 @saq_arena_used_bytes(i64 {})\n",
+                    arena.operand
+                ));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::I64,
+                })
             }
             "exit" => {
                 let value = values
@@ -10283,7 +10502,7 @@ fn count_scopes_expr(expr: &IrExpr) -> usize {
 }
 
 fn is_yield_inner(expr: &IrExpr) -> bool {
-    matches!(&expr.kind, IrExprKind::Builtin { name, .. } if name == "yield_now" || name == "timer_park")
+    matches!(&expr.kind, IrExprKind::Builtin { name, .. } if name == "yield_now" || name == "timer_park" || name == "wait_io")
 }
 
 fn is_yield_await(function: &IrFunction, index: usize) -> bool {
@@ -11296,6 +11515,121 @@ fn main() -> i32 {
         );
         assert_eq!(status.code(), Some(101));
         assert!(stderr.contains("child"), "{stderr}");
+    }
+
+    fn run_with_options(source: &str, options: &CodegenOptions) -> (i32, String) {
+        let program = typed(source);
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("program");
+        compile_to_executable(&program, options, &output).expect("compile");
+        let result = Command::new(&output).output().expect("run");
+        (
+            result.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&result.stdout).to_string(),
+        )
+    }
+
+    #[test]
+    fn allocator_tracking_and_reallocation_preserve_contents() {
+        let source = r#"
+            module demo;
+            fn main() -> i32 {
+                let handle = alloc(16);
+                if handle == 0 { return 1; }
+                ptr_store_i32(handle, 42);
+                let first_count = allocator_live_count();
+                let first_bytes = allocator_live_bytes();
+                let grown = realloc(handle, 32);
+                if grown == 0 { return 2; }
+                let value = ptr_load_i32(grown);
+                let second_bytes = allocator_live_bytes();
+                dealloc(grown);
+                let final_count = allocator_live_count();
+                let final_bytes = allocator_live_bytes();
+                if first_count == 1
+                    && first_bytes == 16
+                    && value == 42
+                    && second_bytes == 32
+                    && final_count == 0
+                    && final_bytes == 0
+                {
+                    42
+                } else {
+                    3
+                }
+            }
+        "#;
+        let mut options = options();
+        options.allocator.mode = AllocatorMode::Tracking;
+        let (code, stdout) = run_with_options(source, &options);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn allocator_fail_after_returns_null() {
+        let source = r#"
+            module demo;
+            fn main() -> i32 {
+                let first = alloc(8);
+                let second = alloc(8);
+                let third = alloc(8);
+                let failed = first != 0 && second == 0 && third == 0;
+                dealloc(first);
+                let clean = allocator_live_count() == 0 && allocator_live_bytes() == 0;
+                if failed && clean { 42 } else { 1 }
+            }
+        "#;
+        let mut options = options();
+        options.allocator = saqima_codegen_llvm::AllocatorOptions {
+            mode: AllocatorMode::Tracking,
+            fail_after: Some(1),
+        };
+        let (code, stdout) = run_with_options(source, &options);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn system_allocator_reads_and_writes_without_tracking() {
+        let source = r#"
+            module demo;
+            fn main() -> i32 {
+                let handle = alloc(8);
+                if handle == 0 { return 1; }
+                ptr_store_i32(handle, 7);
+                let value = ptr_load_i32(handle);
+                let untracked = allocator_live_count() == 0 && allocator_live_bytes() == 0;
+                dealloc(handle);
+                if value == 7 && untracked { 42 } else { 2 }
+            }
+        "#;
+        let (code, stdout) = run_with_options(source, &options());
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn arena_allocation_resets_and_reuses_blocks() {
+        let source = r#"
+            module demo;
+            fn main() -> i32 {
+                let arena = arena_new();
+                if arena == 0 { return 1; }
+                let first = arena_alloc(arena, 8);
+                let second = arena_alloc(arena, 8);
+                if first == 0 || second == 0 { return 2; }
+                ptr_store_i32(first, 11);
+                ptr_store_i32(second, 31);
+                let distinct = first != second;
+                let values = ptr_load_i32(first) == 11 && ptr_load_i32(second) == 31;
+                let used = arena_used_bytes(arena);
+                arena_reset(arena);
+                let third = arena_alloc(arena, 4);
+                let reused = third != 0 && arena_used_bytes(arena) == 4;
+                arena_free(arena);
+                if distinct && values && used == 16 && reused { 42 } else { 3 }
+            }
+        "#;
+        let (code, stdout) = run_with_options(source, &options());
+        assert_eq!(code, 42, "stdout={stdout}");
     }
 
     #[test]

@@ -249,9 +249,10 @@ Assertions still use their existing `exit(1)` path.
   with `POLLIN`/`POLLOUT` and return `1` ready, `0` timeout, `-1` invalid.
 - `unix_stream_wait_readable` / `wait_writable` mirror this for Unix streams.
 - The runtime provides a monotonic min-heap timer queue (`saq_timer_after_ns`,
-  readiness/remaining/free and counters). The network module's `Timer`,
-  `sleep_ns`/`sleep_ms` and timeout helpers create queue entries and yield
-  cooperatively until their deadline.
+  readiness/remaining/free and counters) plus a timer thread. The network
+  module's `Timer::wait`, `sleep_ns`/`sleep_ms` and task timeouts park the
+  current task and are woken by the timer thread. Channel/socket timeout loops
+  still poll timer readiness cooperatively.
 - `timer_sleep_ms(millis)` is a clamped blocking millisecond primitive for
   coarse deadlines and FFI edges, separate from the cooperative queue.
 - Wrappers: `TcpStream::wait_readable/wait_writable`,

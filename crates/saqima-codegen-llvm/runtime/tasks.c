@@ -40,6 +40,227 @@
 #include <signal.h>
 #include <poll.h>
 
+typedef void *(*saq_alloc_hook)(size_t);
+typedef void (*saq_free_hook)(void *);
+typedef void *(*saq_realloc_hook)(void *, size_t);
+
+typedef struct {
+    size_t size;
+    uint64_t magic;
+} saq_alloc_header;
+
+#define SAQ_ALLOC_MAGIC 0x534151414c4c4f43ULL
+#define SAQ_ALLOC_SYSTEM 0
+#define SAQ_ALLOC_TRACKING 1
+
+static saq_alloc_hook g_alloc_hook = malloc;
+static saq_free_hook g_free_hook = free;
+static saq_realloc_hook g_realloc_hook = realloc;
+static atomic_int g_alloc_mode;
+static atomic_llong g_alloc_fail_after = -1;
+static atomic_ullong g_alloc_calls;
+static atomic_ullong g_alloc_live_bytes;
+static atomic_ullong g_alloc_live_count;
+
+void saq_allocator_set_hooks(saq_alloc_hook alloc_hook, saq_free_hook free_hook,
+                             saq_realloc_hook realloc_hook) {
+    if (alloc_hook) {
+        g_alloc_hook = alloc_hook;
+    }
+    if (free_hook) {
+        g_free_hook = free_hook;
+    }
+    if (realloc_hook) {
+        g_realloc_hook = realloc_hook;
+    }
+}
+
+void saq_allocator_configure(int32_t mode, int64_t fail_after) {
+    atomic_store(&g_alloc_mode, mode == SAQ_ALLOC_TRACKING ? SAQ_ALLOC_TRACKING
+                                                           : SAQ_ALLOC_SYSTEM);
+    atomic_store(&g_alloc_fail_after, fail_after);
+    atomic_store(&g_alloc_calls, 0);
+    atomic_store(&g_alloc_live_bytes, 0);
+    atomic_store(&g_alloc_live_count, 0);
+}
+
+void *saq_alloc(int64_t size) {
+    if (size < 0) {
+        return NULL;
+    }
+    int64_t limit = atomic_load(&g_alloc_fail_after);
+    uint64_t call = atomic_fetch_add(&g_alloc_calls, 1);
+    if (limit >= 0 && call >= (uint64_t)limit) {
+        return NULL;
+    }
+    if (atomic_load(&g_alloc_mode) == SAQ_ALLOC_SYSTEM) {
+        return g_alloc_hook((size_t)size);
+    }
+    size_t total = sizeof(saq_alloc_header) + (size_t)size;
+    saq_alloc_header *header = (saq_alloc_header *)g_alloc_hook(total);
+    if (!header) {
+        return NULL;
+    }
+    header->size = (size_t)size;
+    header->magic = SAQ_ALLOC_MAGIC;
+    atomic_fetch_add(&g_alloc_live_bytes, (uint64_t)size);
+    atomic_fetch_add(&g_alloc_live_count, 1);
+    return (void *)(header + 1);
+}
+
+void saq_dealloc(void *pointer) {
+    if (!pointer) {
+        return;
+    }
+    if (atomic_load(&g_alloc_mode) == SAQ_ALLOC_SYSTEM) {
+        g_free_hook(pointer);
+        return;
+    }
+    saq_alloc_header *header = ((saq_alloc_header *)pointer) - 1;
+    if (header->magic != SAQ_ALLOC_MAGIC) {
+        fprintf(stderr, "allocator: invalid or double free\n");
+        abort();
+    }
+    header->magic = 0;
+    atomic_fetch_sub(&g_alloc_live_bytes, (uint64_t)header->size);
+    atomic_fetch_sub(&g_alloc_live_count, 1);
+    g_free_hook(header);
+}
+
+void *saq_realloc(void *pointer, int64_t size) {
+    if (size < 0) {
+        return NULL;
+    }
+    if (!pointer) {
+        return saq_alloc(size);
+    }
+    if (atomic_load(&g_alloc_mode) == SAQ_ALLOC_SYSTEM) {
+        return g_realloc_hook(pointer, (size_t)size);
+    }
+    saq_alloc_header *header = ((saq_alloc_header *)pointer) - 1;
+    if (header->magic != SAQ_ALLOC_MAGIC) {
+        fprintf(stderr, "allocator: invalid realloc\n");
+        abort();
+    }
+    size_t old_size = header->size;
+    void *replacement = saq_alloc(size);
+    if (!replacement) {
+        return NULL;
+    }
+    size_t copy = old_size < (size_t)size ? old_size : (size_t)size;
+    memcpy(replacement, pointer, copy);
+    saq_dealloc(pointer);
+    return replacement;
+}
+
+int64_t saq_allocator_live_bytes(void) {
+    return (int64_t)atomic_load(&g_alloc_live_bytes);
+}
+
+int64_t saq_allocator_live_count(void) {
+    return (int64_t)atomic_load(&g_alloc_live_count);
+}
+
+/* Raw pointer helpers for the low-level allocation tests. */
+void saq_ptr_store_i32(uint64_t handle, int32_t value) {
+    if (handle) {
+        memcpy((void *)(uintptr_t)handle, &value, sizeof(value));
+    }
+}
+
+int32_t saq_ptr_load_i32(uint64_t handle) {
+    int32_t value = 0;
+    if (handle) {
+        memcpy(&value, (void *)(uintptr_t)handle, sizeof(value));
+    }
+    return value;
+}
+
+/* Arena allocation: bump allocation inside large blocks. */
+typedef struct saq_arena_block {
+    struct saq_arena_block *next;
+    size_t used;
+    size_t capacity;
+    size_t requested;
+    unsigned char data[];
+} saq_arena_block;
+
+typedef struct {
+    saq_arena_block *head;
+} saq_arena;
+
+uint64_t saq_arena_new(void) {
+    saq_arena *arena = (saq_arena *)calloc(1, sizeof(saq_arena));
+    return (uint64_t)(uintptr_t)arena;
+}
+
+uint64_t saq_arena_alloc(uint64_t handle, int64_t size) {
+    saq_arena *arena = (saq_arena *)(uintptr_t)handle;
+    if (!arena || size < 0) {
+        return 0;
+    }
+    size_t alignment = sizeof(void *);
+    size_t amount = (size_t)size;
+    amount = (amount + alignment - 1) & ~(alignment - 1);
+    if (amount == 0) {
+        amount = alignment;
+    }
+    saq_arena_block *block = arena->head;
+    if (!block || block->capacity - block->used < amount) {
+        size_t capacity = amount > 4096 ? amount : 4096;
+        saq_arena_block *next =
+            (saq_arena_block *)malloc(sizeof(saq_arena_block) + capacity);
+        if (!next) {
+            return 0;
+        }
+        next->next = arena->head;
+        next->used = 0;
+        next->capacity = capacity;
+        next->requested = 0;
+        arena->head = next;
+        block = next;
+    }
+    unsigned char *pointer = block->data + block->used;
+    block->used += amount;
+    block->requested += (size_t)size;
+    return (uint64_t)(uintptr_t)pointer;
+}
+
+int64_t saq_arena_used_bytes(uint64_t handle) {
+    saq_arena *arena = (saq_arena *)(uintptr_t)handle;
+    if (!arena) {
+        return 0;
+    }
+    int64_t total = 0;
+    for (saq_arena_block *block = arena->head; block; block = block->next) {
+        total += (int64_t)block->requested;
+    }
+    return total;
+}
+
+void saq_arena_reset(uint64_t handle) {
+    saq_arena *arena = (saq_arena *)(uintptr_t)handle;
+    if (!arena) {
+        return;
+    }
+    saq_arena_block *block = arena->head;
+    while (block) {
+        saq_arena_block *next = block->next;
+        free(block);
+        block = next;
+    }
+    arena->head = NULL;
+}
+
+void saq_arena_free(uint64_t handle) {
+    saq_arena *arena = (saq_arena *)(uintptr_t)handle;
+    if (!arena) {
+        return;
+    }
+    saq_arena_reset(handle);
+    free(arena);
+}
+
 #define SAQ_MAX_WORKERS 16
 #define SAQ_QUEUE_CAPACITY 4096
 
@@ -154,6 +375,9 @@ static __thread saq_task *g_current_task = NULL;
 static void task_wake(saq_task *task);
 static void saq_timer_thread_start(void);
 static void saq_timer_thread_shutdown(void);
+static void saq_reactor_thread_start(void);
+static void saq_reactor_thread_shutdown(void);
+static int64_t saq_timer_now_ns(void);
 static void saq_timer_cancel_waiters(saq_task *task);
 
 static void deque_init(saq_deque *deque) {
@@ -416,6 +640,7 @@ static void ensure_started(void) {
     }
     g_worker_count = (int)hw;
     saq_timer_thread_start();
+    saq_reactor_thread_start();
     for (int i = 0; i < g_worker_count; i++) {
         int rc = pthread_create(&g_worker_threads[i], NULL, worker_main,
                                 (void *)(intptr_t)i);
@@ -756,6 +981,7 @@ int32_t saq_executor_shutdown(void) {
     }
     pthread_mutex_unlock(&g_all_lock);
     saq_timer_thread_shutdown();
+    saq_reactor_thread_shutdown();
     pthread_mutex_lock(&g_all_lock);
     for (saq_task *task = g_all_tasks; task; task = task->all_next) {
         task_wake(task);
@@ -804,7 +1030,17 @@ typedef struct {
     saq_mpsc_i32_node *head;
     saq_mpsc_i32_node *tail;
     int closed;
+    int wake_read;
+    int wake_write;
 } saq_mpsc_i32;
+
+static void saq_mpsc_i32_signal(saq_mpsc_i32 *channel) {
+    if (channel && channel->wake_write >= 0) {
+        char byte = 1;
+        ssize_t ignored = write(channel->wake_write, &byte, 1);
+        (void)ignored;
+    }
+}
 
 uint64_t saq_mpsc_i32_new(void) {
     saq_mpsc_i32 *channel = calloc(1, sizeof(*channel));
@@ -812,6 +1048,15 @@ uint64_t saq_mpsc_i32_new(void) {
         abort();
     }
     pthread_mutex_init(&channel->lock, NULL);
+    channel->wake_read = -1;
+    channel->wake_write = -1;
+    int fds[2];
+    if (pipe(fds) == 0) {
+        fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL, 0) | O_NONBLOCK);
+        fcntl(fds[1], F_SETFL, fcntl(fds[1], F_GETFL, 0) | O_NONBLOCK);
+        channel->wake_read = fds[0];
+        channel->wake_write = fds[1];
+    }
     return (uint64_t)(uintptr_t)channel;
 }
 
@@ -839,6 +1084,7 @@ int32_t saq_mpsc_i32_send(uint64_t handle, int32_t value) {
     }
     channel->tail = node;
     pthread_mutex_unlock(&channel->lock);
+    saq_mpsc_i32_signal(channel);
     return 0;
 }
 
@@ -872,6 +1118,7 @@ void saq_mpsc_i32_close(uint64_t handle) {
     pthread_mutex_lock(&channel->lock);
     channel->closed = 1;
     pthread_mutex_unlock(&channel->lock);
+    saq_mpsc_i32_signal(channel);
 }
 
 void saq_mpsc_i32_free(uint64_t handle) {
@@ -891,7 +1138,217 @@ void saq_mpsc_i32_free(uint64_t handle) {
         node = next;
     }
     pthread_mutex_destroy(&channel->lock);
+    if (channel->wake_read >= 0) {
+        close(channel->wake_read);
+    }
+    if (channel->wake_write >= 0) {
+        close(channel->wake_write);
+    }
     free(channel);
+}
+
+/* ------------------------------------------------------------------------- */
+/* poll(2) reactor: parks tasks on socket readability/writability and mpsc   */
+/* wake pipes until the fd is ready or the per-wait deadline expires.         */
+/* ------------------------------------------------------------------------- */
+
+typedef struct saq_io_wait {
+    int fd;
+    short events;
+    int kind;
+    int64_t deadline_ns;
+    saq_task *task;
+    struct saq_io_wait *next;
+} saq_io_wait;
+
+static saq_io_wait *g_io_waits;
+static pthread_mutex_t g_io_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t g_io_thread;
+static int g_io_thread_started;
+static atomic_int g_io_thread_stop;
+static int g_io_wake_read = -1;
+static int g_io_wake_write = -1;
+
+static void saq_io_wake_signal(void) {
+    if (g_io_wake_write >= 0) {
+        char byte = 1;
+        ssize_t ignored = write(g_io_wake_write, &byte, 1);
+        (void)ignored;
+    }
+}
+
+static void saq_io_drain(int fd) {
+    char buffer[128];
+    while (read(fd, buffer, sizeof(buffer)) > 0) {
+    }
+}
+
+static int32_t saq_reactor_register(int fd, short events, int kind, int64_t timeout_ns) {
+    if (fd < 0) {
+        return 0;
+    }
+    saq_task *task = g_current_task;
+    if (!task) {
+        if (timeout_ns <= 0) {
+            return 0;
+        }
+        int millis = (int)((timeout_ns + 999999) / 1000000);
+        struct pollfd poll_fd;
+        poll_fd.fd = fd;
+        poll_fd.events = events;
+        poll_fd.revents = 0;
+        poll(&poll_fd, 1, millis);
+        return 0;
+    }
+    if (timeout_ns <= 0) {
+        return 0;
+    }
+    saq_io_wait *wait = (saq_io_wait *)calloc(1, sizeof(*wait));
+    if (!wait) {
+        abort();
+    }
+    wait->fd = fd;
+    wait->events = events;
+    wait->kind = kind;
+    wait->deadline_ns = saq_timer_now_ns() + timeout_ns;
+    wait->task = task;
+    saq_task_retain(task);
+    pthread_mutex_lock(&task->wait_lock);
+    task->wait_parked = 1;
+    pthread_mutex_unlock(&task->wait_lock);
+    pthread_mutex_lock(&g_io_lock);
+    wait->next = g_io_waits;
+    g_io_waits = wait;
+    pthread_mutex_unlock(&g_io_lock);
+    saq_io_wake_signal();
+    return 1;
+}
+
+static void *saq_reactor_thread_main(void *argument) {
+    (void)argument;
+    for (;;) {
+        pthread_mutex_lock(&g_io_lock);
+        if (atomic_load(&g_io_thread_stop)) {
+            saq_io_wait *waits = g_io_waits;
+            g_io_waits = NULL;
+            pthread_mutex_unlock(&g_io_lock);
+            while (waits) {
+                saq_io_wait *next = waits->next;
+                task_wake(waits->task);
+                task_release(waits->task);
+                free(waits);
+                waits = next;
+            }
+            break;
+        }
+        size_t count = 0;
+        int64_t earliest = 0;
+        for (saq_io_wait *wait = g_io_waits; wait; wait = wait->next) {
+            count += 1;
+            if (earliest == 0 || wait->deadline_ns < earliest) {
+                earliest = wait->deadline_ns;
+            }
+        }
+        struct pollfd *poll_fds = (struct pollfd *)calloc(count + 1, sizeof(*poll_fds));
+        saq_io_wait **waits = (saq_io_wait **)calloc(count ? count : 1, sizeof(*waits));
+        if (!poll_fds || !waits) {
+            pthread_mutex_unlock(&g_io_lock);
+            free(poll_fds);
+            free(waits);
+            abort();
+        }
+        poll_fds[0].fd = g_io_wake_read;
+        poll_fds[0].events = POLLIN;
+        size_t index = 0;
+        for (saq_io_wait *wait = g_io_waits; wait; wait = wait->next) {
+            waits[index] = wait;
+            poll_fds[index + 1].fd = wait->fd;
+            poll_fds[index + 1].events = wait->events;
+            index += 1;
+        }
+        int timeout_ms = -1;
+        if (earliest != 0) {
+            int64_t remaining = earliest - saq_timer_now_ns();
+            if (remaining < 0) {
+                remaining = 0;
+            }
+            timeout_ms = (int)((remaining + 999999) / 1000000);
+        }
+        pthread_mutex_unlock(&g_io_lock);
+        int ready = poll(poll_fds, count + 1, timeout_ms);
+        if (ready > 0 && (poll_fds[0].revents & POLLIN)) {
+            saq_io_drain(g_io_wake_read);
+        }
+        int64_t now = saq_timer_now_ns();
+        for (size_t i = 0; i < count; i++) {
+            saq_io_wait *wait = waits[i];
+            short revents = poll_fds[i + 1].revents;
+            int fire = (revents & wait->events) != 0 || now >= wait->deadline_ns;
+            if (!fire) {
+                continue;
+            }
+            int removed = 0;
+            pthread_mutex_lock(&g_io_lock);
+            saq_io_wait **cursor = &g_io_waits;
+            while (*cursor) {
+                if (*cursor == wait) {
+                    *cursor = wait->next;
+                    removed = 1;
+                    break;
+                }
+                cursor = &(*cursor)->next;
+            }
+            pthread_mutex_unlock(&g_io_lock);
+            if (!removed) {
+                continue;
+            }
+            if (wait->kind == 5) {
+                saq_io_drain(wait->fd);
+            }
+            task_wake(wait->task);
+            task_release(wait->task);
+            free(wait);
+        }
+        free(poll_fds);
+        free(waits);
+    }
+    return NULL;
+}
+
+static void saq_reactor_thread_start(void) {
+    if (g_io_thread_started) {
+        return;
+    }
+    int fds[2];
+    if (pipe(fds) != 0) {
+        return;
+    }
+    fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL, 0) | O_NONBLOCK);
+    fcntl(fds[1], F_SETFL, fcntl(fds[1], F_GETFL, 0) | O_NONBLOCK);
+    g_io_wake_read = fds[0];
+    g_io_wake_write = fds[1];
+    atomic_store(&g_io_thread_stop, 0);
+    if (pthread_create(&g_io_thread, NULL, saq_reactor_thread_main, NULL) == 0) {
+        g_io_thread_started = 1;
+    }
+}
+
+static void saq_reactor_thread_shutdown(void) {
+    if (!g_io_thread_started) {
+        return;
+    }
+    atomic_store(&g_io_thread_stop, 1);
+    saq_io_wake_signal();
+    pthread_join(g_io_thread, NULL);
+    g_io_thread_started = 0;
+    if (g_io_wake_read >= 0) {
+        close(g_io_wake_read);
+        g_io_wake_read = -1;
+    }
+    if (g_io_wake_write >= 0) {
+        close(g_io_wake_write);
+        g_io_wake_write = -1;
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -3981,6 +4438,65 @@ int32_t saq_unix_stream_shutdown_write(uint64_t handle) {
 
 void saq_unix_stream_free(uint64_t handle) {
     saq_tcp_stream_free(handle);
+}
+
+int32_t saq_task_wait_io(int32_t kind, uint64_t handle, int64_t timeout_ns) {
+    int fd = -1;
+    short events = POLLIN;
+    if (kind == 1 || kind == 2) {
+        saq_tcp_stream *stream = (saq_tcp_stream *)(uintptr_t)handle;
+        if (!stream || stream->fd < 0) {
+            return 0;
+        }
+        fd = stream->fd;
+        events = kind == 1 ? POLLIN : POLLOUT;
+    } else if (kind == 3 || kind == 4) {
+        saq_udp_socket *socket_handle = (saq_udp_socket *)(uintptr_t)handle;
+        if (!socket_handle || socket_handle->fd < 0) {
+            return 0;
+        }
+        fd = socket_handle->fd;
+        events = kind == 3 ? POLLIN : POLLOUT;
+    } else if (kind == 5) {
+        saq_mpsc_i32 *channel = (saq_mpsc_i32 *)(uintptr_t)handle;
+        if (!channel || channel->wake_read < 0) {
+            return 0;
+        }
+        if (g_current_task) {
+            pthread_mutex_lock(&channel->lock);
+            if (channel->head || channel->closed) {
+                pthread_mutex_unlock(&channel->lock);
+                return 0;
+            }
+            saq_io_drain(channel->wake_read);
+            int32_t status = saq_reactor_register(channel->wake_read, POLLIN, kind, timeout_ns);
+            pthread_mutex_unlock(&channel->lock);
+            return status;
+        }
+        pthread_mutex_lock(&channel->lock);
+        int ready = channel->head != NULL || channel->closed;
+        if (!ready) {
+            saq_io_drain(channel->wake_read);
+        }
+        pthread_mutex_unlock(&channel->lock);
+        if (ready) {
+            return 0;
+        }
+        return saq_reactor_register(channel->wake_read, POLLIN, kind, timeout_ns);
+    } else {
+        return 0;
+    }
+    if (fd < 0) {
+        return 0;
+    }
+    struct pollfd poll_fd;
+    poll_fd.fd = fd;
+    poll_fd.events = events;
+    poll_fd.revents = 0;
+    if (poll(&poll_fd, 1, 0) > 0) {
+        return 0;
+    }
+    return saq_reactor_register(fd, events, kind, timeout_ns);
 }
 
 

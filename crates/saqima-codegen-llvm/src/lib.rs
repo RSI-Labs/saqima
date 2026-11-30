@@ -81,6 +81,23 @@ pub enum DebugInfoFormat {
     Pdb,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AllocatorMode {
+    #[default]
+    System,
+    Tracking,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllocatorOptions {
+    #[serde(default)]
+    pub mode: AllocatorMode,
+    /// Fail after this many allocation calls; `None` means unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fail_after: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodegenOptions {
     pub opt_level: OptLevel,
@@ -107,6 +124,9 @@ pub struct CodegenOptions {
     /// Debug information container.
     #[serde(default)]
     pub debug_format: DebugInfoFormat,
+    /// Language allocator selection and fault injection.
+    #[serde(default)]
+    pub allocator: AllocatorOptions,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -128,6 +148,7 @@ impl Default for CodegenOptions {
             debug_map: None,
             thin_lto: false,
             debug_format: DebugInfoFormat::Dwarf,
+            allocator: AllocatorOptions::default(),
         }
     }
 }

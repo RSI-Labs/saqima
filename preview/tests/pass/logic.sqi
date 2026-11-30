@@ -1,0 +1,13 @@
+module preview.logic;
+
+fn main() -> i32 {
+    if true && !false {
+        println_i32(1);
+    } else {
+        println_i32(2);
+    }
+    if 3 <= 4 && 5 != 6 {
+        println_i32(3);
+    }
+    return 0;
+}

@@ -1,0 +1,7 @@
+module preview.negative;
+
+fn main() -> i32 {
+    let value = -5;
+    println_i32(value);
+    return value;
+}

@@ -1,0 +1,16 @@
+module preview.control;
+
+fn main() -> i32 {
+    var i = 0;
+    var sum = 0;
+    while i < 5 {
+        if i == 3 {
+            sum = sum + 10;
+        } else {
+            sum = sum + i;
+        }
+        i = i + 1;
+    }
+    println_i32(sum);
+    return sum;
+}

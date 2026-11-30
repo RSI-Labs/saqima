@@ -87,8 +87,6 @@ extern "C" fn saq_timer_park_count() -> i64;
 extern "C" fn saq_timer_wake_count() -> i64;
 #[ffi(C)]
 extern "C" fn saq_timer_next_ns() -> i64;
-#[ffi(C)]
-extern "C" fn saq_timer_cancel_task(timer: u64, task: u64);
 
 /// A reusable, growable byte buffer for binary payloads.
 pub struct ByteBuf {
@@ -396,7 +394,7 @@ async fn slow(value: i32, ms: i32) -> i32 {
 /// Join an `i32` task with a millisecond timeout; returns -1 on timeout.
 pub async fn join_timeout_i32(h: JoinHandle<i32>, ms: i32) -> i32 {
  let timer = timer_after_ms(ms);
- saq_timer_cancel_task(timer.ptr, task_handle_u64(&h.task));
+ timer_cancel_task(timer.ptr, task_handle_u64(&h.task));
  let value = h.join().await;
  let timed_out = timer.is_ready();
  timer.free();
@@ -409,7 +407,7 @@ pub async fn join_timeout_i32(h: JoinHandle<i32>, ms: i32) -> i32 {
 /// when the timeout expired; the task is aborted in both cases.
 pub async fn timeout_into<T>(h: JoinHandle<T>, ms: i32, out: &mut T) -> bool {
  let timer = timer_after_ms(ms);
- saq_timer_cancel_task(timer.ptr, task_handle_u64(&h.task));
+ timer_cancel_task(timer.ptr, task_handle_u64(&h.task));
  let value = h.join().await;
  let timed_out = timer.is_ready();
  timer.free();
@@ -804,7 +802,7 @@ pub async fn mpsc_recv_timeout(rx: ReceiverI32, ms: i32) -> RecvI32 {
    result = RecvI32 { status: 3, value: 0 };
    done = true;
   } else {
-   await yield_now();
+   await wait_io(5, rx.ptr, timer.remaining_ns());
   }
  }
  timer.free();
@@ -2554,7 +2552,7 @@ pub async fn tcp_connect_timeout(host: String, port: i32, ms: i32) -> TcpStream 
     stream = TcpStream { ptr: 0 };
     status = -1;
    } else {
-    await yield_now();
+    await wait_io(2, ptr, timer.remaining_ns());
     status = tcp_connect_status(ptr);
    }
   }
@@ -2657,7 +2655,7 @@ impl TcpStream {
     result = TcpLine { status: 3, line: "" };
     done = true;
    } else {
-    await yield_now();
+    await wait_io(1, self.ptr, timer.remaining_ns());
    }
   }
   timer.free();
@@ -2688,7 +2686,7 @@ impl TcpStream {
      result = 0;
      done = true;
     } else {
-     await yield_now();
+     await wait_io(2, self.ptr, timer.remaining_ns());
     }
    }
   }
@@ -2922,7 +2920,7 @@ impl UdpSocket {
     packet = UdpPacket { status: 3, line: "", host: "", port: 0 };
     done = true;
    } else {
-    await yield_now();
+    await wait_io(3, self.ptr, timer.remaining_ns());
    }
   }
   timer.free();
@@ -2981,7 +2979,7 @@ impl UdpSocket {
      result = 0;
      done = true;
     } else {
-     await yield_now();
+     await wait_io(4, self.ptr, timer.remaining_ns());
     }
    }
   }
@@ -3389,7 +3387,7 @@ pub async fn unix_connect_timeout(path: String, ms: i32) -> UnixStream {
     stream = UnixStream { ptr: 0 };
     status = -1;
    } else {
-    await yield_now();
+    await wait_io(2, ptr, timer.remaining_ns());
     status = unix_connect_status(ptr);
    }
   }
@@ -3464,7 +3462,7 @@ impl UnixStream {
     result = UnixLine { status: 3, line: "" };
     done = true;
    } else {
-    await yield_now();
+    await wait_io(1, self.ptr, timer.remaining_ns());
    }
   }
   timer.free();
@@ -3523,7 +3521,7 @@ impl UnixStream {
      result = 0;
      done = true;
     } else {
-     await yield_now();
+     await wait_io(2, self.ptr, timer.remaining_ns());
     }
    }
   }
@@ -4167,6 +4165,22 @@ async fn timer_queue_expires_and_cancels() {
  canceled.free();
  assert(timer_active_count() <= active_before);
  assert(timer_created_count() >= created_before + 2);
+}
+
+async fn timer_wait_worker() -> i32 {
+ let timer = timer_after_ms(10);
+ timer.wait().await;
+ 42
+}
+
+#[test]
+fn timer_wait_parks_spawned_task() {
+ let task = spawn(timer_wait_worker());
+ var value = -1;
+ while value < 0 {
+  value = task_try_result_i32(&task) as i32;
+ }
+ assert_eq_i32(value, 42);
 }
 
 async fn waker_sleep_task(flag: MutexI32) -> i32 {

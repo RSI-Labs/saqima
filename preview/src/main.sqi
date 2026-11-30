@@ -1,0 +1,1008 @@
+//! Saqima self-hosting preview compiler.
+//!
+//! This is a compiler for the executable integer/control-flow subset of
+//! Saqima, written in Saqima itself. It intentionally does not implement the
+//! LLVM backend: it lowers the supported subset to textual LLVM IR (`.ll`).
+//! The compiler has no object emission and does not invoke clang; tests may use
+//! clang only as an external verifier of the emitted IR.
+//!
+//! Supported source subset:
+//!   module <name>;
+//!   fn main() -> i32 {
+//!       let x = 1;
+//!       var y = 2;
+//!       y = y + x;
+//!       if y > 2 { println_i32(y); } else { println_i32(0); }
+//!       while y < 10 { y = y + 1; }
+//!       return y;
+//!   }
+//!
+//! The compiler has a lexer, recursive-descent parser, a small symbol table,
+//! expression type checking, and an LLVM IR emitter. It is a preview: the full
+//! Saqima frontend needs the language features listed in preview/COMPILER.md.
+
+module preview.main;
+
+#[ffi(C)]
+extern "C" fn getchar() -> i32;
+
+// ---------------------------------------------------------------------------
+// Token kinds
+// ---------------------------------------------------------------------------
+
+fn tk_eof() -> i32 { 0 }
+fn tk_ident() -> i32 { 1 }
+fn tk_int() -> i32 { 2 }
+fn tk_fn() -> i32 { 3 }
+fn tk_let() -> i32 { 4 }
+fn tk_var() -> i32 { 5 }
+fn tk_if() -> i32 { 6 }
+fn tk_else() -> i32 { 7 }
+fn tk_while() -> i32 { 8 }
+fn tk_return() -> i32 { 9 }
+fn tk_print() -> i32 { 10 }
+fn tk_println() -> i32 { 16 }
+fn tk_main() -> i32 { 11 }
+fn tk_i32() -> i32 { 12 }
+fn tk_module() -> i32 { 13 }
+fn tk_true() -> i32 { 14 }
+fn tk_false() -> i32 { 15 }
+
+fn tk_plus() -> i32 { 20 }
+fn tk_minus() -> i32 { 21 }
+fn tk_star() -> i32 { 22 }
+fn tk_slash() -> i32 { 23 }
+fn tk_percent() -> i32 { 24 }
+
+fn tk_lparen() -> i32 { 30 }
+fn tk_rparen() -> i32 { 31 }
+fn tk_lbrace() -> i32 { 32 }
+fn tk_rbrace() -> i32 { 33 }
+fn tk_semi() -> i32 { 34 }
+fn tk_eq() -> i32 { 35 }
+fn tk_eqeq() -> i32 { 36 }
+fn tk_ne() -> i32 { 37 }
+fn tk_lt() -> i32 { 38 }
+fn tk_le() -> i32 { 39 }
+fn tk_gt() -> i32 { 40 }
+fn tk_ge() -> i32 { 41 }
+fn tk_arrow() -> i32 { 42 }
+fn tk_comma() -> i32 { 43 }
+fn tk_colon() -> i32 { 44 }
+fn tk_bang() -> i32 { 45 }
+fn tk_andand() -> i32 { 46 }
+fn tk_oror() -> i32 { 47 }
+fn tk_dot() -> i32 { 48 }
+
+// ---------------------------------------------------------------------------
+// Type codes
+// ---------------------------------------------------------------------------
+
+fn ty_int() -> i32 { 0 }
+fn ty_bool() -> i32 { 1 }
+fn ty_error() -> i32 { 2 }
+
+// ---------------------------------------------------------------------------
+// Character classes
+// ---------------------------------------------------------------------------
+
+fn is_alpha(c: i32) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn is_digit(c: i32) -> bool {
+    c >= 48 && c <= 57
+}
+
+fn is_alnum(c: i32) -> bool {
+    is_alpha(c) || is_digit(c)
+}
+
+fn is_ident_start(c: i32) -> bool {
+    is_alpha(c) || c == 95
+}
+
+// ---------------------------------------------------------------------------
+// Keyword hashes. Hash = h * 131 + byte, 32-bit wrapping.
+// ---------------------------------------------------------------------------
+
+fn keyword_kind(h: i32, len: i32) -> i32 {
+    if len == 2 && h == 13472 { return tk_fn(); }          // fn
+    if len == 2 && h == 13857 { return tk_if(); }          // if
+    if len == 3 && h == 1808636 { return tk_i32(); }       // i32
+    if len == 3 && h == 1866735 { return tk_let(); }       // let
+    if len == 3 && h == 2037819 { return tk_var(); }       // var
+    if len == 4 && h == 246720401 { return tk_main(); }    // main
+    if len == 4 && h == 228925745 { return tk_else(); }    // else
+    if len == 4 && h == 262750338 { return tk_true(); }    // true
+    if len == 5 && h == 194154251 { return tk_false(); }   // false
+    if len == 5 && h == 921369849 { return tk_while(); }   // while
+    if len == 6 && h == -42168504 { return tk_return(); }  // return
+    if len == 6 && h == -1052026776 { return tk_module(); } // module
+    if len == 9 && h == 1409635574 { return tk_print(); }  // print_i32
+    if len == 11 && h == 2094832368 { return tk_println(); } // println_i32
+    tk_ident()
+}
+
+// ---------------------------------------------------------------------------
+// Symbol table
+//
+// Deliberately fixed-size: the current language has no Vec/Box/mutable array.
+// It holds up to 16 names; a production compiler needs a real heap-backed map.
+// ---------------------------------------------------------------------------
+
+struct SymTab {
+    h0: i32,
+    h1: i32,
+    h2: i32,
+    h3: i32,
+    h4: i32,
+    h5: i32,
+    h6: i32,
+    h7: i32,
+    h8: i32,
+    h9: i32,
+    h10: i32,
+    h11: i32,
+    h12: i32,
+    h13: i32,
+    h14: i32,
+    h15: i32,
+    mutable_bits: i32,
+    n: i32,
+}
+
+fn new_symtab() -> SymTab {
+    SymTab {
+        h0: 0, h1: 0, h2: 0, h3: 0,
+        h4: 0, h5: 0, h6: 0, h7: 0,
+        h8: 0, h9: 0, h10: 0, h11: 0,
+        h12: 0, h13: 0, h14: 0, h15: 0,
+        mutable_bits: 0,
+        n: 0,
+    }
+}
+
+impl SymTab {
+    fn find(&mut self, h: i32) -> i32 {
+        if self.h0 == h { return 0; }
+        if self.h1 == h { return 1; }
+        if self.h2 == h { return 2; }
+        if self.h3 == h { return 3; }
+        if self.h4 == h { return 4; }
+        if self.h5 == h { return 5; }
+        if self.h6 == h { return 6; }
+        if self.h7 == h { return 7; }
+        if self.h8 == h { return 8; }
+        if self.h9 == h { return 9; }
+        if self.h10 == h { return 10; }
+        if self.h11 == h { return 11; }
+        if self.h12 == h { return 12; }
+        if self.h13 == h { return 13; }
+        if self.h14 == h { return 14; }
+        if self.h15 == h { return 15; }
+        return 0 - 1;
+    }
+
+    fn has(&mut self, h: i32) -> bool {
+        self.find(h) >= 0
+    }
+
+    fn is_mutable(&mut self, h: i32) -> bool {
+        let slot = self.find(h);
+        if slot < 0 {
+            return false;
+        }
+        let bit = 1 << slot;
+        let masked = self.mutable_bits & bit;
+        masked != 0
+    }
+
+    fn declare(&mut self, h: i32, mutable: bool) -> bool {
+        if self.find(h) >= 0 {
+            return false;
+        }
+        if self.n >= 16 {
+            return false;
+        }
+        if self.n == 0 { self.h0 = h; }
+        else if self.n == 1 { self.h1 = h; }
+        else if self.n == 2 { self.h2 = h; }
+        else if self.n == 3 { self.h3 = h; }
+        else if self.n == 4 { self.h4 = h; }
+        else if self.n == 5 { self.h5 = h; }
+        else if self.n == 6 { self.h6 = h; }
+        else if self.n == 7 { self.h7 = h; }
+        else if self.n == 8 { self.h8 = h; }
+        else if self.n == 9 { self.h9 = h; }
+        else if self.n == 10 { self.h10 = h; }
+        else if self.n == 11 { self.h11 = h; }
+        else if self.n == 12 { self.h12 = h; }
+        else if self.n == 13 { self.h13 = h; }
+        else if self.n == 14 { self.h14 = h; }
+        else { self.h15 = h; }
+        if mutable {
+            self.mutable_bits = self.mutable_bits | (1 << self.n);
+        }
+        self.n = self.n + 1;
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parser / compiler
+// ---------------------------------------------------------------------------
+
+struct Parser {
+    kind: i32,
+    value: i32,
+    len: i32,
+    line: i32,
+    col: i32,
+    ty: i32,
+    pending: i32,
+    has_pending: bool,
+    symbols: SymTab,
+    next_reg: i32,
+    next_label: i32,
+    reg: i32,
+    terminated: bool,
+}
+
+fn new_parser() -> Parser {
+    Parser {
+        kind: 0,
+        value: 0,
+        len: 0,
+        line: 1,
+        col: 1,
+        ty: ty_int(),
+        pending: 0,
+        has_pending: false,
+        symbols: new_symtab(),
+        next_reg: 0,
+        next_label: 0,
+        reg: 0,
+        terminated: false,
+    }
+}
+
+impl Parser {
+    fn fail(&mut self, message: String) -> i32 {
+        print_str("error: ");
+        print_str(message);
+        print_str(" at ");
+        print_i32(self.line);
+        print_str(":");
+        print_i32(self.col);
+        print_str("\n");
+        exit(1)
+    }
+
+    fn next_raw(&mut self) -> i32 {
+        if self.has_pending {
+            self.has_pending = false;
+            return self.pending;
+        }
+        getchar()
+    }
+
+    fn unread(&mut self, c: i32) {
+        if c != -1 {
+            self.pending = c;
+            self.has_pending = true;
+        }
+    }
+
+    fn bump_char(&mut self) -> i32 {
+        let c = self.next_raw();
+        if c == 10 {
+            self.line = self.line + 1;
+            self.col = 1;
+        } else if c != -1 {
+            self.col = self.col + 1;
+        }
+        c
+    }
+
+    fn next_token(&mut self) {
+        var c = self.bump_char();
+        while c == 32 || c == 9 || c == 10 || c == 13 {
+            c = self.bump_char();
+        }
+
+        if c == -1 {
+            self.kind = tk_eof();
+            return;
+        }
+
+        // Comments
+        if c == 47 {
+            let n = self.bump_char();
+            if n == 47 {
+                while c != 10 && c != -1 {
+                    c = self.bump_char();
+                }
+                self.next_token();
+                return;
+            }
+            if n == 42 {
+                var prev = 0;
+                var cur = self.bump_char();
+                while !(prev == 42 && cur == 47) && cur != -1 {
+                    prev = cur;
+                    cur = self.bump_char();
+                }
+                self.next_token();
+                return;
+            }
+            self.unread(n);
+            self.kind = tk_slash();
+            return;
+        }
+
+        // Identifier or keyword
+        if is_ident_start(c) {
+            var h = 0;
+            var len = 0;
+            var ch = c;
+            while is_alnum(ch) || ch == 95 {
+                h = h * 131 + ch;
+                len = len + 1;
+                ch = self.bump_char();
+            }
+            self.unread(ch);
+            self.value = h;
+            self.len = len;
+            self.kind = keyword_kind(h, len);
+            return;
+        }
+
+        // Integer literal
+        if is_digit(c) {
+            var value = 0;
+            var ch = c;
+            while is_digit(ch) {
+                value = value * 10 + (ch - 48);
+                ch = self.bump_char();
+            }
+            self.unread(ch);
+            self.value = value;
+            self.kind = tk_int();
+            return;
+        }
+
+        // Punctuation and operators
+        if c == 40 { self.kind = tk_lparen(); return; }
+        if c == 41 { self.kind = tk_rparen(); return; }
+        if c == 123 { self.kind = tk_lbrace(); return; }
+        if c == 125 { self.kind = tk_rbrace(); return; }
+        if c == 59 { self.kind = tk_semi(); return; }
+        if c == 43 { self.kind = tk_plus(); return; }
+        if c == 42 { self.kind = tk_star(); return; }
+        if c == 37 { self.kind = tk_percent(); return; }
+        if c == 44 { self.kind = tk_comma(); return; }
+        if c == 58 { self.kind = tk_colon(); return; }
+        if c == 46 { self.kind = tk_dot(); return; }
+
+        if c == 61 {
+            let n = self.bump_char();
+            if n == 61 {
+                self.kind = tk_eqeq();
+            } else {
+                self.unread(n);
+                self.kind = tk_eq();
+            }
+            return;
+        }
+
+        if c == 33 {
+            let n = self.bump_char();
+            if n == 61 {
+                self.kind = tk_ne();
+            } else {
+                self.unread(n);
+                self.kind = tk_bang();
+            }
+            return;
+        }
+
+        if c == 60 {
+            let n = self.bump_char();
+            if n == 61 {
+                self.kind = tk_le();
+            } else {
+                self.unread(n);
+                self.kind = tk_lt();
+            }
+            return;
+        }
+
+        if c == 62 {
+            let n = self.bump_char();
+            if n == 61 {
+                self.kind = tk_ge();
+            } else {
+                self.unread(n);
+                self.kind = tk_gt();
+            }
+            return;
+        }
+
+        if c == 38 {
+            let n = self.bump_char();
+            if n == 38 {
+                self.kind = tk_andand();
+            } else {
+                self.fail("expected &&");
+            }
+            return;
+        }
+
+        if c == 124 {
+            let n = self.bump_char();
+            if n == 124 {
+                self.kind = tk_oror();
+            } else {
+                self.fail("expected ||");
+            }
+            return;
+        }
+
+        if c == 45 {
+            let n = self.bump_char();
+            if n == 62 {
+                self.kind = tk_arrow();
+            } else {
+                self.unread(n);
+                self.kind = tk_minus();
+            }
+            return;
+        }
+
+        self.fail("unexpected character")
+    }
+
+    fn expect(&mut self, kind: i32, message: String) {
+        if self.kind != kind {
+            self.fail(message);
+        }
+        self.next_token();
+    }
+
+    fn take_ident(&mut self, message: String) -> i32 {
+        if self.kind != tk_ident() {
+            self.fail(message);
+        }
+        let h = self.value;
+        self.next_token();
+        h
+    }
+
+    fn emit_var(&mut self, h: i32) {
+        print_str("%v");
+        print_i32(h & 2147483647);
+    }
+
+    fn new_reg(&mut self) -> i32 {
+        let r = self.next_reg;
+        self.next_reg = self.next_reg + 1;
+        r
+    }
+
+    fn emit_reg(&mut self, r: i32) {
+        print_str("%t");
+        print_i32(r);
+    }
+
+    fn new_label(&mut self) -> i32 {
+        let l = self.next_label;
+        self.next_label = self.next_label + 1;
+        l
+    }
+
+    fn emit_label(&mut self, l: i32) {
+        print_str("L");
+        print_i32(l);
+        print_str(":\n");
+    }
+
+    fn run(&mut self) {
+        self.next_token();
+
+        if self.kind == tk_module() {
+            self.next_token();
+            while self.kind != tk_semi() && self.kind != tk_eof() {
+                self.next_token();
+            }
+            self.expect(tk_semi(), "expected `;` after module declaration");
+        }
+
+        self.expect(tk_fn(), "expected `fn`");
+        self.expect(tk_main(), "expected `main`");
+        self.expect(tk_lparen(), "expected `(`");
+        self.expect(tk_rparen(), "expected `)`");
+        self.expect(tk_arrow(), "expected `->`");
+        self.expect(tk_i32(), "expected `i32`");
+
+        print_str("; generated by previewc (Saqima subset compiler)\n");
+        print_str("declare i32 @printf(ptr, ...)\n");
+        print_str("@.fmt_i32 = private unnamed_addr constant [3 x i8] c\"%d\\00\"\n");
+        print_str("@.fmt_i32_nl = private unnamed_addr constant [4 x i8] c\"%d\\0A\\00\"\n\n");
+        print_str("define i32 @main() {\n");
+        print_str("entry:\n");
+
+        self.terminated = false;
+        self.parse_block_body();
+        if !self.terminated {
+            print_str("  ret i32 0\n");
+        }
+        print_str("}\n");
+
+        if self.kind != tk_eof() {
+            self.fail("trailing tokens after main");
+        }
+    }
+
+    fn parse_block_body(&mut self) {
+        self.expect(tk_lbrace(), "expected `{`");
+        while self.kind != tk_rbrace() && self.kind != tk_eof() {
+            self.parse_stmt();
+            if self.terminated && self.kind != tk_rbrace() {
+                self.fail("statements after return are not supported in the preview");
+            }
+        }
+        self.expect(tk_rbrace(), "expected `}`");
+    }
+
+    fn parse_stmt(&mut self) {
+        if self.kind == tk_let() || self.kind == tk_var() {
+            self.parse_decl();
+            return;
+        }
+        if self.kind == tk_if() {
+            self.parse_if();
+            return;
+        }
+        if self.kind == tk_while() {
+            self.parse_while();
+            return;
+        }
+        if self.kind == tk_return() {
+            self.parse_return();
+            return;
+        }
+        if self.kind == tk_print() || self.kind == tk_println() {
+            self.parse_print(self.kind == tk_println());
+            return;
+        }
+        if self.kind == tk_ident() {
+            self.parse_assign();
+            return;
+        }
+        self.fail("expected a statement")
+    }
+
+    fn parse_decl(&mut self) {
+        let mutable = self.kind == tk_var();
+        self.next_token();
+        let h = self.take_ident("expected variable name");
+        self.expect(tk_eq(), "expected `=`");
+        self.parse_expr();
+        if self.ty != ty_int() {
+            self.fail("variable initializer must be i32");
+        }
+        self.expect(tk_semi(), "expected `;` after declaration");
+        print_str("  ");
+        self.emit_var(h);
+        print_str(" = alloca i32\n");
+        print_str("  store i32 ");
+        self.emit_reg(self.reg);
+        print_str(", ptr ");
+        self.emit_var(h);
+        print_str("\n");
+        if !self.symbols.declare(h, mutable) {
+            self.fail("duplicate variable or symbol table full");
+        }
+    }
+
+    fn parse_assign(&mut self) {
+        let h = self.take_ident("expected variable name");
+        self.expect(tk_eq(), "expected `=` in assignment");
+        if !self.symbols.has(h) {
+            self.fail("assignment to undefined variable");
+        }
+        if !self.symbols.is_mutable(h) {
+            self.fail("assignment to immutable `let` binding");
+        }
+        self.parse_expr();
+        if self.ty != ty_int() {
+            self.fail("assignment value must be i32");
+        }
+        self.expect(tk_semi(), "expected `;`");
+        print_str("  store i32 ");
+        self.emit_reg(self.reg);
+        print_str(", ptr ");
+        self.emit_var(h);
+        print_str("\n");
+    }
+
+    fn parse_print(&mut self, newline: bool) {
+        self.next_token();
+        self.expect(tk_lparen(), "expected `(` after print builtin");
+        self.parse_expr();
+        if self.ty != ty_int() {
+            self.fail("print argument must be i32");
+        }
+        self.expect(tk_rparen(), "expected `)` after print argument");
+        self.expect(tk_semi(), "expected `;` after print");
+        print_str("  call i32 (ptr, ...) @printf(ptr ");
+        if newline {
+            print_str("@.fmt_i32_nl, i32 ");
+        } else {
+            print_str("@.fmt_i32, i32 ");
+        }
+        self.emit_reg(self.reg);
+        print_str(")\n");
+    }
+
+    fn parse_return(&mut self) {
+        self.next_token();
+        self.parse_expr();
+        if self.ty != ty_int() {
+            self.fail("return value must be i32");
+        }
+        self.expect(tk_semi(), "expected `;` after return");
+        print_str("  ret i32 ");
+        self.emit_reg(self.reg);
+        print_str("\n");
+        self.terminated = true;
+    }
+
+    fn parse_if(&mut self) {
+        self.next_token();
+        var wrapped = false;
+        if self.kind == tk_lparen() {
+            wrapped = true;
+            self.next_token();
+        }
+        self.parse_expr();
+        if self.ty != ty_bool() {
+            self.fail("if condition must be bool");
+        }
+        let cond = self.reg;
+        if wrapped {
+            self.expect(tk_rparen(), "expected `)` after if condition");
+        }
+
+        let then_label = self.new_label();
+        let else_label = self.new_label();
+        let end_label = self.new_label();
+
+        print_str("  br i1 ");
+        self.emit_reg(cond);
+        print_str(", label %L");
+        print_i32(then_label);
+        print_str(", label %L");
+        print_i32(else_label);
+        print_str("\n");
+
+        self.emit_label(then_label);
+        self.terminated = false;
+        self.parse_block_body();
+        if !self.terminated {
+            print_str("  br label %L");
+            print_i32(end_label);
+            print_str("\n");
+        }
+
+        self.emit_label(else_label);
+        self.terminated = false;
+        if self.kind == tk_else() {
+            self.next_token();
+            self.parse_block_body();
+        }
+        if !self.terminated {
+            print_str("  br label %L");
+            print_i32(end_label);
+            print_str("\n");
+        }
+
+        self.emit_label(end_label);
+        self.terminated = false;
+    }
+
+    fn parse_while(&mut self) {
+        self.next_token();
+        var wrapped = false;
+        if self.kind == tk_lparen() {
+            wrapped = true;
+            self.next_token();
+        }
+
+        let cond_label = self.new_label();
+        let body_label = self.new_label();
+        let end_label = self.new_label();
+
+        print_str("  br label %L");
+        print_i32(cond_label);
+        print_str("\n");
+
+        self.emit_label(cond_label);
+        self.terminated = false;
+        self.parse_expr();
+        if self.ty != ty_bool() {
+            self.fail("while condition must be bool");
+        }
+        let cond = self.reg;
+        if wrapped {
+            self.expect(tk_rparen(), "expected `)` after while condition");
+        }
+
+        print_str("  br i1 ");
+        self.emit_reg(cond);
+        print_str(", label %L");
+        print_i32(body_label);
+        print_str(", label %L");
+        print_i32(end_label);
+        print_str("\n");
+
+        self.emit_label(body_label);
+        self.terminated = false;
+        self.parse_block_body();
+        if !self.terminated {
+            print_str("  br label %L");
+            print_i32(cond_label);
+            print_str("\n");
+        }
+
+        self.emit_label(end_label);
+        self.terminated = false;
+    }
+
+    fn parse_expr(&mut self) {
+        self.parse_or();
+    }
+
+    fn parse_or(&mut self) {
+        self.parse_and();
+        while self.kind == tk_oror() {
+            let left = self.reg;
+            if self.ty != ty_bool() {
+                self.fail("`||` requires bool operands");
+            }
+            self.next_token();
+            self.parse_and();
+            if self.ty != ty_bool() {
+                self.fail("`||` requires bool operands");
+            }
+            let right = self.reg;
+            let r = self.new_reg();
+            print_str("  %t");
+            print_i32(r);
+            print_str(" = or i1 ");
+            self.emit_reg(left);
+            print_str(", ");
+            self.emit_reg(right);
+            print_str("\n");
+            self.reg = r;
+            self.ty = ty_bool();
+        }
+    }
+
+    fn parse_and(&mut self) {
+        self.parse_cmp();
+        while self.kind == tk_andand() {
+            let left = self.reg;
+            if self.ty != ty_bool() {
+                self.fail("`&&` requires bool operands");
+            }
+            self.next_token();
+            self.parse_cmp();
+            if self.ty != ty_bool() {
+                self.fail("`&&` requires bool operands");
+            }
+            let right = self.reg;
+            let r = self.new_reg();
+            print_str("  %t");
+            print_i32(r);
+            print_str(" = and i1 ");
+            self.emit_reg(left);
+            print_str(", ");
+            self.emit_reg(right);
+            print_str("\n");
+            self.reg = r;
+            self.ty = ty_bool();
+        }
+    }
+
+    fn parse_cmp(&mut self) {
+        self.parse_add();
+        while self.kind == tk_eqeq() || self.kind == tk_ne() || self.kind == tk_lt() || self.kind == tk_le() || self.kind == tk_gt() || self.kind == tk_ge() {
+            if self.ty != ty_int() {
+                self.fail("comparison requires i32 operands");
+            }
+            let left = self.reg;
+            let op = self.kind;
+            self.next_token();
+            self.parse_add();
+            if self.ty != ty_int() {
+                self.fail("comparison requires i32 operands");
+            }
+            let right = self.reg;
+            let r = self.new_reg();
+            print_str("  %t");
+            print_i32(r);
+            if op == tk_eqeq() { print_str(" = icmp eq i32 "); }
+            else if op == tk_ne() { print_str(" = icmp ne i32 "); }
+            else if op == tk_lt() { print_str(" = icmp slt i32 "); }
+            else if op == tk_le() { print_str(" = icmp sle i32 "); }
+            else if op == tk_gt() { print_str(" = icmp sgt i32 "); }
+            else { print_str(" = icmp sge i32 "); }
+            self.emit_reg(left);
+            print_str(", ");
+            self.emit_reg(right);
+            print_str("\n");
+            self.reg = r;
+            self.ty = ty_bool();
+        }
+    }
+
+    fn parse_add(&mut self) {
+        self.parse_mul();
+        while self.kind == tk_plus() || self.kind == tk_minus() {
+            if self.ty != ty_int() {
+                self.fail("arithmetic requires i32 operands");
+            }
+            let left = self.reg;
+            let op = self.kind;
+            self.next_token();
+            self.parse_mul();
+            if self.ty != ty_int() {
+                self.fail("arithmetic requires i32 operands");
+            }
+            let right = self.reg;
+            let r = self.new_reg();
+            print_str("  %t");
+            print_i32(r);
+            if op == tk_plus() { print_str(" = add i32 "); } else { print_str(" = sub i32 "); }
+            self.emit_reg(left);
+            print_str(", ");
+            self.emit_reg(right);
+            print_str("\n");
+            self.reg = r;
+            self.ty = ty_int();
+        }
+    }
+
+    fn parse_mul(&mut self) {
+        self.parse_unary();
+        while self.kind == tk_star() || self.kind == tk_slash() || self.kind == tk_percent() {
+            if self.ty != ty_int() {
+                self.fail("arithmetic requires i32 operands");
+            }
+            let left = self.reg;
+            let op = self.kind;
+            self.next_token();
+            self.parse_unary();
+            if self.ty != ty_int() {
+                self.fail("arithmetic requires i32 operands");
+            }
+            let right = self.reg;
+            let r = self.new_reg();
+            print_str("  %t");
+            print_i32(r);
+            if op == tk_star() { print_str(" = mul i32 "); }
+            else if op == tk_slash() { print_str(" = sdiv i32 "); }
+            else { print_str(" = srem i32 "); }
+            self.emit_reg(left);
+            print_str(", ");
+            self.emit_reg(right);
+            print_str("\n");
+            self.reg = r;
+            self.ty = ty_int();
+        }
+    }
+
+    fn parse_unary(&mut self) {
+        if self.kind == tk_minus() {
+            self.next_token();
+            self.parse_unary();
+            if self.ty != ty_int() {
+                self.fail("unary `-` requires i32");
+            }
+            let operand = self.reg;
+            let r = self.new_reg();
+            print_str("  %t");
+            print_i32(r);
+            print_str(" = sub i32 0, ");
+            self.emit_reg(operand);
+            print_str("\n");
+            self.reg = r;
+            self.ty = ty_int();
+            return;
+        }
+        if self.kind == tk_bang() {
+            self.next_token();
+            self.parse_unary();
+            if self.ty != ty_bool() {
+                self.fail("unary `!` requires bool");
+            }
+            let operand = self.reg;
+            let r = self.new_reg();
+            print_str("  %t");
+            print_i32(r);
+            print_str(" = xor i1 ");
+            self.emit_reg(operand);
+            print_str(", true\n");
+            self.reg = r;
+            self.ty = ty_bool();
+            return;
+        }
+        self.parse_primary();
+    }
+
+    fn parse_primary(&mut self) {
+        if self.kind == tk_int() {
+            let r = self.new_reg();
+            print_str("  %t");
+            print_i32(r);
+            print_str(" = add i32 0, ");
+            print_i32(self.value);
+            print_str("\n");
+            self.reg = r;
+            self.ty = ty_int();
+            self.next_token();
+            return;
+        }
+        if self.kind == tk_true() {
+            let r = self.new_reg();
+            print_str("  %t");
+            print_i32(r);
+            print_str(" = icmp eq i32 0, 0\n");
+            self.reg = r;
+            self.ty = ty_bool();
+            self.next_token();
+            return;
+        }
+        if self.kind == tk_false() {
+            let r = self.new_reg();
+            print_str("  %t");
+            print_i32(r);
+            print_str(" = icmp eq i32 0, 1\n");
+            self.reg = r;
+            self.ty = ty_bool();
+            self.next_token();
+            return;
+        }
+        if self.kind == tk_ident() {
+            let h = self.value;
+            if !self.symbols.has(h) {
+                self.fail("use of undefined variable");
+            }
+            let r = self.new_reg();
+            print_str("  %t");
+            print_i32(r);
+            print_str(" = load i32, ptr ");
+            self.emit_var(h);
+            print_str("\n");
+            self.reg = r;
+            self.ty = ty_int();
+            self.next_token();
+            return;
+        }
+        if self.kind == tk_lparen() {
+            self.next_token();
+            self.parse_expr();
+            self.expect(tk_rparen(), "expected `)`");
+            return;
+        }
+        self.fail("expected an expression")
+    }
+}
+
+fn main() -> i32 {
+    var parser = new_parser();
+    parser.run();
+    0
+}

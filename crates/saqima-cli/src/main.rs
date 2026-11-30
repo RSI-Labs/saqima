@@ -165,6 +165,25 @@ impl PanicArg {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, ValueEnum)]
+enum AllocatorArg {
+    /// System allocator; no bookkeeping.
+    #[default]
+    System,
+    /// Track live allocations and bytes.
+    Tracking,
+}
+
+impl AllocatorArg {
+    fn into_options(self, fail_after: Option<u64>) -> saqima_codegen_llvm::AllocatorOptions {
+        let mode = match self {
+            Self::System => saqima_codegen_llvm::AllocatorMode::System,
+            Self::Tracking => saqima_codegen_llvm::AllocatorMode::Tracking,
+        };
+        saqima_codegen_llvm::AllocatorOptions { mode, fail_after }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Parse a source file, extract its interface and report syntax diagnostics.
@@ -201,6 +220,12 @@ enum Command {
         /// Panic strategy: unwind (exit 101) or abort (SIGABRT).
         #[arg(long, value_enum, default_value_t = PanicArg::Unwind)]
         panic: PanicArg,
+        /// Allocator: system or tracking.
+        #[arg(long, value_enum, default_value_t = AllocatorArg::System)]
+        allocator: AllocatorArg,
+        /// Fail allocation calls at or after this zero-based index (testing).
+        #[arg(long)]
+        allocator_fail_after: Option<u64>,
         #[arg(long, value_enum, default_value_t = BackendArg::Llvm)]
         backend: BackendArg,
         #[arg(long)]
@@ -249,6 +274,12 @@ enum Command {
         /// Panic strategy: unwind (exit 101) or abort (SIGABRT).
         #[arg(long, value_enum, default_value_t = PanicArg::Unwind)]
         panic: PanicArg,
+        /// Allocator: system or tracking.
+        #[arg(long, value_enum, default_value_t = AllocatorArg::System)]
+        allocator: AllocatorArg,
+        /// Fail allocation calls at or after this zero-based index (testing).
+        #[arg(long)]
+        allocator_fail_after: Option<u64>,
         #[arg(long)]
         query_db: Option<PathBuf>,
         /// Build a project offline from a lockfile and local package cache.
@@ -1037,6 +1068,8 @@ async fn main() -> Result<()> {
             thin_lto,
             debug_format,
             panic,
+            allocator,
+            allocator_fail_after,
             backend,
             output,
             emit_ir,
@@ -1057,6 +1090,7 @@ async fn main() -> Result<()> {
             thin_lto,
             debug_format.into_codegen(),
             panic.is_abort(),
+            allocator.into_options(allocator_fail_after),
             &requirements.to_requirements()?,
             requirements.priority(),
             requirements.callback_url.as_deref(),
@@ -1083,6 +1117,8 @@ async fn main() -> Result<()> {
             thin_lto,
             debug_format,
             panic,
+            allocator,
+            allocator_fail_after,
             query_db,
             offline,
             lockfile,
@@ -1097,6 +1133,7 @@ async fn main() -> Result<()> {
             thin_lto,
             debug_format.into_codegen(),
             panic.is_abort(),
+            allocator.into_options(allocator_fail_after),
             &requirements.to_requirements()?,
             requirements.priority(),
             requirements.callback_url.as_deref(),
@@ -1702,6 +1739,7 @@ fn run_project_build(
     thin_lto: bool,
     debug_format: saqima_codegen_llvm::DebugInfoFormat,
     panic_abort: bool,
+    allocator: saqima_codegen_llvm::AllocatorOptions,
     output_path: Option<&std::path::Path>,
     run: bool,
     root: &std::path::Path,
@@ -1735,6 +1773,7 @@ fn run_project_build(
         thin_lto,
         debug_format,
         panic_abort,
+        allocator,
         ..CodegenOptions::default()
     };
     let executable = output_path
@@ -2139,6 +2178,7 @@ fn run_build_with_dependencies(
     thin_lto: bool,
     debug_format: saqima_codegen_llvm::DebugInfoFormat,
     panic_abort: bool,
+    allocator: saqima_codegen_llvm::AllocatorOptions,
     requirements: &ActionRequirements,
     priority: ActionPriority,
     callback_url: Option<&str>,
@@ -2163,6 +2203,7 @@ fn run_build_with_dependencies(
             thin_lto,
             debug_format,
             panic_abort,
+            allocator,
             requirements,
             priority,
             callback_url,
@@ -2202,6 +2243,7 @@ fn run_build_with_dependencies(
         thin_lto,
         debug_format,
         panic_abort,
+        allocator,
         Some(&output),
         run,
         root,
@@ -2218,6 +2260,7 @@ fn run_build(
     thin_lto: bool,
     debug_format: saqima_codegen_llvm::DebugInfoFormat,
     panic_abort: bool,
+    allocator: saqima_codegen_llvm::AllocatorOptions,
     requirements: &ActionRequirements,
     priority: ActionPriority,
     callback_url: Option<&str>,
@@ -2260,6 +2303,7 @@ fn run_build(
             thin_lto,
             debug_format,
             panic_abort,
+            allocator,
             output_path,
             run,
             root,
@@ -2295,6 +2339,7 @@ fn run_build(
         thin_lto,
         debug_format,
         panic_abort,
+        allocator,
         ..CodegenOptions::default()
     };
     let source = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
@@ -5137,6 +5182,7 @@ mod tests {
                 false,
                 format,
                 false,
+                saqima_codegen_llvm::AllocatorOptions::default(),
                 &ActionRequirements::default(),
                 ActionPriority::Foreground,
                 None,
@@ -5635,6 +5681,7 @@ mod tests {
             false,
             saqima_codegen_llvm::DebugInfoFormat::Dwarf,
             false,
+            saqima_codegen_llvm::AllocatorOptions::default(),
             &ActionRequirements::default(),
             ActionPriority::Foreground,
             None,
@@ -5707,6 +5754,7 @@ mod tests {
             false,
             saqima_codegen_llvm::DebugInfoFormat::Dwarf,
             false,
+            saqima_codegen_llvm::AllocatorOptions::default(),
             &ActionRequirements::default(),
             ActionPriority::Foreground,
             None,
@@ -5771,6 +5819,7 @@ mod tests {
             true,
             saqima_codegen_llvm::DebugInfoFormat::Dwarf,
             false,
+            saqima_codegen_llvm::AllocatorOptions::default(),
             &ActionRequirements::default(),
             ActionPriority::Foreground,
             None,
@@ -5791,6 +5840,7 @@ mod tests {
             true,
             saqima_codegen_llvm::DebugInfoFormat::Dwarf,
             false,
+            saqima_codegen_llvm::AllocatorOptions::default(),
             &ActionRequirements::default(),
             ActionPriority::Foreground,
             None,
@@ -6143,6 +6193,7 @@ mod tests {
                 false,
                 saqima_codegen_llvm::DebugInfoFormat::Dwarf,
                 false,
+                saqima_codegen_llvm::AllocatorOptions::default(),
                 &ActionRequirements::default(),
                 ActionPriority::Foreground,
                 None,

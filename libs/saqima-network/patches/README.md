@@ -287,8 +287,9 @@ scope-body `await` lowering and mid-suspension cancellation, are already present
 in the current `HEAD`; if a snapshot no longer applies, treat the current source
 as authoritative. No additional incremental patch is needed for the scope-await,
 scope-body `if`/`match`/`for` lowering, byte-oriented socket/file/process I/O or
-the runtime timer queue; the current runtime helpers, FFI declarations,
-implementation and regression tests are in the working tree/`HEAD`.
+the runtime timer queue or waker-driven task parking; the current runtime
+helpers, FFI declarations, implementation and regression tests are in the
+working tree/`HEAD`.
 
 ## Verified
 
@@ -397,8 +398,11 @@ test network::oneshot_i32_works ... ok
 test network::sleep_ms_waits ... ok
 test network::sleep_uses_timer_queue ... ok
 test network::timer_queue_expires_and_cancels ... ok
+test network::timer_wait_parks_spawned_task ... ok
+test network::sleep_wakes_parked_task_from_timer_thread ... ok
+test network::cancel_wakes_parked_timer_task ... ok
 ...
-test result: ok. 140 passed; 0 failed; 0 cached
+test result: ok. 143 passed; 0 failed; 0 cached
 ```
 
 Cross-module driver tests:
@@ -436,6 +440,7 @@ test project::tests::builds_and_runs_cross_module_udp_unix_timeouts ... ok
 test project::tests::builds_and_runs_cross_module_byte_io ... ok
 test project::tests::builds_and_runs_cross_module_file_process_byte_io ... ok
 test project::tests::builds_and_runs_cross_module_timer_queue ... ok
+test project::tests::builds_and_runs_cross_module_waker_timer ... ok
 test project::tests::builds_and_runs_cross_module_scope_await_cancel ... ok
 ```
 
@@ -447,5 +452,7 @@ recovery; the byte-I/O driver test covers reusable buffers, TCP/UDP/Unix byte
 round-trips and TCP/Unix half-close; the file/process byte-I/O driver test
 covers raw file bytes plus child stdin/stdout/stderr; the timer driver test
 covers runtime timer creation, expiry, cancellation and `sleep_ms` integration;
+the waker-timer driver test verifies a spawned task parks and is woken by the
+timer thread;
 the FS driver test exercises cross-module open/write/read/remove; the
 task-timeout driver test covers both completion and expiry.

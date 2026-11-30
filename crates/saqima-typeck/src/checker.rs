@@ -7025,7 +7025,19 @@ fn builtin_signature(name: &str) -> Option<FnSig> {
         "assert" => (vec![Ty::Bool], Ty::Unit),
         "yield_now" => (Vec::new(), Ty::Unit),
         "timer_park" => (vec![Ty::U64], Ty::Unit),
+        "wait_io" => (vec![Ty::I32, Ty::U64, Ty::I64], Ty::Unit),
+        "timer_cancel_task" => (vec![Ty::U64, Ty::U64], Ty::Unit),
         "timer_sleep_ms" => (vec![Ty::I32], Ty::Unit),
+        "alloc" => (vec![Ty::I64], Ty::U64),
+        "dealloc" => (vec![Ty::U64], Ty::Unit),
+        "realloc" => (vec![Ty::U64, Ty::I64], Ty::U64),
+        "ptr_store_i32" => (vec![Ty::U64, Ty::I32], Ty::Unit),
+        "ptr_load_i32" => (vec![Ty::U64], Ty::I32),
+        "allocator_live_bytes" | "allocator_live_count" => (Vec::new(), Ty::I64),
+        "arena_new" => (Vec::new(), Ty::U64),
+        "arena_alloc" => (vec![Ty::U64, Ty::I64], Ty::U64),
+        "arena_reset" | "arena_free" => (vec![Ty::U64], Ty::Unit),
+        "arena_used_bytes" => (vec![Ty::U64], Ty::I64),
         "executor_workers" | "executor_pending" | "executor_dropped" | "executor_shutdown" => {
             (Vec::new(), Ty::I32)
         }

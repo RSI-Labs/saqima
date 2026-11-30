@@ -1,0 +1,7 @@
+module preview.print_no_newline;
+
+fn main() -> i32 {
+    print_i32(1);
+    print_i32(2);
+    return 0;
+}

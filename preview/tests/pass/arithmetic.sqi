@@ -1,0 +1,9 @@
+module preview.arithmetic;
+
+fn main() -> i32 {
+    let a = 40;
+    var b = 2;
+    b = b + 1;
+    println_i32(a + b);
+    return a + b;
+}
