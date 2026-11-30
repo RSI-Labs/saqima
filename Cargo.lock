@@ -1085,6 +1085,7 @@ dependencies = [
 name = "saqima-interface"
 version = "0.1.0"
 dependencies = [
+ "ring",
  "saqima-ast",
  "saqima-common",
  "saqima-parser",

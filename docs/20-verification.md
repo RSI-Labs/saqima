@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 579
+total tests: 583
 ```
 
 Coverage includes:
@@ -3635,9 +3635,9 @@ typecheck: ok (cross-version: false)
 
 ```text
 $ cargo test -p saqima-interface --quiet
-running 12 tests
-............
-test result: ok. 12 passed
+running 14 tests
+..............
+test result: ok. 14 passed
 
 $ cargo test -p saqima-driver --quiet cross_version_smi
 running 2 tests
@@ -3650,7 +3650,7 @@ running 2 tests
 test result: ok. 2 passed
 
 $ cargo test --workspace --quiet
-tests=579
+tests=583
 ```
 
 `old-trait-lib.smi.json` (producer `0.0.9`) declares `Point`, trait `Show`
@@ -3684,9 +3684,56 @@ Coverage:
 - `interface_check_cli_accepts_old_smi_and_rejects_future_or_bad_source`
 - `interface_check_cli_reconstructs_trait_and_effect_methods`
 
+### Binary encoding and signatures
+
+`old-trait-lib.smi` is the binary (`SMI1`) form of the trait fixture. The driver
+decodes it with `InterfaceArtifact::decode_binary` and typechecks the same
+consumer. The codec bounds strings/collections and rejects bad magic,
+truncation and trailing bytes.
+
+Signed binary artifact:
+
+```text
+$ saq interface /tmp/smi-trait-lib.sqi --artifact /tmp/signed.smi --binary \
+    --sign-key /tmp/smi-key --publisher alice
+interface publisher: 68ffc602...
+interface artifact: /tmp/signed.smi (binary)
+
+$ saq interface-check /tmp/signed.smi /tmp/smi-trait-app.sqi --require-signature
+...
+typecheck: ok (cross-version: false)
+```
+
+Tampering the body makes the digest/signature check fail. Unsigned artifacts
+are rejected when `--require-signature` is set.
+
+```text
+$ cargo test -p saqima-interface --quiet
+running 14 tests
+..............
+test result: ok. 14 passed
+
+$ cargo test -p saqima-driver --quiet binary_smi_fixture
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-cli --quiet interface_cli_writes_signed
+running 1 test
+.
+test result: ok. 1 passed
+```
+
+Coverage additions:
+
+- `binary_artifact_roundtrips_and_rejects_corruption`
+- `binary_signed_artifact_verifies_and_rejects_tampering`
+- `binary_smi_fixture_decodes_and_typechecks`
+- `interface_cli_writes_signed_binary_artifacts_and_rejects_tampering`
+
 Limitations: associated-type projections (`Self::Item`) and trait impl records
 are not reconstructed from `.smi`; function-type/slice syntax is not parsed
-back; the encoding is JSON, and interface signatures/provenance are not signed.
+back; interface signatures are not tied to a publisher account/revocation list.
 These remain on the P6 conformance roadmap.
 
 ## 4an. Worker bearer-token authentication
@@ -4240,7 +4287,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 27 workspace crates
-~59,600 lines of Rust
+~60,500 lines of Rust
 ```
 
 ## 7. What this does not prove

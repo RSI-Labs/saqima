@@ -184,6 +184,15 @@ enum Command {
         /// Write a versioned `.smi` artifact envelope.
         #[arg(long)]
         artifact: Option<PathBuf>,
+        /// Encode the artifact in the versioned binary `.smi` format.
+        #[arg(long)]
+        binary: bool,
+        /// Ed25519 private key used to sign the artifact.
+        #[arg(long)]
+        sign_key: Option<PathBuf>,
+        /// Publisher name used with --sign-key.
+        #[arg(long)]
+        publisher: Option<String>,
     },
     /// Decode a versioned `.smi` artifact and typecheck a source against it.
     InterfaceCheck {
@@ -191,6 +200,9 @@ enum Command {
         source: PathBuf,
         #[arg(long)]
         json: bool,
+        /// Reject unsigned interface artifacts.
+        #[arg(long)]
+        require_signature: bool,
     },
     /// Print the stable ABI descriptor and optionally check compatibility.
     Abi {
@@ -845,12 +857,25 @@ async fn main() -> Result<()> {
             query_db.as_deref(),
             &args,
         ),
-        Command::Interface { path, artifact } => run_interface(&path, artifact.as_deref()),
+        Command::Interface {
+            path,
+            artifact,
+            binary,
+            sign_key,
+            publisher,
+        } => run_interface(
+            &path,
+            artifact.as_deref(),
+            binary,
+            sign_key.as_deref(),
+            publisher.as_deref(),
+        ),
         Command::InterfaceCheck {
             artifact,
             source,
             json,
-        } => run_interface_check(&artifact, &source, json),
+            require_signature,
+        } => run_interface_check(&artifact, &source, json, require_signature),
         Command::Abi {
             path,
             check,
@@ -1836,7 +1861,13 @@ fn parse_opt_level(value: &str) -> Result<OptLevel> {
     }
 }
 
-fn run_interface(path: &PathBuf, artifact: Option<&std::path::Path>) -> Result<()> {
+fn run_interface(
+    path: &PathBuf,
+    artifact: Option<&std::path::Path>,
+    binary: bool,
+    sign_key: Option<&std::path::Path>,
+    publisher: Option<&str>,
+) -> Result<()> {
     let compiler = Compiler::new();
     let output = compiler.check_path(path)?;
     let interface = output
@@ -1844,16 +1875,32 @@ fn run_interface(path: &PathBuf, artifact: Option<&std::path::Path>) -> Result<(
         .ok_or_else(|| anyhow::anyhow!("source did not produce a valid interface"))?;
     println!("{}", interface.to_json_pretty()?);
     if let Some(path) = artifact {
-        let artifact =
+        let mut artifact =
             saqima_interface::InterfaceArtifact::new(interface, env!("CARGO_PKG_VERSION"));
+        if let Some(key) = sign_key {
+            let publisher =
+                publisher.ok_or_else(|| anyhow::anyhow!("--sign-key requires --publisher"))?;
+            let key_text = std::fs::read_to_string(key)
+                .with_context(|| format!("reading {}", key.display()))?;
+            let signer =
+                saqima_interface::InterfaceSigner::from_private_key_hex(publisher, &key_text)?;
+            artifact.sign(&signer)?;
+            println!("interface publisher: {}", signer.public_key_hex());
+        }
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        std::fs::write(path, artifact.encode_json()?)
-            .with_context(|| format!("writing {}", path.display()))?;
-        println!("interface artifact: {}", path.display());
+        if binary {
+            std::fs::write(path, artifact.encode_binary()?)
+                .with_context(|| format!("writing {}", path.display()))?;
+            println!("interface artifact: {} (binary)", path.display());
+        } else {
+            std::fs::write(path, artifact.encode_json()?)
+                .with_context(|| format!("writing {}", path.display()))?;
+            println!("interface artifact: {}", path.display());
+        }
     }
     Ok(())
 }
@@ -1862,10 +1909,18 @@ fn run_interface_check(
     artifact_path: &std::path::Path,
     source_path: &std::path::Path,
     json: bool,
+    require_signature: bool,
 ) -> Result<()> {
-    let text = std::fs::read_to_string(artifact_path)
+    let bytes = std::fs::read(artifact_path)
         .with_context(|| format!("reading {}", artifact_path.display()))?;
-    let artifact = saqima_interface::InterfaceArtifact::decode_json(&text)?;
+    let artifact = if bytes.starts_with(b"SMI1") {
+        saqima_interface::InterfaceArtifact::decode_binary(&bytes)?
+    } else {
+        let text = String::from_utf8(bytes)
+            .map_err(|error| anyhow::anyhow!("interface artifact is not UTF-8: {error}"))?;
+        saqima_interface::InterfaceArtifact::decode_json(&text)?
+    };
+    artifact.verify_signature(require_signature)?;
     let host = saqima_interface::InterfaceHost::current();
     let report = artifact.check_compatibility(&host);
     if json {
@@ -1875,6 +1930,8 @@ fn run_interface_check(
                 "module": artifact.interface.module,
                 "producer_version": artifact.producer_version,
                 "interface_hash": artifact.interface_hash,
+                "signed": artifact.signature.is_some(),
+                "publisher": artifact.signature.as_ref().map(|signature| &signature.publisher),
                 "compatibility": report,
             }))?
         );
@@ -3767,10 +3824,11 @@ mod tests {
         .unwrap();
         let fixtures =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../saqima-interface/fixtures");
-        run_interface_check(&fixtures.join("old-lib.smi.json"), &source, false).unwrap();
+        run_interface_check(&fixtures.join("old-lib.smi.json"), &source, false, false).unwrap();
         assert!(run_interface_check(
             &fixtures.join("future-format-minor.smi.json"),
             &source,
+            false,
             false
         )
         .is_err());
@@ -3781,7 +3839,9 @@ mod tests {
             "module app;\nimport lib;\nfn main() -> i32 { add(true, 2) }\n",
         )
         .unwrap();
-        assert!(run_interface_check(&fixtures.join("old-lib.smi.json"), &bad, false).is_err());
+        assert!(
+            run_interface_check(&fixtures.join("old-lib.smi.json"), &bad, false, false).is_err()
+        );
     }
 
     #[test]
@@ -3795,7 +3855,7 @@ mod tests {
         .unwrap();
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../saqima-interface/fixtures/old-trait-lib.smi.json");
-        run_interface_check(&fixture, &source, false).unwrap();
+        run_interface_check(&fixture, &source, false, false).unwrap();
 
         let bad = directory.path().join("trait-bad.sqi");
         std::fs::write(
@@ -3803,7 +3863,44 @@ mod tests {
             "module app;\nimport lib;\nfn bad<T: Show>(value: T) -> i32 { value.show(1) }\nfn main() -> i32 { 0 }\n",
         )
         .unwrap();
-        assert!(run_interface_check(&fixture, &bad, false).is_err());
+        assert!(run_interface_check(&fixture, &bad, false, false).is_err());
+    }
+
+    #[test]
+    fn interface_cli_writes_signed_binary_artifacts_and_rejects_tampering() {
+        let directory = tempfile::tempdir().unwrap();
+        let library = directory.path().join("lib.sqi");
+        std::fs::write(
+            &library,
+            "module lib;\npub trait Show { fn show(&self) -> i32; }\npub struct Point { pub x: i32 }\n",
+        )
+        .unwrap();
+        let consumer = directory.path().join("app.sqi");
+        std::fs::write(
+            &consumer,
+            "module app;\nimport lib;\nstruct Local { x: i32 }\nimpl Show for Local { fn show(&self) -> i32 { self.x } }\nfn read<T: Show>(value: T) -> i32 { value.show() }\nfn main() -> i32 { read(Local { x: 40 }) }\n",
+        )
+        .unwrap();
+        let key = directory.path().join("publisher.key");
+        let signer = saqima_package::PackageSigner::generate("alice").unwrap();
+        std::fs::write(&key, signer.private_key_hex().unwrap()).unwrap();
+
+        let artifact = directory.path().join("lib.smi");
+        run_interface(&library, Some(&artifact), true, Some(&key), Some("alice")).unwrap();
+        let bytes = std::fs::read(&artifact).unwrap();
+        assert!(bytes.starts_with(b"SMI1"));
+        run_interface_check(&artifact, &consumer, false, true).unwrap();
+
+        let mut tampered = bytes.clone();
+        let index = tampered.len() / 2;
+        tampered[index] ^= 0x01;
+        let tampered_path = directory.path().join("tampered.smi");
+        std::fs::write(&tampered_path, tampered).unwrap();
+        assert!(run_interface_check(&tampered_path, &consumer, false, true).is_err());
+
+        let unsigned = directory.path().join("unsigned.smi");
+        run_interface(&library, Some(&unsigned), true, None, None).unwrap();
+        assert!(run_interface_check(&unsigned, &consumer, false, true).is_err());
     }
 
     #[test]

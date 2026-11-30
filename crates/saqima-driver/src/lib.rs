@@ -2160,6 +2160,32 @@ mod tests {
     }
 
     #[test]
+    fn binary_smi_fixture_decodes_and_typechecks() {
+        use saqima_interface::InterfaceArtifact;
+        let artifact = InterfaceArtifact::decode_binary(include_bytes!(
+            "../../saqima-interface/fixtures/old-trait-lib.smi"
+        ))
+        .unwrap();
+        assert_eq!(artifact.producer_version, "0.0.9");
+        assert!(artifact.signature.is_none());
+        artifact.verify_signature(false).unwrap();
+        let compiler = Compiler::new();
+        let source = r#"
+            module app;
+            import lib;
+            struct Local { x: i32 }
+            impl Show for Local {
+                fn show(&self) -> i32 { self.x }
+                fn label(&self, prefix: i32) -> i32 { prefix + self.x }
+            }
+            fn describe<T: Show>(value: T) -> i32 { value.show() + value.label(1) }
+            fn main() -> i32 { describe(Local { x: 40 }) }
+        "#;
+        let output = compiler.check_source_with_interface(source, "app.sqi", &artifact.interface);
+        assert!(output.is_ok(), "{:?}", output.diagnostics);
+    }
+
+    #[test]
     fn cross_compiler_stable_abi_fixture_links_and_runs() {
         use saqima_abi::{check_artifact_compatibility, AbiHost, ModuleAbiDescriptor, TargetInfo};
         use saqima_codegen_llvm::{link_llvm_ir, OptLevel};

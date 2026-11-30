@@ -447,6 +447,32 @@ if cargo run --quiet -p saqima-cli -- interface-check \
 fi
 grep -q "SAQ1005" /tmp/saqima-check-old-trait-bad.log
 
+cargo run --quiet -p saqima-cli -- package keygen \
+  --output /tmp/saqima-check-iface.key > /tmp/saqima-check-iface-key.log
+cargo run --quiet -p saqima-cli -- interface /tmp/saqima-check-iface-lib.sqi \
+  --artifact /tmp/saqima-check-iface-binary.smi --binary \
+  --sign-key /tmp/saqima-check-iface.key --publisher alice \
+  > /tmp/saqima-check-iface-sign.log
+head -c 4 /tmp/saqima-check-iface-binary.smi | grep -q "SMI1"
+cargo run --quiet -p saqima-cli -- interface-check \
+  /tmp/saqima-check-iface-binary.smi /tmp/saqima-check-iface-app.sqi \
+  --require-signature > /tmp/saqima-check-iface-binary-check.log
+grep -q "typecheck: ok" /tmp/saqima-check-iface-binary-check.log
+cp /tmp/saqima-check-iface-binary.smi /tmp/saqima-check-iface-tampered.smi
+python3 - <<'PY2'
+from pathlib import Path
+path = Path("/tmp/saqima-check-iface-tampered.smi")
+bytes = bytearray(path.read_bytes())
+bytes[len(bytes) // 2] ^= 1
+path.write_bytes(bytes)
+PY2
+if cargo run --quiet -p saqima-cli -- interface-check \
+  /tmp/saqima-check-iface-tampered.smi /tmp/saqima-check-iface-app.sqi \
+  --require-signature > /tmp/saqima-check-iface-tampered.log 2>&1; then
+  echo "tampered binary .smi unexpectedly passed"
+  exit 1
+fi
+
 if cargo run --quiet -p saqima-cli -- interface-check \
   crates/saqima-interface/fixtures/future-format-minor.smi.json \
   /tmp/saqima-check-iface-app.sqi \

@@ -97,8 +97,17 @@ ModuleInterface
     TypeAlias { name, ty }
 ```
 
-v0 encodes the interface as canonical JSON. The identity is stable because
-`interface_hash()` hashes the canonicalized model, not the bytes.
+The interface model can be encoded as canonical JSON or as a deterministic
+length-prefixed binary `.smi` (`SMI1` magic). The identity is stable because
+`interface_hash()` hashes the canonicalized model, not the bytes. Binary
+decoding bounds strings/collections, validates metadata/hash consistency and
+rejects trailing/truncated bytes.
+
+Artifacts may be signed with Ed25519 over the binary body (excluding the
+signature block). `saq interface ... --binary --sign-key key --publisher alice`
+writes a signed binary artifact; `interface-check --require-signature` verifies
+it before compatibility/typechecking. The signature is attached after the body,
+so JSON-encoded signatures verify over the same payload.
 
 ### Versioned `.smi` artifact
 

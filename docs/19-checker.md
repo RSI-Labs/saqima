@@ -841,8 +841,10 @@ Limitations:
   `dyn` coercion through old `.smi` metadata remain incomplete;
 - function-type and slice type syntax is not part of the imported type parser
   yet;
-- the decoder is JSON-backed; a binary `.smi` encoding and signature/provenance
-  metadata are future work.
+- the JSON decoder remains the default; `--binary` emits the versioned `SMI1`
+  encoding;
+- Ed25519 interface signatures cover the binary body, but there is no publisher
+  key registry/provenance chain for interface signatures yet.
 
 ## 5. Async checking and tasks
 

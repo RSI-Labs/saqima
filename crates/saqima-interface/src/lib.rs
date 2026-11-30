@@ -6,12 +6,14 @@
 //! formatting never change it.
 
 mod artifact;
+mod binary;
 mod format;
 mod model;
 
 pub use artifact::{
     default_runtime_capabilities, InterfaceArtifact, InterfaceCheck, InterfaceCompatibilityError,
-    InterfaceCompatibilityReport, InterfaceDecodeError, InterfaceHost, INTERFACE_ARTIFACT_SCHEMA,
+    InterfaceCompatibilityReport, InterfaceDecodeError, InterfaceHost, InterfaceSignature,
+    InterfaceSigner, INTERFACE_ARTIFACT_SCHEMA,
 };
 
 pub use format::{format_fn_signature, format_type};

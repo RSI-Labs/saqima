@@ -7,15 +7,25 @@
 //! the gate rejects incompatible format/ABI/edition/runtime metadata before a
 //! consumer ever typechecks against the interface.
 
+use ring::signature::KeyPair;
 use saqima_common::{
     ContentHash, INTERFACE_FORMAT_VERSION, LANGUAGE_EDITION, MODULE_ABI_VERSION,
     RUNTIME_ABI_VERSION,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::binary::{decode_body, encode_body};
 use crate::ModuleInterface;
 
 pub const INTERFACE_ARTIFACT_SCHEMA: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterfaceSignature {
+    pub algorithm: String,
+    pub publisher: String,
+    pub public_key: String,
+    pub signature: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InterfaceArtifact {
@@ -32,12 +42,18 @@ pub struct InterfaceArtifact {
     pub runtime_abi_requirements: Vec<String>,
     pub interface_hash: ContentHash,
     pub interface: ModuleInterface,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<InterfaceSignature>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum InterfaceDecodeError {
     #[error("invalid interface artifact JSON: {0}")]
     Json(String),
+    #[error("invalid binary interface artifact: {0}")]
+    Binary(String),
+    #[error("interface signature error: {0}")]
+    Signature(String),
     #[error("unsupported interface artifact schema {0}")]
     Schema(u32),
     #[error("artifact metadata `{field}` is `{metadata}`, embedded interface has `{interface}`")]
@@ -51,6 +67,121 @@ pub enum InterfaceDecodeError {
         stored: ContentHash,
         actual: ContentHash,
     },
+}
+
+pub struct InterfaceSigner {
+    publisher: String,
+    key_pair: ring::signature::Ed25519KeyPair,
+}
+
+impl std::fmt::Debug for InterfaceSigner {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InterfaceSigner")
+            .field("publisher", &self.publisher)
+            .field("public_key", &self.public_key_hex())
+            .finish_non_exhaustive()
+    }
+}
+
+impl InterfaceSigner {
+    pub fn generate(publisher: impl Into<String>) -> Result<Self, InterfaceDecodeError> {
+        let publisher = publisher.into();
+        if publisher.trim().is_empty() {
+            return Err(InterfaceDecodeError::Signature(
+                "publisher must not be empty".to_string(),
+            ));
+        }
+        let document =
+            ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+                .map_err(|error| InterfaceDecodeError::Signature(error.to_string()))?;
+        let bytes = document.as_ref().to_vec();
+        let key_pair = ring::signature::Ed25519KeyPair::from_pkcs8(&bytes)
+            .map_err(|error| InterfaceDecodeError::Signature(error.to_string()))?;
+        Ok(Self {
+            publisher,
+            key_pair,
+        })
+    }
+
+    pub fn from_private_key_hex(
+        publisher: impl Into<String>,
+        value: &str,
+    ) -> Result<Self, InterfaceDecodeError> {
+        let publisher = publisher.into();
+        if publisher.trim().is_empty() {
+            return Err(InterfaceDecodeError::Signature(
+                "publisher must not be empty".to_string(),
+            ));
+        }
+        let value = value.trim();
+        let value = value
+            .strip_prefix("saqima-ed25519-private-v1")
+            .unwrap_or(value)
+            .trim();
+        let bytes = decode_hex(value)
+            .map_err(|error| InterfaceDecodeError::Signature(error.to_string()))?;
+        let key_pair = ring::signature::Ed25519KeyPair::from_pkcs8(&bytes)
+            .map_err(|error| InterfaceDecodeError::Signature(error.to_string()))?;
+        Ok(Self {
+            publisher,
+            key_pair,
+        })
+    }
+
+    pub fn from_seed(
+        publisher: impl Into<String>,
+        seed: [u8; 32],
+    ) -> Result<Self, InterfaceDecodeError> {
+        let publisher = publisher.into();
+        if publisher.trim().is_empty() {
+            return Err(InterfaceDecodeError::Signature(
+                "publisher must not be empty".to_string(),
+            ));
+        }
+        let key_pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed)
+            .map_err(|error| InterfaceDecodeError::Signature(error.to_string()))?;
+        Ok(Self {
+            publisher,
+            key_pair,
+        })
+    }
+
+    pub fn publisher(&self) -> &str {
+        &self.publisher
+    }
+
+    pub fn public_key_hex(&self) -> String {
+        encode_hex(self.key_pair.public_key().as_ref())
+    }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn decode_hex(value: &str) -> Result<Vec<u8>, InterfaceDecodeError> {
+    let value = value.trim();
+    if !value.len().is_multiple_of(2) {
+        return Err(InterfaceDecodeError::Signature(
+            "hex string has an odd length".to_string(),
+        ));
+    }
+    let raw = value.as_bytes();
+    let mut bytes = Vec::with_capacity(raw.len() / 2);
+    for index in (0..raw.len()).step_by(2) {
+        let pair = std::str::from_utf8(&raw[index..index + 2])
+            .map_err(|error| InterfaceDecodeError::Signature(error.to_string()))?;
+        let byte = u8::from_str_radix(pair, 16)
+            .map_err(|_| InterfaceDecodeError::Signature(format!("invalid hex byte `{pair}`")))?;
+        bytes.push(byte);
+    }
+    Ok(bytes)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +256,7 @@ impl InterfaceArtifact {
             runtime_abi_requirements: interface.runtime_abi_requirements.clone(),
             interface_hash: interface.interface_content_hash(),
             interface,
+            signature: None,
         }
     }
 
@@ -204,6 +336,146 @@ impl InterfaceArtifact {
             });
         }
         Ok(())
+    }
+
+    /// Deterministic binary artifact bytes, including an optional signature.
+    pub fn encode_binary(&self) -> Result<Vec<u8>, InterfaceDecodeError> {
+        let mut bytes = encode_body(self).map_err(InterfaceDecodeError::Binary)?;
+        match &self.signature {
+            Some(signature) => {
+                bytes.push(1);
+                for value in [
+                    &signature.algorithm,
+                    &signature.publisher,
+                    &signature.public_key,
+                    &signature.signature,
+                ] {
+                    bytes.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                    bytes.extend_from_slice(value.as_bytes());
+                }
+            }
+            None => bytes.push(0),
+        }
+        Ok(bytes)
+    }
+
+    pub fn decode_binary(bytes: &[u8]) -> Result<Self, InterfaceDecodeError> {
+        let (mut artifact, offset) = decode_body(bytes).map_err(InterfaceDecodeError::Binary)?;
+        if offset >= bytes.len() {
+            return Err(InterfaceDecodeError::Binary(
+                "binary .smi is missing the signature flag".to_string(),
+            ));
+        }
+        let flag = bytes[offset];
+        let mut cursor = offset + 1;
+        match flag {
+            0 => {
+                if cursor != bytes.len() {
+                    return Err(InterfaceDecodeError::Binary(
+                        "trailing bytes after unsigned binary .smi".to_string(),
+                    ));
+                }
+            }
+            1 => {
+                let mut values = Vec::new();
+                for _ in 0..4 {
+                    let end = cursor.checked_add(4).ok_or_else(|| {
+                        InterfaceDecodeError::Binary("signature length overflow".to_string())
+                    })?;
+                    if end > bytes.len() {
+                        return Err(InterfaceDecodeError::Binary(
+                            "truncated signature block".to_string(),
+                        ));
+                    }
+                    let len = u32::from_le_bytes([
+                        bytes[cursor],
+                        bytes[cursor + 1],
+                        bytes[cursor + 2],
+                        bytes[cursor + 3],
+                    ]) as usize;
+                    cursor = end;
+                    let end = cursor.checked_add(len).ok_or_else(|| {
+                        InterfaceDecodeError::Binary("signature field overflow".to_string())
+                    })?;
+                    if end > bytes.len() {
+                        return Err(InterfaceDecodeError::Binary(
+                            "truncated signature field".to_string(),
+                        ));
+                    }
+                    values.push(String::from_utf8(bytes[cursor..end].to_vec()).map_err(
+                        |error| {
+                            InterfaceDecodeError::Binary(format!(
+                                "signature field is not UTF-8: {error}"
+                            ))
+                        },
+                    )?);
+                    cursor = end;
+                }
+                if cursor != bytes.len() {
+                    return Err(InterfaceDecodeError::Binary(
+                        "trailing bytes after signed binary .smi".to_string(),
+                    ));
+                }
+                artifact.signature = Some(InterfaceSignature {
+                    algorithm: values.remove(0),
+                    publisher: values.remove(0),
+                    public_key: values.remove(0),
+                    signature: values.remove(0),
+                });
+            }
+            other => {
+                return Err(InterfaceDecodeError::Binary(format!(
+                    "invalid signature flag {other}"
+                )))
+            }
+        }
+        artifact.validate()?;
+        Ok(artifact)
+    }
+
+    /// Sign the canonical binary body with Ed25519. The signature is not part of
+    /// the signed payload.
+    pub fn sign(&mut self, signer: &InterfaceSigner) -> Result<(), InterfaceDecodeError> {
+        let body = encode_body(self).map_err(InterfaceDecodeError::Binary)?;
+        let signature = signer.key_pair.sign(&body);
+        self.signature = Some(InterfaceSignature {
+            algorithm: "ed25519".to_string(),
+            publisher: signer.publisher.clone(),
+            public_key: signer.public_key_hex(),
+            signature: encode_hex(signature.as_ref()),
+        });
+        Ok(())
+    }
+
+    pub fn verify_signature(&self, require: bool) -> Result<(), InterfaceDecodeError> {
+        let Some(signature) = &self.signature else {
+            return if require {
+                Err(InterfaceDecodeError::Signature(
+                    "interface artifact is unsigned".to_string(),
+                ))
+            } else {
+                Ok(())
+            };
+        };
+        if signature.algorithm != "ed25519" {
+            return Err(InterfaceDecodeError::Signature(format!(
+                "unsupported interface signature algorithm `{}`",
+                signature.algorithm
+            )));
+        }
+        let public_key = decode_hex(&signature.public_key)
+            .map_err(|error| InterfaceDecodeError::Signature(error.to_string()))?;
+        let signature_bytes = decode_hex(&signature.signature)
+            .map_err(|error| InterfaceDecodeError::Signature(error.to_string()))?;
+        let body = encode_body(self).map_err(InterfaceDecodeError::Binary)?;
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &public_key)
+            .verify(&body, &signature_bytes)
+            .map_err(|_| {
+                InterfaceDecodeError::Signature(format!(
+                    "interface signature verification failed (publisher `{}`)",
+                    signature.publisher
+                ))
+            })
     }
 
     pub fn check_compatibility(&self, host: &InterfaceHost) -> InterfaceCompatibilityReport {
@@ -459,6 +731,41 @@ mod tests {
             .errors
             .iter()
             .any(|error| matches!(error, InterfaceCompatibilityError::AbiMinor { .. })));
+    }
+
+    #[test]
+    fn binary_artifact_roundtrips_and_rejects_corruption() {
+        let artifact = artifact();
+        let bytes = artifact.encode_binary().unwrap();
+        assert_eq!(&bytes[..4], b"SMI1");
+        let decoded = InterfaceArtifact::decode_binary(&bytes).unwrap();
+        assert_eq!(decoded, artifact);
+
+        let mut tampered = bytes.clone();
+        let index = tampered.len() / 2;
+        tampered[index] ^= 0x01;
+        assert!(InterfaceArtifact::decode_binary(&tampered).is_err());
+        assert!(InterfaceArtifact::decode_binary(b"NOPE").is_err());
+        assert!(InterfaceArtifact::decode_binary(&bytes[..bytes.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn binary_signed_artifact_verifies_and_rejects_tampering() {
+        let signer = InterfaceSigner::from_seed("alice", [9u8; 32]).unwrap();
+        let mut artifact = artifact();
+        artifact.sign(&signer).unwrap();
+        artifact.verify_signature(true).unwrap();
+        let bytes = artifact.encode_binary().unwrap();
+        let decoded = InterfaceArtifact::decode_binary(&bytes).unwrap();
+        decoded.verify_signature(true).unwrap();
+
+        let mut tampered = decoded.clone();
+        tampered.format_minor = 1;
+        assert!(tampered.verify_signature(true).is_err());
+
+        let unsigned = self::artifact();
+        assert!(unsigned.verify_signature(true).is_err());
+        unsigned.verify_signature(false).unwrap();
     }
 
     #[test]
