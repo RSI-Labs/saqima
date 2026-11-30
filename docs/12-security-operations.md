@@ -110,8 +110,12 @@ saq worker ... --token secret               # or SAQIMA_WORKER_TOKEN
 - Current limitation: publisher keys are embedded in the signature
   (trust-on-first-use), not pinned to a registry account. Provenance
   (compiler fingerprint/target) and key revocation are not implemented.
-- Vendor v0 carries signed metadata, optional embedded source snapshots and the
-  lockfile; binary blob transport from the package registry is future work.
+- Vendor carries signed metadata, optional embedded source snapshots, declared
+  binaries/objects and the lockfile. `--registry-url` downloads artifact blobs
+  and verifies each BLAKE3 digest before writing; vendored artifact files are
+  re-verified on load.
+- Registry blob uploads are verified against the path digest. Package publish
+  rejects metadata that declares a blob the registry does not have.
 - Vendored source paths are validated as relative paths; `..`, absolute paths
   and backslashes are rejected before any file is written.
 

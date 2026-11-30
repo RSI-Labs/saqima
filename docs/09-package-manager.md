@@ -185,9 +185,12 @@ GET /v1/packages/{name}/{version}
 The implemented v0 server verifies the published metadata and signature,
 rejects unsigned packages by default, and makes the version immutable. A
 development server can opt out with `saq registry --allow-unsigned-packages`;
-that flag is not a production mode. Metadata blobs are not yet stored in a
-registry CAS; `source_hash`/`interface_hash` are content identities carried by
-the metadata, and the Global Manager CAS remains the artifact store.
+that flag is not a production mode. `source_hash`/`interface_hash` are content
+identities carried by the metadata. The registry exposes a content-addressed
+blob store (`PUT/GET /v1/blobs/{hash}`); package metadata can declare
+`artifacts[] { kind, target, abi, content_hash }`, and publish requires every
+declared blob to exist. Binary artifacts can still come from the Global Manager
+CAS when the package does not declare registry artifacts.
 
 ## Supply chain
 
@@ -331,10 +334,13 @@ Offline resolution:
   `packages/<name>-<version>/files/` and verifies their contents on load.
 
 The v0 vendor payload is package **metadata**, optional source snapshots
-embedded in that signed metadata, and the lockfile. Binary artifacts still come
-from the Global Manager CAS; package-registry blob transport and target binary
-selection are future extensions. The verifier and cache are content-addressed,
-so those extensions do not change the existing keys.
+embedded in that signed metadata, declared registry artifacts, and the lockfile.
+`saq package vendor --registry-url URL` downloads every declared artifact blob,
+verifies its digest, and writes it to
+`packages/<name>-<version>/artifacts/<hash>`. The Global Manager CAS remains an
+alternative artifact source for packages that do not declare registry blobs.
+The verifier and cache are content-addressed, so both sources share the same
+keys.
 
 ## Workspaces and monorepos
 
@@ -371,5 +377,7 @@ so those extensions do not change the existing keys.
 | durable publisher account/rotation log | planned |
 | persistent package cache (locks/graphs/packages/indexes) | implemented |
 | vendoring + offline resolution | implemented (signed metadata + lockfile + embedded source snapshots) |
-| binary artifact vendoring | planned (registry blob transport) |
+| registry blob transport (`PUT/GET /v1/blobs/{hash}`) | implemented |
+| binary artifact metadata + digest-verified vendoring | implemented |
+| target artifact selection across multiple artifacts | planned |
 | workspace resolution | planned |

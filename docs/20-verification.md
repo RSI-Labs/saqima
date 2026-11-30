@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 558
+total tests: 561
 ```
 
 Coverage includes:
@@ -99,8 +99,8 @@ Coverage includes:
   allowlists, OS limits and retained failure logs;
 - optional worker bearer-token authentication for the control plane;
 - Ed25519 package signing, registry publish verification, publisher key
-  pinning/revocation, a persistent package metadata cache and verified offline
-  vendor bundles;
+  pinning/revocation, registry blob transport, a persistent package metadata
+  cache and verified offline vendor bundles;
 - path-sensitive async drop with recursive field and generic destructor glue;
 - versioned cross-compiler ABI admission and a real old-artifact/current-module
   stable-boundary link and run;
@@ -3643,7 +3643,7 @@ running 1 test
 test result: ok. 1 passed
 
 $ cargo test --workspace --quiet
-tests=558
+tests=561
 ```
 
 Coverage:
@@ -3841,6 +3841,83 @@ Limitations: pins and revocations are process-local unless supplied at startup;
 there is no durable publisher account database, rotation grace period,
 transparency log, or cross-registry key distribution.
 
+## 4aq. Registry artifact blob transport
+
+The registry now has a content-addressed blob store:
+
+```text
+PUT /v1/blobs/{blake3-hex}   raw bytes
+GET /v1/blobs/{blake3-hex}
+```
+
+`PUT` rejects a body whose BLAKE3 digest differs from the path. Package
+metadata may declare:
+
+```text
+artifacts[] { kind, target, abi, content_hash }
+```
+
+A publish that declares artifacts is rejected unless every blob is already
+present. The artifact list is part of the signed package payload, so changing a
+digest invalidates the signature.
+
+### CLI transport
+
+```text
+$ saq registry --index examples/registry.toml --bind 127.0.0.1:18993
+$ printf 'saqima-object-bytes' > /tmp/blob-input
+$ saq package upload --registry-url http://127.0.0.1:18993 \
+    --file /tmp/blob-input
+uploaded 19 bytes as 93861fe94dc312c99c4693da8d5504d72e4093cfa9840d8186246e082d4e9df8
+
+$ saq package download --registry-url http://127.0.0.1:18993 \
+    --hash 93861fe9... --output /tmp/blob-output
+downloaded 19 bytes to /tmp/blob-output
+$ cmp /tmp/blob-input /tmp/blob-output && echo match
+match
+
+$ saq package download --registry-url http://127.0.0.1:18993 \
+    --hash 0000... --output /tmp/blob-missing
+Error: .../v1/blobs/0000...: status code 404
+```
+
+### Vendoring binaries
+
+`saq package vendor --registry-url URL` downloads each declared artifact,
+verifies its digest, and writes:
+
+```text
+vendor/packages/<name>-<version>/artifacts/<hash>
+```
+
+`VendorBundle::load` re-hashes vendored artifact files. A tampered or missing
+declared artifact is rejected by `vendor_packages_with_blobs`.
+
+### Evidence
+
+```text
+$ cargo test -p saqima-registry --quiet
+running 10 tests
+..........
+test result: ok. 10 passed
+
+$ cargo test -p saqima-package --quiet
+running 32 tests
+................................
+test result: ok. 32 passed
+```
+
+Coverage:
+
+- `blob_store_roundtrips_and_rejects_tampering`
+- `publish_requires_declared_artifact_blobs`
+- `vendor_writes_and_verifies_binary_artifacts`
+
+Limitations: the blob store is in registry memory, has no GC/retention policy,
+capability/quota or streaming limit; cross-target artifact selection is metadata
+only. Binary artifacts without declared blobs still come from the Global Manager
+CAS.
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -3944,7 +4021,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 27 workspace crates
-~56,500 lines of Rust
+~57,400 lines of Rust
 ```
 
 ## 7. What this does not prove

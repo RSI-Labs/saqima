@@ -365,6 +365,18 @@ host load or available-memory rejection. Capability tags are lowercased,
 trimmed, sorted and deduplicated; requirements are merged conservatively when
 the same action is queued again.
 
+### Artifact blobs
+
+```http
+PUT /v1/blobs/{blake3-hex}    raw bytes
+GET /v1/blobs/{blake3-hex}
+```
+
+`PUT` verifies the body digest against the path and returns 400 on mismatch.
+`GET` returns `application/octet-stream` or 404. Package metadata may declare
+`artifacts[] { kind, target, abi, content_hash }`; publish requires every
+declared blob to exist.
+
 ### Publisher keys
 
 ```http

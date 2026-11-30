@@ -52,7 +52,7 @@ Status values:
 | L91 | module checksum = source files + filenames | docs/05, 06, ADR-0005 | changed: InterfaceHash + ImplHash + ActionKey |
 | L93 | transitive deps cached, reference graph, GC | docs/06, 07, crates/saqima-db | done (artifact_deps + reachability) |
 | L95–97 | per-client optimization level | docs/06, 16 | changed: small profile set; bitcode cache later |
-| L99–101 | source/binary packages with target metadata | docs/05, 09, crates/saqima-abi | package metadata/signing/vendoring and registry HTTP done; source/binary blob transport and target artifact selection pending |
+| L99–101 | source/binary packages with target metadata | docs/05, 09, crates/saqima-abi | package metadata/signing/vendoring, registry HTTP/blob transport and binary artifact vendoring done; cross-target artifact selection pending |
 | L103–105 | OS/arch/compiler defaults | docs/05, 09 | target model done; "latest" default rejected |
 | L107 | server download strategy | docs/07, 09 | planned |
 | L109–111 | client delete reports | docs/07, 08 | done (DELETE client/roots); reconcile planned |
@@ -103,7 +103,7 @@ Status values:
 | Part XVII | diagnostics/LSP/agent interface | docs/03, 11, crates/saqima-lsp | diagnostics, JSON-RPC, formatting, lint quick fixes, definition/completion/rename, hover/signature help, semantic tokens, workspace index/references and cooperative mid-request cancellation done; completion resolve pending |
 | Part XVIII | runtime/platform | docs/10, crates/saqima-runtime | block_on done |
 | Part XIX | versioning | docs/05, crates/saqima-common | constants done |
-| Part XX | testing/conformance | docs/13 | 558 tests; full conformance suites planned |
+| Part XX | testing/conformance | docs/13 | 561 tests; full conformance suites planned |
 | Part XXI | example program | examples/hello.sqi | subset done |
 | Part XXII | roadmap | docs/14 | done |
 | Part XXIII | decisions/deferred | docs/16 | done |

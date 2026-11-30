@@ -143,7 +143,10 @@ saq package sign --registry <index> --key <key> --publisher <name> --output <ind
 saq package verify --registry <index> [--allow-unsigned]
 saq package vendor --manifest <manifest> --lockfile <lock> --registry <index>
                   --output <dir> [--cache-dir <dir>] [--allow-unsigned]
+                  [--registry-url <url>]
 saq package cache-stats [--cache-dir <dir>]
+saq package upload --registry-url <url> --file <path>
+saq package download --registry-url <url> --hash <blake3> --output <path>
 saq package pin --registry-url <url> --publisher <name> --public-key <hex>
                   [--admin-token <token>]
 saq package revoke --registry-url <url> --publisher <name>

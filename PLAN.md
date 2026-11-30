@@ -180,4 +180,4 @@ suite, and the compiler/package/action-key smoke tests. The expected tail is
 
 Package metadata now has Ed25519 signing/verification, a persistent metadata
 cache and verified offline vendor bundles. The remaining package-layer work is
-source/binary blob transport and registry account key pinning.
+cross-target artifact selection and durable publisher rotation.

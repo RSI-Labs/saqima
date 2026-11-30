@@ -11,11 +11,11 @@
 //! Offline resolution loads that bundle, checks that every locked package is
 //! present with the same checksum, and verifies every publisher signature.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use saqima_common::{hash_canonical_json, ContentHash};
+use saqima_common::{hash_bytes, hash_canonical_json, ContentHash};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -262,6 +262,8 @@ pub struct VendorReport {
     pub signed_packages: usize,
     #[serde(default)]
     pub source_files: usize,
+    #[serde(default)]
+    pub artifacts: usize,
     pub lockfile_hash: ContentHash,
 }
 
@@ -304,6 +306,7 @@ impl VendorBundle {
         }
         verify_vendor_pair(&index, &lockfile, require_signatures)?;
         verify_vendored_sources(&directory, &index)?;
+        verify_vendored_artifacts(&directory, &index, &report)?;
         let signed_packages = index.signed_count();
         if report.signed_packages != signed_packages {
             return Err(PackageError::Cache(format!(
@@ -338,6 +341,48 @@ pub fn vendor_packages(
     registry: &RegistryIndex,
     output: impl AsRef<Path>,
     require_signatures: bool,
+) -> Result<VendorReport, PackageError> {
+    vendor_packages_inner(
+        cache,
+        lockfile,
+        registry,
+        output,
+        require_signatures,
+        &BTreeMap::new(),
+        false,
+    )
+}
+
+/// Vendor signed metadata plus declared binary/object artifacts. Every declared
+/// artifact must be present in `blobs`; bytes are verified before writing.
+pub fn vendor_packages_with_blobs(
+    cache: &PackageCache,
+    lockfile: &Lockfile,
+    registry: &RegistryIndex,
+    output: impl AsRef<Path>,
+    require_signatures: bool,
+    blobs: &BTreeMap<ContentHash, Vec<u8>>,
+) -> Result<VendorReport, PackageError> {
+    vendor_packages_inner(
+        cache,
+        lockfile,
+        registry,
+        output,
+        require_signatures,
+        blobs,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn vendor_packages_inner(
+    cache: &PackageCache,
+    lockfile: &Lockfile,
+    registry: &RegistryIndex,
+    output: impl AsRef<Path>,
+    require_signatures: bool,
+    blobs: &BTreeMap<ContentHash, Vec<u8>>,
+    require_blobs: bool,
 ) -> Result<VendorReport, PackageError> {
     lockfile.validate()?;
     registry.validate()?;
@@ -389,6 +434,7 @@ pub fn vendor_packages(
     write_atomic(&output.join("index.toml"), index.to_toml()?.as_bytes())?;
     write_atomic(&output.join("saqima.lock"), lockfile.to_toml()?.as_bytes())?;
     let mut source_files = 0;
+    let mut artifacts = 0;
     for package in &index.packages {
         validate_path_component(&package.name, "package name")?;
         validate_path_component(&package.version, "package version")?;
@@ -397,12 +443,14 @@ pub fn vendor_packages(
             .map_err(|error| PackageError::Cache(error.to_string()))?;
         write_atomic(&path, &bytes)?;
         source_files += write_package_sources(output, package)?;
+        artifacts += write_package_artifacts(output, package, blobs, require_blobs)?;
     }
     let report = VendorReport {
         schema: VENDOR_SCHEMA,
         packages: lockfile.packages.len(),
         signed_packages: index.signed_count(),
         source_files,
+        artifacts,
         lockfile_hash: lockfile_hash(lockfile)?,
     };
     let report_bytes = serde_json::to_vec_pretty(&report)
@@ -446,6 +494,79 @@ fn verify_vendored_sources(directory: &Path, index: &RegistryIndex) -> Result<()
                 )));
             }
         }
+    }
+    Ok(())
+}
+
+fn write_package_artifacts(
+    output: &Path,
+    package: &RegistryPackage,
+    blobs: &BTreeMap<ContentHash, Vec<u8>>,
+    require_blobs: bool,
+) -> Result<usize, PackageError> {
+    let base = output
+        .join("packages")
+        .join(format!("{}-{}", package.name, package.version))
+        .join("artifacts");
+    let mut written = 0;
+    for artifact in &package.artifacts {
+        let Some(bytes) = blobs.get(&artifact.content_hash) else {
+            if require_blobs {
+                return Err(PackageError::Cache(format!(
+                    "missing artifact blob {} for `{} {}`",
+                    artifact.content_hash, package.name, package.version
+                )));
+            }
+            continue;
+        };
+        let actual = ContentHash::new(hash_bytes(bytes));
+        if actual != artifact.content_hash {
+            return Err(PackageError::Cache(format!(
+                "artifact blob {} hashes to {actual}",
+                artifact.content_hash
+            )));
+        }
+        write_atomic(&base.join(artifact.content_hash.to_hex()), bytes)?;
+        written += 1;
+    }
+    Ok(written)
+}
+
+fn verify_vendored_artifacts(
+    directory: &Path,
+    index: &RegistryIndex,
+    report: &VendorReport,
+) -> Result<(), PackageError> {
+    let mut found = 0;
+    for package in &index.packages {
+        let base = directory
+            .join("packages")
+            .join(format!("{}-{}", package.name, package.version))
+            .join("artifacts");
+        for artifact in &package.artifacts {
+            let path = base.join(artifact.content_hash.to_hex());
+            if !path.is_file() {
+                continue;
+            }
+            let bytes = std::fs::read(&path).map_err(|source| PackageError::Io {
+                path: path.display().to_string(),
+                source,
+            })?;
+            let actual = ContentHash::new(hash_bytes(&bytes));
+            if actual != artifact.content_hash {
+                return Err(PackageError::Cache(format!(
+                    "vendored artifact {} hashes to {actual}",
+                    path.display()
+                )));
+            }
+            found += 1;
+        }
+    }
+    if found != report.artifacts {
+        return Err(PackageError::Cache(format!(
+            "vendor report claims {} artifacts, found {found}",
+            report.artifacts
+        )));
     }
     Ok(())
 }
@@ -598,6 +719,7 @@ mod tests {
                 "src/math.sqi".to_string(),
                 "module math;\npub fn add(a: i32, b: i32) -> i32 { a + b }\n".to_string(),
             )]),
+            artifacts: Vec::new(),
             signature: None,
         };
         signer.sign_package(&mut math).unwrap();
@@ -610,6 +732,7 @@ mod tests {
             interface_hash: None,
             dependencies: BTreeMap::new(),
             source_files: BTreeMap::new(),
+            artifacts: Vec::new(),
             signature: None,
         };
         signer.sign_package(&mut core).unwrap();
@@ -683,6 +806,54 @@ mod tests {
         package.verify_signature(true).unwrap();
         assert!(reopened.load_package("missing", "1.0.0").unwrap().is_none());
         assert!(reopened.load_package("../escape", "1.0.0").is_err());
+    }
+
+    #[test]
+    fn vendor_writes_and_verifies_binary_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = PackageCache::open(dir.path().join("cache")).unwrap();
+        let mut registry = signed_registry(&signer());
+        let bytes = b"signed object bytes";
+        let hash = ContentHash::new(hash_bytes(bytes));
+        let math = registry
+            .packages
+            .iter_mut()
+            .find(|package| package.name == "math")
+            .unwrap();
+        math.artifacts.push(crate::RegistryArtifact {
+            kind: "object".to_string(),
+            target: "host".to_string(),
+            abi: "1.0".to_string(),
+            content_hash: hash,
+        });
+        signer().sign_package(math).unwrap();
+        let lockfile = crate::resolve_manifest(&manifest(), &registry).unwrap();
+        let mut blobs = BTreeMap::new();
+        blobs.insert(hash, bytes.to_vec());
+
+        let vendor = dir.path().join("vendor");
+        let report =
+            vendor_packages_with_blobs(&cache, &lockfile, &registry, &vendor, true, &blobs)
+                .unwrap();
+        assert_eq!(report.artifacts, 1);
+        let artifact = vendor
+            .join("packages/math-1.2.0/artifacts")
+            .join(hash.to_hex());
+        assert_eq!(std::fs::read(&artifact).unwrap(), bytes);
+        VendorBundle::load(&vendor, true).unwrap();
+
+        std::fs::write(&artifact, b"tampered").unwrap();
+        assert!(VendorBundle::load(&vendor, true).is_err());
+
+        let missing = vendor_packages_with_blobs(
+            &cache,
+            &lockfile,
+            &registry,
+            dir.path().join("missing-vendor"),
+            true,
+            &BTreeMap::new(),
+        );
+        assert!(missing.is_err());
     }
 
     #[test]
@@ -768,6 +939,7 @@ mod tests {
                 interface_hash: None,
                 dependencies: BTreeMap::new(),
                 source_files: BTreeMap::new(),
+                artifacts: Vec::new(),
                 signature: None,
             }],
         };

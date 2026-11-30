@@ -130,6 +130,6 @@ saq run examples/features.sqi
 4. Structured-concurrency scopes, `Send` checking, enum-payload async drop glue, and answer-type polymorphism; escaping continuations and aggregate continuation values.
 5. A fully independent canonical IR type system.
 6. Debugger, workspace index and cancellation in the LSP.
-7. Source/binary package blob vendoring and registry account key pinning.
+7. Durable publisher account/rotation logs and cross-registry key distribution.
 
 The roadmap in [`14-roadmap.md`](14-roadmap.md) tracks these.

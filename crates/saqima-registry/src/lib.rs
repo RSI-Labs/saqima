@@ -5,13 +5,16 @@
 //! in the Global Manager CAS; the registry records their checksums.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::sync::{Arc, RwLock};
 
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use saqima_common::{hash_bytes, ContentHash};
 use saqima_package::{RegistryIndex, RegistryPackage};
 use serde_json::json;
 use tracing::info;
@@ -57,6 +60,7 @@ pub struct RegistryState {
     index: Arc<RwLock<RegistryIndex>>,
     policy: RegistryPolicy,
     publishers: Arc<RwLock<PublisherPolicy>>,
+    blobs: Arc<RwLock<BTreeMap<String, Vec<u8>>>>,
 }
 
 pub fn router(index: RegistryIndex) -> Router {
@@ -73,6 +77,7 @@ pub fn router_with_policy(index: RegistryIndex, policy: RegistryPolicy) -> Route
         index: Arc::new(RwLock::new(index)),
         policy,
         publishers: Arc::new(RwLock::new(publishers)),
+        blobs: Arc::new(RwLock::new(BTreeMap::new())),
     };
     Router::new()
         .route("/health", get(health))
@@ -82,6 +87,7 @@ pub fn router_with_policy(index: RegistryIndex, policy: RegistryPolicy) -> Route
         .route("/v1/publishers", get(list_publishers))
         .route("/v1/publishers/{name}/pin", post(pin_publisher))
         .route("/v1/publishers/{name}/revoke", post(revoke_publisher))
+        .route("/v1/blobs/{hash}", put(put_blob).get(get_blob))
         .with_state(state)
 }
 
@@ -202,6 +208,21 @@ async fn publish(
         }
     }
 
+    if !package.artifacts.is_empty() {
+        let blobs = state.blobs.read().map_err(|_| RegistryError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: "blob lock poisoned".to_string(),
+        })?;
+        for artifact in &package.artifacts {
+            let key = artifact.content_hash.to_hex();
+            if !blobs.contains_key(&key) {
+                return Err(RegistryError {
+                    status: StatusCode::BAD_REQUEST,
+                    message: format!("missing artifact blob {} for `{}`", key, artifact.kind),
+                });
+            }
+        }
+    }
     let mut index = state.index.write().map_err(|_| RegistryError {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: "registry lock poisoned".to_string(),
@@ -323,6 +344,53 @@ async fn revoke_publisher(
     Ok(Json(publishers.clone()))
 }
 
+async fn put_blob(
+    State(state): State<RegistryState>,
+    Path(hash): Path<String>,
+    body: Bytes,
+) -> Result<StatusCode, RegistryError> {
+    let expected = ContentHash::from_hex(&hash).map_err(|error| RegistryError {
+        status: StatusCode::BAD_REQUEST,
+        message: format!("invalid blob hash: {error}"),
+    })?;
+    let actual = ContentHash::new(hash_bytes(&body));
+    if actual != expected {
+        return Err(RegistryError {
+            status: StatusCode::BAD_REQUEST,
+            message: format!("blob hash mismatch: path {expected}, body {actual}"),
+        });
+    }
+    let mut blobs = state.blobs.write().map_err(|_| RegistryError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: "blob lock poisoned".to_string(),
+    })?;
+    blobs.insert(expected.to_hex(), body.to_vec());
+    Ok(StatusCode::CREATED)
+}
+
+async fn get_blob(
+    State(state): State<RegistryState>,
+    Path(hash): Path<String>,
+) -> Result<Response, RegistryError> {
+    let blobs = state.blobs.read().map_err(|_| RegistryError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: "blob lock poisoned".to_string(),
+    })?;
+    let bytes = blobs
+        .get(&hash.to_ascii_lowercase())
+        .cloned()
+        .ok_or_else(|| RegistryError {
+            status: StatusCode::NOT_FOUND,
+            message: format!("artifact blob `{hash}` not found"),
+        })?;
+    let mut response = Response::new(Body::from(bytes));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/octet-stream"),
+    );
+    Ok(response)
+}
+
 /// Blocking HTTP client for the registry.
 #[derive(Debug, Clone)]
 pub struct RegistryClient {
@@ -413,6 +481,41 @@ impl RegistryClient {
             .map_err(|error| error.to_string())?;
         response.into_json().map_err(|error| error.to_string())
     }
+    /// Upload bytes under their BLAKE3 digest and return the digest.
+    pub fn put_blob(&self, bytes: &[u8]) -> Result<ContentHash, String> {
+        let hash = ContentHash::new(hash_bytes(bytes));
+        self.put_blob_with_hash(&hash, bytes)?;
+        Ok(hash)
+    }
+
+    pub fn put_blob_with_hash(&self, hash: &ContentHash, bytes: &[u8]) -> Result<(), String> {
+        let actual = ContentHash::new(hash_bytes(bytes));
+        if actual != *hash {
+            return Err(format!("blob bytes hash to {actual}, expected {hash}"));
+        }
+        ureq::put(&format!("{}/v1/blobs/{hash}", self.base_url))
+            .send_bytes(bytes)
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_blob(&self, hash: &ContentHash) -> Result<Vec<u8>, String> {
+        let response = ureq::get(&format!("{}/v1/blobs/{hash}", self.base_url))
+            .call()
+            .map_err(|error| error.to_string())?;
+        let mut bytes = Vec::new();
+        response
+            .into_reader()
+            .read_to_end(&mut bytes)
+            .map_err(|error| error.to_string())?;
+        let actual = ContentHash::new(hash_bytes(&bytes));
+        if actual != *hash {
+            return Err(format!(
+                "downloaded blob hash {actual} does not match {hash}"
+            ));
+        }
+        Ok(bytes)
+    }
 }
 
 #[cfg(test)]
@@ -442,6 +545,7 @@ mod tests {
             interface_hash: None,
             dependencies: Default::default(),
             source_files: Default::default(),
+            artifacts: Vec::new(),
             signature: None,
         }
     }
@@ -756,5 +860,101 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let publishers: PublisherPolicy = body_json(response).await;
         assert!(publishers.revoked_publishers.contains("mallory"));
+    }
+    #[tokio::test]
+    async fn blob_store_roundtrips_and_rejects_tampering() {
+        let app = router(index());
+        let bytes = b"signed binary payload";
+        let hash = ContentHash::new(hash_bytes(bytes));
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/v1/blobs/{hash}"))
+                    .body(Body::from(bytes.as_slice()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/blobs/{hash}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let downloaded = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&downloaded[..], bytes);
+
+        let wrong = ContentHash::new([9u8; 32]);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/v1/blobs/{wrong}"))
+                    .body(Body::from(bytes.as_slice()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/blobs/{wrong}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn publish_requires_declared_artifact_blobs() {
+        let app = router(index());
+        let bytes = b"object bytes";
+        let hash = ContentHash::new(hash_bytes(bytes));
+        let mut package = package("binary-pkg", "1.0.0", "binary-1");
+        package.artifacts.push(saqima_package::RegistryArtifact {
+            kind: "object".to_string(),
+            target: "host".to_string(),
+            abi: "1.0".to_string(),
+            content_hash: hash,
+        });
+        signer().sign_package(&mut package).unwrap();
+
+        let response = app
+            .clone()
+            .oneshot(publish_request(&package))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&body).contains("missing artifact blob"));
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/v1/blobs/{hash}"))
+                    .body(Body::from(bytes.as_slice()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let response = app.oneshot(publish_request(&package)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
     }
 }

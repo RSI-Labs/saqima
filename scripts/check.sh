@@ -614,6 +614,47 @@ cargo run --quiet -p saqima-cli -- package resolve examples/saqima.toml \
 cargo run --quiet -p saqima-cli -- package cache-stats \
   --cache-dir /tmp/saqima-check-package/cache
 
+echo "==> registry blob transport smoke test"
+rm -rf /tmp/saqima-check-registry
+mkdir -p /tmp/saqima-check-registry
+./target/debug/saq registry --index examples/registry.toml \
+  --bind 127.0.0.1:18778 \
+  > /tmp/saqima-check-registry/registry.log 2>&1 &
+REGISTRY_PID=$!
+cleanup_registry() {
+  kill "$REGISTRY_PID" 2>/dev/null || true
+  wait "$REGISTRY_PID" 2>/dev/null || true
+}
+trap cleanup_registry EXIT
+for _ in $(seq 1 100); do
+  if curl -sf http://127.0.0.1:18778/health > /dev/null; then
+    break
+  fi
+  sleep 0.1
+done
+curl -sf http://127.0.0.1:18778/health > /dev/null
+printf 'saqima-check-blob' > /tmp/saqima-check-registry/input
+UPLOAD=$(cargo run --quiet -p saqima-cli -- package upload \
+  --registry-url http://127.0.0.1:18778 \
+  --file /tmp/saqima-check-registry/input)
+BLOB_HASH=$(printf '%s' "$UPLOAD" | awk '{print $NF}')
+test -n "$BLOB_HASH"
+cargo run --quiet -p saqima-cli -- package download \
+  --registry-url http://127.0.0.1:18778 \
+  --hash "$BLOB_HASH" --output /tmp/saqima-check-registry/output
+cmp /tmp/saqima-check-registry/input /tmp/saqima-check-registry/output
+if cargo run --quiet -p saqima-cli -- package download \
+  --registry-url http://127.0.0.1:18778 \
+  --hash 0000000000000000000000000000000000000000000000000000000000000000 \
+  --output /tmp/saqima-check-registry/missing \
+  > /tmp/saqima-check-registry/missing.log 2>&1; then
+  echo "missing blob unexpectedly downloaded"
+  exit 1
+fi
+grep -q "404" /tmp/saqima-check-registry/missing.log
+cleanup_registry
+trap - EXIT
+
 echo "==> action key smoke test"
 cargo run -p saqima-cli -- action-key examples/hello.sqi --optimization release
 

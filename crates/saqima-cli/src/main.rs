@@ -28,8 +28,8 @@ use saqima_driver::{debug_map_from_program, Compiler, CompilerFingerprint, Proje
 use saqima_format::format_source;
 use saqima_lint::{line_column, lint_source_with, LintOptions};
 use saqima_package::{
-    resolve_manifest, vendor_packages, Lockfile, Manifest, PackageCache, PackageGraph,
-    PackageSigner, RegistryIndex, VendorBundle,
+    resolve_manifest, vendor_packages, vendor_packages_with_blobs, Lockfile, Manifest,
+    PackageCache, PackageGraph, PackageSigner, RegistryIndex, VendorBundle,
 };
 use saqima_query::QueryDatabase;
 use saqima_server::ServerConfig;
@@ -548,6 +548,25 @@ enum PackageCommand {
         /// Allow unsigned packages during vendoring.
         #[arg(long)]
         allow_unsigned: bool,
+        /// Download declared binary/object artifacts from this registry.
+        #[arg(long)]
+        registry_url: Option<String>,
+    },
+    /// Upload a binary/object blob to a running registry.
+    Upload {
+        #[arg(long, default_value = "http://127.0.0.1:7879")]
+        registry_url: String,
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Download and verify a registry blob.
+    Download {
+        #[arg(long, default_value = "http://127.0.0.1:7879")]
+        registry_url: String,
+        #[arg(long)]
+        hash: String,
+        #[arg(long)]
+        output: PathBuf,
     },
     /// Pin a publisher to an Ed25519 public key in a running registry.
     Pin {
@@ -2467,6 +2486,7 @@ fn run_package(command: PackageCommand) -> Result<()> {
                     })
                     .collect(),
                 source_files: source_files.clone(),
+                artifacts: Vec::new(),
                 signature: None,
             };
             if let Some(registry) = registry {
@@ -2547,6 +2567,7 @@ fn run_package(command: PackageCommand) -> Result<()> {
             output,
             cache_dir,
             allow_unsigned,
+            registry_url,
         } => {
             let manifest_value = Manifest::load(&manifest)?;
             let lockfile_text = std::fs::read_to_string(&lockfile)
@@ -2557,22 +2578,78 @@ fn run_package(command: PackageCommand) -> Result<()> {
                 .with_context(|| format!("reading {}", registry.display()))?;
             let registry_value = RegistryIndex::parse(&registry_text)?;
             let cache = PackageCache::open(&cache_dir)?;
-            let report = vendor_packages(
-                &cache,
-                &lockfile_value,
-                &registry_value,
-                &output,
-                !allow_unsigned,
-            )?;
+            let report = match registry_url {
+                Some(url) => {
+                    let client = saqima_registry::RegistryClient::new(&url);
+                    let mut blobs = std::collections::BTreeMap::new();
+                    for package in &registry_value.packages {
+                        for artifact in &package.artifacts {
+                            if blobs.contains_key(&artifact.content_hash) {
+                                continue;
+                            }
+                            let bytes = client
+                                .get_blob(&artifact.content_hash)
+                                .map_err(|error| anyhow::anyhow!(error))?;
+                            blobs.insert(artifact.content_hash, bytes);
+                        }
+                    }
+                    vendor_packages_with_blobs(
+                        &cache,
+                        &lockfile_value,
+                        &registry_value,
+                        &output,
+                        !allow_unsigned,
+                        &blobs,
+                    )?
+                }
+                None => vendor_packages(
+                    &cache,
+                    &lockfile_value,
+                    &registry_value,
+                    &output,
+                    !allow_unsigned,
+                )?,
+            };
             println!(
-                "vendored {} package(s): {} signed, {} unsigned",
+                "vendored {} package(s): {} signed, {} unsigned, {} artifact(s), {} source file(s)",
                 report.packages,
                 report.signed_packages,
-                report.packages - report.signed_packages
+                report.packages - report.signed_packages,
+                report.artifacts,
+                report.source_files
             );
             println!("vendor root: {}", output.display());
             println!("vendor lockfile: {}", output.join("saqima.lock").display());
             println!("cache root: {}", cache.root().display());
+        }
+        PackageCommand::Upload { registry_url, file } => {
+            let bytes =
+                std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
+            let client = saqima_registry::RegistryClient::new(&registry_url);
+            let hash = client
+                .put_blob(&bytes)
+                .map_err(|error| anyhow::anyhow!(error))?;
+            println!("uploaded {} bytes as {hash}", bytes.len());
+        }
+        PackageCommand::Download {
+            registry_url,
+            hash,
+            output,
+        } => {
+            let hash = ContentHash::from_hex(&hash)
+                .map_err(|error| anyhow::anyhow!("invalid hash: {error}"))?;
+            let client = saqima_registry::RegistryClient::new(&registry_url);
+            let bytes = client
+                .get_blob(&hash)
+                .map_err(|error| anyhow::anyhow!(error))?;
+            if let Some(parent) = output.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            std::fs::write(&output, &bytes)
+                .with_context(|| format!("writing {}", output.display()))?;
+            println!("downloaded {} bytes to {}", bytes.len(), output.display());
         }
         PackageCommand::Pin {
             registry_url,
@@ -3395,6 +3472,7 @@ mod tests {
             output: vendor.clone(),
             cache_dir: cache_dir.clone(),
             allow_unsigned: false,
+            registry_url: None,
         })
         .unwrap();
         assert!(vendor.join("index.toml").is_file());
@@ -3423,6 +3501,7 @@ mod tests {
             output: directory.path().join("unsigned-vendor"),
             cache_dir,
             allow_unsigned: false,
+            registry_url: None,
         })
         .is_err());
 
@@ -3515,6 +3594,7 @@ mod tests {
             output: vendor.clone(),
             cache_dir: cache,
             allow_unsigned: false,
+            registry_url: None,
         })
         .unwrap();
         let source =

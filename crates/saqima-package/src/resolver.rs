@@ -34,6 +34,19 @@ fn default_signature_algorithm() -> String {
     "ed25519".to_string()
 }
 
+/// One binary/object artifact referenced by signed package metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistryArtifact {
+    /// `binary`, `object`, `interface`, ...
+    pub kind: String,
+    /// Target triple or `native`.
+    pub target: String,
+    /// ABI identity associated with the artifact.
+    pub abi: String,
+    /// Content digest; the registry blob endpoint serves these bytes.
+    pub content_hash: ContentHash,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegistryPackage {
     pub name: String,
@@ -53,6 +66,8 @@ pub struct RegistryPackage {
     /// Relative paths only; vendors materialize these files.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub source_files: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<RegistryArtifact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<PackageSignature>,
 }
@@ -91,6 +106,23 @@ impl RegistryIndex {
             }
             for path in package.source_files.keys() {
                 validate_source_path(path)?;
+            }
+            for artifact in &package.artifacts {
+                if artifact.kind.trim().is_empty()
+                    || artifact.target.trim().is_empty()
+                    || artifact.abi.trim().is_empty()
+                {
+                    return Err(PackageError::Invalid(format!(
+                        "package `{} {}` has an artifact with an empty kind/target/abi",
+                        package.name, package.version
+                    )));
+                }
+                if artifact.content_hash == ContentHash::ZERO {
+                    return Err(PackageError::Invalid(format!(
+                        "package `{} {}` has a zero artifact hash",
+                        package.name, package.version
+                    )));
+                }
             }
         }
         Ok(())

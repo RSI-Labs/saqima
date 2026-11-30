@@ -11,9 +11,13 @@ mod signing;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub use cache::{vendor_packages, PackageCache, VendorBundle, VendorReport};
+pub use cache::{
+    vendor_packages, vendor_packages_with_blobs, PackageCache, VendorBundle, VendorReport,
+};
 pub use graph::{PackageGraph, PackageInvalidation, PackageNode};
-pub use resolver::{resolve_manifest, PackageSignature, RegistryIndex, RegistryPackage};
+pub use resolver::{
+    resolve_manifest, PackageSignature, RegistryArtifact, RegistryIndex, RegistryPackage,
+};
 use saqima_common::ContentHash;
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};

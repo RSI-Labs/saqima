@@ -27,6 +27,7 @@ struct SigningPayload<'a> {
     interface_hash: &'a Option<ContentHash>,
     dependencies: &'a std::collections::BTreeMap<String, String>,
     source_files: &'a std::collections::BTreeMap<String, String>,
+    artifacts: &'a [crate::RegistryArtifact],
     publisher: &'a str,
     public_key: &'a str,
 }
@@ -225,6 +226,7 @@ fn signing_payload(
         interface_hash: &package.interface_hash,
         dependencies: &package.dependencies,
         source_files: &package.source_files,
+        artifacts: &package.artifacts,
         publisher,
         public_key,
     })
@@ -286,6 +288,7 @@ mod tests {
             interface_hash: None,
             dependencies: BTreeMap::from([("core".to_string(), "^1.0".to_string())]),
             source_files: BTreeMap::new(),
+            artifacts: Vec::new(),
             signature: None,
         }
     }
