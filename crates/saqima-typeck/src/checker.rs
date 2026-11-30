@@ -4342,7 +4342,9 @@ impl TypeChecker {
             );
         } else if let Expr::Path(path) = callee.as_ref() {
             if let Some(signature) = self.functions.get(&path.segments[0].name) {
-                if !signature.effects.is_empty() {
+                // `Process` is an ambient capability inherited by the task's
+                // captured process scope; other effects must be handled inside.
+                if signature.effects.iter().any(|effect| effect != "Process") {
                     self.error(
                         "SAQ1027",
                         "spawned tasks must handle their effects inside the task",

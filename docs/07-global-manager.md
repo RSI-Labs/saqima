@@ -395,6 +395,9 @@ Worker
   start/heartbeat/complete and the worker list. Tokens are compared in constant
   time. Without a configured token the manager keeps an explicit development
   open mode.
+- A worker holds a short result lease after publishing (default 600 s) so GC
+  cannot reclaim the fresh artifact before a waiting client roots it.
+  `SAQ_WORKER_RESULT_LEASE_SECS` overrides the duration for tests.
 - Workers poll `/v1/workers/{id}/claim` (or `/claim-report` for admission
   diagnostics). The claim atomically moves the oldest *matching* queued action
   to `running` and records worker + action leases.

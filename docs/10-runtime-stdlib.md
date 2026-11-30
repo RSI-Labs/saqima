@@ -251,8 +251,10 @@ suspended inside the scope, the runtime cancels the remaining children and reaps
 them. `Send` checking rejects spawn arguments that would move non-thread-safe
 values across the executor.
 
-Limitations: `await` inside `if`/`match` branches and `for` loops is not yet
-lowered through a scope; use `while`/`loop` or move the await into a helper task.
+`await` is also lowered inside `if`/`match` branches and `for` loops over arrays;
+branch result slots and loop array/index state are persisted in task state.
+Limitations: async iteration over non-array iterators is not supported (there is
+no `Iterator` protocol), and `for` loops remain array-only.
 `Send` for user-defined negative impls is not implemented. Process scopes are
 thread-local: a child spawned inside a task that migrates to another worker
 thread is not attached to the lexical process scope.

@@ -10256,6 +10256,50 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn process_scope_follows_tasks_and_reaps_late_children() {
+        let source = r#"
+            module demo;
+            async fn late_child() -> i32 !{Process} {
+                await yield_now();
+                let child = process_spawn("/bin/sleep", "10");
+                let pid = process_pid(child);
+                var status = -1;
+                var done = false;
+                while !done {
+                    let ready = process_try_wait_into(child, &mut status);
+                    if ready != 0 { done = true; }
+                }
+                let signal = process_termination_signal(child);
+                process_free(child);
+                if (status == 143 || status == 137) && (signal == 15 || signal == 9) {
+                    pid
+                } else {
+                    0
+                }
+            }
+            async fn main() -> i32 !{Process} {
+                let task = process {
+                    spawn(late_child())
+                };
+                let pid = await task;
+                if pid > 0 { 42 } else { 1 }
+            }
+        "#;
+        let program = typed(source);
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("process-task-scope");
+        compile_to_executable(&program, &options(), &output).unwrap();
+        let result = Command::new(&output).output().unwrap();
+        eprintln!(
+            "stdout={:?} stderr={:?}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn process_scope_cleans_up_on_early_return() {
         let source = r#"
             module demo;

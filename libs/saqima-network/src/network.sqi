@@ -2230,7 +2230,8 @@ pub fn try_join2_i32(a: JoinHandle<i32>, b: JoinHandle<i32>) -> TryJoin2I32 {
 
 /// Result of a TCP line read.
 pub struct TcpLine {
- /// 1 when a line is available, 2 when the stream closed or failed.
+ /// 1 when a line is available, 2 when the stream closed or failed,
+ /// 3 when a timeout expired.
  pub status: i32,
  /// Line payload without the trailing newline.
  pub line: String,
@@ -2243,6 +2244,10 @@ impl TcpLine {
 
  pub fn is_closed(&self) -> bool {
   self.status == 2
+ }
+
+ pub fn is_timeout(&self) -> bool {
+  self.status == 3
  }
 }
 
@@ -2318,6 +2323,36 @@ pub async fn tcp_connect(host: String, port: i32) -> TcpStream {
  stream
 }
 
+/// Connect cooperatively with a millisecond timeout.
+///
+/// Returns an invalid stream on timeout or error. DNS resolution is not
+/// covered by the timeout.
+pub async fn tcp_connect_timeout(host: String, port: i32, ms: i32) -> TcpStream {
+ let ptr = tcp_connect_start(host, port);
+ var stream = TcpStream { ptr: 0 };
+ if ptr != (0 as u64) {
+  stream = TcpStream { ptr };
+  let start = now_ns();
+  let limit = if ms < 0 { 0 as i64 } else { (ms as i64) * 1000000 };
+  var status = tcp_connect_status(ptr);
+  while status == 0 {
+   if now_ns() - start >= limit {
+    stream.free();
+    stream = TcpStream { ptr: 0 };
+    status = -1;
+   } else {
+    await yield_now();
+    status = tcp_connect_status(ptr);
+   }
+  }
+  if status < 0 && stream.is_valid() {
+   stream.free();
+   stream = TcpStream { ptr: 0 };
+  }
+ }
+ stream
+}
+
 impl TcpStream {
  pub fn is_valid(&self) -> bool {
   self.ptr != (0 as u64)
@@ -2382,6 +2417,63 @@ impl TcpStream {
   ok
  }
 
+ /// Cooperatively wait for one line with a millisecond timeout.
+ /// Status 3 means the timeout expired.
+ pub async fn read_line_timeout(&self, ms: i32) -> TcpLine {
+  var result = TcpLine { status: 0, line: "" };
+  let start = now_ns();
+  let limit = if ms < 0 { 0 as i64 } else { (ms as i64) * 1000000 };
+  var done = false;
+  while !done {
+   let status = tcp_stream_try_read_line(self.ptr);
+   if status == 1 {
+    result = TcpLine { status: 1, line: tcp_stream_line(self.ptr) };
+    done = true;
+   } else if status == -1 {
+    result = TcpLine { status: 2, line: "" };
+    done = true;
+   } else if now_ns() - start >= limit {
+    result = TcpLine { status: 3, line: "" };
+    done = true;
+   } else {
+    await yield_now();
+   }
+  }
+  result
+ }
+
+ /// Cooperatively write one line with a millisecond timeout.
+ /// Returns 1 on success, 0 on timeout (the line may remain queued), -1 on error.
+ pub async fn write_line_timeout(&self, line: String, ms: i32) -> i32 {
+  let start = now_ns();
+  let limit = if ms < 0 { 0 as i64 } else { (ms as i64) * 1000000 };
+  let first = tcp_stream_write_line(self.ptr, line);
+  var result = 0;
+  if first == 1 {
+   result = 1;
+  } else if first == -1 {
+   result = -1;
+  } else {
+   var done = false;
+   while !done {
+    let status = tcp_stream_flush(self.ptr);
+    if status == 1 {
+     result = 1;
+     done = true;
+    } else if status == -1 {
+     result = -1;
+     done = true;
+    } else if now_ns() - start >= limit {
+     result = 0;
+     done = true;
+    } else {
+     await yield_now();
+    }
+   }
+  }
+  result
+ }
+
  pub fn free(self) {
   tcp_stream_free(self.ptr);
  }
@@ -2400,6 +2492,16 @@ pub async fn tcp_read_line(stream: TcpStream) -> TcpLine {
 /// Free-function async line write for cross-module use.
 pub async fn tcp_write_line(stream: TcpStream, line: String) -> bool {
  stream.write_line(line).await
+}
+
+/// Free-function async line read with timeout for cross-module use.
+pub async fn tcp_read_line_timeout(stream: TcpStream, ms: i32) -> TcpLine {
+ stream.read_line_timeout(ms).await
+}
+
+/// Free-function async line write with timeout for cross-module use.
+pub async fn tcp_write_line_timeout(stream: TcpStream, line: String, ms: i32) -> i32 {
+ stream.write_line_timeout(line, ms).await
 }
 
 /// Result of a UDP datagram receive.
@@ -3841,6 +3943,65 @@ fn string_helpers_work() {
  assert_eq_i32(string_len("hello"), 5);
  assert(string_eq("hello", "hello"));
  assert(!string_eq("hello", "world"));
+}
+
+#[test]
+async fn tcp_connect_timeout_success() {
+ let listener = tcp_listen("127.0.0.1", 0);
+ let port = listener.port();
+ let client = tcp_connect_timeout("127.0.0.1", port, 1000).await;
+ assert(client.is_valid());
+ let server = tcp_accept(listener).await;
+ assert(server.is_valid());
+ client.free();
+ server.free();
+ listener.free();
+}
+
+#[test]
+async fn tcp_connect_timeout_invalid() {
+ let stream = tcp_connect_timeout("192.0.2.1", 9, 10).await;
+ assert(!stream.is_valid());
+ stream.free();
+}
+
+#[test]
+async fn tcp_read_line_timeout_expires() {
+ let listener = tcp_listen("127.0.0.1", 0);
+ let port = listener.port();
+ let client = tcp_connect("127.0.0.1", port).await;
+ let server = tcp_accept(listener).await;
+ let timed = server.read_line_timeout(5).await;
+ assert(timed.is_timeout());
+ assert(client.write_line("hello").await);
+ let line = server.read_line_timeout(1000).await;
+ assert(line.is_line());
+ assert(string_eq(line.line, "hello"));
+ client.free();
+ server.free();
+ listener.free();
+}
+
+#[test]
+async fn tcp_write_line_timeout_expires() {
+ let listener = tcp_listen("127.0.0.1", 0);
+ let port = listener.port();
+ let client = tcp_connect("127.0.0.1", port).await;
+ let server = tcp_accept(listener).await;
+ let _ = server;
+ var timed_out = false;
+ var i = 0;
+ while !timed_out && i < 16384 {
+  let status = client.write_line_timeout("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 1);
+  if status == 0 {
+   timed_out = true;
+  }
+  i = i + 1;
+ }
+ assert(timed_out);
+ client.free();
+ server.free();
+ listener.free();
 }
 
 #[test]

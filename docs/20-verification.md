@@ -4989,11 +4989,14 @@ Those are tracked in [`14-roadmap.md`](14-roadmap.md) and
 ## 4bf. Process model, cancellation and exit status
 
 `process { ... }` is a structured process scope. `process_spawn` registers a
-child with the runtime's thread-local current scope; block exit sends SIGTERM,
-waits up to 250 ms, then SIGKILL and reaps. Handles are reference-counted between
+child with the runtime's current scope. Spawned tasks capture that scope,
+retain it, and restore it around every poll, so a task that migrates to another
+executor worker still sees the same lexical process scope. Block exit marks the
+scope closed, sends SIGTERM, waits up to 250 ms, then SIGKILL and reaps; the
+scope memory stays alive until all capturing tasks release it. A child spawned
+after closure is cancelled immediately. Handles are reference-counted between
 the user and the scope, so `free` is safe before or after exit. Codegen also
-closes active process scopes before an early `return`, so the cleanup is not
-skipped by a terminated block.
+closes active process scopes before an early `return`.
 
 New builtins:
 
@@ -5096,6 +5099,7 @@ test result: ok. 1 passed
 
 Coverage: `process_lifecycle_reports_exit_codes_and_signals`,
 `process_scope_terminates_and_reaps_children_at_block_exit`,
+`process_scope_follows_tasks_and_reaps_late_children`,
 `process_scope_cleans_up_on_early_return`,
 `builds_and_runs_process_cancel_scope_and_exit_status`,
 `builds_and_runs_process_argv_env_cwd_and_stderr`,
@@ -5104,9 +5108,8 @@ Coverage: `process_lifecycle_reports_exit_codes_and_signals`,
 `rejects_process_builtins_without_the_process_effect`,
 `rejects_process_wrapper_calls_without_the_process_effect`.
 
-Limitations: process scopes are thread-local and do not follow tasks that
-migrate between executor workers; environment replacement is a `KEY=VALUE`
-line vector, and argv lines cannot contain literal newlines.
+Limitations: environment replacement is a `KEY=VALUE` line vector, and argv
+lines cannot contain literal newlines.
 
 
 ## 4bg. WinDbg async/process pretty printers

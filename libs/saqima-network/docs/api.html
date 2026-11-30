@@ -14,7 +14,7 @@ Saqima already provides `async fn`, `await`, `spawn`, `cancel` and
 that can be built on top of those primitives today. See README.md and
 GAP.md for the supported surface and the Tokio features that are blocked
 by missing language/runtime support.</pre>
-<p class="kind">interface 5342e3e77a9e1b1b5ca8425ac2e627477fc3d531e1c3d39dc2eeda3514e6d663</p>
+<p class="kind">interface 5153a344911ccd51c371f0a775d1ca330e32dbc29c1aba8276b3bff900244b2e</p>
 <section id="item-0">
 <h2>Clone <span class="kind">trait</span></h2>
 <pre><code>trait Clone</code></pre>
@@ -2004,7 +2004,8 @@ unchanged with `ready == false`.</pre>
 <div class="member">
 <h4>status <span class="kind">field</span></h4>
 <pre><code>pub status: i32</code></pre>
-<pre class="docs">1 when a line is available, 2 when the stream closed or failed.</pre>
+<pre class="docs">1 when a line is available, 2 when the stream closed or failed,
+3 when a timeout expired.</pre>
 </div>
 <div class="member">
 <h4>line <span class="kind">field</span></h4>
@@ -2022,6 +2023,10 @@ unchanged with `ready == false`.</pre>
 <div class="member">
 <h4>is_closed <span class="kind">method</span></h4>
 <pre><code>fn is_closed(&amp;self) -&gt; bool</code></pre>
+</div>
+<div class="member">
+<h4>is_timeout <span class="kind">method</span></h4>
+<pre><code>fn is_timeout(&amp;self) -&gt; bool</code></pre>
 </div>
 </section>
 <section id="item-174">
@@ -2079,6 +2084,14 @@ unchanged with `ready == false`.</pre>
 <pre class="docs">Connect cooperatively to `host:port`.</pre>
 </section>
 <section id="item-179">
+<h2>tcp_connect_timeout <span class="kind">function</span></h2>
+<pre><code>async fn tcp_connect_timeout(host: String, port: i32, ms: i32) -&gt; TcpStream</code></pre>
+<pre class="docs">Connect cooperatively with a millisecond timeout.
+
+Returns an invalid stream on timeout or error. DNS resolution is not
+covered by the timeout.</pre>
+</section>
+<section id="item-180">
 <h2>impl TcpStream <span class="kind">impl</span></h2>
 <pre><code>impl TcpStream</code></pre>
 <div class="member">
@@ -2106,26 +2119,48 @@ unchanged with `ready == false`.</pre>
 <pre class="docs">Cooperatively write one newline-terminated line.</pre>
 </div>
 <div class="member">
+<h4>read_line_timeout <span class="kind">method</span></h4>
+<pre><code>async fn read_line_timeout(&amp;self, ms: i32) -&gt; TcpLine</code></pre>
+<pre class="docs">Cooperatively wait for one line with a millisecond timeout.
+Status 3 means the timeout expired.</pre>
+</div>
+<div class="member">
+<h4>write_line_timeout <span class="kind">method</span></h4>
+<pre><code>async fn write_line_timeout(&amp;self, line: String, ms: i32) -&gt; i32</code></pre>
+<pre class="docs">Cooperatively write one line with a millisecond timeout.
+Returns 1 on success, 0 on timeout (the line may remain queued), -1 on error.</pre>
+</div>
+<div class="member">
 <h4>free <span class="kind">method</span></h4>
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-180">
+<section id="item-181">
 <h2>tcp_accept <span class="kind">function</span></h2>
 <pre><code>async fn tcp_accept(listener: TcpListener) -&gt; TcpStream</code></pre>
 <pre class="docs">Free-function async accept for cross-module use.</pre>
 </section>
-<section id="item-181">
+<section id="item-182">
 <h2>tcp_read_line <span class="kind">function</span></h2>
 <pre><code>async fn tcp_read_line(stream: TcpStream) -&gt; TcpLine</code></pre>
 <pre class="docs">Free-function async line read for cross-module use.</pre>
 </section>
-<section id="item-182">
+<section id="item-183">
 <h2>tcp_write_line <span class="kind">function</span></h2>
 <pre><code>async fn tcp_write_line(stream: TcpStream, line: String) -&gt; bool</code></pre>
 <pre class="docs">Free-function async line write for cross-module use.</pre>
 </section>
-<section id="item-183">
+<section id="item-184">
+<h2>tcp_read_line_timeout <span class="kind">function</span></h2>
+<pre><code>async fn tcp_read_line_timeout(stream: TcpStream, ms: i32) -&gt; TcpLine</code></pre>
+<pre class="docs">Free-function async line read with timeout for cross-module use.</pre>
+</section>
+<section id="item-185">
+<h2>tcp_write_line_timeout <span class="kind">function</span></h2>
+<pre><code>async fn tcp_write_line_timeout(stream: TcpStream, line: String, ms: i32) -&gt; i32</code></pre>
+<pre class="docs">Free-function async line write with timeout for cross-module use.</pre>
+</section>
+<section id="item-186">
 <h2>UdpPacket <span class="kind">struct</span></h2>
 <pre><code>struct UdpPacket</code></pre>
 <pre class="docs">Result of a UDP datagram receive.</pre>
@@ -2150,7 +2185,7 @@ unchanged with `ready == false`.</pre>
 <pre class="docs">Peer port.</pre>
 </div>
 </section>
-<section id="item-184">
+<section id="item-187">
 <h2>impl UdpPacket <span class="kind">impl</span></h2>
 <pre><code>impl UdpPacket</code></pre>
 <div class="member">
@@ -2166,7 +2201,7 @@ unchanged with `ready == false`.</pre>
 <pre><code>fn is_error(&amp;self) -&gt; bool</code></pre>
 </div>
 </section>
-<section id="item-185">
+<section id="item-188">
 <h2>UdpSocket <span class="kind">struct</span></h2>
 <pre><code>struct UdpSocket</code></pre>
 <pre class="docs">A nonblocking UDP socket.</pre>
@@ -2175,12 +2210,12 @@ unchanged with `ready == false`.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-186">
+<section id="item-189">
 <h2>udp_bind <span class="kind">function</span></h2>
 <pre><code>fn udp_bind(host: String, port: i32) -&gt; UdpSocket</code></pre>
 <pre class="docs">Bind a UDP socket. Port `0` asks the OS for an ephemeral port.</pre>
 </section>
-<section id="item-187">
+<section id="item-190">
 <h2>impl UdpSocket <span class="kind">impl</span></h2>
 <pre><code>impl UdpSocket</code></pre>
 <div class="member">
@@ -2216,17 +2251,17 @@ unchanged with `ready == false`.</pre>
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-188">
+<section id="item-191">
 <h2>udp_recv_from <span class="kind">function</span></h2>
 <pre><code>async fn udp_recv_from(socket: UdpSocket) -&gt; UdpPacket</code></pre>
 <pre class="docs">Free-function async UDP receive for cross-module use.</pre>
 </section>
-<section id="item-189">
+<section id="item-192">
 <h2>udp_send_to <span class="kind">function</span></h2>
 <pre><code>async fn udp_send_to(socket: UdpSocket, host: String, port: i32, line: String) -&gt; bool</code></pre>
 <pre class="docs">Free-function async UDP send for cross-module use.</pre>
 </section>
-<section id="item-190">
+<section id="item-193">
 <h2>FileLine <span class="kind">struct</span></h2>
 <pre><code>struct FileLine</code></pre>
 <pre class="docs">Result of a file line read.</pre>
@@ -2241,7 +2276,7 @@ unchanged with `ready == false`.</pre>
 <pre class="docs">Line payload without the trailing newline.</pre>
 </div>
 </section>
-<section id="item-191">
+<section id="item-194">
 <h2>impl FileLine <span class="kind">impl</span></h2>
 <pre><code>impl FileLine</code></pre>
 <div class="member">
@@ -2257,7 +2292,7 @@ unchanged with `ready == false`.</pre>
 <pre><code>fn is_eof(&amp;self) -&gt; bool</code></pre>
 </div>
 </section>
-<section id="item-192">
+<section id="item-195">
 <h2>File <span class="kind">struct</span></h2>
 <pre><code>struct File</code></pre>
 <pre class="docs">A line-oriented async file handle.</pre>
@@ -2266,12 +2301,12 @@ unchanged with `ready == false`.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-193">
+<section id="item-196">
 <h2>open_file <span class="kind">function</span></h2>
 <pre><code>fn open_file(path: String, mode: String) -&gt; File</code></pre>
 <pre class="docs">Open a file. Mode is `&quot;r&quot;`, `&quot;w&quot;` or `&quot;a&quot;`.</pre>
 </section>
-<section id="item-194">
+<section id="item-197">
 <h2>impl File <span class="kind">impl</span></h2>
 <pre><code>impl File</code></pre>
 <div class="member">
@@ -2307,27 +2342,27 @@ unchanged with `ready == false`.</pre>
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-195">
+<section id="item-198">
 <h2>read_file_line <span class="kind">function</span></h2>
 <pre><code>async fn read_file_line(file: File) -&gt; FileLine</code></pre>
 <pre class="docs">Free-function async file line read for cross-module use.</pre>
 </section>
-<section id="item-196">
+<section id="item-199">
 <h2>write_file_line <span class="kind">function</span></h2>
 <pre><code>async fn write_file_line(file: File, line: String) -&gt; bool</code></pre>
 <pre class="docs">Free-function async file line write for cross-module use.</pre>
 </section>
-<section id="item-197">
+<section id="item-200">
 <h2>remove_file <span class="kind">function</span></h2>
 <pre><code>fn remove_file(path: String) -&gt; bool</code></pre>
 <pre class="docs">Remove a filesystem path.</pre>
 </section>
-<section id="item-198">
+<section id="item-201">
 <h2>file_exists <span class="kind">function</span></h2>
 <pre><code>fn file_exists(path: String) -&gt; bool</code></pre>
 <pre class="docs">Check whether a filesystem path exists.</pre>
 </section>
-<section id="item-199">
+<section id="item-202">
 <h2>UnixLine <span class="kind">struct</span></h2>
 <pre><code>struct UnixLine</code></pre>
 <pre class="docs">Result of a Unix-domain line read.</pre>
@@ -2342,7 +2377,7 @@ unchanged with `ready == false`.</pre>
 <pre class="docs">Line payload without the trailing newline.</pre>
 </div>
 </section>
-<section id="item-200">
+<section id="item-203">
 <h2>impl UnixLine <span class="kind">impl</span></h2>
 <pre><code>impl UnixLine</code></pre>
 <div class="member">
@@ -2354,7 +2389,7 @@ unchanged with `ready == false`.</pre>
 <pre><code>fn is_closed(&amp;self) -&gt; bool</code></pre>
 </div>
 </section>
-<section id="item-201">
+<section id="item-204">
 <h2>UnixListener <span class="kind">struct</span></h2>
 <pre><code>struct UnixListener</code></pre>
 <pre class="docs">A nonblocking Unix-domain listener.</pre>
@@ -2363,12 +2398,12 @@ unchanged with `ready == false`.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-202">
+<section id="item-205">
 <h2>unix_listen <span class="kind">function</span></h2>
 <pre><code>fn unix_listen(path: String) -&gt; UnixListener</code></pre>
 <pre class="docs">Bind a Unix-domain socket path.</pre>
 </section>
-<section id="item-203">
+<section id="item-206">
 <h2>impl UnixListener <span class="kind">impl</span></h2>
 <pre><code>impl UnixListener</code></pre>
 <div class="member">
@@ -2390,7 +2425,7 @@ unchanged with `ready == false`.</pre>
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-204">
+<section id="item-207">
 <h2>UnixStream <span class="kind">struct</span></h2>
 <pre><code>struct UnixStream</code></pre>
 <pre class="docs">A nonblocking Unix-domain stream with line-oriented helpers.</pre>
@@ -2399,12 +2434,12 @@ unchanged with `ready == false`.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-205">
+<section id="item-208">
 <h2>unix_connect <span class="kind">function</span></h2>
 <pre><code>async fn unix_connect(path: String) -&gt; UnixStream</code></pre>
 <pre class="docs">Connect cooperatively to a Unix-domain socket path.</pre>
 </section>
-<section id="item-206">
+<section id="item-209">
 <h2>impl UnixStream <span class="kind">impl</span></h2>
 <pre><code>impl UnixStream</code></pre>
 <div class="member">
@@ -2436,22 +2471,22 @@ unchanged with `ready == false`.</pre>
 <pre><code>fn free(self)</code></pre>
 </div>
 </section>
-<section id="item-207">
+<section id="item-210">
 <h2>unix_accept <span class="kind">function</span></h2>
 <pre><code>async fn unix_accept(listener: UnixListener) -&gt; UnixStream</code></pre>
 <pre class="docs">Free-function async Unix accept for cross-module use.</pre>
 </section>
-<section id="item-208">
+<section id="item-211">
 <h2>unix_read_line <span class="kind">function</span></h2>
 <pre><code>async fn unix_read_line(stream: UnixStream) -&gt; UnixLine</code></pre>
 <pre class="docs">Free-function async Unix line read for cross-module use.</pre>
 </section>
-<section id="item-209">
+<section id="item-212">
 <h2>unix_write_line <span class="kind">function</span></h2>
 <pre><code>async fn unix_write_line(stream: UnixStream, line: String) -&gt; bool</code></pre>
 <pre class="docs">Free-function async Unix line write for cross-module use.</pre>
 </section>
-<section id="item-210">
+<section id="item-213">
 <h2>ProcessLine <span class="kind">struct</span></h2>
 <pre><code>struct ProcessLine</code></pre>
 <pre class="docs">Result of a child-process line read.</pre>
@@ -2466,7 +2501,7 @@ unchanged with `ready == false`.</pre>
 <pre class="docs">Line payload without the trailing newline.</pre>
 </div>
 </section>
-<section id="item-211">
+<section id="item-214">
 <h2>impl ProcessLine <span class="kind">impl</span></h2>
 <pre><code>impl ProcessLine</code></pre>
 <div class="member">
@@ -2478,7 +2513,7 @@ unchanged with `ready == false`.</pre>
 <pre><code>fn is_closed(&amp;self) -&gt; bool</code></pre>
 </div>
 </section>
-<section id="item-212">
+<section id="item-215">
 <h2>Child <span class="kind">struct</span></h2>
 <pre><code>struct Child</code></pre>
 <pre class="docs">A spawned child process with piped stdio.</pre>
@@ -2487,12 +2522,19 @@ unchanged with `ready == false`.</pre>
 <pre><code>ptr: u64</code></pre>
 </div>
 </section>
-<section id="item-213">
+<section id="item-216">
 <h2>spawn_process <span class="kind">function</span></h2>
 <pre><code>fn spawn_process(program: String, args: String) -&gt; Child !{Process}</code></pre>
 <pre class="docs">Spawn `program` with a whitespace-separated argument string.</pre>
 </section>
-<section id="item-214">
+<section id="item-217">
+<h2>spawn_process_argv <span class="kind">function</span></h2>
+<pre><code>fn spawn_process_argv(program: String, args: String, cwd: String, env: String) -&gt; Child !{Process}</code></pre>
+<pre class="docs">Spawn with exact argv lines, an optional working directory and an
+optional newline-separated `KEY=VALUE` environment (replacing the inherited
+environment).</pre>
+</section>
+<section id="item-218">
 <h2>impl Child <span class="kind">impl</span></h2>
 <pre><code>impl Child</code></pre>
 <div class="member">
@@ -2533,6 +2575,16 @@ unchanged with `ready == false`.</pre>
 <pre class="docs">Copy the exit status once the child has exited.</pre>
 </div>
 <div class="member">
+<h4>try_read_stderr_line <span class="kind">method</span></h4>
+<pre><code>fn try_read_stderr_line(&amp;self) -&gt; ProcessLine !{Process}</code></pre>
+<pre class="docs">Poll for one stderr line.</pre>
+</div>
+<div class="member">
+<h4>read_stderr_line <span class="kind">method</span></h4>
+<pre><code>async fn read_stderr_line(&amp;self) -&gt; ProcessLine !{Process}</code></pre>
+<pre class="docs">Cooperatively wait for one stderr line.</pre>
+</div>
+<div class="member">
 <h4>wait <span class="kind">method</span></h4>
 <pre><code>async fn wait(&amp;self) -&gt; i32 !{Process}</code></pre>
 <pre class="docs">Cooperatively wait for the child and return its exit status.</pre>
@@ -2569,61 +2621,66 @@ a signal.</pre>
 <pre><code>fn free(self) !{Process}</code></pre>
 </div>
 </section>
-<section id="item-215">
+<section id="item-219">
 <h2>process_read_line <span class="kind">function</span></h2>
 <pre><code>async fn process_read_line(child: Child) -&gt; ProcessLine !{Process}</code></pre>
 <pre class="docs">Free-function async process line read for cross-module use.</pre>
 </section>
-<section id="item-216">
+<section id="item-220">
 <h2>process_write_line <span class="kind">function</span></h2>
 <pre><code>async fn process_write_line(child: Child, line: String) -&gt; bool !{Process}</code></pre>
 <pre class="docs">Free-function async process line write for cross-module use.</pre>
 </section>
-<section id="item-217">
+<section id="item-221">
 <h2>process_wait <span class="kind">function</span></h2>
 <pre><code>async fn process_wait(child: Child) -&gt; i32 !{Process}</code></pre>
 <pre class="docs">Free-function async process wait for cross-module use.</pre>
 </section>
-<section id="item-218">
+<section id="item-222">
+<h2>process_read_stderr_line <span class="kind">function</span></h2>
+<pre><code>async fn process_read_stderr_line(child: Child) -&gt; ProcessLine !{Process}</code></pre>
+<pre class="docs">Free-function async stderr read for cross-module use.</pre>
+</section>
+<section id="item-223">
 <h2>string_len <span class="kind">function</span></h2>
 <pre><code>fn string_len(value: String) -&gt; i32</code></pre>
 <pre class="docs">String length helper for line-oriented protocols and tests.</pre>
 </section>
-<section id="item-219">
+<section id="item-224">
 <h2>string_eq <span class="kind">function</span></h2>
 <pre><code>fn string_eq(left: String, right: String) -&gt; bool</code></pre>
 <pre class="docs">String equality helper for line-oriented protocols and tests.</pre>
 </section>
-<section id="item-220">
+<section id="item-225">
 <h2>double <span class="kind">function</span></h2>
 <pre><code>async fn double(value: i32) -&gt; i32</code></pre>
 <pre class="docs">A reusable async task: yield once, then double the input.</pre>
 </section>
-<section id="item-221">
+<section id="item-226">
 <h2>spawn_double_handle <span class="kind">function</span></h2>
 <pre><code>fn spawn_double_handle(value: i32) -&gt; JoinHandle&lt;i32&gt;</code></pre>
 <pre class="docs">Spawn one task and wrap it in a `JoinHandle`.</pre>
 </section>
-<section id="item-222">
+<section id="item-227">
 <h2>spawn_double <span class="kind">function</span></h2>
 <pre><code>async fn spawn_double(value: i32) -&gt; i32</code></pre>
 <pre class="docs">Spawn one concrete task and join it.</pre>
 </section>
-<section id="item-223">
+<section id="item-228">
 <h2>spawn_sum <span class="kind">function</span></h2>
 <pre><code>async fn spawn_sum(a: i32, b: i32) -&gt; i32</code></pre>
 <pre class="docs">Spawn two tasks, let them run concurrently and join both.</pre>
 </section>
-<section id="item-224">
+<section id="item-229">
 <h2>cancel_double <span class="kind">function</span></h2>
 <pre><code>async fn cancel_double(value: i32)</code></pre>
 <pre class="docs">Spawn a concrete task and request cancellation.</pre>
 </section>
-<section id="item-225">
+<section id="item-230">
 <h2>impl Gate for Fixed <span class="kind">impl</span></h2>
 <pre><code>impl Gate for Fixed</code></pre>
 </section>
-<section id="item-226">
+<section id="item-231">
 <h2>Msg <span class="kind">struct</span></h2>
 <pre><code>struct Msg</code></pre>
 <pre class="docs">Copy payload used to exercise generic mpsc instantiations.</pre>
@@ -2636,11 +2693,11 @@ a signal.</pre>
 <pre><code>pub b: i32</code></pre>
 </div>
 </section>
-<section id="item-227">
+<section id="item-232">
 <h2>impl Drop for DropProbe <span class="kind">impl</span></h2>
 <pre><code>impl Drop for DropProbe</code></pre>
 </section>
-<section id="item-228">
+<section id="item-233">
 <h2>impl Clone for DropProbe <span class="kind">impl</span></h2>
 <pre><code>impl Clone for DropProbe</code></pre>
 </section>

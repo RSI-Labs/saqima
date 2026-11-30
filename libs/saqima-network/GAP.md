@@ -4,12 +4,14 @@ This document records what a Tokio-style library can and cannot do on Saqima
 v0.1 + the compiler/runtime patches. P0/P1, i32 mpsc/mutex/rwlock/semaphore,
 split oneshot, Copy-payload mpsc/broadcast/watch/mutex/rwlock, polling timers,
 bounded interval, fixed-arity/collection join/select, generic task timeouts,
-line-oriented TCP/UDP/Unix layers, filesystem handles, child processes,
+line-oriented TCP/UDP/Unix layers with TCP connect/read/write timeouts,
+filesystem handles, child processes,
 non-Copy mpsc/broadcast/watch/mutex/rwlock, a general i64 semaphore,
 synchronous local-guard Drop, reference-aware `Sync` auto-trait checking and
-structured `scope { ... }` task scopes with await persistence and mid-suspension
-cancellation are implemented; general branch-body `select!`, scope-body
-`if`/`match`/`for` await lowering and arbitrary-future APIs are still blocked.
+structured `scope { ... }` task scopes with await persistence, `if`/`match`/
+`for` await lowering and mid-suspension cancellation are implemented; general
+branch-body `select!`, non-array async iteration and arbitrary-future APIs are
+still blocked.
 
 ## What Saqima already provides
 
@@ -42,7 +44,7 @@ The compiler patch `patches/0001-task-handles.patch` adds:
 | Runtime builder / `Runtime::new` | ⚠️ facade only | One global executor; no builder; static methods are not supported |
 | `Runtime::block_on` | ⚠️ bridge only | Sync `main` can call async code through the inline poll bridge; no generic `block_on` API |
 | `spawn` | ✅ direct calls | Functions, methods, imported/generic async calls; arbitrary `Future`/async blocks/closures blocked |
-| Structured `scope { ... }` | ✅ partial | Tracks spawns, joins on normal exit, lowers `await` in scope bodies with state-persisted scope handles, cancels/reaps children when the parent is canceled while suspended; `if`/`match`/`for` awaits still limited |
+| Structured `scope { ... }` | ✅ partial | Tracks spawns, joins on normal exit, lowers `await` in `if`/`match`/array-`for` scope bodies with state-persisted scope/branch/loop slots, and cancels/reaps children when the parent is canceled while suspended |
 | `JoinHandle` / task handle | ✅ with patch | `JoinHandle<T>` + generic `join_task` / `abort_task` + `is_finished` |
 | Cross-module generic async | ✅ with patch | `async_call_target` resolves imported monomorphized symbols |
 | `yield_now` | ✅ | Language builtin |
@@ -78,7 +80,7 @@ The compiler patch `patches/0001-task-handles.patch` adds:
 | `OwnedRwLock<T>` | ✅ Clone+Drop runtime-backed | `clone_into` get, drop on set/free |
 | `SemaphoreI32` | ✅ runtime-backed | i32 counting semaphore + cooperative acquire/release |
 | `Semaphore` | ✅ runtime-backed | i64 permits, runtime mutex, explicit release + sync-drop guard RAII |
-| TCP listener / stream (line-oriented) | ⚠️ partial | Nonblocking sockets + cooperative accept/connect/read/write; 4 KiB lines, no byte buffers/timeouts |
+| TCP listener / stream (line-oriented) | ⚠️ partial | Nonblocking sockets + cooperative accept/connect/read/write and connect/read/write timeouts; 4 KiB lines, no byte buffers/half-close |
 | UDP datagram (line-oriented) | ⚠️ partial | Nonblocking `send_to`/`recv_from`; 4 KiB payloads, no byte buffers/timeouts |
 | Unix-domain sockets | ⚠️ partial | Nonblocking listener/stream + cooperative accept/connect/read/write; no byte buffers/timeouts |
 | Filesystem (line-oriented) | ⚠️ partial | Cooperative open/read-line/write-line/close; 4 KiB buffers, no byte APIs |
@@ -94,7 +96,7 @@ The compiler patch `patches/0001-task-handles.patch` adds:
 
 ### Task handles work
 
-`libs/saqima-network/src/network.sqi` has 117 passing tests, including:
+`libs/saqima-network/src/network.sqi` has 124 passing tests, including:
 
 ```text
 test network::join2_works ... ok
@@ -150,6 +152,10 @@ test network::watch_i32_latest ... ok
 test network::watch_generic_i32 ... ok
 test network::tcp_loopback_line ... ok
 test network::tcp_try_accept_empty ... ok
+test network::tcp_connect_timeout_success ... ok
+test network::tcp_connect_timeout_invalid ... ok
+test network::tcp_read_line_timeout_expires ... ok
+test network::tcp_write_line_timeout_expires ... ok
 test network::udp_try_recv_empty ... ok
 test network::udp_loopback_line ... ok
 test network::udp_reply_line ... ok
@@ -167,7 +173,10 @@ test network::sync_bound_accepts_i32 ... ok
 test network::sync_bound_accepts_references ... ok
 test network::scope_joins_spawned_tasks ... ok
 test network::scope_await_joins_spawned_tasks ... ok
+test network::scope_await_if_match_for ... ok
 test network::scope_cancels_child_on_parent_cancel ... ok
+test network::scope_cancels_child_inside_if ... ok
+test network::scope_cancels_child_inside_for ... ok
 test network::scope_cancels_child_while_parent_suspended ... ok
 test network::watch_generic_struct ... ok
 test network::select2_recv_i32_picks_ready ... ok
@@ -184,7 +193,7 @@ test network::task_is_finished_eventually ... ok
 test network::abort_handle_works ... ok
 test network::spawn_double_handle_works ... ok
 test network::spawn_method_works ... ok
-test result: ok. 117 passed; 0 failed; 0 cached
+test result: ok. 124 passed; 0 failed; 0 cached
 ```
 
 ### Cross-module channels, broadcast/watch and select work
@@ -301,18 +310,19 @@ a timer queue plus task racing. epoll/kqueue/IOCP is still absent.
 ### 4. Async I/O surface
 
 The runtime has line-oriented TCP, UDP, Unix-domain socket, filesystem and child
-process stdio layers, but no user-facing byte buffers or pointer arithmetic.
-Network I/O has no timeout or half-close support, and child processes have no
-stderr capture, PTY or signal API.
+process stdio layers, but no user-facing byte buffers or pointer arithmetic. TCP
+has cooperative connect/read/write timeouts; UDP/Unix timeouts, TCP half-close
+and child-process stderr/PTY/signals are still missing.
 
 ### 5. Combinators and safety
 
 No `Future` trait or user-defined futures; only fixed `select2_*`/`join2`/
 `try_join2_i32`. Reference-aware `Send`/`Sync` checking and lexical
-`scope { ... }` task scopes exist with await persistence and mid-suspension
-cancellation; general branch-body `select!` and `if`/`match`/`for` scope-body
-awaits are still missing. `spawn` supports direct function/method/imported/
-generic async calls, but not arbitrary `Future` values or async blocks/closures.
+`scope { ... }` task scopes exist with await persistence in `if`/`match`/
+array-`for` branches and mid-suspension cancellation; general branch-body
+`select!` and non-array async iteration are still missing. `spawn` supports
+direct function/method/imported/generic async calls, but not arbitrary `Future`
+values or async blocks/closures.
 
 ## Roadmap
 
@@ -321,8 +331,8 @@ generic async calls, but not arbitrary `Future` values or async blocks/closures.
 | P0 | Runtime facade, yield/sleep_ticks, concrete spawn patterns, tests, docs | done |
 | P1 | Surface `Task<T>`, `JoinHandle<T>`, generic join/abort, cross-module generic async | done |
 | P2 | Runtime-backed i32 mpsc/mutex/rwlock/semaphore/broadcast/watch; generic channels/sync | partial: i32 primitives + split oneshot + Copy mpsc<T>/broadcast<T>/watch<T>/Mutex<T>/RwLock<T> |
-| P3 | Timer wheel + reactor + async TCP/UDP/Unix/fs/process | partial: polling `sleep_ms`, channel timeout, bounded `interval_i32`, line TCP/UDP/Unix/fs and piped child stdio; reactor/PTY/signals blocked |
-| P4 | `Future`/variadic `select!`/`join!`, `Sync`, structured concurrency | partial: literal `join!`/`select!`/`timeout!`, generic `JoinSet<T>`, direct generic/method `spawn`, reference-aware `Send`/`Sync`, scope await persistence and mid-suspension cancel; arbitrary futures and branch/for awaits blocked |
+| P3 | Timer wheel + reactor + async TCP/UDP/Unix/fs/process | partial: polling `sleep_ms`, channel timeout, bounded `interval_i32`, line TCP/UDP/Unix/fs, TCP connect/read/write timeouts and piped child stdio; reactor/PTY/signals blocked |
+| P4 | `Future`/variadic `select!`/`join!`, `Sync`, structured concurrency | partial: literal `join!`/`select!`/`timeout!`, generic `JoinSet<T>`, direct generic/method `spawn`, reference-aware `Send`/`Sync`, scope await persistence in `if`/`match`/array-`for` and mid-suspension cancel; arbitrary futures and non-array async iteration blocked |
 
 ## Bottom line
 
@@ -330,13 +340,14 @@ P0, P1, split/oneshot channels, Copy-payload `mpsc<T>`/`broadcast<T>`/
 `watch<T>`/`Mutex<T>`/`RwLock<T>`, i32 mpsc/mutex/rwlock/semaphore/broadcast/
 watch, fixed select/join (two and three tasks), dynamic `JoinSetI32` and generic
 `JoinSet<T>` arbitrary-count collections, generic task timeouts, polling timers,
-bounded interval, line-oriented TCP/UDP/Unix layers, line-oriented filesystem
-handles, piped child processes, non-Copy mpsc/broadcast/watch/mutex/rwlock, a
+bounded interval, line-oriented TCP/UDP/Unix layers with TCP
+connect/read/write timeouts, line-oriented filesystem handles, piped child
+processes, non-Copy mpsc/broadcast/watch/mutex/rwlock, a
 general i64 `Semaphore` with sync-drop guard RAII, reference-aware `Sync`
 checking, literal `join!`/`select!`/`timeout!` parser expansions, direct
 generic/method `spawn` and structured `scope { ... }` scopes are implemented,
 tested and documented, including generic Copy-result `select!` via an out slot.
 A feature-complete Tokio port is still not possible in Saqima v0.1 alone: a
 timer wheel, timeout over arbitrary existing `Future` objects, spawn of async
-blocks/closures, general branch-body `select!`, `if`/`match`/`for` scope-body
-awaits and process PTY/signals/stderr require P2–P4 compiler/runtime work.
+blocks/closures, general branch-body `select!`, non-array async iteration and
+process PTY/signals/stderr require P2–P4 compiler/runtime work.

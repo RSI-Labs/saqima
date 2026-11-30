@@ -286,7 +286,8 @@ compiler/runtime work. Later compiler changes, including the parser-level
 scope-body `await` lowering and mid-suspension cancellation, are already present
 in the current `HEAD`; if a snapshot no longer applies, treat the current source
 as authoritative. No additional incremental patch is needed for the scope-await
-work; the current implementation and regression tests are in `HEAD`.
+or scope-body `if`/`match`/`for` lowering work; the current implementation and
+regression tests are in `HEAD`.
 
 ## Verified
 
@@ -320,6 +321,10 @@ test network::watch_generic_i32 ... ok
 test network::watch_generic_struct ... ok
 test network::tcp_loopback_line ... ok
 test network::tcp_try_accept_empty ... ok
+test network::tcp_connect_timeout_success ... ok
+test network::tcp_connect_timeout_invalid ... ok
+test network::tcp_read_line_timeout_expires ... ok
+test network::tcp_write_line_timeout_expires ... ok
 test network::udp_try_recv_empty ... ok
 test network::udp_loopback_line ... ok
 test network::udp_reply_line ... ok
@@ -353,7 +358,10 @@ test network::sync_bound_accepts_i32 ... ok
 test network::sync_bound_accepts_references ... ok
 test network::scope_joins_spawned_tasks ... ok
 test network::scope_await_joins_spawned_tasks ... ok
+test network::scope_await_if_match_for ... ok
 test network::scope_cancels_child_on_parent_cancel ... ok
+test network::scope_cancels_child_inside_if ... ok
+test network::scope_cancels_child_inside_for ... ok
 test network::scope_cancels_child_while_parent_suspended ... ok
 test network::select2_recv_i32_picks_ready ... ok
 test network::select2_join_i32_picks_first ... ok
@@ -373,7 +381,7 @@ test network::try_join2_i32_becomes_ready ... ok
 test network::oneshot_i32_works ... ok
 test network::sleep_ms_waits ... ok
 ...
-test result: ok. 117 passed; 0 failed; 0 cached
+test result: ok. 124 passed; 0 failed; 0 cached
 ```
 
 Cross-module driver tests:
@@ -405,6 +413,8 @@ test project::tests::rejects_non_sync_bound ... ok
 test project::tests::builds_and_runs_cross_module_variadic_macros ... ok
 test project::tests::builds_and_runs_cross_module_scope_join ... ok
 test project::tests::builds_and_runs_cross_module_scope_cancel ... ok
+test project::tests::builds_and_runs_cross_module_scope_branches ... ok
+test project::tests::builds_and_runs_cross_module_tcp_timeouts ... ok
 test project::tests::builds_and_runs_cross_module_scope_await_cancel ... ok
 ```
 

@@ -2,7 +2,7 @@
 
 An async runtime library for Saqima, modeled on Tokio's API shape.
 
-**Status: v0.30 runtime subset, not a full Tokio port.** Saqima implements
+**Status: v0.32 runtime subset, not a full Tokio port.** Saqima implements
 `async fn`, `await`, `spawn`, `cancel`, `yield_now`, a work-stealing executor
 and async drop in the language/runtime. This package adds a runtime facade,
 task handles, channels, synchronization primitives, timers and fixed-arity
@@ -108,9 +108,13 @@ working tree). See [`GAP.md`](GAP.md) for the Tokio feature comparison.
 | `tcp_listen(host, port)` / `TcpListener` | Nonblocking TCP listener; port 0 picks an ephemeral port |
 | `TcpListener::accept()` / `try_accept()` | Cooperative / polled accept |
 | `tcp_connect(host, port)` / `TcpStream` | Cooperative TCP connect |
+| `tcp_connect_timeout(host, port, ms)` | Cooperative TCP connect with timeout; invalid stream on timeout/error |
+| `TcpStream::read_line_timeout(ms)` | Cooperative line read; status 3 on timeout |
+| `TcpStream::write_line_timeout(line, ms)` | Cooperative line write; 1 success, 0 timeout, -1 error |
 | `TcpStream::read_line()` / `try_read_line()` | Cooperative / polled line read |
 | `TcpStream::write_line(line)` / `try_write_line(line)` | Cooperative / polled line write |
 | `tcp_accept(l)` / `tcp_read_line(s)` / `tcp_write_line(s, line)` | Free-function cross-module TCP helpers |
+| `tcp_read_line_timeout` / `tcp_write_line_timeout` | Cross-module read/write timeout helpers |
 | `udp_bind(host, port)` / `UdpSocket` | Nonblocking UDP socket; port 0 picks an ephemeral port |
 | `UdpSocket::recv_from()` / `try_recv_from()` | Cooperative / polled datagram receive |
 | `UdpSocket::send_to(host, port, line)` / `try_send_to(...)` | Cooperative / polled datagram send |
@@ -255,7 +259,7 @@ cache root.
 
 ## Tests
 
-The library has 117 tests. Representative output:
+The library has 124 tests. Representative output:
 
 ```text
 $ saq test libs/saqima-network/src/network.sqi --no-cache --jobs 1
@@ -315,6 +319,10 @@ test network::watch_i32_latest ... ok
 test network::watch_generic_i32 ... ok
 test network::tcp_loopback_line ... ok
 test network::tcp_try_accept_empty ... ok
+test network::tcp_connect_timeout_success ... ok
+test network::tcp_connect_timeout_invalid ... ok
+test network::tcp_read_line_timeout_expires ... ok
+test network::tcp_write_line_timeout_expires ... ok
 test network::udp_try_recv_empty ... ok
 test network::udp_loopback_line ... ok
 test network::udp_reply_line ... ok
@@ -332,12 +340,15 @@ test network::sync_bound_accepts_i32 ... ok
 test network::sync_bound_accepts_references ... ok
 test network::scope_joins_spawned_tasks ... ok
 test network::scope_await_joins_spawned_tasks ... ok
+test network::scope_await_if_match_for ... ok
 test network::scope_cancels_child_on_parent_cancel ... ok
+test network::scope_cancels_child_inside_if ... ok
+test network::scope_cancels_child_inside_for ... ok
 test network::scope_cancels_child_while_parent_suspended ... ok
 test network::select2_recv_i32_picks_ready ... ok
 test network::sleep_ms_waits ... ok
 ...
-test result: ok. 117 passed; 0 failed; 0 cached
+test result: ok. 124 passed; 0 failed; 0 cached
 ```
 
 The async tests are never result-cached by the runner; `--no-cache` makes that
@@ -354,6 +365,8 @@ test project::tests::builds_and_runs_cross_module_mutex_i32 ... ok
 test project::tests::builds_and_runs_cross_module_rwlock_semaphore ... ok
 test project::tests::builds_and_runs_cross_module_scope_join ... ok
 test project::tests::builds_and_runs_cross_module_scope_cancel ... ok
+test project::tests::builds_and_runs_cross_module_scope_branches ... ok
+test project::tests::builds_and_runs_cross_module_tcp_timeouts ... ok
 test project::tests::builds_and_runs_cross_module_scope_await_cancel ... ok
 ```
 
@@ -434,9 +447,12 @@ saq doc libs/saqima-network/src/network.sqi --html \
   expiry. It requires the result type to be Copy/plain-data.
 - `TcpListener` / `TcpStream` are opaque nonblocking socket handles. `accept`,
   `tcp_connect`, `read_line` and `write_line` yield while waiting; line payloads
-  are limited to a 4 KiB internal buffer (longer writes are truncated). The
-  returned `TcpLine.line` points into the stream's line buffer, so use it before
-  the next read or `free`. There is no connect/read timeout yet.
+  are limited to a 4 KiB internal buffer (longer writes are truncated).
+  `tcp_connect_timeout`, `read_line_timeout` and `write_line_timeout` poll the
+  wall clock cooperatively; DNS resolution is not covered by the connect
+  timeout. A timed-out write may leave the line queued and available for a later
+  flush. The returned `TcpLine.line` points into the stream's line buffer, so use
+  it before the next read or `free`.
 - `UdpSocket` is a nonblocking datagram socket. `send_to` / `recv_from` yield
   while waiting; payloads are line strings limited to a 4 KiB internal buffer.
   There is no UDP connect/read timeout yet.
@@ -485,7 +501,7 @@ This is not a drop-in Tokio replacement. Missing today:
 - macro `select!` / `join!` (fixed-arity helpers and generic `JoinSet<T>` exist);
 - general `select!` over non-i32 task results and arbitrary branch bodies;
 - general `select!` over non-i32 task results and arbitrary branch bodies;
-- raw byte-buffer TCP/UDP/Unix/file/process I/O, network timeouts and half-close;
+- raw byte-buffer TCP/UDP/Unix/file/process I/O, UDP/Unix timeouts and TCP half-close;
 - shell quoting, stderr capture, PTY and signal APIs for child processes;
 - `spawn_blocking`, task-local storage, tracing.
 - raw-pointer / fn-pointer `Sync` and precise `Send` reference rules.

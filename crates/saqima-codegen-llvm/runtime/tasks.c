@@ -43,6 +43,11 @@
 
 typedef struct saq_task saq_task;
 typedef struct saq_scope saq_scope;
+typedef struct saq_process_scope saq_process_scope;
+static __thread saq_process_scope *g_process_scope;
+static void saq_process_scope_retain(saq_process_scope *scope);
+static void saq_process_scope_release(saq_process_scope *scope);
+int32_t saq_process_cancel(uint64_t handle, int32_t grace_ms);
 
 struct saq_task {
     void *state;
@@ -57,6 +62,7 @@ struct saq_task {
     pthread_cond_t done_cond;
     saq_task *all_next;
     saq_scope *scopes;
+    saq_process_scope *process_scope;
 };
 
 typedef struct {
@@ -167,8 +173,11 @@ static void task_run_on_worker(saq_task *task) {
         return;
     }
     saq_task *previous = g_current_task;
+    saq_process_scope *previous_scope = g_process_scope;
     g_current_task = task;
+    g_process_scope = task->process_scope;
     int status = task->poll(task->state);
+    g_process_scope = previous_scope;
     g_current_task = previous;
     if (status == 1 || atomic_load(&task->cancel)) {
         task_finish(task);
@@ -292,6 +301,10 @@ void *saq_task_spawn(void *state, void *poll, void *result, void *destroy) {
     atomic_init(&task->done, 0);
     atomic_init(&task->destroyed, 0);
     atomic_init(&task->refs, 1);
+    task->process_scope = g_process_scope;
+    if (task->process_scope) {
+        saq_process_scope_retain(task->process_scope);
+    }
     pthread_mutex_lock(&g_all_lock);
     task->all_next = g_all_tasks;
     g_all_tasks = task;
@@ -350,6 +363,10 @@ static void task_release(saq_task *task) {
         return;
     }
     task_discard_scopes(task);
+    if (task->process_scope) {
+        saq_process_scope_release(task->process_scope);
+        task->process_scope = NULL;
+    }
     if (atomic_exchange(&task->destroyed, 1) == 0) {
         if (task->destroy) {
             task->destroy(task->state);
@@ -532,6 +549,7 @@ void saq_scope_end(void *handle) {
         free(entry);
         entry = next;
     }
+    scope->head = NULL;
     free(scope);
 }
 
@@ -2837,13 +2855,26 @@ typedef struct saq_process_scope_entry {
     struct saq_process_scope_entry *next;
 } saq_process_scope_entry;
 
-typedef struct saq_process_scope {
+struct saq_process_scope {
     saq_process_scope_entry *head;
     struct saq_process_scope *parent;
-} saq_process_scope;
+    atomic_int refs;
+    atomic_int closed;
+};
 
-static __thread saq_process_scope *g_process_scope = NULL;
 static void saq_process_scope_add(void *scope_handle, uint64_t handle);
+
+static void saq_process_scope_retain(saq_process_scope *scope) {
+    if (scope) {
+        atomic_fetch_add(&scope->refs, 1);
+    }
+}
+
+static void saq_process_scope_release(saq_process_scope *scope) {
+    if (scope && atomic_fetch_sub(&scope->refs, 1) == 1) {
+        free(scope);
+    }
+}
 
 typedef struct {
     pid_t pid;
@@ -3416,6 +3447,8 @@ void *saq_process_scope_begin(void) {
         abort();
     }
     scope->parent = g_process_scope;
+    atomic_init(&scope->refs, 1);
+    atomic_init(&scope->closed, 0);
     g_process_scope = scope;
     return scope;
 }
@@ -3424,6 +3457,10 @@ void saq_process_scope_add(void *scope_handle, uint64_t handle) {
     saq_process_scope *scope = (saq_process_scope *)scope_handle;
     saq_process *process = (saq_process *)(uintptr_t)handle;
     if (!scope || !process) {
+        return;
+    }
+    if (atomic_load(&scope->closed)) {
+        saq_process_cancel(handle, 50);
         return;
     }
     saq_process_scope_entry *entry = calloc(1, sizeof(*entry));
@@ -3441,6 +3478,10 @@ void saq_process_scope_end(void *scope_handle) {
     if (!scope) {
         return;
     }
+    if (atomic_load(&scope->closed)) {
+        return;
+    }
+    atomic_store(&scope->closed, 1);
     if (g_process_scope == scope) {
         g_process_scope = scope->parent;
     }
@@ -3463,7 +3504,8 @@ void saq_process_scope_end(void *scope_handle) {
         free(entry);
         entry = next;
     }
-    free(scope);
+    scope->head = NULL;
+    saq_process_scope_release(scope);
 }
 
 /* ------------------------------------------------------------------------- */

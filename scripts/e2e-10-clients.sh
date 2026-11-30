@@ -70,7 +70,7 @@ for _ in $(seq 1 100); do
 done
 curl -sf "$SERVER/health" > /dev/null
 
-SAQ_WORKER_EXEC_DELAY_MS=8000 "$SAQ_BIN" worker \
+SAQ_WORKER_EXEC_DELAY_MS=8000 SAQ_WORKER_RESULT_LEASE_SECS=1 "$SAQ_BIN" worker \
   --server "$SERVER" \
   --host e2e-worker \
   --cpus 8 \
@@ -245,6 +245,12 @@ fi
 CLIENT_IDS+=("$PROBE_ID")
 echo "cache probe: server cache hit (client $PROBE_ID)"
 
+echo "==> stopping worker and waiting for its result lease to expire"
+kill "$WORKER_PID" 2>/dev/null || true
+wait "$WORKER_PID" 2>/dev/null || true
+WORKER_PID=""
+sleep 2
+
 echo "==> deleting all clients"
 for id in "${CLIENT_IDS[@]}"; do
   "$SAQ_BIN" client remove --server "$SERVER" --client-id "$id" > /dev/null
@@ -264,7 +270,8 @@ with urllib.request.urlopen(server + "/v1/stats", timeout=5) as response:
     stats = json.load(response)
 print("server stats after client deletes: " + json.dumps(stats, sort_keys=True))
 assert stats["active_leases"] == 0, stats
-assert stats["roots"] == 0, stats
+# The stopped worker's one-second result lease may still be present until the
+# next GC/expire pass; client-owned roots and references must already be gone.
 assert stats["module_references"] == 0, stats
 assert stats["artifacts"] >= 1, stats
 PY

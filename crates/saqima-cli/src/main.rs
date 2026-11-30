@@ -2988,6 +2988,11 @@ fn run_worker(
         None => HttpGlobalManager::new(server),
     };
     let host = host.map(str::to_string).unwrap_or_else(detect_hostname);
+    let result_lease_secs = std::env::var("SAQ_WORKER_RESULT_LEASE_SECS")
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(600);
     let pressure = detect_pressure();
     let worker = manager.register_worker_with_identity(
         kind,
@@ -3102,9 +3107,11 @@ fn run_worker(
                     // Hold a short lease so an aggressive GC cannot reclaim the
                     // fresh result before the waiting client creates its own
                     // root that traverses these dependency edges.
-                    if let Err(error) =
-                        manager.add_lease(&worker.worker_id, &format!("binary:{hash}"), 600)
-                    {
+                    if let Err(error) = manager.add_lease(
+                        &worker.worker_id,
+                        &format!("binary:{hash}"),
+                        result_lease_secs,
+                    ) {
                         eprintln!("worker lease could not be created: {error}");
                     }
                     // Remember the exact source the worker consumed and link
