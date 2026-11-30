@@ -3286,6 +3286,9 @@ compiler_fingerprint
 - target triple, endianness, pointer width and CPU features must match;
 - runtime capabilities and dependencies must be available;
 - async operations need complete poll/cancel/destroy symbols;
+- effect operations need a stable symbol/convention and their runtime capability;
+- generic dictionary shims must match the host layout revision and use a stable
+  convention;
 - **different compiler fingerprints may share only stable symbols**. Any
   `SaqimaInternal` export across compilers is rejected.
 
@@ -3309,7 +3312,20 @@ crates/saqima-abi/fixtures/
   v1-internal.json        cross-compiler internal export
   v1-minor1-future.json   module ABI 1.1 against host 1.0
   v2-major.json           module ABI 2.0
+  v1-conformance.json     old-compiler async + effect + dictionary layout 1
+  v2-dictionary-layout.json  future dictionary layout 2
 ```
+
+The fixture matrix asserts expected admission for every stored version:
+
+| Fixture | Expected |
+|---|---|
+| `v1-stable` | compatible, cross-compiler |
+| `v1-internal` | rejected: internal export across compilers |
+| `v1-minor1-future` | rejected: module ABI minor newer than host |
+| `v2-major` | rejected: module ABI major mismatch |
+| `v1-conformance` | compatible: async/effect/dictionary contracts |
+| `v2-dictionary-layout` | rejected: dictionary layout 2 vs host 1 |
 
 A stored old artifact is checked against the current host:
 
@@ -3331,8 +3347,19 @@ host: compiler=saqc 0.1.0 (aarch64-apple-darwin) abi=1.0 interface=1.0
   runtime-capabilities: ok (all runtime capabilities are available)
   dependencies: ok (all dependencies are available)
   async-handle-abi: ok (poll/cancel/destroy symbols are complete)
+  effect-abi: ok (1 effect operation(s) are stable)
+  generic-dictionary-abi: ok (1 dictionary shim(s) match layout 1)
   stable-boundary: ok (cross-compiler artifact exports only stable symbols)
 compatibility: ok (cross-compiler: true)
+```
+
+A future dictionary layout is rejected instead of guessed:
+
+```text
+$ saq abi-check crates/saqima-abi/fixtures/v2-dictionary-layout.json
+...
+incompatible: generic dictionary layout 2 is incompatible with host layout 1
+Error: ABI compatibility check failed
 ```
 
 A major mismatch is rejected:
@@ -3411,6 +3438,58 @@ handle conformance across compiler versions, effect/generic dictionary ABI
 conformance, Windows target ABI and a full multi-version conformance matrix are
 still pending. Dependency ABI hashes are represented by dependency names in the
 descriptor rather than a populated digest map.
+
+### Conformance-matrix evidence
+
+```text
+$ cargo test -p saqima-abi --quiet
+running 15 tests
+...............
+test result: ok. 15 passed
+```
+
+Coverage:
+
+- `versioned_fixture_matrix_has_expected_outcomes`
+- `conformance_matrix_accepts_async_effect_and_dictionary_artifacts`
+- `conformance_matrix_rejects_future_and_incomplete_contracts`
+- `async_operations_need_a_complete_handle_protocol`
+- `cross_compiler_stable_fixture_is_accepted`
+- `cross_compiler_internal_exports_are_rejected`
+- `newer_minor_and_major_versions_are_rejected`
+
+The driver also emits the new records from source:
+
+- `abi_descriptor_records_effect_operations_and_generic_dictionaries` compiles
+  a trait/effect module, asserts `effect_operations` and
+  `generic_dictionaries`, and requires `effect-abi` and
+  `generic-dictionary-abi` checks to pass.
+- `check_produces_interface_and_abi` asserts the async/effect records for the
+  fallback module.
+
+```text
+$ cargo test -p saqima-driver --quiet abi_descriptor_records
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-driver --quiet check_produces_interface_and_abi
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-cli --quiet abi_check_cli_accepts_async
+running 1 test
+.
+test result: ok. 1 passed
+```
+
+`scripts/check.sh` runs `abi-check` on `v1-conformance.json` and requires both
+new rules to print `ok`, then requires `v2-dictionary-layout.json` to fail.
+
+Limitations: the matrix validates metadata/contracts, not a produced binary that
+implements the async/effect/dictionary symbols; Windows target ABI and
+per-architecture run conformance remain pending.
 
 ## 4al. Method-bearing disjoint trait impls
 

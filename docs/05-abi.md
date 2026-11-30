@@ -146,6 +146,41 @@ saq interface-check module.smi consumer.sqi [--json]
 `interface-check` typechecks the consumer against the decoded public
 functions/structs/enums. No private AST or producing compiler state is read.
 
+### Async, effect and generic-dictionary contracts
+
+The stable boundary records three contracts beyond ordinary exports:
+
+```text
+async_operations[]
+  operation, poll_symbol, cancel_symbol, destroy_symbol,
+  runtime_requirement, completion_ownership
+
+effect_operations[]
+  effect, operation, symbol, convention, params, ret, runtime_requirement
+
+generic_dictionaries[]
+  shim, trait_path, layout_version, convention, methods, constraints
+```
+
+- An async operation requires complete `poll`/`cancel`/`destroy` symbols and a
+  runtime capability the host provides. The state machine itself never crosses
+  the boundary.
+- An effect operation must use `c`/`saqima_stable` and carry its runtime
+  requirement (`effects`). Cross-compiler artifacts may not expose an
+  effect under `saqima_internal`.
+- A generic dictionary/shim has an explicit layout revision
+  (`GENERIC_DICTIONARY_LAYOUT_VERSION = 1`) and a stable shim symbol. The host
+  accepts only the layout revision it implements; a newer layout is rejected
+  rather than guessed. Cross-compiler artifacts may not use an internal
+  dictionary convention.
+
+The admission report exposes `async-handle-abi`, `effect-abi` and
+`generic-dictionary-abi` rules alongside version/target/runtime checks. A
+matrix test runs a versioned old-compiler fixture against the current host,
+newer-minor hosts and a same-compiler host, and rejects future layout,
+incomplete effect symbols, duplicate effect operations, internal dictionary
+conventions, duplicate shims and missing effect runtime capabilities.
+
 ### Interface hash
 
 ```text

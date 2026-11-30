@@ -23,8 +23,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use saqima_abi::{
-    AsyncOperationAbi, CallingConvention, ErrorContract, FunctionAbi, ModuleAbiDescriptor,
-    OwnershipContract, StableType, TargetInfo,
+    AsyncOperationAbi, CallingConvention, EffectOperationAbi, ErrorContract, FunctionAbi,
+    GenericDictionaryAbi, ModuleAbiDescriptor, OwnershipContract, StableType, TargetInfo,
+    GENERIC_DICTIONARY_LAYOUT_VERSION,
 };
 use saqima_build::{ActionKey, ActionKeyBuilder, ActionKind};
 use saqima_codegen_llvm::{
@@ -1435,8 +1436,72 @@ fn build_abi_descriptor(
                     });
                 }
             }
-            InterfaceItem::Effect { name, .. } => {
+            InterfaceItem::Effect { name, methods } => {
                 abi.effect_interfaces.push(name.clone());
+                for method in methods {
+                    let signature = method.trim().strip_prefix("fn ").unwrap_or(method.trim());
+                    let operation = signature
+                        .split('(')
+                        .next()
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    if operation.is_empty() {
+                        continue;
+                    }
+                    let params = signature
+                        .split_once('(')
+                        .and_then(|(_, rest)| rest.rsplit_once(')').map(|(params, _)| params))
+                        .map(|params| {
+                            split_top_level(params, ',')
+                                .into_iter()
+                                .filter(|param| !param.is_empty())
+                                .map(|_| StableType::OpaqueHandle)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    abi.effect_operations.push(EffectOperationAbi {
+                        effect: name.clone(),
+                        operation: operation.clone(),
+                        symbol: format!(
+                            "saq_effect_{}_{}_{}",
+                            interface.module.replace('.', "_"),
+                            name.to_lowercase(),
+                            operation
+                        ),
+                        convention: CallingConvention::SaqimaStable,
+                        params,
+                        ret: StableType::OpaqueHandle,
+                        runtime_requirement: "effects".to_string(),
+                    });
+                }
+            }
+            InterfaceItem::Trait {
+                name,
+                generics,
+                methods,
+                ..
+            } => {
+                abi.generic_dictionaries.push(GenericDictionaryAbi {
+                    shim: format!("saq_dict_{}_{}", interface.module.replace('.', "_"), name),
+                    trait_path: format!("{}::{}", interface.module, name),
+                    layout_version: GENERIC_DICTIONARY_LAYOUT_VERSION,
+                    convention: CallingConvention::SaqimaStable,
+                    methods: methods
+                        .iter()
+                        .filter_map(|method| {
+                            method
+                                .trim()
+                                .strip_prefix("fn ")
+                                .unwrap_or(method.trim())
+                                .split('(')
+                                .next()
+                                .map(|name| name.trim().to_string())
+                                .filter(|name| !name.is_empty())
+                        })
+                        .collect(),
+                    constraints: generics.clone(),
+                });
             }
             _ => {}
         }
@@ -1490,6 +1555,49 @@ mod tests {
     "#;
 
     #[test]
+    fn abi_descriptor_records_effect_operations_and_generic_dictionaries() {
+        use saqima_abi::{check_artifact_compatibility, AbiHost};
+
+        let source = r#"
+            module demo.boundary;
+            pub trait Show {
+                fn show(&self) -> i32;
+            }
+            pub effect Telemetry {
+                fn record(event: String) -> i32;
+            }
+            pub fn render<T: Show>(value: T) -> i32 {
+                value.show()
+            }
+        "#;
+        let compiler = Compiler::new();
+        let output = compiler.check_source(source, "boundary.sqi");
+        assert!(output.is_ok(), "{:?}", output.diagnostics);
+        let abi = output.abi.expect("abi descriptor");
+        assert_eq!(abi.effect_operations.len(), 1);
+        assert_eq!(abi.effect_operations[0].effect, "Telemetry");
+        assert_eq!(abi.effect_operations[0].operation, "record");
+        assert_eq!(abi.generic_dictionaries.len(), 1);
+        let dictionary = &abi.generic_dictionaries[0];
+        assert_eq!(dictionary.trait_path, "demo.boundary::Show");
+        assert_eq!(dictionary.layout_version, GENERIC_DICTIONARY_LAYOUT_VERSION);
+        assert_eq!(dictionary.methods, vec!["show".to_string()]);
+        assert!(dictionary.shim.starts_with("saq_dict_"));
+
+        let report = check_artifact_compatibility(&abi, &AbiHost::current());
+        assert!(report.compatible, "{:?}", report.errors);
+        for rule in ["effect-abi", "generic-dictionary-abi"] {
+            assert!(
+                report
+                    .checks
+                    .iter()
+                    .any(|check| check.rule == rule && check.passed),
+                "missing passed `{rule}`"
+            );
+        }
+    }
+
+    #[test]
     fn check_produces_interface_and_abi() {
         let compiler = Compiler::new();
         let output = compiler.check_source(SOURCE, "fallback");
@@ -1501,6 +1609,10 @@ mod tests {
         assert_eq!(abi.exports.len(), 2);
         assert_eq!(abi.async_operations.len(), 1);
         assert!(abi.effect_interfaces.contains(&"Network".to_string()));
+        assert_eq!(abi.effect_operations.len(), 1);
+        assert_eq!(abi.effect_operations[0].effect, "Network");
+        assert_eq!(abi.effect_operations[0].operation, "get");
+        assert!(!abi.effect_operations[0].symbol.is_empty());
         assert_eq!(abi.abi_version, MODULE_ABI_VERSION);
         assert_eq!(abi.abi_minor, 0);
         assert_eq!(abi.interface_format_version, INTERFACE_FORMAT_VERSION);

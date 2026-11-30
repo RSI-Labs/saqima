@@ -398,6 +398,24 @@ if cargo run --quiet -p saqima-cli -- abi-check /tmp/saqima-check-abi-bad.json \
   exit 1
 fi
 grep -q "module ABI version 2 is incompatible" /tmp/saqima-check-abi-bad.log
+python3 - <<'PY'
+import json
+manifest = json.load(open("/tmp/saqima-check-abi.json"))
+for name in ["v1-conformance", "v2-dictionary-layout"]:
+    artifact = json.load(open(f"crates/saqima-abi/fixtures/{name}.json"))
+    artifact["target"] = manifest["target"]
+    json.dump(artifact, open(f"/tmp/saqima-check-abi-{name}.json", "w"), indent=2)
+PY
+cargo run --quiet -p saqima-cli -- abi-check \
+  /tmp/saqima-check-abi-v1-conformance.json > /tmp/saqima-check-abi-conformance.log
+grep -q "effect-abi: ok" /tmp/saqima-check-abi-conformance.log
+grep -q "generic-dictionary-abi: ok" /tmp/saqima-check-abi-conformance.log
+if cargo run --quiet -p saqima-cli -- abi-check \
+  /tmp/saqima-check-abi-v2-dictionary-layout.json \
+  > /tmp/saqima-check-abi-future.log 2>&1; then
+  echo "future generic dictionary layout unexpectedly passed"
+  exit 1
+fi
 
 echo "==> cross-version .smi interface smoke test"
 cat > /tmp/saqima-check-iface-lib.sqi <<'EOF'

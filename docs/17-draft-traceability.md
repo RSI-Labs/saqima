@@ -75,7 +75,7 @@ Status values:
 
 | Spec part | Requirement | Where | Status |
 |---|---|---|---|
-| P1 | stable module ABI | docs/05, ADR-0003 | boundary designed and versioned; cross-version stable link/run, `.smi` gate, consumer type checking and trait/effect reconstruction implemented; full matrix pending |
+| P1 | stable module ABI | docs/05, ADR-0003 | boundary designed and versioned; cross-version stable link/run, `.smi` gate, consumer type checking, trait/effect reconstruction and an async/effect/generic-dictionary fixture matrix implemented; associated-type/impl records pending |
 | P2 | explicit dependencies | docs/04 | parser done; resolver planned |
 | P3 | parallel compilation | docs/03, 06, 24 | query DB, action cache, sandboxed remote worker execution, per-host quotas and opt-in live pressure done; preemption pending |
 | P4 | immutable interfaces | docs/05, crates/saqima-interface | done |
@@ -93,7 +93,7 @@ Status values:
 | Part VII | async/threads/tasks/processes | docs/04, 05, 10, 19 | async state machines, work-stealing pool, global shutdown, path-sensitive task/param/local/result async drop, recursive field/generic destructor glue and effectful tasks with thread-local handlers implemented; structured scopes and Send checking implemented; process model pending |
 | Part VIII | control flow/patterns/defer | docs/04, crates/saqima-parser | parser done; typeck planned |
 | Part IX | modules/packages | docs/04, 09, 22 | project multi-module builds, generic structs/enums/methods and receivers, trait bounds, enum struct payloads, imported bodies, private helper closure, manifest, resolver and registry done |
-| Part X | stable ABI | docs/05 | versioned descriptors, minor-range admission, cross-compiler fixtures, old-artifact link/run and `.smi` consumer trait/effect typechecking done; full conformance matrix and associated-type/impl metadata pending |
+| Part X | stable ABI | docs/05 | versioned descriptors, minor-range admission, cross-compiler fixtures, old-artifact link/run, async/effect/generic-dictionary contract matrix and `.smi` consumer trait/effect typechecking done; associated-type/impl metadata and Windows target conformance pending |
 | Part XI | compiler pipeline/LLVM | docs/03, 18, 23, crates/saqima-codegen-llvm | canonical IR v9, IR-native LLVM backend, DWARF/dSYM debug info, async debug mapping/pretty printers and persisted/distributed ThinLTO done; formal ABI pending |
 | Part XII | global artifact system | docs/06, 07, 24 | CAS/reference graph and persistent query DB done |
 | Part XIII | standard library | docs/10, crates/saqima-std | facade |

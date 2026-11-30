@@ -1,0 +1,45 @@
+{
+  "module": "demo.future",
+  "abi_version": 1,
+  "abi_minor": 0,
+  "interface_format_version": 1,
+  "interface_format_minor": 0,
+  "artifact_format_version": 1,
+  "language_edition": "2026",
+  "compiler_version": "0.0.9",
+  "runtime_abi_requirements": ["runtime-abi-v1", "effects"],
+  "target": {
+    "triple": "aarch64-apple-darwin",
+    "arch": "aarch64",
+    "os": "macos",
+    "cpu_features": [],
+    "endianness": "little",
+    "pointer_width": "bits64"
+  },
+  "compiler_fingerprint": "saqc 0.0.9 (aarch64-apple-darwin)",
+  "dependencies": [],
+  "exports": [],
+  "async_operations": [],
+  "effect_interfaces": ["Telemetry"],
+  "effect_operations": [
+    {
+      "effect": "Telemetry",
+      "operation": "record",
+      "symbol": "saq_effect_demo_future_telemetry_record",
+      "convention": "saqima_stable",
+      "params": ["opaque_handle"],
+      "ret": "opaque_handle",
+      "runtime_requirement": "effects"
+    }
+  ],
+  "generic_dictionaries": [
+    {
+      "shim": "saq_dict_demo_future_Show",
+      "trait_path": "demo.future::Show",
+      "layout_version": 2,
+      "convention": "saqima_stable",
+      "methods": ["show"],
+      "constraints": ["T"]
+    }
+  ]
+}

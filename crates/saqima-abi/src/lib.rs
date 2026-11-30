@@ -90,6 +90,36 @@ pub struct AsyncOperationAbi {
     pub completion_ownership: OwnershipContract,
 }
 
+/// Layout revision of compiler-generated generic trait dictionaries.
+pub const GENERIC_DICTIONARY_LAYOUT_VERSION: u32 = 1;
+
+fn default_generic_dictionary_layout_version() -> u32 {
+    GENERIC_DICTIONARY_LAYOUT_VERSION
+}
+
+/// One effect operation exported at the stable boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectOperationAbi {
+    pub effect: String,
+    pub operation: String,
+    pub symbol: String,
+    pub convention: CallingConvention,
+    pub params: Vec<StableType>,
+    pub ret: StableType,
+    pub runtime_requirement: String,
+}
+
+/// A generic trait dictionary/shim crossing the stable boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenericDictionaryAbi {
+    pub shim: String,
+    pub trait_path: String,
+    pub layout_version: u32,
+    pub convention: CallingConvention,
+    pub methods: Vec<String>,
+    pub constraints: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Endianness {
@@ -170,6 +200,10 @@ pub struct ModuleAbiDescriptor {
     pub exports: Vec<FunctionAbi>,
     pub async_operations: Vec<AsyncOperationAbi>,
     pub effect_interfaces: Vec<String>,
+    #[serde(default)]
+    pub effect_operations: Vec<EffectOperationAbi>,
+    #[serde(default)]
+    pub generic_dictionaries: Vec<GenericDictionaryAbi>,
 }
 
 fn default_language_edition() -> String {
@@ -202,6 +236,8 @@ impl ModuleAbiDescriptor {
             exports: Vec::new(),
             async_operations: Vec::new(),
             effect_interfaces: Vec::new(),
+            effect_operations: Vec::new(),
+            generic_dictionaries: Vec::new(),
         }
     }
 }
@@ -218,6 +254,9 @@ pub struct AbiHost {
     pub target: TargetInfo,
     pub runtime_capabilities: Vec<String>,
     pub available_dependencies: Vec<String>,
+    #[serde(default = "default_generic_dictionary_layout_version")]
+    pub generic_dictionary_layout_version: u32,
+
     pub compiler_fingerprint: String,
     pub compiler_version: String,
 }
@@ -234,6 +273,7 @@ impl AbiHost {
             language_editions: vec![LANGUAGE_EDITION.to_string()],
             runtime_capabilities: default_runtime_capabilities(),
             available_dependencies: Vec::new(),
+            generic_dictionary_layout_version: GENERIC_DICTIONARY_LAYOUT_VERSION,
             compiler_fingerprint: format!("saqc {} ({})", env!("CARGO_PKG_VERSION"), target.triple),
             compiler_version: env!("CARGO_PKG_VERSION").to_string(),
             target,
@@ -326,6 +366,18 @@ pub enum CompatibilityError {
     MissingDependency(String),
     #[error("artifact exports an async operation `{0}` without a stable poll/cancel/destroy ABI")]
     InvalidAsyncOperation(String),
+    #[error(
+        "effect operation `{effect}::{operation}` is incomplete or uses an unstable convention"
+    )]
+    InvalidEffectOperation { effect: String, operation: String },
+    #[error("effect operation `{effect}::{operation}` is declared more than once")]
+    DuplicateEffectOperation { effect: String, operation: String },
+    #[error("generic dictionary layout {artifact} is incompatible with host layout {host}")]
+    GenericDictionaryLayout { artifact: u32, host: u32 },
+    #[error("generic dictionary `{0}` is incomplete or uses an unstable convention")]
+    InvalidGenericDictionary(String),
+    #[error("generic dictionary `{0}` is declared more than once")]
+    DuplicateGenericDictionary(String),
     #[error(
         "artifact was built by a different compiler (`{artifact}` vs host `{host}`) and exports internal-ABI symbol `{symbol}`"
     )]
@@ -535,6 +587,14 @@ pub fn check_artifact_compatibility(
             missing_runtime.push(operation.runtime_requirement.clone());
         }
     }
+    for operation in &artifact.effect_operations {
+        if !host
+            .runtime_capabilities
+            .contains(&operation.runtime_requirement)
+        {
+            missing_runtime.push(operation.runtime_requirement.clone());
+        }
+    }
     report.check(
         "runtime-capabilities",
         missing_runtime.is_empty(),
@@ -587,6 +647,113 @@ pub fn check_artifact_compatibility(
     );
     for operation in invalid_async {
         report.fail(CompatibilityError::InvalidAsyncOperation(operation));
+    }
+
+    let mut invalid_effects = Vec::new();
+    let mut seen_effects = std::collections::BTreeSet::new();
+    let mut duplicate_effects = Vec::new();
+    for operation in &artifact.effect_operations {
+        let stable =
+            !report.cross_compiler || operation.convention != CallingConvention::SaqimaInternal;
+        if operation.symbol.is_empty()
+            || operation.effect.is_empty()
+            || operation.operation.is_empty()
+            || !stable
+        {
+            invalid_effects.push((operation.effect.clone(), operation.operation.clone()));
+        }
+        if !seen_effects.insert((operation.effect.clone(), operation.operation.clone())) {
+            duplicate_effects.push((operation.effect.clone(), operation.operation.clone()));
+        }
+    }
+    report.check(
+        "effect-abi",
+        invalid_effects.is_empty() && duplicate_effects.is_empty(),
+        if invalid_effects.is_empty() && duplicate_effects.is_empty() {
+            format!(
+                "{} effect operation(s) are stable",
+                artifact.effect_operations.len()
+            )
+        } else if !invalid_effects.is_empty() {
+            format!("incomplete operations {invalid_effects:?}")
+        } else {
+            format!("duplicate operations {duplicate_effects:?}")
+        },
+    );
+    for (effect, operation) in invalid_effects {
+        report.fail(CompatibilityError::InvalidEffectOperation { effect, operation });
+    }
+    for (effect, operation) in duplicate_effects {
+        report.fail(CompatibilityError::DuplicateEffectOperation { effect, operation });
+    }
+
+    let mut invalid_dictionaries = Vec::new();
+    let mut seen_dictionaries = std::collections::BTreeSet::new();
+    let mut duplicate_dictionaries = Vec::new();
+    for dictionary in &artifact.generic_dictionaries {
+        let stable =
+            !report.cross_compiler || dictionary.convention != CallingConvention::SaqimaInternal;
+        if dictionary.shim.is_empty()
+            || dictionary.trait_path.is_empty()
+            || dictionary.methods.is_empty()
+            || !stable
+        {
+            invalid_dictionaries.push(dictionary.shim.clone());
+        }
+        if !seen_dictionaries.insert(dictionary.shim.clone()) {
+            duplicate_dictionaries.push(dictionary.shim.clone());
+        }
+    }
+    let layouts_ok = artifact
+        .generic_dictionaries
+        .iter()
+        .all(|dictionary| dictionary.layout_version == host.generic_dictionary_layout_version);
+    report.check(
+        "generic-dictionary-abi",
+        layouts_ok && invalid_dictionaries.is_empty() && duplicate_dictionaries.is_empty(),
+        if !layouts_ok {
+            format!(
+                "artifact layouts {:?}, host {}",
+                artifact
+                    .generic_dictionaries
+                    .iter()
+                    .map(|dictionary| dictionary.layout_version)
+                    .collect::<Vec<_>>(),
+                host.generic_dictionary_layout_version
+            )
+        } else if !invalid_dictionaries.is_empty() {
+            format!("incomplete dictionaries {invalid_dictionaries:?}")
+        } else if !duplicate_dictionaries.is_empty() {
+            format!("duplicate dictionaries {duplicate_dictionaries:?}")
+        } else {
+            format!(
+                "{} dictionary shim(s) match layout {}",
+                artifact.generic_dictionaries.len(),
+                host.generic_dictionary_layout_version
+            )
+        },
+    );
+    let _ = layouts_ok;
+    if !layouts_ok {
+        let artifact_layouts: std::collections::BTreeSet<_> = artifact
+            .generic_dictionaries
+            .iter()
+            .map(|dictionary| dictionary.layout_version)
+            .collect();
+        for layout in artifact_layouts {
+            if layout != host.generic_dictionary_layout_version {
+                report.fail(CompatibilityError::GenericDictionaryLayout {
+                    artifact: layout,
+                    host: host.generic_dictionary_layout_version,
+                });
+            }
+        }
+    }
+    for shim in invalid_dictionaries {
+        report.fail(CompatibilityError::InvalidGenericDictionary(shim));
+    }
+    for shim in duplicate_dictionaries {
+        report.fail(CompatibilityError::DuplicateGenericDictionary(shim));
     }
 
     let internal_exports = if report.cross_compiler {
@@ -642,6 +809,7 @@ pub fn check_compatibility(
         target: host.clone(),
         runtime_capabilities: host_runtime_capabilities.to_vec(),
         available_dependencies: available_dependencies.to_vec(),
+        generic_dictionary_layout_version: GENERIC_DICTIONARY_LAYOUT_VERSION,
         compiler_fingerprint: artifact.compiler_fingerprint.clone(),
         compiler_version: artifact.compiler_version.clone(),
     };
@@ -906,6 +1074,151 @@ mod tests {
         assert!(report.errors.iter().any(|error| matches!(
             error,
             CompatibilityError::MissingRuntime(value) if value == "runtime-abi-v99"
+        )));
+    }
+
+    #[test]
+    fn versioned_fixture_matrix_has_expected_outcomes() {
+        let cases: [(&str, &str, bool); 6] = [
+            (
+                "v1-stable",
+                include_str!("../fixtures/v1-stable.json"),
+                true,
+            ),
+            (
+                "v1-internal",
+                include_str!("../fixtures/v1-internal.json"),
+                false,
+            ),
+            (
+                "v1-minor1-future",
+                include_str!("../fixtures/v1-minor1-future.json"),
+                false,
+            ),
+            ("v2-major", include_str!("../fixtures/v2-major.json"), false),
+            (
+                "v1-conformance",
+                include_str!("../fixtures/v1-conformance.json"),
+                true,
+            ),
+            (
+                "v2-dictionary-layout",
+                include_str!("../fixtures/v2-dictionary-layout.json"),
+                false,
+            ),
+        ];
+        for (name, text, expected) in cases {
+            let artifact = fixture(text);
+            let report = check_artifact_compatibility(&artifact, &current_host());
+            assert_eq!(report.compatible, expected, "{name}: {:?}", report.errors);
+        }
+    }
+
+    #[test]
+    fn conformance_matrix_accepts_async_effect_and_dictionary_artifacts() {
+        let artifact = fixture(include_str!("../fixtures/v1-conformance.json"));
+        assert_eq!(artifact.async_operations.len(), 1);
+        assert_eq!(artifact.effect_operations.len(), 1);
+        assert_eq!(artifact.generic_dictionaries.len(), 1);
+
+        let mut hosts = vec![("current", current_host())];
+        let mut newer = current_host();
+        newer.module_abi_minor += 1;
+        newer.interface_format_minor += 1;
+        newer.artifact_format_version += 1;
+        hosts.push(("newer-minors", newer));
+        let mut same_compiler = current_host();
+        same_compiler.compiler_fingerprint = artifact.compiler_fingerprint.clone();
+        hosts.push(("same-compiler", same_compiler));
+
+        for (name, host) in hosts {
+            let report = check_artifact_compatibility(&artifact, &host);
+            assert!(report.compatible, "{name}: {:?}", report.errors);
+            for rule in ["async-handle-abi", "effect-abi", "generic-dictionary-abi"] {
+                assert!(
+                    report
+                        .checks
+                        .iter()
+                        .any(|check| check.rule == rule && check.passed),
+                    "{name}: missing passed `{rule}`"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn conformance_matrix_rejects_future_and_incomplete_contracts() {
+        let future = fixture(include_str!("../fixtures/v2-dictionary-layout.json"));
+        let report = check_artifact_compatibility(&future, &current_host());
+        assert!(!report.compatible);
+        assert!(report.errors.iter().any(|error| matches!(
+            error,
+            CompatibilityError::GenericDictionaryLayout {
+                artifact: 2,
+                host: 1
+            }
+        )));
+
+        let mut host_without_effects = current_host();
+        host_without_effects
+            .runtime_capabilities
+            .retain(|capability| capability != "effects");
+        let artifact = fixture(include_str!("../fixtures/v1-conformance.json"));
+        let report = check_artifact_compatibility(&artifact, &host_without_effects);
+        assert!(report.errors.iter().any(|error| matches!(
+            error,
+            CompatibilityError::MissingRuntime(value) if value == "effects"
+        )));
+
+        let mut incomplete = fixture(include_str!("../fixtures/v1-conformance.json"));
+        incomplete.effect_operations[0].symbol.clear();
+        let report = check_artifact_compatibility(&incomplete, &current_host());
+        assert!(report
+            .errors
+            .iter()
+            .any(|error| matches!(error, CompatibilityError::InvalidEffectOperation { .. })));
+
+        let mut duplicate = fixture(include_str!("../fixtures/v1-conformance.json"));
+        duplicate
+            .effect_operations
+            .push(duplicate.effect_operations[0].clone());
+        let report = check_artifact_compatibility(&duplicate, &current_host());
+        assert!(report
+            .errors
+            .iter()
+            .any(|error| matches!(error, CompatibilityError::DuplicateEffectOperation { .. })));
+
+        let mut internal_dictionary = fixture(include_str!("../fixtures/v1-conformance.json"));
+        internal_dictionary.generic_dictionaries[0].convention = CallingConvention::SaqimaInternal;
+        let report = check_artifact_compatibility(&internal_dictionary, &current_host());
+        assert!(report
+            .errors
+            .iter()
+            .any(|error| matches!(error, CompatibilityError::InvalidGenericDictionary(_))));
+
+        let mut duplicate_dictionary = fixture(include_str!("../fixtures/v1-conformance.json"));
+        duplicate_dictionary
+            .generic_dictionaries
+            .push(duplicate_dictionary.generic_dictionaries[0].clone());
+        let report = check_artifact_compatibility(&duplicate_dictionary, &current_host());
+        assert!(report
+            .errors
+            .iter()
+            .any(|error| matches!(error, CompatibilityError::DuplicateGenericDictionary(_))));
+
+        let mut future_host = current_host();
+        future_host.generic_dictionary_layout_version = 2;
+        let report = check_artifact_compatibility(
+            &fixture(include_str!("../fixtures/v1-conformance.json")),
+            &future_host,
+        );
+        assert!(!report.compatible);
+        assert!(report.errors.iter().any(|error| matches!(
+            error,
+            CompatibilityError::GenericDictionaryLayout {
+                artifact: 1,
+                host: 2
+            }
         )));
     }
 

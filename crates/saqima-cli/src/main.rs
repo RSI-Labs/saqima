@@ -3920,6 +3920,30 @@ mod tests {
     }
 
     #[test]
+    fn abi_check_cli_accepts_async_effect_dictionary_fixture_and_rejects_future_layout() {
+        let directory = tempfile::tempdir().unwrap();
+        let fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../saqima-abi/fixtures");
+        let host_target = serde_json::to_value(saqima_abi::TargetInfo::host()).unwrap();
+        let mut paths = Vec::new();
+        for (name, expected_ok) in [
+            ("v1-conformance.json", true),
+            ("v2-dictionary-layout.json", false),
+        ] {
+            let mut artifact: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(fixtures.join(name)).unwrap()).unwrap();
+            artifact["target"] = host_target.clone();
+            let path = directory.path().join(name);
+            std::fs::write(&path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
+            paths.push((path, expected_ok));
+        }
+        for (path, expected_ok) in paths {
+            let result = run_abi_check(&path, &[], false);
+            assert_eq!(result.is_ok(), expected_ok, "{}", path.display());
+        }
+    }
+
+    #[test]
     fn package_signing_vendoring_and_cache_cli_roundtrip() {
         let directory = tempfile::tempdir().unwrap();
         let manifest = directory.path().join("saqima.toml");
