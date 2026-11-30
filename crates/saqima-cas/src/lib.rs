@@ -176,6 +176,32 @@ impl ContentAddressedStore {
             })
     }
 
+    /// Total bytes currently stored in the CAS.
+    pub fn total_size(&self) -> Result<u64> {
+        fn walk(directory: &Path, total: &mut u64) -> Result<()> {
+            let entries = fs::read_dir(directory).map_err(|source| CasError::Io {
+                path: directory.to_path_buf(),
+                source,
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(|source| CasError::Io {
+                    path: directory.to_path_buf(),
+                    source,
+                })?;
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, total)?;
+                } else if let Ok(metadata) = path.metadata() {
+                    *total = total.saturating_add(metadata.len());
+                }
+            }
+            Ok(())
+        }
+        let mut total = 0u64;
+        walk(&self.root.join("objects"), &mut total)?;
+        Ok(total)
+    }
+
     pub fn remove(&self, hash: &ContentHash) -> Result<bool> {
         let path = self.path_for(hash);
         match fs::remove_file(&path) {

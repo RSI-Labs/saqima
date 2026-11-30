@@ -186,6 +186,33 @@ ready -> trash -> purged
 - Purging deletes the DB row and the CAS object.
 - A pin can rescue an artifact from trash before purge.
 
+## Configuration
+
+`saq server --config server.toml` loads TOML values over the defaults; explicit
+CLI flags override the file. Example:
+
+```toml
+bind = "127.0.0.1:7878"
+db = ".saqima/manager.db"
+cas = ".saqima/cas"
+lease_ttl_secs = 3600
+gc_grace_secs = 86400
+worker_lease_ttl_secs = 60
+action_lease_ttl_secs = 60
+suspect_grace_secs = 300
+max_cache_bytes = 1073741824
+log_file = ".saqima/manager.log"
+max_log_bytes = 10485760
+```
+
+- `max_cache_bytes` makes `POST /v1/gc` purge trash until the CAS is within the
+  limit. If no reclaimable trash remains the GC report still returns; operators
+  can increase the limit or run repository GC.
+- `log_file` routes tracing output to a file; `max_log_bytes` rotates the live
+  file to `<name>.1` before the next write would exceed the limit.
+- `--no-enforce-pressure` lets CLI override a config file that enabled pressure
+  admission.
+
 ## Client package references
 
 Each client reports the packages it uses:

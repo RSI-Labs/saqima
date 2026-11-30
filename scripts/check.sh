@@ -481,6 +481,34 @@ cargo run --quiet -p saqima-cli -- package graph examples/saqima.toml \
 cargo run --quiet -p saqima-cli -- package graph examples/saqima.toml \
   --lockfile /tmp/saqima-check.lock --baseline /tmp/saqima-check.lock
 
+echo "==> server config file smoke test"
+rm -rf /tmp/saqima-check-config
+mkdir -p /tmp/saqima-check-config
+cat > /tmp/saqima-check-config/server.toml <<EOF
+bind = "127.0.0.1:18776"
+db = "/tmp/saqima-check-config/manager.db"
+cas = "/tmp/saqima-check-config/cas"
+suspect_grace_secs = 60
+max_cache_bytes = 1048576
+EOF
+./target/debug/saq server --config /tmp/saqima-check-config/server.toml \
+  > /tmp/saqima-check-config/server.log 2>&1 &
+CONFIG_PID=$!
+cleanup_config() {
+  kill "$CONFIG_PID" 2>/dev/null || true
+  wait "$CONFIG_PID" 2>/dev/null || true
+}
+trap cleanup_config EXIT
+for _ in $(seq 1 100); do
+  if curl -sf http://127.0.0.1:18776/health > /dev/null; then
+    break
+  fi
+  sleep 0.1
+done
+curl -sf http://127.0.0.1:18776/health > /dev/null
+cleanup_config
+trap - EXIT
+
 echo "==> worker scheduler and sandbox smoke test"
 rm -rf /tmp/saqima-check-sched
 mkdir -p /tmp/saqima-check-sched

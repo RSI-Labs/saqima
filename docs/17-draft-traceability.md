@@ -62,7 +62,7 @@ Status values:
 | L131 | delete client data when unreachable | docs/07, ADR-0006 | changed: lease + grace, never nuke on one failure |
 | L135 | database for clients/deps | docs/15, crates/saqima-db | done (SQLite) |
 | L137 | request handling + one compile per module | docs/07, crates/saqima-build/db | changed: ActionKey single-flight |
-| L139 | server config file | docs/08, 15 | partial (CLI flags) |
+| L139 | server server config file (implemented) | docs/08, 15 | partial (CLI flags) |
 | L141–143 | actions, workers, local/remote execution | docs/07, 20 | action queue, worker registry, resource-aware claim/lease/heartbeat/complete, sandboxed remote source build, blocked-action diagnostics, per-host quotas, opt-in live-pressure admission and priority ordering done; preemption and durable/authenticated callback delivery pending |
 | L145 | web UI | docs/11, 14 | read-only dashboard implemented; full UI P5 |
 | L147 | logging system | docs/12 | planned (structured logs) |
@@ -103,7 +103,7 @@ Status values:
 | Part XVII | diagnostics/LSP/agent interface | docs/03, 11, crates/saqima-lsp | diagnostics, JSON-RPC, formatting, lint quick fixes, definition/completion/rename, hover/signature help, semantic tokens, workspace index/references and cooperative mid-request cancellation done; completion resolve pending |
 | Part XVIII | runtime/platform | docs/10, crates/saqima-runtime | block_on done |
 | Part XIX | versioning | docs/05, crates/saqima-common | constants done |
-| Part XX | testing/conformance | docs/13 | 576 tests; full conformance suites planned |
+| Part XX | testing/conformance | docs/13 | 579 tests; full conformance suites planned |
 | Part XXI | example program | examples/hello.sqi | subset done |
 | Part XXII | roadmap | docs/14 | done |
 | Part XXIII | decisions/deferred | docs/16 | done |

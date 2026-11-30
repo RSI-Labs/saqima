@@ -45,6 +45,90 @@ pub struct ServerConfig {
     pub enforce_pressure: bool,
     /// Grace after a client becomes suspect before its references are released.
     pub suspect_grace_secs: i64,
+    /// Maximum CAS bytes; GC purges trash until the limit holds.
+    pub max_cache_bytes: Option<u64>,
+    /// Optional manager log file.
+    pub log_file: Option<PathBuf>,
+    /// Rotate the log when it exceeds this many bytes.
+    pub max_log_bytes: Option<u64>,
+}
+
+/// Optional values loaded from a TOML server configuration file.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct ServerConfigFile {
+    pub bind: Option<String>,
+    pub db: Option<PathBuf>,
+    pub cas: Option<PathBuf>,
+    pub lease_ttl_secs: Option<i64>,
+    pub gc_grace_secs: Option<i64>,
+    pub default_root_ttl_secs: Option<i64>,
+    pub worker_lease_ttl_secs: Option<i64>,
+    pub action_lease_ttl_secs: Option<i64>,
+    pub worker_token: Option<String>,
+    pub max_actions_per_host: Option<u32>,
+    pub enforce_pressure: Option<bool>,
+    pub suspect_grace_secs: Option<i64>,
+    pub max_cache_bytes: Option<u64>,
+    pub log_file: Option<PathBuf>,
+    pub max_log_bytes: Option<u64>,
+}
+
+impl ServerConfig {
+    /// Load a TOML config file and apply it over the defaults.
+    pub fn from_file(path: impl AsRef<std::path::Path>) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(path.as_ref())?;
+        let file: ServerConfigFile = toml::from_str(&text)?;
+        Ok(Self::default().with_file(&file))
+    }
+
+    pub fn with_file(mut self, file: &ServerConfigFile) -> Self {
+        if let Some(value) = &file.bind {
+            self.bind = value.clone();
+        }
+        if let Some(value) = &file.db {
+            self.db_path = value.clone();
+        }
+        if let Some(value) = &file.cas {
+            self.cas_root = value.clone();
+        }
+        if let Some(value) = file.lease_ttl_secs {
+            self.lease_ttl_secs = value;
+        }
+        if let Some(value) = file.gc_grace_secs {
+            self.gc_grace_secs = value;
+        }
+        if let Some(value) = file.default_root_ttl_secs {
+            self.default_root_ttl_secs = value;
+        }
+        if let Some(value) = file.worker_lease_ttl_secs {
+            self.worker_lease_ttl_secs = value;
+        }
+        if let Some(value) = file.action_lease_ttl_secs {
+            self.action_lease_ttl_secs = value;
+        }
+        if let Some(value) = &file.worker_token {
+            self.worker_token = Some(value.clone());
+        }
+        if let Some(value) = file.max_actions_per_host {
+            self.max_actions_per_host = Some(value);
+        }
+        if let Some(value) = file.enforce_pressure {
+            self.enforce_pressure = value;
+        }
+        if let Some(value) = file.suspect_grace_secs {
+            self.suspect_grace_secs = value;
+        }
+        if let Some(value) = file.max_cache_bytes {
+            self.max_cache_bytes = Some(value);
+        }
+        if let Some(value) = &file.log_file {
+            self.log_file = Some(value.clone());
+        }
+        if let Some(value) = file.max_log_bytes {
+            self.max_log_bytes = Some(value);
+        }
+        self
+    }
 }
 
 impl Default for ServerConfig {
@@ -62,6 +146,9 @@ impl Default for ServerConfig {
             max_actions_per_host: None,
             enforce_pressure: false,
             suspect_grace_secs: 300,
+            max_cache_bytes: None,
+            log_file: None,
+            max_log_bytes: None,
         }
     }
 }
@@ -1357,6 +1444,29 @@ async fn run_gc(
             report.purged = purge.purged;
             report.reclaimed_bytes = purge.reclaimed_bytes;
         }
+        if request.apply {
+            if let Some(max_cache_bytes) = state.config.max_cache_bytes.filter(|max| *max > 0) {
+                loop {
+                    let total = state.cas.total_size()?;
+                    if total <= max_cache_bytes {
+                        break;
+                    }
+                    let trash = db.trash_artifacts(now, 0)?;
+                    if trash.is_empty() {
+                        break;
+                    }
+                    for artifact in &trash {
+                        if let Ok(hash) = ContentHash::from_hex(&artifact.content_hash) {
+                            let _ = state.cas.remove(&hash);
+                        }
+                    }
+                    let purge = db.purge_trash(now, 0)?;
+                    report.purged += purge.purged;
+                    report.reclaimed_bytes =
+                        report.reclaimed_bytes.saturating_add(purge.reclaimed_bytes);
+                }
+            }
+        }
         (report, purged_objects)
     };
 
@@ -1401,6 +1511,9 @@ mod tests {
             max_actions_per_host: None,
             enforce_pressure: false,
             suspect_grace_secs: 300,
+            max_cache_bytes: None,
+            log_file: None,
+            max_log_bytes: None,
         };
         let state = AppState::new(config).unwrap();
         (dir, state)
@@ -1426,6 +1539,86 @@ mod tests {
     async fn body_json<T: for<'de> Deserialize<'de>>(response: Response) -> T {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn config_file_applies_values_and_cli_can_override() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("server.toml");
+        std::fs::write(
+            &path,
+            r#"
+            bind = "127.0.0.1:9999"
+            db = "/tmp/from-file.db"
+            cas = "/tmp/from-file-cas"
+            lease_ttl_secs = 11
+            max_cache_bytes = 4096
+            max_log_bytes = 2048
+            log_file = "/tmp/saqima.log"
+            suspect_grace_secs = 42
+            "#,
+        )
+        .unwrap();
+        let config = ServerConfig::from_file(&path).unwrap();
+        assert_eq!(config.bind, "127.0.0.1:9999");
+        assert_eq!(config.gc_grace_secs, 86_400);
+        assert_eq!(config.lease_ttl_secs, 11);
+        assert_eq!(config.max_cache_bytes, Some(4096));
+        assert_eq!(config.max_log_bytes, Some(2048));
+        assert_eq!(config.suspect_grace_secs, 42);
+
+        let overridden = config.with_file(&ServerConfigFile {
+            bind: Some("127.0.0.1:7777".to_string()),
+            ..ServerConfigFile::default()
+        });
+        assert_eq!(overridden.bind, "127.0.0.1:7777");
+        assert_eq!(overridden.lease_ttl_secs, 11);
+        let file: ServerConfigFile = toml::from_str("unknown = 1").unwrap_or_default();
+        assert!(file.bind.is_none());
+        assert!(ServerConfig::from_file(directory.path().join("missing.toml")).is_err());
+    }
+
+    #[tokio::test]
+    async fn gc_enforces_max_cache_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = ServerConfig {
+            db_path: directory.path().join("manager.db"),
+            cas_root: directory.path().join("cas"),
+            gc_grace_secs: 0,
+            ..ServerConfig::default()
+        };
+        config.max_cache_bytes = Some(10);
+        let state = AppState::new(config).unwrap();
+        let app = router(state.clone());
+        for bytes in [b"12345678".as_slice(), b"abcdefgh".as_slice()] {
+            let hash = ContentHash::new(hash_bytes(bytes));
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri(format!("/v1/artifacts/{hash}?kind=object"))
+                        .body(Body::from(bytes))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED);
+        }
+        assert!(state.cas.total_size().unwrap() > 10);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/gc")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"apply":true,"purge_trash":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(state.cas.total_size().unwrap() <= 10);
     }
 
     #[tokio::test]

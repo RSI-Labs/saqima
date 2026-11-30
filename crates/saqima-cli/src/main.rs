@@ -299,16 +299,19 @@ enum Command {
     },
     /// Run the Global Manager server.
     Server {
-        #[arg(long, default_value = "127.0.0.1:7878")]
-        bind: String,
-        #[arg(long, default_value = ".saqima/manager.db")]
-        db: PathBuf,
-        #[arg(long, default_value = ".saqima/cas")]
-        cas: PathBuf,
-        #[arg(long, default_value_t = 3600)]
-        lease_ttl: i64,
-        #[arg(long, default_value_t = 86400)]
-        gc_grace: i64,
+        /// TOML configuration file; explicit CLI flags override it.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        bind: Option<String>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        cas: Option<PathBuf>,
+        #[arg(long)]
+        lease_ttl: Option<i64>,
+        #[arg(long)]
+        gc_grace: Option<i64>,
         /// Bearer token required from worker control-plane requests.
         #[arg(long, env = "SAQIMA_WORKER_TOKEN")]
         worker_token: Option<String>,
@@ -318,9 +321,21 @@ enum Command {
         /// Let live load/memory pressure block worker claims.
         #[arg(long)]
         enforce_pressure: bool,
+        /// Disable pressure admission even if the config file enables it.
+        #[arg(long)]
+        no_enforce_pressure: bool,
         /// Grace before suspect clients lose their references.
-        #[arg(long, default_value_t = 300)]
-        suspect_grace: i64,
+        #[arg(long)]
+        suspect_grace: Option<i64>,
+        /// Maximum CAS bytes; GC purges trash until the limit holds.
+        #[arg(long)]
+        max_cache_bytes: Option<u64>,
+        /// Write manager logs to this file.
+        #[arg(long)]
+        log_file: Option<PathBuf>,
+        /// Rotate the log file when it exceeds this many bytes.
+        #[arg(long)]
+        max_log_bytes: Option<u64>,
     },
     /// Register as a remote compiling worker and execute claimed actions.
     Worker {
@@ -901,6 +916,7 @@ async fn main() -> Result<()> {
         Command::Cache { command, root } => run_cache(command, &root),
         Command::Query { command, db } => run_query(command, &db),
         Command::Server {
+            config: config_file,
             bind,
             db,
             cas,
@@ -909,21 +925,57 @@ async fn main() -> Result<()> {
             worker_token,
             max_actions_per_host,
             enforce_pressure,
+            no_enforce_pressure,
             suspect_grace,
+            max_cache_bytes,
+            log_file,
+            max_log_bytes,
         } => {
-            init_tracing();
-            let config = ServerConfig {
-                bind,
-                db_path: db,
-                cas_root: cas,
-                lease_ttl_secs: lease_ttl,
-                gc_grace_secs: gc_grace,
-                worker_token,
-                max_actions_per_host,
-                enforce_pressure,
-                suspect_grace_secs: suspect_grace,
-                ..ServerConfig::default()
+            let mut config = match config_file {
+                Some(path) => ServerConfig::from_file(&path)
+                    .with_context(|| format!("reading {}", path.display()))?,
+                None => ServerConfig::default(),
             };
+            if let Some(value) = bind {
+                config.bind = value;
+            }
+            if let Some(value) = db {
+                config.db_path = value;
+            }
+            if let Some(value) = cas {
+                config.cas_root = value;
+            }
+            if let Some(value) = lease_ttl {
+                config.lease_ttl_secs = value;
+            }
+            if let Some(value) = gc_grace {
+                config.gc_grace_secs = value;
+            }
+            if let Some(value) = worker_token {
+                config.worker_token = Some(value);
+            }
+            if let Some(value) = max_actions_per_host {
+                config.max_actions_per_host = Some(value);
+            }
+            if enforce_pressure {
+                config.enforce_pressure = true;
+            }
+            if no_enforce_pressure {
+                config.enforce_pressure = false;
+            }
+            if let Some(value) = suspect_grace {
+                config.suspect_grace_secs = value;
+            }
+            if let Some(value) = max_cache_bytes {
+                config.max_cache_bytes = Some(value);
+            }
+            if let Some(value) = log_file {
+                config.log_file = Some(value);
+            }
+            if let Some(value) = max_log_bytes {
+                config.max_log_bytes = Some(value);
+            }
+            init_server_tracing(config.log_file.as_deref(), config.max_log_bytes);
             saqima_server::run(config).await
         }
         Command::Worker {
@@ -3554,13 +3606,98 @@ fn run_action_key(path: &PathBuf, action: ActionArg, optimization: &str) -> Resu
     Ok(())
 }
 
+fn env_filter() -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "saqima_server=info,saq=info".into())
+}
+
 fn init_tracing() {
     let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "saqima_server=info,saq=info".into()),
-        )
+        .with_env_filter(env_filter())
         .try_init();
+}
+
+fn init_server_tracing(log_file: Option<&std::path::Path>, max_log_bytes: Option<u64>) {
+    let Some(path) = log_file else {
+        init_tracing();
+        return;
+    };
+    let path = path.to_path_buf();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let writer_path = path.clone();
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(env_filter())
+        .with_ansi(false)
+        .with_writer(move || RotatingWriter::new(&writer_path, max_log_bytes))
+        .try_init();
+}
+
+struct RotatingWriter {
+    path: std::path::PathBuf,
+    file: Option<std::fs::File>,
+    max: Option<u64>,
+}
+
+impl RotatingWriter {
+    fn new(path: &std::path::Path, max: Option<u64>) -> Self {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap_or_else(|_| std::fs::File::create(path).expect("create log file"));
+        Self {
+            path: path.to_path_buf(),
+            file: Some(file),
+            max,
+        }
+    }
+
+    fn rotate(&mut self) -> std::io::Result<()> {
+        let name = self
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("saqima.log");
+        let rotated = self.path.with_file_name(format!("{name}.1"));
+        self.file.take();
+        std::fs::rename(&self.path, &rotated)?;
+        self.file = Some(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)?,
+        );
+        Ok(())
+    }
+}
+
+impl std::io::Write for RotatingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(max) = self.max.filter(|max| *max > 0) {
+            let len = self
+                .file
+                .as_ref()
+                .and_then(|file| file.metadata().ok())
+                .map(|metadata| metadata.len())
+                .unwrap_or(0);
+            if len > 0 && len.saturating_add(buf.len() as u64) > max {
+                self.rotate()?;
+            }
+        }
+        match self.file.as_mut() {
+            Some(file) => std::io::Write::write(file, buf),
+            None => Err(std::io::Error::other("log file is not open")),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self.file.as_mut() {
+            Some(file) => std::io::Write::flush(file),
+            None => Ok(()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3823,6 +3960,19 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
         let _ = manifest;
+    }
+
+    #[test]
+    fn rotating_log_writer_rotates_at_the_configured_size() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("server.log");
+        let mut writer = RotatingWriter::new(&path, Some(10));
+        std::io::Write::write_all(&mut writer, b"12345678").unwrap();
+        std::io::Write::write_all(&mut writer, b"abcdefgh").unwrap();
+        std::io::Write::flush(&mut writer).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"abcdefgh");
+        let rotated = directory.path().join("server.log.1");
+        assert_eq!(std::fs::read(&rotated).unwrap(), b"12345678");
     }
 
     #[test]

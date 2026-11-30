@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 576
+total tests: 579
 ```
 
 Coverage includes:
@@ -3650,7 +3650,7 @@ running 2 tests
 test result: ok. 2 passed
 
 $ cargo test --workspace --quiet
-tests=576
+tests=579
 ```
 
 `old-trait-lib.smi.json` (producer `0.0.9`) declares `Point`, trait `Show`
@@ -4098,6 +4098,45 @@ Limitations: callbacks are unsigned, best-effort and process-local; there is no
 durable retry queue, dead-letter store, authentication header or per-client
 callback secret yet.
 
+## 4au. Server configuration file and size limits
+
+`server.toml` values are loaded over defaults; explicit CLI flags override them.
+`--max-cache-bytes` makes `POST /v1/gc` purge trash until the CAS fits.
+`--log-file` + `--max-log-bytes` rotate the manager log to `<name>.1`.
+
+### Evidence
+
+```text
+$ cargo test -p saqima-server --quiet config_file_applies
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-server --quiet gc_enforces
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-cli --quiet rotating_log
+running 1 test
+.
+test result: ok. 1 passed
+```
+
+`gc_enforces_max_cache_bytes` uploads two objects, sets a smaller limit, runs
+`{"apply":true,"purge_trash":false}` and asserts `cas.total_size() <=` the
+limit. `rotating_log_writer_rotates_at_the_configured_size` writes past the
+limit and verifies the old file moved to `server.log.1` and the live file holds
+only the last write.
+
+`scripts/check.sh` starts a manager from a config file, checks `/health`, then
+stops it.
+
+Limitations: config-file values are only loaded at startup; cache enforcement
+runs only during GC, not after every upload; log rotation replaces a single
+`.1` file (no numbered history/compression), and stdout logging has no size
+limit.
+
 ## 5. Global Manager end-to-end
 
 Server started with:
@@ -4201,7 +4240,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 27 workspace crates
-~59,200 lines of Rust
+~59,600 lines of Rust
 ```
 
 ## 7. What this does not prove
