@@ -536,7 +536,7 @@ mod tests {
         "#;
         let report = run_source(source, "tests.sqi", &options(None)).unwrap();
         assert_eq!(report.failed, 1);
-        assert_eq!(report.outcomes[0].exit_code, Some(1));
+        assert_eq!(report.outcomes[0].exit_code, Some(101));
     }
 
     #[test]

@@ -7724,8 +7724,15 @@ entry:
                     value.operand
                 ));
                 self.out.push_str(&format!("{fail_label}:\n"));
-                self.out
-                    .push_str("  call void @exit(i32 1)\n  unreachable\n");
+                let message = self.string_literal("assertion failed");
+                let symbol = if self.options.panic_abort {
+                    "saq_panic_abort"
+                } else {
+                    "saq_panic"
+                };
+                self.out.push_str(&format!(
+                    "  call void @{symbol}(ptr {message})\n  unreachable\n"
+                ));
                 self.out.push_str(&format!("{ok_label}:\n"));
                 self.terminated = false;
                 Ok(Value::unit())
@@ -7749,11 +7756,14 @@ entry:
                 ));
                 self.out.push_str(&format!("{fail_label}:\n"));
                 let message = self.string_literal("assertion failed");
+                let symbol = if self.options.panic_abort {
+                    "saq_panic_abort"
+                } else {
+                    "saq_panic"
+                };
                 self.out.push_str(&format!(
-                    "  call i32 (ptr, ...) @printf(ptr @.fmt_str_nl, ptr {message})\n"
+                    "  call void @{symbol}(ptr {message})\n  unreachable\n"
                 ));
-                self.out
-                    .push_str("  call void @exit(i32 1)\n  unreachable\n");
                 self.out.push_str(&format!("{ok_label}:\n"));
                 self.terminated = false;
                 Ok(Value::unit())
@@ -11479,8 +11489,38 @@ fn main() -> i32 {
             run("module demo; fn main() -> i32 { assert(1 == 1); assert_eq_i32(42, 42); 42 }");
         assert_eq!(code, 42);
 
-        let (code, _) = run("module demo; fn main() -> i32 { assert(1 == 2); 42 }");
-        assert_eq!(code, 1);
+        let (status, stderr) = run_with_stderr(
+            "module demo; fn main() -> i32 { assert(1 == 2); 42 }",
+            &options(),
+        );
+        assert_eq!(status.code(), Some(101));
+        assert!(stderr.contains("assertion failed"), "{stderr}");
+
+        let (status, stderr) = run_with_stderr(
+            "module demo; fn main() -> i32 { assert_eq_i32(1, 2); 42 }",
+            &options(),
+        );
+        assert_eq!(status.code(), Some(101));
+        assert!(stderr.contains("assertion failed"), "{stderr}");
+
+        let mut abort_assert = options();
+        abort_assert.panic_abort = true;
+        let (status, _) = run_with_stderr(
+            "module demo; fn main() -> i32 { assert(false); 42 }",
+            &abort_assert,
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(status.signal(), Some(6));
+        }
+
+        let (status, stderr) = run_with_stderr(
+            "module demo; async fn child() -> i32 { assert(false); 42 } async fn main() -> i32 { let t = spawn(child()); let _ = await t; 42 }",
+            &options(),
+        );
+        assert_eq!(status.code(), Some(101));
+        assert!(stderr.contains("assertion failed"), "{stderr}");
 
         let (status, stderr) = run_with_stderr(
             "module demo; fn main() -> i32 { panic(\"boom\"); 42 }",

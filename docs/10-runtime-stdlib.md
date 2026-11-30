@@ -281,7 +281,8 @@ process-global, not per-task or per-arena.
 
 Runtime handlers use `setjmp`/`longjmp`; async main is driven through a guarded
 poll loop and worker tasks are polled through a guarded `task_poll`.
-Assertions still use their existing `exit(1)` path.
+`assert` and `assert_eq_i32` call the same panic path with `assertion failed`,
+so they exit 101 in unwind mode and abort in abort mode.
 
 ## Reactor and timer
 
@@ -292,8 +293,10 @@ Assertions still use their existing `exit(1)` path.
   readiness/remaining/free and counters) plus a timer thread. The network
   module's `Timer::wait`, `sleep_ns`/`sleep_ms` and task timeouts park the
   current task and are woken by the timer thread. TCP/UDP/Unix and mpsc timeout
-  waits additionally park on a poll(2) reactor and are woken by fd readiness or
-  a channel wake pipe; normal non-timeout receives still poll cooperatively.
+  waits and normal line/byte/accept/connect/channel receives additionally park on
+  a poll(2) reactor and are woken by fd readiness or a channel wake pipe. File
+  and child stdio line/byte waits use the same reactor; non-I/O combinator loops
+  still poll cooperatively.
 - `timer_sleep_ms(millis)` is a clamped blocking millisecond primitive for
   coarse deadlines and FFI edges, separate from the cooperative queue.
 - Wrappers: `TcpStream::wait_readable/wait_writable`,

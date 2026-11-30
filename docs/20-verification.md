@@ -5247,8 +5247,11 @@ The test covers: normal assert/no panic, sync unwind exit 101, sync abort
 SIGABRT, async-main panic exit 101, and a panic inside a spawned worker task
 propagating to exit 101.
 
-Limitations: assertions retain `exit(1)` rather than entering the panic
-strategy; unwinding is implemented with `setjmp`/`longjmp` at process/task
+Assertions use the same strategy: `assert`/`assert_eq_i32` call `saq_panic`
+or `saq_panic_abort` with `assertion failed`. The test also covers an
+assertion failing inside a spawned task and propagating to exit 101.
+
+Limitations: unwinding is implemented with `setjmp`/`longjmp` at process/task
 boundaries, not a resumable language-level `catch`.
 
 ## 4bj. Allocator interface: modes, tracking, failure injection and arenas
