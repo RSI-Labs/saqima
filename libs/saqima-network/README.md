@@ -2,7 +2,7 @@
 
 An async runtime library for Saqima, modeled on Tokio's API shape.
 
-**Status: v0.32 runtime subset, not a full Tokio port.** Saqima implements
+**Status: v0.34 runtime subset, not a full Tokio port.** Saqima implements
 `async fn`, `await`, `spawn`, `cancel`, `yield_now`, a work-stealing executor
 and async drop in the language/runtime. This package adds a runtime facade,
 task handles, channels, synchronization primitives, timers and fixed-arity
@@ -39,6 +39,9 @@ working tree). See [`GAP.md`](GAP.md) for the Tokio feature comparison.
 | `Runtime::workers()` / `pending()` / `dropped()` | Executor counters |
 | `Runtime::shutdown()` | Stop executor, cancel/join tasks, destroy states |
 | `stats() -> Stats` | Read `workers`, `pending`, `dropped` at once |
+| `byte_buf(capacity)` / `ByteBuf` | Reusable growable byte buffer for raw payloads |
+| `byte_buf_from_string(s)` | Create a byte buffer containing a string's bytes |
+| `ByteBuf::push` / `get` / `set` / `resize` / `reserve` / `clear` | Build, inspect and reuse buffer storage |
 | `task_yield()` | Yield once to the executor |
 | `now_ns()` / `sleep_ns(n)` / `sleep_ms(n)` | Polling wall-clock timer |
 | `sleep_ticks(n)` | Yield `n` times |
@@ -113,11 +116,21 @@ working tree). See [`GAP.md`](GAP.md) for the Tokio feature comparison.
 | `TcpStream::write_line_timeout(line, ms)` | Cooperative line write; 1 success, 0 timeout, -1 error |
 | `TcpStream::read_line()` / `try_read_line()` | Cooperative / polled line read |
 | `TcpStream::write_line(line)` / `try_write_line(line)` | Cooperative / polled line write |
+| `TcpStream::read_bytes_into(&ByteBuf)` / `try_read_bytes(&ByteBuf)` | Raw byte read; async result is count, 0 EOF or -1 error |
+| `TcpStream::write_bytes(&ByteBuf)` / `try_write_bytes(&ByteBuf)` | Raw byte write; async result is success/failure |
+| `TcpStream::shutdown_write()` | TCP half-close (`SHUT_WR`) while keeping reads open |
 | `tcp_accept(l)` / `tcp_read_line(s)` / `tcp_write_line(s, line)` | Free-function cross-module TCP helpers |
 | `tcp_read_line_timeout` / `tcp_write_line_timeout` | Cross-module read/write timeout helpers |
+| `tcp_read_bytes` / `tcp_write_bytes` / `tcp_shutdown_write` | Cross-module raw TCP byte helpers |
 | `udp_bind(host, port)` / `UdpSocket` | Nonblocking UDP socket; port 0 picks an ephemeral port |
 | `UdpSocket::recv_from()` / `try_recv_from()` | Cooperative / polled datagram receive |
 | `UdpSocket::send_to(host, port, line)` / `try_send_to(...)` | Cooperative / polled datagram send |
+| `UdpSocket::recv_from_timeout(ms)` | Cooperative datagram receive; status 3 on timeout |
+| `UdpSocket::send_to_timeout(host, port, line, ms)` | Cooperative datagram send; 1 success, 0 timeout, -1 error |
+| `udp_recv_from_timeout` / `udp_send_to_timeout` | Cross-module UDP timeout helpers |
+| `UdpSocket::recv_from_bytes(&ByteBuf)` / `try_recv_from_bytes(&ByteBuf)` | Raw datagram receive; async result is length or -1 error |
+| `UdpSocket::send_bytes_to(host, port, &ByteBuf)` / `try_send_bytes_to(...)` | Raw datagram send; async result is success/failure |
+| `udp_recv_bytes` / `udp_send_bytes` | Cross-module raw UDP byte helpers |
 | `UdpPacket` | Datagram payload, peer host/port, status |
 | `open_file(path, mode)` / `File` | Line-oriented async file handle (`r`, `w`, `a`) |
 | `File::read_line()` / `try_read_line()` | Cooperative / polled line read |
@@ -127,10 +140,20 @@ working tree). See [`GAP.md`](GAP.md) for the Tokio feature comparison.
 | `unix_listen(path)` / `UnixListener` | Nonblocking Unix-domain listener |
 | `UnixListener::accept()` / `try_accept()` | Cooperative / polled Unix accept |
 | `unix_connect(path)` / `UnixStream` | Cooperative Unix-domain connect |
+| `unix_connect_timeout(path, ms)` | Cooperative Unix connect with timeout; invalid stream on timeout/error |
+| `UnixStream::read_line_timeout(ms)` | Cooperative Unix line read; status 3 on timeout |
+| `UnixStream::write_line_timeout(line, ms)` | Cooperative Unix line write; 1 success, 0 timeout, -1 error |
 | `UnixStream::read_line()` / `write_line(line)` | Line-oriented Unix stream I/O |
-| `spawn_process(program, args)` / `Child` | Spawn a child with piped stdin/stdout |
+| `UnixStream::read_bytes_into(&ByteBuf)` / `write_bytes(&ByteBuf)` | Raw Unix byte I/O; read returns count, 0 EOF or -1 error |
+| `UnixStream::shutdown_write()` | Unix half-close (`SHUT_WR`) while keeping reads open |
+| `unix_read_line_timeout` / `unix_write_line_timeout` | Cross-module Unix read/write timeout helpers |
+| `unix_read_bytes` / `unix_write_bytes` / `unix_shutdown_write` | Cross-module raw Unix byte helpers |
+| `spawn_process(program, args)` / `Child` | Spawn a child with piped stdin/stdout/stderr |
+| `spawn_process_argv(program, args, cwd, env)` | Spawn with exact argv lines, working directory and environment |
 | `Child::read_line()` / `write_line(line)` | Cooperative stdio line I/O |
+| `Child::read_stderr_line()` / `try_read_stderr_line()` | Cooperative / polled stderr line reads |
 | `Child::close_stdin()` / `wait()` / `try_wait_into()` | stdin close and exit status |
+| `Child::cancel(grace_ms)` / `kill()` / `exit_code()` / `termination_signal()` | Lifecycle and signal status |
 | `string_len(s)` / `string_eq(a, b)` | String helpers for line protocols |
 
 `Runtime::shutdown()` is process-wide and should only be called from a
@@ -259,7 +282,7 @@ cache root.
 
 ## Tests
 
-The library has 124 tests. Representative output:
+The library has 135 tests. Representative output:
 
 ```text
 $ saq test libs/saqima-network/src/network.sqi --no-cache --jobs 1
@@ -323,12 +346,23 @@ test network::tcp_connect_timeout_success ... ok
 test network::tcp_connect_timeout_invalid ... ok
 test network::tcp_read_line_timeout_expires ... ok
 test network::tcp_write_line_timeout_expires ... ok
+test network::byte_buf_reuses_storage ... ok
+test network::tcp_byte_large_write_reuses_read_buffer ... ok
+test network::tcp_byte_roundtrip_and_half_close ... ok
+test network::udp_byte_roundtrip ... ok
+test network::udp_recv_from_timeout_expires ... ok
+test network::udp_send_to_timeout_success ... ok
 test network::udp_try_recv_empty ... ok
 test network::udp_loopback_line ... ok
 test network::udp_reply_line ... ok
 test network::fs_write_read_lines ... ok
 test network::fs_exists_and_remove ... ok
 test network::fs_open_missing ... ok
+test network::unix_connect_timeout_success ... ok
+test network::unix_connect_timeout_invalid ... ok
+test network::unix_read_line_timeout_expires ... ok
+test network::unix_write_line_timeout_expires ... ok
+test network::unix_byte_roundtrip_and_half_close ... ok
 test network::unix_try_accept_empty ... ok
 test network::unix_loopback_line ... ok
 test network::unix_missing_connect ... ok
@@ -348,7 +382,7 @@ test network::scope_cancels_child_while_parent_suspended ... ok
 test network::select2_recv_i32_picks_ready ... ok
 test network::sleep_ms_waits ... ok
 ...
-test result: ok. 124 passed; 0 failed; 0 cached
+test result: ok. 135 passed; 0 failed; 0 cached
 ```
 
 The async tests are never result-cached by the runner; `--no-cache` makes that
@@ -367,6 +401,8 @@ test project::tests::builds_and_runs_cross_module_scope_join ... ok
 test project::tests::builds_and_runs_cross_module_scope_cancel ... ok
 test project::tests::builds_and_runs_cross_module_scope_branches ... ok
 test project::tests::builds_and_runs_cross_module_tcp_timeouts ... ok
+test project::tests::builds_and_runs_cross_module_udp_unix_timeouts ... ok
+test project::tests::builds_and_runs_cross_module_byte_io ... ok
 test project::tests::builds_and_runs_cross_module_scope_await_cancel ... ok
 ```
 
@@ -445,17 +481,26 @@ saq doc libs/saqima-network/src/network.sqi --html \
 - `timeout_into` is a general task-result timeout: it polls `is_finished`,
   copies the result into a caller-provided `&mut T`, and aborts the task on
   expiry. It requires the result type to be Copy/plain-data.
+- `ByteBuf` is a reusable runtime-backed byte buffer. `read_bytes_into` replaces
+  its contents with the next chunk; `write_bytes` consumes its current contents.
+  `resize`, `reserve`, `push`, `get` and `set` support binary payloads including
+  NUL and non-UTF-8 bytes. Buffers are not reference-counted and must be freed.
 - `TcpListener` / `TcpStream` are opaque nonblocking socket handles. `accept`,
   `tcp_connect`, `read_line` and `write_line` yield while waiting; line payloads
   are limited to a 4 KiB internal buffer (longer writes are truncated).
+  `read_bytes_into` / `write_bytes` are the raw byte path and do not impose the
+  line buffer limit. `shutdown_write` performs a TCP half-close. Do not
+  interleave an unfinished line write with a byte write on the same stream.
   `tcp_connect_timeout`, `read_line_timeout` and `write_line_timeout` poll the
   wall clock cooperatively; DNS resolution is not covered by the connect
   timeout. A timed-out write may leave the line queued and available for a later
   flush. The returned `TcpLine.line` points into the stream's line buffer, so use
   it before the next read or `free`.
 - `UdpSocket` is a nonblocking datagram socket. `send_to` / `recv_from` yield
-  while waiting; payloads are line strings limited to a 4 KiB internal buffer.
-  There is no UDP connect/read timeout yet.
+  while waiting; line payloads are limited to a 4 KiB internal buffer.
+  `recv_from_bytes` / `send_bytes_to` use `ByteBuf` for binary datagrams.
+  `recv_from_timeout` and `send_to_timeout` poll the wall clock cooperatively;
+  a timed-out send may leave the datagram queued for a later flush.
 - `UdpPacket.host` / `UdpPacket.line` point into the socket's internal buffers,
   so use them before the next receive or `free`.
 - `File` is a line-oriented async file handle. `read_line` yields when a chunk
@@ -465,11 +510,16 @@ saq doc libs/saqima-network/src/network.sqi --html \
   before the next read or `free`.
 - `UnixListener` / `UnixStream` use nonblocking AF_UNIX sockets with the same
   4 KiB line buffer and cooperative accept/connect/read/write behavior as TCP.
-  The socket path is not automatically unlinked; call `remove_file(path)` when
-  done.
-- `Child` spawns a program with piped stdin/stdout, nonblocking line reads/writes
-  and `waitpid`-based exit status. Arguments are whitespace-separated; there is
-  no shell quoting or stderr capture yet.
+  `read_bytes_into` / `write_bytes` and `shutdown_write` provide the raw byte and
+  half-close paths. `unix_connect_timeout`, `read_line_timeout` and
+  `write_line_timeout` add cooperative wall-clock deadlines. The socket path is
+  not automatically unlinked; call `remove_file(path)` when done.
+- `Child` spawns a program with piped stdin/stdout/stderr, nonblocking line
+  reads/writes and `waitpid`-based exit status. `spawn_process` uses
+  whitespace-separated arguments; `spawn_process_argv` accepts exact argv lines,
+  a working directory and an environment. `cancel`/`kill` implement graceful
+  termination and SIGKILL. There is no shell quoting, PTY or arbitrary signal
+  delivery API yet.
 - `string_len` / `string_eq` operate on the runtime's C-string `String`
   representation.
 - Effects work inside tasks, but handlers are thread-local and are **not**
@@ -480,6 +530,8 @@ saq doc libs/saqima-network/src/network.sqi --html \
 - Language edition: Saqima v0.1 (`2026` in `.smi`).
 - Requires `patches/0001-task-handles.patch`, `0002-runtime-sync.patch` and
   `0003-task-timeout.patch` (all applied in this working tree).
+- Requires C FFI declarations and the byte-oriented runtime helpers in
+  `crates/saqima-codegen-llvm/runtime/tasks.c`.
 - Requires the built-in executor: `executor_workers`, `executor_pending`,
   `executor_dropped`, `executor_shutdown`, `spawn`, `cancel`, `yield_now`.
 - Platform: tested on macOS arm64 with the release `saq` compiler.
@@ -500,9 +552,8 @@ This is not a drop-in Tokio replacement. Missing today:
 - timer wheel, repeatable `interval`, general `timeout(future)`;
 - macro `select!` / `join!` (fixed-arity helpers and generic `JoinSet<T>` exist);
 - general `select!` over non-i32 task results and arbitrary branch bodies;
-- general `select!` over non-i32 task results and arbitrary branch bodies;
-- raw byte-buffer TCP/UDP/Unix/file/process I/O, UDP/Unix timeouts and TCP half-close;
-- shell quoting, stderr capture, PTY and signal APIs for child processes;
+- raw byte-buffer file/process I/O;
+- shell quoting, PTY and arbitrary signal delivery for child processes;
 - `spawn_blocking`, task-local storage, tracing.
 - raw-pointer / fn-pointer `Sync` and precise `Send` reference rules.
 

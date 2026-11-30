@@ -285,9 +285,10 @@ compiler/runtime work. Later compiler changes, including the parser-level
 `join!` / `select!` / `timeout!` expansions, structured `scope` cancellation,
 scope-body `await` lowering and mid-suspension cancellation, are already present
 in the current `HEAD`; if a snapshot no longer applies, treat the current source
-as authoritative. No additional incremental patch is needed for the scope-await
-or scope-body `if`/`match`/`for` lowering work; the current implementation and
-regression tests are in `HEAD`.
+as authoritative. No additional incremental patch is needed for the scope-await,
+scope-body `if`/`match`/`for` lowering or byte-oriented socket work; the current
+runtime helpers, FFI declarations, implementation and regression tests are in
+the working tree/`HEAD`.
 
 ## Verified
 
@@ -325,12 +326,23 @@ test network::tcp_connect_timeout_success ... ok
 test network::tcp_connect_timeout_invalid ... ok
 test network::tcp_read_line_timeout_expires ... ok
 test network::tcp_write_line_timeout_expires ... ok
+test network::byte_buf_reuses_storage ... ok
+test network::tcp_byte_large_write_reuses_read_buffer ... ok
+test network::tcp_byte_roundtrip_and_half_close ... ok
+test network::udp_byte_roundtrip ... ok
+test network::udp_recv_from_timeout_expires ... ok
+test network::udp_send_to_timeout_success ... ok
 test network::udp_try_recv_empty ... ok
 test network::udp_loopback_line ... ok
 test network::udp_reply_line ... ok
 test network::fs_write_read_lines ... ok
 test network::fs_exists_and_remove ... ok
 test network::fs_open_missing ... ok
+test network::unix_connect_timeout_success ... ok
+test network::unix_connect_timeout_invalid ... ok
+test network::unix_read_line_timeout_expires ... ok
+test network::unix_write_line_timeout_expires ... ok
+test network::unix_byte_roundtrip_and_half_close ... ok
 test network::unix_try_accept_empty ... ok
 test network::unix_loopback_line ... ok
 test network::unix_missing_connect ... ok
@@ -381,7 +393,7 @@ test network::try_join2_i32_becomes_ready ... ok
 test network::oneshot_i32_works ... ok
 test network::sleep_ms_waits ... ok
 ...
-test result: ok. 124 passed; 0 failed; 0 cached
+test result: ok. 135 passed; 0 failed; 0 cached
 ```
 
 Cross-module driver tests:
@@ -415,11 +427,16 @@ test project::tests::builds_and_runs_cross_module_scope_join ... ok
 test project::tests::builds_and_runs_cross_module_scope_cancel ... ok
 test project::tests::builds_and_runs_cross_module_scope_branches ... ok
 test project::tests::builds_and_runs_cross_module_tcp_timeouts ... ok
+test project::tests::builds_and_runs_cross_module_udp_unix_timeouts ... ok
+test project::tests::builds_and_runs_cross_module_byte_io ... ok
 test project::tests::builds_and_runs_cross_module_scope_await_cancel ... ok
 ```
 
 The integration test now also runs a loopback TCP line round-trip through the
 real library; the dedicated UDP driver test exercises cross-module bind,
-`send_to`, `recv_from` and reply traffic; the FS driver test exercises
-cross-module open/write/read/remove; the timeout driver test covers both
-completion and expiry.
+`send_to`, `recv_from` and reply traffic; the UDP/Unix timeout driver test
+covers timeout expiry, UDP send success, Unix connect/read/write timeouts and
+recovery; the byte-I/O driver test covers reusable buffers, TCP/UDP/Unix byte
+round-trips and TCP/Unix half-close; the FS driver test exercises cross-module
+open/write/read/remove; the task-timeout driver test covers both completion and
+expiry.

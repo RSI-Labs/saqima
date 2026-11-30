@@ -1814,6 +1814,146 @@ void saq_rwlock_generic_free(uint64_t handle) {
 
 
 /* ------------------------------------------------------------------------- */
+/* ByteBuf: reusable dynamic byte storage for byte-oriented I/O.             */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    unsigned char *data;
+    size_t len;
+    size_t cap;
+} saq_byte_buf;
+
+static int saq_byte_buf_ensure(saq_byte_buf *buffer, size_t capacity) {
+    if (!buffer) {
+        return 0;
+    }
+    if (capacity <= buffer->cap) {
+        return 1;
+    }
+    size_t next = buffer->cap ? buffer->cap : 64;
+    while (next < capacity) {
+        if (next > SIZE_MAX / 2) {
+            next = capacity;
+            break;
+        }
+        next *= 2;
+    }
+    unsigned char *data = (unsigned char *)realloc(buffer->data, next);
+    if (!data) {
+        return 0;
+    }
+    buffer->data = data;
+    buffer->cap = next;
+    return 1;
+}
+
+uint64_t saq_byte_buf_new(int32_t capacity) {
+    saq_byte_buf *buffer = (saq_byte_buf *)calloc(1, sizeof(*buffer));
+    if (!buffer) {
+        abort();
+    }
+    size_t initial = capacity > 0 ? (size_t)capacity : 64;
+    if (!saq_byte_buf_ensure(buffer, initial)) {
+        free(buffer);
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)buffer;
+}
+
+void saq_byte_buf_free(uint64_t handle) {
+    saq_byte_buf *buffer = (saq_byte_buf *)(uintptr_t)handle;
+    if (!buffer) {
+        return;
+    }
+    free(buffer->data);
+    free(buffer);
+}
+
+int32_t saq_byte_buf_len(uint64_t handle) {
+    saq_byte_buf *buffer = (saq_byte_buf *)(uintptr_t)handle;
+    return buffer ? (int32_t)buffer->len : 0;
+}
+
+int32_t saq_byte_buf_capacity(uint64_t handle) {
+    saq_byte_buf *buffer = (saq_byte_buf *)(uintptr_t)handle;
+    return buffer ? (int32_t)buffer->cap : 0;
+}
+
+void saq_byte_buf_clear(uint64_t handle) {
+    saq_byte_buf *buffer = (saq_byte_buf *)(uintptr_t)handle;
+    if (buffer) {
+        buffer->len = 0;
+    }
+}
+
+int32_t saq_byte_buf_reserve(uint64_t handle, int32_t capacity) {
+    saq_byte_buf *buffer = (saq_byte_buf *)(uintptr_t)handle;
+    if (!buffer || capacity < 0) {
+        return 0;
+    }
+    return saq_byte_buf_ensure(buffer, (size_t)capacity) ? 1 : 0;
+}
+
+int32_t saq_byte_buf_resize(uint64_t handle, int32_t length) {
+    saq_byte_buf *buffer = (saq_byte_buf *)(uintptr_t)handle;
+    if (!buffer || length < 0) {
+        return 0;
+    }
+    if (!saq_byte_buf_ensure(buffer, (size_t)length)) {
+        return 0;
+    }
+    if ((size_t)length > buffer->len) {
+        memset(buffer->data + buffer->len, 0, (size_t)length - buffer->len);
+    }
+    buffer->len = (size_t)length;
+    return 1;
+}
+
+int32_t saq_byte_buf_get(uint64_t handle, int32_t index) {
+    saq_byte_buf *buffer = (saq_byte_buf *)(uintptr_t)handle;
+    if (!buffer || index < 0 || (size_t)index >= buffer->len) {
+        return -1;
+    }
+    return (int32_t)buffer->data[index];
+}
+
+int32_t saq_byte_buf_set(uint64_t handle, int32_t index, int32_t value) {
+    saq_byte_buf *buffer = (saq_byte_buf *)(uintptr_t)handle;
+    if (!buffer || index < 0 || (size_t)index >= buffer->len) {
+        return 0;
+    }
+    buffer->data[index] = (unsigned char)value;
+    return 1;
+}
+
+int32_t saq_byte_buf_push(uint64_t handle, int32_t value) {
+    saq_byte_buf *buffer = (saq_byte_buf *)(uintptr_t)handle;
+    if (!buffer || !saq_byte_buf_ensure(buffer, buffer->len + 1)) {
+        return 0;
+    }
+    buffer->data[buffer->len++] = (unsigned char)value;
+    return 1;
+}
+
+int32_t saq_byte_buf_load_string(uint64_t handle, const char **value_ref) {
+    /* FFI passes `&String` as a pointer to the string slot, not as char **. */
+    saq_byte_buf *buffer = (saq_byte_buf *)(uintptr_t)handle;
+    const char *value = value_ref ? *value_ref : NULL;
+    if (!buffer) {
+        return 0;
+    }
+    size_t length = value ? strlen(value) : 0;
+    if (!saq_byte_buf_ensure(buffer, length)) {
+        return 0;
+    }
+    if (length > 0) {
+        memcpy(buffer->data, value, length);
+    }
+    buffer->len = length;
+    return 1;
+}
+
+/* ------------------------------------------------------------------------- */
 /* TCP: opaque nonblocking listener/stream handles for cooperative I/O.      */
 /* ------------------------------------------------------------------------- */
 
@@ -1832,6 +1972,10 @@ typedef struct {
     size_t out_off;
     size_t out_len;
     char out[SAQ_TCP_BUFFER];
+    size_t byte_out_off;
+    size_t byte_out_len;
+    unsigned char *byte_out;
+    size_t byte_out_cap;
     int eof;
 } saq_tcp_stream;
 
@@ -2136,6 +2280,101 @@ int32_t saq_tcp_stream_write_line(uint64_t handle, const char *line) {
     return saq_tcp_stream_flush(handle);
 }
 
+int32_t saq_tcp_stream_try_read_bytes(uint64_t handle, uint64_t buffer_handle) {
+    saq_tcp_stream *stream = (saq_tcp_stream *)(uintptr_t)handle;
+    saq_byte_buf *buffer = (saq_byte_buf *)(uintptr_t)buffer_handle;
+    if (!stream || stream->fd < 0 || stream->state < 0 || !buffer) {
+        return -1;
+    }
+    if (stream->eof) {
+        buffer->len = 0;
+        return 2;
+    }
+    if (buffer->cap == 0 && !saq_byte_buf_ensure(buffer, 64)) {
+        return -1;
+    }
+    for (;;) {
+        ssize_t read_count = recv(stream->fd, buffer->data, buffer->cap, 0);
+        if (read_count > 0) {
+            buffer->len = (size_t)read_count;
+            return 1;
+        }
+        if (read_count == 0) {
+            stream->eof = 1;
+            buffer->len = 0;
+            return 2;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return 0;
+        }
+        return -1;
+    }
+}
+
+int32_t saq_tcp_stream_flush_bytes(uint64_t handle) {
+    saq_tcp_stream *stream = (saq_tcp_stream *)(uintptr_t)handle;
+    if (!stream || stream->fd < 0 || stream->state < 0) {
+        return -1;
+    }
+    while (stream->byte_out_off < stream->byte_out_len) {
+        ssize_t sent = send(stream->fd, stream->byte_out + stream->byte_out_off,
+                            stream->byte_out_len - stream->byte_out_off, 0);
+        if (sent > 0) {
+            stream->byte_out_off += (size_t)sent;
+            continue;
+        }
+        if (sent == 0) {
+            return -1;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return 0;
+        }
+        return -1;
+    }
+    stream->byte_out_off = 0;
+    stream->byte_out_len = 0;
+    return 1;
+}
+
+int32_t saq_tcp_stream_write_bytes(uint64_t handle, uint64_t buffer_handle) {
+    saq_tcp_stream *stream = (saq_tcp_stream *)(uintptr_t)handle;
+    saq_byte_buf *buffer = (saq_byte_buf *)(uintptr_t)buffer_handle;
+    if (!stream || stream->fd < 0 || stream->state < 0 || !buffer) {
+        return -1;
+    }
+    if (stream->byte_out_off < stream->byte_out_len) {
+        return saq_tcp_stream_flush_bytes(handle);
+    }
+    if (buffer->len > stream->byte_out_cap) {
+        unsigned char *data = (unsigned char *)realloc(stream->byte_out, buffer->len);
+        if (!data) {
+            return -1;
+        }
+        stream->byte_out = data;
+        stream->byte_out_cap = buffer->len;
+    }
+    if (buffer->len > 0) {
+        memcpy(stream->byte_out, buffer->data, buffer->len);
+    }
+    stream->byte_out_len = buffer->len;
+    stream->byte_out_off = 0;
+    return saq_tcp_stream_flush_bytes(handle);
+}
+
+int32_t saq_tcp_stream_shutdown_write(uint64_t handle) {
+    saq_tcp_stream *stream = (saq_tcp_stream *)(uintptr_t)handle;
+    if (!stream || stream->fd < 0) {
+        return -1;
+    }
+    return shutdown(stream->fd, SHUT_WR) == 0 ? 1 : -1;
+}
+
 void saq_tcp_stream_free(uint64_t handle) {
     saq_tcp_stream *stream = (saq_tcp_stream *)(uintptr_t)handle;
     if (!stream) {
@@ -2144,6 +2383,7 @@ void saq_tcp_stream_free(uint64_t handle) {
     if (stream->fd >= 0) {
         close(stream->fd);
     }
+    free(stream->byte_out);
     free(stream);
 }
 
@@ -2173,6 +2413,13 @@ typedef struct {
     struct sockaddr_storage out_addr;
     socklen_t out_addr_len;
     int pending;
+    unsigned char *byte_out;
+    size_t byte_out_len;
+    size_t byte_out_off;
+    size_t byte_out_cap;
+    struct sockaddr_storage byte_out_addr;
+    socklen_t byte_out_addr_len;
+    int byte_pending;
 } saq_udp_socket;
 
 uint64_t saq_udp_socket_new(const char *host, int32_t port) {
@@ -2359,6 +2606,127 @@ int32_t saq_udp_socket_send_to(uint64_t handle, const char *host, int32_t port, 
 }
 
 
+int32_t saq_udp_socket_try_recv_bytes(uint64_t handle, uint64_t buffer_handle) {
+    saq_udp_socket *socket_handle = (saq_udp_socket *)(uintptr_t)handle;
+    saq_byte_buf *buffer = (saq_byte_buf *)(uintptr_t)buffer_handle;
+    if (!socket_handle || socket_handle->fd < 0 || !buffer) {
+        return -1;
+    }
+    if (buffer->cap == 0 && !saq_byte_buf_ensure(buffer, SAQ_TCP_BUFFER)) {
+        return -1;
+    }
+    for (;;) {
+        struct sockaddr_storage peer;
+        socklen_t peer_len = sizeof(peer);
+        ssize_t received = recvfrom(socket_handle->fd, buffer->data, buffer->cap, 0,
+                                    (struct sockaddr *)&peer, &peer_len);
+        if (received >= 0) {
+            buffer->len = (size_t)received;
+            socket_handle->host[0] = '\0';
+            socket_handle->peer_port = 0;
+            if (getnameinfo((struct sockaddr *)&peer, peer_len,
+                            socket_handle->host, sizeof(socket_handle->host),
+                            NULL, 0, NI_NUMERICHOST) == 0) {
+                if (peer.ss_family == AF_INET) {
+                    socket_handle->peer_port = ntohs(((struct sockaddr_in *)&peer)->sin_port);
+                } else if (peer.ss_family == AF_INET6) {
+                    socket_handle->peer_port = ntohs(((struct sockaddr_in6 *)&peer)->sin6_port);
+                }
+            }
+            return 1;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return 0;
+        }
+        return -1;
+    }
+}
+
+int32_t saq_udp_socket_flush_bytes(uint64_t handle) {
+    saq_udp_socket *socket_handle = (saq_udp_socket *)(uintptr_t)handle;
+    if (!socket_handle || socket_handle->fd < 0) {
+        return -1;
+    }
+    if (!socket_handle->byte_pending) {
+        return 1;
+    }
+    for (;;) {
+        ssize_t sent = sendto(socket_handle->fd, socket_handle->byte_out,
+                              socket_handle->byte_out_len, 0,
+                              (struct sockaddr *)&socket_handle->byte_out_addr,
+                              socket_handle->byte_out_addr_len);
+        if (sent == (ssize_t)socket_handle->byte_out_len) {
+            socket_handle->byte_pending = 0;
+            socket_handle->byte_out_len = 0;
+            socket_handle->byte_out_off = 0;
+            return 1;
+        }
+        if (sent < 0 && errno == EINTR) {
+            continue;
+        }
+        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return 0;
+        }
+        socket_handle->byte_pending = 0;
+        socket_handle->byte_out_len = 0;
+        socket_handle->byte_out_off = 0;
+        return -1;
+    }
+}
+
+int32_t saq_udp_socket_send_bytes_to(uint64_t handle, const char **host_ref, int32_t port,
+                                     uint64_t buffer_handle) {
+    /* FFI passes `&String` as a pointer to the string slot. */
+    saq_udp_socket *socket_handle = (saq_udp_socket *)(uintptr_t)handle;
+    saq_byte_buf *buffer = (saq_byte_buf *)(uintptr_t)buffer_handle;
+    const char *host = host_ref ? *host_ref : NULL;
+    if (!socket_handle || socket_handle->fd < 0 || !buffer) {
+        return -1;
+    }
+    if (socket_handle->byte_pending) {
+        return saq_udp_socket_flush_bytes(handle);
+    }
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+    char service[16];
+    snprintf(service, sizeof(service), "%d", (int)port);
+    struct addrinfo *addresses = NULL;
+    if (getaddrinfo(host && host[0] ? host : "127.0.0.1", service, &hints, &addresses) != 0) {
+        return -1;
+    }
+    int32_t status = -1;
+    for (struct addrinfo *address = addresses; address; address = address->ai_next) {
+        if (address->ai_addrlen > sizeof(socket_handle->byte_out_addr)) {
+            continue;
+        }
+        if (buffer->len > socket_handle->byte_out_cap) {
+            unsigned char *data = (unsigned char *)realloc(socket_handle->byte_out, buffer->len);
+            if (!data) {
+                continue;
+            }
+            socket_handle->byte_out = data;
+            socket_handle->byte_out_cap = buffer->len;
+        }
+        if (buffer->len > 0) {
+            memcpy(socket_handle->byte_out, buffer->data, buffer->len);
+        }
+        socket_handle->byte_out_len = buffer->len;
+        socket_handle->byte_out_off = 0;
+        memcpy(&socket_handle->byte_out_addr, address->ai_addr, address->ai_addrlen);
+        socket_handle->byte_out_addr_len = address->ai_addrlen;
+        socket_handle->byte_pending = 1;
+        status = saq_udp_socket_flush_bytes(handle);
+        break;
+    }
+    freeaddrinfo(addresses);
+    return status;
+}
+
 void saq_udp_socket_free(uint64_t handle) {
     saq_udp_socket *socket_handle = (saq_udp_socket *)(uintptr_t)handle;
     if (!socket_handle) {
@@ -2367,6 +2735,7 @@ void saq_udp_socket_free(uint64_t handle) {
     if (socket_handle->fd >= 0) {
         close(socket_handle->fd);
     }
+    free(socket_handle->byte_out);
     free(socket_handle);
 }
 
@@ -2382,6 +2751,10 @@ typedef struct {
     size_t out_off;
     size_t out_len;
     char out[SAQ_TCP_BUFFER];
+    size_t byte_out_off;
+    size_t byte_out_len;
+    unsigned char *byte_out;
+    size_t byte_out_cap;
 } saq_file;
 
 uint64_t saq_file_open(const char *path, const char *mode) {
@@ -2504,6 +2877,90 @@ int32_t saq_file_write_line(uint64_t handle, const char *line) {
     return saq_file_flush(handle);
 }
 
+int32_t saq_file_try_read_bytes(uint64_t handle, uint64_t buffer_handle) {
+    saq_file *file = (saq_file *)(uintptr_t)handle;
+    saq_byte_buf *buffer = (saq_byte_buf *)(uintptr_t)buffer_handle;
+    if (!file || file->fd < 0 || !buffer) {
+        return -1;
+    }
+    if (file->eof) {
+        buffer->len = 0;
+        return 2;
+    }
+    if (buffer->cap == 0 && !saq_byte_buf_ensure(buffer, SAQ_TCP_BUFFER)) {
+        return -1;
+    }
+    for (;;) {
+        ssize_t read_count = read(file->fd, buffer->data, buffer->cap);
+        if (read_count > 0) {
+            buffer->len = (size_t)read_count;
+            return 1;
+        }
+        if (read_count == 0) {
+            file->eof = 1;
+            buffer->len = 0;
+            return 2;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return 0;
+        }
+        return -1;
+    }
+}
+
+int32_t saq_file_flush_bytes(uint64_t handle) {
+    saq_file *file = (saq_file *)(uintptr_t)handle;
+    if (!file || file->fd < 0) {
+        return -1;
+    }
+    while (file->byte_out_off < file->byte_out_len) {
+        ssize_t written = write(file->fd, file->byte_out + file->byte_out_off,
+                                file->byte_out_len - file->byte_out_off);
+        if (written > 0) {
+            file->byte_out_off += (size_t)written;
+            continue;
+        }
+        if (written < 0 && errno == EINTR) {
+            continue;
+        }
+        if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return 0;
+        }
+        return -1;
+    }
+    file->byte_out_off = 0;
+    file->byte_out_len = 0;
+    return 1;
+}
+
+int32_t saq_file_write_bytes(uint64_t handle, uint64_t buffer_handle) {
+    saq_file *file = (saq_file *)(uintptr_t)handle;
+    saq_byte_buf *buffer = (saq_byte_buf *)(uintptr_t)buffer_handle;
+    if (!file || file->fd < 0 || !buffer) {
+        return -1;
+    }
+    if (file->byte_out_off < file->byte_out_len) {
+        return saq_file_flush_bytes(handle);
+    }
+    if (buffer->len > file->byte_out_cap) {
+        unsigned char *data = (unsigned char *)realloc(file->byte_out, buffer->len);
+        if (!data) {
+            return -1;
+        }
+        file->byte_out = data;
+        file->byte_out_cap = buffer->len;
+    }
+    if (buffer->len > 0) {
+        memcpy(file->byte_out, buffer->data, buffer->len);
+    }
+    file->byte_out_len = buffer->len;
+    file->byte_out_off = 0;
+    return saq_file_flush_bytes(handle);
+}
+
 void saq_file_free(uint64_t handle) {
     saq_file *file = (saq_file *)(uintptr_t)handle;
     if (!file) {
@@ -2511,8 +2968,10 @@ void saq_file_free(uint64_t handle) {
     }
     if (file->fd >= 0) {
         saq_file_flush(handle);
+        saq_file_flush_bytes(handle);
         close(file->fd);
     }
+    free(file->byte_out);
     free(file);
 }
 
@@ -2841,6 +3300,22 @@ int32_t saq_unix_stream_flush(uint64_t handle) {
     return saq_tcp_stream_flush(handle);
 }
 
+int32_t saq_unix_stream_try_read_bytes(uint64_t handle, uint64_t buffer) {
+    return saq_tcp_stream_try_read_bytes(handle, buffer);
+}
+
+int32_t saq_unix_stream_write_bytes(uint64_t handle, uint64_t buffer) {
+    return saq_tcp_stream_write_bytes(handle, buffer);
+}
+
+int32_t saq_unix_stream_flush_bytes(uint64_t handle) {
+    return saq_tcp_stream_flush_bytes(handle);
+}
+
+int32_t saq_unix_stream_shutdown_write(uint64_t handle) {
+    return saq_tcp_stream_shutdown_write(handle);
+}
+
 void saq_unix_stream_free(uint64_t handle) {
     saq_tcp_stream_free(handle);
 }
@@ -2891,11 +3366,21 @@ typedef struct {
     int user_freed;
     size_t line_len;
     char line[SAQ_TCP_BUFFER];
+    char line_history[4][SAQ_TCP_BUFFER];
+    int line_next;
+    int line_ready;
     size_t out_off;
     size_t out_len;
     char out[SAQ_TCP_BUFFER];
+    size_t byte_out_off;
+    size_t byte_out_len;
+    unsigned char *byte_out;
+    size_t byte_out_cap;
     size_t err_len;
     char err_line[SAQ_TCP_BUFFER];
+    char err_history[4][SAQ_TCP_BUFFER];
+    int err_next;
+    int err_ready;
 } saq_process;
 
 static char **saq_process_argv(const char *program, const char *args) {
@@ -2997,8 +3482,145 @@ static char **saq_process_lines(const char *text) {
     return items;
 }
 
-uint64_t saq_process_spawn_argv(const char *program, const char *args,
-                                const char *cwd, const char *env) {
+typedef struct {
+    unsigned char *data;
+    size_t len;
+    size_t cap;
+} saq_process_vector;
+
+uint64_t saq_process_vector_new(void) {
+    saq_process_vector *vector = calloc(1, sizeof(*vector));
+    if (!vector) {
+        abort();
+    }
+    vector->cap = 64;
+    vector->data = malloc(vector->cap);
+    if (!vector->data) {
+        abort();
+    }
+    return (uint64_t)(uintptr_t)vector;
+}
+
+int32_t saq_process_vector_push(uint64_t handle, const char *value) {
+    saq_process_vector *vector = (saq_process_vector *)(uintptr_t)handle;
+    if (!vector || !value) {
+        return -1;
+    }
+    size_t length = strlen(value);
+    if (length > 0xffffffffu) {
+        return -1;
+    }
+    size_t needed = vector->len + 4 + length;
+    if (needed > vector->cap) {
+        size_t cap = vector->cap;
+        while (cap < needed) {
+            cap *= 2;
+        }
+        unsigned char *data = realloc(vector->data, cap);
+        if (!data) {
+            abort();
+        }
+        vector->data = data;
+        vector->cap = cap;
+    }
+    uint32_t prefix = (uint32_t)length;
+    memcpy(vector->data + vector->len, &prefix, 4);
+    memcpy(vector->data + vector->len + 4, value, length);
+    vector->len += 4 + length;
+    return 1;
+}
+
+void saq_process_vector_free(uint64_t handle) {
+    saq_process_vector *vector = (saq_process_vector *)(uintptr_t)handle;
+    if (!vector) {
+        return;
+    }
+    free(vector->data);
+    free(vector);
+}
+
+static char **saq_process_vector_decode(uint64_t handle) {
+    saq_process_vector *vector = (saq_process_vector *)(uintptr_t)handle;
+    if (!vector) {
+        return NULL;
+    }
+    size_t count = 0;
+    size_t offset = 0;
+    while (offset + 4 <= vector->len) {
+        uint32_t length = 0;
+        memcpy(&length, vector->data + offset, 4);
+        offset += 4;
+        if (offset + length > vector->len) {
+            return NULL;
+        }
+        offset += length;
+        count += 1;
+    }
+    if (offset != vector->len) {
+        return NULL;
+    }
+    char **items = malloc((count + 1) * sizeof(char *));
+    if (!items) {
+        abort();
+    }
+    offset = 0;
+    for (size_t index = 0; index < count; index++) {
+        uint32_t length = 0;
+        memcpy(&length, vector->data + offset, 4);
+        offset += 4;
+        items[index] = malloc((size_t)length + 1);
+        if (!items[index]) {
+            abort();
+        }
+        memcpy(items[index], vector->data + offset, length);
+        items[index][length] = '\0';
+        offset += length;
+    }
+    items[count] = NULL;
+    return items;
+}
+
+static int saq_process_env_has_path(char **envp) {
+    if (!envp) {
+        return 0;
+    }
+    for (size_t index = 0; envp[index]; index++) {
+        if (strncmp(envp[index], "PATH=", 5) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static char **saq_process_env_with_path(char **envp) {
+    if (!envp || saq_process_env_has_path(envp)) {
+        return envp;
+    }
+    const char *path = getenv("PATH");
+    if (!path) {
+        return envp;
+    }
+    size_t count = 0;
+    while (envp[count]) {
+        count += 1;
+    }
+    char **resized = realloc(envp, (count + 2) * sizeof(char *));
+    if (!resized) {
+        abort();
+    }
+    size_t length = strlen(path) + 6;
+    resized[count] = malloc(length);
+    if (!resized[count]) {
+        abort();
+    }
+    snprintf(resized[count], length, "PATH=%s", path);
+    resized[count + 1] = NULL;
+    return resized;
+}
+
+static uint64_t saq_process_spawn_common(const char *program, char **extra,
+                                         size_t extra_count, const char *cwd,
+                                         char **envp) {
     if (!program || !program[0]) {
         return 0;
     }
@@ -3020,24 +3642,15 @@ uint64_t saq_process_spawn_argv(const char *program, const char *args,
         close(stdout_pipe[1]);
         return 0;
     }
-    char **extra = saq_process_lines(args);
-    size_t count = 0;
-    while (extra[count]) {
-        count += 1;
-    }
-    char **argv = malloc((count + 2) * sizeof(char *));
+    char **argv = malloc((extra_count + 2) * sizeof(char *));
     if (!argv) {
         abort();
     }
     argv[0] = (char *)program;
-    for (size_t i = 0; i < count; i++) {
+    for (size_t i = 0; i < extra_count; i++) {
         argv[i + 1] = extra[i];
     }
-    argv[count + 1] = NULL;
-    char **envp = NULL;
-    if (env && env[0]) {
-        envp = saq_process_lines(env);
-    }
+    argv[extra_count + 1] = NULL;
     pid_t pid = fork();
     if (pid < 0) {
         close(stdin_pipe[0]);
@@ -3047,8 +3660,6 @@ uint64_t saq_process_spawn_argv(const char *program, const char *args,
         close(stderr_pipe[0]);
         close(stderr_pipe[1]);
         free(argv);
-        saq_process_argv_free(extra);
-        saq_process_argv_free(envp);
         return 0;
     }
     if (pid == 0) {
@@ -3072,8 +3683,6 @@ uint64_t saq_process_spawn_argv(const char *program, const char *args,
         _exit(127);
     }
     free(argv);
-    saq_process_argv_free(extra);
-    saq_process_argv_free(envp);
     close(stdin_pipe[0]);
     close(stdout_pipe[1]);
     close(stderr_pipe[1]);
@@ -3097,63 +3706,64 @@ uint64_t saq_process_spawn_argv(const char *program, const char *args,
 }
 
 uint64_t saq_process_spawn(const char *program, const char *args) {
-    if (!program || !program[0]) {
-        return 0;
+    char **parsed = saq_process_argv(program, args);
+    size_t count = 0;
+    while (parsed[count]) {
+        count += 1;
     }
-    int stdin_pipe[2];
-    int stdout_pipe[2];
-    if (pipe(stdin_pipe) != 0) {
-        return 0;
+    uint64_t handle = saq_process_spawn_common(
+        program, parsed + 1, count > 0 ? count - 1 : 0, NULL, NULL);
+    saq_process_argv_free(parsed);
+    return handle;
+}
+
+uint64_t saq_process_spawn_argv(const char *program, const char *args,
+                                const char *cwd, const char *env) {
+    char **extra = saq_process_lines(args);
+    size_t count = 0;
+    while (extra[count]) {
+        count += 1;
     }
-    if (pipe(stdout_pipe) != 0) {
-        close(stdin_pipe[0]);
-        close(stdin_pipe[1]);
-        return 0;
+    char **envp = NULL;
+    if (env && env[0]) {
+        envp = saq_process_env_with_path(saq_process_lines(env));
     }
-    char **argv = saq_process_argv(program, args);
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(stdin_pipe[0]);
-        close(stdin_pipe[1]);
-        close(stdout_pipe[0]);
-        close(stdout_pipe[1]);
-        saq_process_argv_free(argv);
-        return 0;
+    uint64_t handle = saq_process_spawn_common(program, extra, count, cwd, envp);
+    saq_process_argv_free(extra);
+    saq_process_argv_free(envp);
+    return handle;
+}
+
+uint64_t saq_process_spawn_vectors(const char *program, uint64_t argv_vector,
+                                   const char *cwd, uint64_t env_vector) {
+    char **extra = saq_process_vector_decode(argv_vector);
+    size_t count = 0;
+    if (extra) {
+        while (extra[count]) {
+            count += 1;
+        }
     }
-    if (pid == 0) {
-        close(stdin_pipe[1]);
-        close(stdout_pipe[0]);
-        dup2(stdin_pipe[0], STDIN_FILENO);
-        dup2(stdout_pipe[1], STDOUT_FILENO);
-        close(stdin_pipe[0]);
-        close(stdout_pipe[1]);
-        execvp(program, argv);
-        _exit(127);
+    char **envp = NULL;
+    if (env_vector) {
+        envp = saq_process_env_with_path(saq_process_vector_decode(env_vector));
     }
-    saq_process_argv_free(argv);
-    close(stdin_pipe[0]);
-    close(stdout_pipe[1]);
-    saq_tcp_set_nonblocking(stdin_pipe[1]);
-    saq_tcp_set_nonblocking(stdout_pipe[0]);
-    saq_process *process = calloc(1, sizeof(*process));
-    if (!process) {
-        abort();
-    }
-    process->pid = pid;
-    process->stdin_fd = stdin_pipe[1];
-    process->stdout_fd = stdout_pipe[0];
-    process->stderr_fd = -1;
-    process->refs = 1;
-    uint64_t handle = (uint64_t)(uintptr_t)process;
-    if (g_process_scope) {
-        saq_process_scope_add(g_process_scope, handle);
-    }
+    uint64_t handle = saq_process_spawn_common(program, extra, count, cwd, envp);
+    saq_process_argv_free(extra);
+    saq_process_argv_free(envp);
     return handle;
 }
 
 int32_t saq_process_pid(uint64_t handle) {
     saq_process *process = (saq_process *)(uintptr_t)handle;
     return process ? (int32_t)process->pid : 0;
+}
+
+static void saq_process_save_line(char history[4][SAQ_TCP_BUFFER], int *next,
+                                  int *ready, const char *line) {
+    int slot = *next;
+    snprintf(history[slot], SAQ_TCP_BUFFER, "%s", line);
+    *ready = slot;
+    *next = (slot + 1) % 4;
 }
 
 static int32_t saq_process_read_line(int fd, char *buffer, size_t *length,
@@ -3210,8 +3820,13 @@ int32_t saq_process_try_read_line(uint64_t handle) {
     if (!process) {
         return 2;
     }
-    return saq_process_read_line(process->stdout_fd, process->line,
-                                 &process->line_len, sizeof(process->line));
+    int32_t status = saq_process_read_line(process->stdout_fd, process->line,
+                                           &process->line_len, sizeof(process->line));
+    if (status == 1) {
+        saq_process_save_line(process->line_history, &process->line_next,
+                              &process->line_ready, process->line);
+    }
+    return status;
 }
 
 int32_t saq_process_try_read_stderr_line(uint64_t handle) {
@@ -3219,18 +3834,23 @@ int32_t saq_process_try_read_stderr_line(uint64_t handle) {
     if (!process) {
         return 2;
     }
-    return saq_process_read_line(process->stderr_fd, process->err_line,
-                                 &process->err_len, sizeof(process->err_line));
+    int32_t status = saq_process_read_line(process->stderr_fd, process->err_line,
+                                           &process->err_len, sizeof(process->err_line));
+    if (status == 1) {
+        saq_process_save_line(process->err_history, &process->err_next,
+                              &process->err_ready, process->err_line);
+    }
+    return status;
 }
 
 const char *saq_process_stderr_line(uint64_t handle) {
     saq_process *process = (saq_process *)(uintptr_t)handle;
-    return process ? process->err_line : "";
+    return process ? process->err_history[process->err_ready] : "";
 }
 
 const char *saq_process_line(uint64_t handle) {
     saq_process *process = (saq_process *)(uintptr_t)handle;
-    return process ? process->line : "";
+    return process ? process->line_history[process->line_ready] : "";
 }
 
 int32_t saq_process_flush(uint64_t handle) {
@@ -3277,6 +3897,114 @@ int32_t saq_process_write_line(uint64_t handle, const char *line) {
     process->out_len = length + 1;
     process->out_off = 0;
     return saq_process_flush(handle);
+}
+
+int32_t saq_process_try_read_bytes(uint64_t handle, uint64_t buffer_handle) {
+    saq_process *process = (saq_process *)(uintptr_t)handle;
+    saq_byte_buf *buffer = (saq_byte_buf *)(uintptr_t)buffer_handle;
+    if (!process || process->stdout_fd < 0 || !buffer) {
+        return -1;
+    }
+    if (buffer->cap == 0 && !saq_byte_buf_ensure(buffer, SAQ_TCP_BUFFER)) {
+        return -1;
+    }
+    for (;;) {
+        ssize_t read_count = read(process->stdout_fd, buffer->data, buffer->cap);
+        if (read_count > 0) {
+            buffer->len = (size_t)read_count;
+            return 1;
+        }
+        if (read_count == 0) {
+            buffer->len = 0;
+            return 2;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return 0;
+        }
+        return -1;
+    }
+}
+
+int32_t saq_process_try_read_stderr_bytes(uint64_t handle, uint64_t buffer_handle) {
+    saq_process *process = (saq_process *)(uintptr_t)handle;
+    saq_byte_buf *buffer = (saq_byte_buf *)(uintptr_t)buffer_handle;
+    if (!process || process->stderr_fd < 0 || !buffer) {
+        return -1;
+    }
+    if (buffer->cap == 0 && !saq_byte_buf_ensure(buffer, SAQ_TCP_BUFFER)) {
+        return -1;
+    }
+    for (;;) {
+        ssize_t read_count = read(process->stderr_fd, buffer->data, buffer->cap);
+        if (read_count > 0) {
+            buffer->len = (size_t)read_count;
+            return 1;
+        }
+        if (read_count == 0) {
+            buffer->len = 0;
+            return 2;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return 0;
+        }
+        return -1;
+    }
+}
+
+int32_t saq_process_flush_bytes(uint64_t handle) {
+    saq_process *process = (saq_process *)(uintptr_t)handle;
+    if (!process || process->stdin_fd < 0) {
+        return -1;
+    }
+    while (process->byte_out_off < process->byte_out_len) {
+        ssize_t written = write(process->stdin_fd, process->byte_out + process->byte_out_off,
+                                process->byte_out_len - process->byte_out_off);
+        if (written > 0) {
+            process->byte_out_off += (size_t)written;
+            continue;
+        }
+        if (written < 0 && errno == EINTR) {
+            continue;
+        }
+        if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return 0;
+        }
+        return -1;
+    }
+    process->byte_out_off = 0;
+    process->byte_out_len = 0;
+    return 1;
+}
+
+int32_t saq_process_write_bytes(uint64_t handle, uint64_t buffer_handle) {
+    saq_process *process = (saq_process *)(uintptr_t)handle;
+    saq_byte_buf *buffer = (saq_byte_buf *)(uintptr_t)buffer_handle;
+    if (!process || process->stdin_fd < 0 || !buffer) {
+        return -1;
+    }
+    if (process->byte_out_off < process->byte_out_len) {
+        return saq_process_flush_bytes(handle);
+    }
+    if (buffer->len > process->byte_out_cap) {
+        unsigned char *data = (unsigned char *)realloc(process->byte_out, buffer->len);
+        if (!data) {
+            return -1;
+        }
+        process->byte_out = data;
+        process->byte_out_cap = buffer->len;
+    }
+    if (buffer->len > 0) {
+        memcpy(process->byte_out, buffer->data, buffer->len);
+    }
+    process->byte_out_len = buffer->len;
+    process->byte_out_off = 0;
+    return saq_process_flush_bytes(handle);
 }
 
 void saq_process_close_stdin(uint64_t handle) {
@@ -3434,6 +4162,7 @@ void saq_process_free(uint64_t handle) {
             }
             saq_process_try_reap(process, 1);
         }
+        free(process->byte_out);
         free(process);
     }
 }

@@ -232,6 +232,9 @@ let value = task.await;
 - `process_cancel(handle, grace_ms)`, `process_kill`, `process_exit_code`,
   `process_termination_signal` and `process_is_running` expose lifecycle and
   exit status.
+- `new_process_vector()`/`ProcessVector::push` build length-prefixed argv or
+  environment entries; newlines and spaces are preserved and PATH is inherited
+  on environment replacement.
 - Every process builtin and `std.process` wrapper requires the `Process` effect:
   `fn f() -> i32 !{Process}`. Missing declarations produce `SAQ1035`; the effect
   propagates through calls and is checked for private functions too.

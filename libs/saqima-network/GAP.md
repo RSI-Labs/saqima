@@ -4,8 +4,9 @@ This document records what a Tokio-style library can and cannot do on Saqima
 v0.1 + the compiler/runtime patches. P0/P1, i32 mpsc/mutex/rwlock/semaphore,
 split oneshot, Copy-payload mpsc/broadcast/watch/mutex/rwlock, polling timers,
 bounded interval, fixed-arity/collection join/select, generic task timeouts,
-line-oriented TCP/UDP/Unix layers with TCP connect/read/write timeouts,
-filesystem handles, child processes,
+line-oriented and byte-oriented TCP/UDP/Unix layers with TCP connect/read/write
+and UDP/Unix timeouts, byte buffers, TCP/Unix half-close, filesystem handles,
+child processes,
 non-Copy mpsc/broadcast/watch/mutex/rwlock, a general i64 semaphore,
 synchronous local-guard Drop, reference-aware `Sync` auto-trait checking and
 structured `scope { ... }` task scopes with await persistence, `if`/`match`/
@@ -80,11 +81,12 @@ The compiler patch `patches/0001-task-handles.patch` adds:
 | `OwnedRwLock<T>` | ✅ Clone+Drop runtime-backed | `clone_into` get, drop on set/free |
 | `SemaphoreI32` | ✅ runtime-backed | i32 counting semaphore + cooperative acquire/release |
 | `Semaphore` | ✅ runtime-backed | i64 permits, runtime mutex, explicit release + sync-drop guard RAII |
-| TCP listener / stream (line-oriented) | ⚠️ partial | Nonblocking sockets + cooperative accept/connect/read/write and connect/read/write timeouts; 4 KiB lines, no byte buffers/half-close |
-| UDP datagram (line-oriented) | ⚠️ partial | Nonblocking `send_to`/`recv_from`; 4 KiB payloads, no byte buffers/timeouts |
-| Unix-domain sockets | ⚠️ partial | Nonblocking listener/stream + cooperative accept/connect/read/write; no byte buffers/timeouts |
+| `ByteBuf` | ✅ runtime-backed | Growable reusable byte storage; push/get/set/resize/reserve/load-string |
+| TCP listener / stream | ⚠️ partial | Nonblocking sockets + cooperative accept/connect, line/byte read/write, timeouts and `SHUT_WR` half-close; no raw byte file/process I/O |
+| UDP datagram | ⚠️ partial | Nonblocking line and `ByteBuf` send/recv with cooperative timeouts; no datagram half-close model |
+| Unix-domain sockets | ⚠️ partial | Nonblocking listener/stream + cooperative line/byte I/O, timeouts and `SHUT_WR` half-close |
 | Filesystem (line-oriented) | ⚠️ partial | Cooperative open/read-line/write-line/close; 4 KiB buffers, no byte APIs |
-| Process spawn / stdio | ⚠️ partial | fork/exec + nonblocking piped stdin/stdout + waitpid; no stderr/PTY/signals |
+| Process spawn / stdio | ⚠️ partial | fork/exec + nonblocking piped stdin/stdout/stderr + waitpid + cancel/kill; no PTY/arbitrary signal delivery |
 | `spawn_blocking` | ❌ blocked | First-class function values fail in codegen |
 | Task-local storage | ❌ blocked | No per-task map/heap storage |
 | `tracing` / instrumentation | ❌ blocked | No macro system or subscriber layer |
@@ -96,7 +98,7 @@ The compiler patch `patches/0001-task-handles.patch` adds:
 
 ### Task handles work
 
-`libs/saqima-network/src/network.sqi` has 124 passing tests, including:
+`libs/saqima-network/src/network.sqi` has 135 passing tests, including:
 
 ```text
 test network::join2_works ... ok
@@ -156,12 +158,23 @@ test network::tcp_connect_timeout_success ... ok
 test network::tcp_connect_timeout_invalid ... ok
 test network::tcp_read_line_timeout_expires ... ok
 test network::tcp_write_line_timeout_expires ... ok
+test network::byte_buf_reuses_storage ... ok
+test network::tcp_byte_large_write_reuses_read_buffer ... ok
+test network::tcp_byte_roundtrip_and_half_close ... ok
+test network::udp_byte_roundtrip ... ok
+test network::udp_recv_from_timeout_expires ... ok
+test network::udp_send_to_timeout_success ... ok
 test network::udp_try_recv_empty ... ok
 test network::udp_loopback_line ... ok
 test network::udp_reply_line ... ok
 test network::fs_write_read_lines ... ok
 test network::fs_exists_and_remove ... ok
 test network::fs_open_missing ... ok
+test network::unix_connect_timeout_success ... ok
+test network::unix_connect_timeout_invalid ... ok
+test network::unix_read_line_timeout_expires ... ok
+test network::unix_write_line_timeout_expires ... ok
+test network::unix_byte_roundtrip_and_half_close ... ok
 test network::unix_try_accept_empty ... ok
 test network::unix_loopback_line ... ok
 test network::unix_missing_connect ... ok
@@ -193,7 +206,7 @@ test network::task_is_finished_eventually ... ok
 test network::abort_handle_works ... ok
 test network::spawn_double_handle_works ... ok
 test network::spawn_method_works ... ok
-test result: ok. 124 passed; 0 failed; 0 cached
+test result: ok. 135 passed; 0 failed; 0 cached
 ```
 
 ### Cross-module channels, broadcast/watch and select work
@@ -291,8 +304,8 @@ Error[SAQ1009]: cannot assign to an immutable or non-place expression
 
 Without array element assignment there is no user-owned channel queue, ring
 buffer or byte buffer. The runtime now owns i32/Copy and callback-managed
-non-Copy queues, but there is no user-facing `Box`/`Vec`. This still blocks
-user-owned buffers, task-local maps and generic collections.
+non-Copy queues plus `ByteBuf`, but there is no user-facing `Box`/`Vec`. This
+still blocks user-owned buffers, task-local maps and generic collections.
 
 ### 2. Synchronization
 
@@ -309,10 +322,12 @@ a timer queue plus task racing. epoll/kqueue/IOCP is still absent.
 
 ### 4. Async I/O surface
 
-The runtime has line-oriented TCP, UDP, Unix-domain socket, filesystem and child
-process stdio layers, but no user-facing byte buffers or pointer arithmetic. TCP
-has cooperative connect/read/write timeouts; UDP/Unix timeouts, TCP half-close
-and child-process stderr/PTY/signals are still missing.
+The runtime has line- and byte-oriented TCP, UDP and Unix-domain socket layers,
+plus line-oriented filesystem and child-process stdio. `ByteBuf` provides
+runtime-backed binary payloads; TCP and Unix streams expose raw byte reads,
+writes and `SHUT_WR` half-close, and UDP exposes binary datagrams. TCP, UDP and
+Unix sockets have cooperative timeouts. Raw byte file/process I/O and
+child-process PTY/arbitrary signal delivery remain missing.
 
 ### 5. Combinators and safety
 
@@ -331,7 +346,7 @@ values or async blocks/closures.
 | P0 | Runtime facade, yield/sleep_ticks, concrete spawn patterns, tests, docs | done |
 | P1 | Surface `Task<T>`, `JoinHandle<T>`, generic join/abort, cross-module generic async | done |
 | P2 | Runtime-backed i32 mpsc/mutex/rwlock/semaphore/broadcast/watch; generic channels/sync | partial: i32 primitives + split oneshot + Copy mpsc<T>/broadcast<T>/watch<T>/Mutex<T>/RwLock<T> |
-| P3 | Timer wheel + reactor + async TCP/UDP/Unix/fs/process | partial: polling `sleep_ms`, channel timeout, bounded `interval_i32`, line TCP/UDP/Unix/fs, TCP connect/read/write timeouts and piped child stdio; reactor/PTY/signals blocked |
+| P3 | Timer wheel + reactor + async TCP/UDP/Unix/fs/process | partial: polling `sleep_ms`, channel timeout, bounded `interval_i32`, line/byte TCP/UDP/Unix, TCP/Unix half-close, network timeouts, line fs/process stdio; reactor/PTY/arbitrary signals blocked |
 | P4 | `Future`/variadic `select!`/`join!`, `Sync`, structured concurrency | partial: literal `join!`/`select!`/`timeout!`, generic `JoinSet<T>`, direct generic/method `spawn`, reference-aware `Send`/`Sync`, scope await persistence in `if`/`match`/array-`for` and mid-suspension cancel; arbitrary futures and non-array async iteration blocked |
 
 ## Bottom line
@@ -340,8 +355,8 @@ P0, P1, split/oneshot channels, Copy-payload `mpsc<T>`/`broadcast<T>`/
 `watch<T>`/`Mutex<T>`/`RwLock<T>`, i32 mpsc/mutex/rwlock/semaphore/broadcast/
 watch, fixed select/join (two and three tasks), dynamic `JoinSetI32` and generic
 `JoinSet<T>` arbitrary-count collections, generic task timeouts, polling timers,
-bounded interval, line-oriented TCP/UDP/Unix layers with TCP
-connect/read/write timeouts, line-oriented filesystem handles, piped child
+bounded interval, line- and byte-oriented TCP/UDP/Unix layers with network
+timeouts and TCP/Unix half-close, line-oriented filesystem handles, piped child
 processes, non-Copy mpsc/broadcast/watch/mutex/rwlock, a
 general i64 `Semaphore` with sync-drop guard RAII, reference-aware `Sync`
 checking, literal `join!`/`select!`/`timeout!` parser expansions, direct
@@ -350,4 +365,4 @@ tested and documented, including generic Copy-result `select!` via an out slot.
 A feature-complete Tokio port is still not possible in Saqima v0.1 alone: a
 timer wheel, timeout over arbitrary existing `Future` objects, spawn of async
 blocks/closures, general branch-body `select!`, non-array async iteration and
-process PTY/signals/stderr require P2–P4 compiler/runtime work.
+process PTY/arbitrary signal delivery require P2–P4 compiler/runtime work.

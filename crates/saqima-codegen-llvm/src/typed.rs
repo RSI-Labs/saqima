@@ -890,6 +890,10 @@ entry:
              declare i32 @saq_executor_shutdown()\ndeclare ptr @saq_scope_begin()\ndeclare void @saq_scope_add(ptr, ptr)\ndeclare void @saq_scope_cancel(ptr)\ndeclare void @saq_scope_end(ptr)\ndeclare ptr @saq_process_scope_begin()\ndeclare void @saq_process_scope_add(ptr, i64)\ndeclare void @saq_process_scope_end(ptr)\n\
              declare i64 @saq_process_spawn(ptr, ptr)\n\
              declare i64 @saq_process_spawn_argv(ptr, ptr, ptr, ptr)\n\
+             declare i64 @saq_process_spawn_vectors(ptr, i64, ptr, i64)\n\
+             declare i64 @saq_process_vector_new()\n\
+             declare i32 @saq_process_vector_push(i64, ptr)\n\
+             declare void @saq_process_vector_free(i64)\n\
              declare i32 @saq_process_pid(i64)\n\
              declare i32 @saq_process_try_read_line(i64)\n\
              declare ptr @saq_process_line(i64)\n\
@@ -5033,6 +5037,66 @@ entry:
                     operand: handle,
                     ty: Ty::U64,
                 })
+            }
+            "process_spawn_vectors" => {
+                let program = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing process program".into()))?;
+                let argv = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing argv vector".into()))?;
+                let cwd = values
+                    .get(2)
+                    .ok_or_else(|| CodegenError::Unsupported("missing process cwd".into()))?;
+                let env = values
+                    .get(3)
+                    .ok_or_else(|| CodegenError::Unsupported("missing env vector".into()))?;
+                let handle = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {handle} = call i64 @saq_process_spawn_vectors(ptr {}, i64 {}, ptr {}, i64 {})\n",
+                    program.operand, argv.operand, cwd.operand, env.operand
+                ));
+                Ok(Value {
+                    operand: handle,
+                    ty: Ty::U64,
+                })
+            }
+            "process_vector_new" => {
+                let handle = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {handle} = call i64 @saq_process_vector_new()\n"
+                ));
+                Ok(Value {
+                    operand: handle,
+                    ty: Ty::U64,
+                })
+            }
+            "process_vector_push" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing vector handle".into()))?;
+                let value = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing vector value".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_process_vector_push(i64 {}, ptr {})\n",
+                    handle.operand, value.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "process_vector_free" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing vector handle".into()))?;
+                self.out.push_str(&format!(
+                    "  call void @saq_process_vector_free(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value::unit())
             }
             "process_pid" => {
                 let handle = values
@@ -12426,7 +12490,7 @@ fn main() -> i32 {
             async fn child(flag: u64) -> i32 {
                 mutex_i32_set(flag, 1);
                 var i = 0;
-                while i < 1000 {
+                while i < 100000 {
                     await yield_now();
                     i = i + 1;
                 }

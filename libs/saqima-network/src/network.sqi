@@ -7,6 +7,139 @@
 //! by missing language/runtime support.
 module network;
 
+// Byte-oriented I/O is implemented by the runtime and exposed through C FFI
+// declarations. Handles are opaque u64 values; `ByteBuf` wraps its own handle.
+#[ffi(C)]
+extern "C" fn saq_byte_buf_new(capacity: i32) -> u64;
+#[ffi(C)]
+extern "C" fn saq_byte_buf_free(ptr: u64);
+#[ffi(C)]
+extern "C" fn saq_byte_buf_len(ptr: u64) -> i32;
+#[ffi(C)]
+extern "C" fn saq_byte_buf_capacity(ptr: u64) -> i32;
+#[ffi(C)]
+extern "C" fn saq_byte_buf_clear(ptr: u64);
+#[ffi(C)]
+extern "C" fn saq_byte_buf_reserve(ptr: u64, capacity: i32) -> i32;
+#[ffi(C)]
+extern "C" fn saq_byte_buf_resize(ptr: u64, length: i32) -> i32;
+#[ffi(C)]
+extern "C" fn saq_byte_buf_get(ptr: u64, index: i32) -> i32;
+#[ffi(C)]
+extern "C" fn saq_byte_buf_set(ptr: u64, index: i32, value: i32) -> i32;
+#[ffi(C)]
+extern "C" fn saq_byte_buf_push(ptr: u64, value: i32) -> i32;
+#[ffi(C)]
+extern "C" fn saq_byte_buf_load_string(ptr: u64, value: &String) -> i32;
+#[ffi(C)]
+extern "C" fn saq_tcp_stream_try_read_bytes(ptr: u64, buf: u64) -> i32;
+#[ffi(C)]
+extern "C" fn saq_tcp_stream_write_bytes(ptr: u64, buf: u64) -> i32;
+#[ffi(C)]
+extern "C" fn saq_tcp_stream_flush_bytes(ptr: u64) -> i32;
+#[ffi(C)]
+extern "C" fn saq_tcp_stream_shutdown_write(ptr: u64) -> i32;
+#[ffi(C)]
+extern "C" fn saq_udp_socket_try_recv_bytes(ptr: u64, buf: u64) -> i32;
+#[ffi(C)]
+extern "C" fn saq_udp_socket_send_bytes_to(ptr: u64, host: &String, port: i32, buf: u64) -> i32;
+#[ffi(C)]
+extern "C" fn saq_udp_socket_flush_bytes(ptr: u64) -> i32;
+#[ffi(C)]
+extern "C" fn saq_unix_stream_try_read_bytes(ptr: u64, buf: u64) -> i32;
+#[ffi(C)]
+extern "C" fn saq_unix_stream_write_bytes(ptr: u64, buf: u64) -> i32;
+#[ffi(C)]
+extern "C" fn saq_unix_stream_flush_bytes(ptr: u64) -> i32;
+#[ffi(C)]
+extern "C" fn saq_unix_stream_shutdown_write(ptr: u64) -> i32;
+#[ffi(C)]
+extern "C" fn saq_file_try_read_bytes(ptr: u64, buf: u64) -> i32;
+#[ffi(C)]
+extern "C" fn saq_file_write_bytes(ptr: u64, buf: u64) -> i32;
+#[ffi(C)]
+extern "C" fn saq_file_flush_bytes(ptr: u64) -> i32;
+#[ffi(C)]
+extern "C" fn saq_process_try_read_bytes(ptr: u64, buf: u64) -> i32;
+#[ffi(C)]
+extern "C" fn saq_process_try_read_stderr_bytes(ptr: u64, buf: u64) -> i32;
+#[ffi(C)]
+extern "C" fn saq_process_write_bytes(ptr: u64, buf: u64) -> i32;
+#[ffi(C)]
+extern "C" fn saq_process_flush_bytes(ptr: u64) -> i32;
+
+/// A reusable, growable byte buffer for binary payloads.
+pub struct ByteBuf {
+ ptr: u64,
+}
+
+/// Create a byte buffer with an initial capacity (minimum 64).
+pub fn byte_buf(capacity: i32) -> ByteBuf {
+ ByteBuf { ptr: saq_byte_buf_new(capacity) }
+}
+
+/// Create a byte buffer containing the bytes of a string.
+pub fn byte_buf_from_string(value: String) -> ByteBuf {
+ let buffer = byte_buf(64);
+ buffer.load_string(value);
+ buffer
+}
+
+impl ByteBuf {
+ pub fn is_valid(&self) -> bool {
+  self.ptr != (0 as u64)
+ }
+
+ /// Current number of initialized bytes.
+ pub fn len(&self) -> i32 {
+  saq_byte_buf_len(self.ptr)
+ }
+
+ /// Allocated capacity in bytes.
+ pub fn capacity(&self) -> i32 {
+  saq_byte_buf_capacity(self.ptr)
+ }
+
+ pub fn is_empty(&self) -> bool {
+  self.len() == 0
+ }
+
+ pub fn clear(&self) {
+  saq_byte_buf_clear(self.ptr);
+ }
+
+ pub fn reserve(&self, capacity: i32) -> bool {
+  saq_byte_buf_reserve(self.ptr, capacity) == 1
+ }
+
+ /// Set the length, zero-filling any newly exposed bytes.
+ pub fn resize(&self, length: i32) -> bool {
+  saq_byte_buf_resize(self.ptr, length) == 1
+ }
+
+ /// Read one byte as 0..255, or -1 when the index is out of bounds.
+ pub fn get(&self, index: i32) -> i32 {
+  saq_byte_buf_get(self.ptr, index)
+ }
+
+ pub fn set(&self, index: i32, value: i32) -> bool {
+  saq_byte_buf_set(self.ptr, index, value) == 1
+ }
+
+ pub fn push(&self, value: i32) -> bool {
+  saq_byte_buf_push(self.ptr, value) == 1
+ }
+
+ /// Replace the contents with the bytes of `value`.
+ pub fn load_string(&self, value: String) -> bool {
+  saq_byte_buf_load_string(self.ptr, &value) == 1
+ }
+
+ pub fn free(self) {
+  saq_byte_buf_free(self.ptr);
+ }
+}
+
 /// Library-level clone contract used by owned broadcast/watch payloads.
 pub trait Clone {
  fn clone_into(&self, out: &mut Self);
@@ -2474,6 +2607,74 @@ impl TcpStream {
   result
  }
 
+ /// Poll one raw byte read into `buffer`.
+ /// Returns 1 when bytes were read, 0 while pending, 2 at EOF, -1 on error.
+ pub fn try_read_bytes(&self, buffer: &ByteBuf) -> i32 {
+  saq_tcp_stream_try_read_bytes(self.ptr, buffer.ptr)
+ }
+
+ /// Cooperatively read one chunk into `buffer`.
+ /// Returns the number of bytes read, 0 at EOF, -1 on error.
+ pub async fn read_bytes_into(&self, buffer: &ByteBuf) -> i32 {
+  var result = -1;
+  var done = false;
+  while !done {
+   let status = saq_tcp_stream_try_read_bytes(self.ptr, buffer.ptr);
+   if status == 1 {
+    result = buffer.len();
+    done = true;
+   } else if status == 2 {
+    result = 0;
+    done = true;
+   } else if status == -1 {
+    result = -1;
+    done = true;
+   } else {
+    await yield_now();
+   }
+  }
+  result
+ }
+
+ /// Try to queue `buffer` for writing.
+ /// Returns 1 when fully sent, 0 while pending, -1 on error.
+ pub fn try_write_bytes(&self, buffer: &ByteBuf) -> i32 {
+  saq_tcp_stream_write_bytes(self.ptr, buffer.ptr)
+ }
+
+ /// Flush bytes queued by `try_write_bytes`.
+ pub fn flush_bytes(&self) -> i32 {
+  saq_tcp_stream_flush_bytes(self.ptr)
+ }
+
+ /// Cooperatively write all bytes in `buffer`.
+ pub async fn write_bytes(&self, buffer: &ByteBuf) -> bool {
+  var result = false;
+  let first = saq_tcp_stream_write_bytes(self.ptr, buffer.ptr);
+  if first == 1 {
+   result = true;
+  } else if first != -1 {
+   var done = false;
+   while !done {
+    let status = saq_tcp_stream_flush_bytes(self.ptr);
+    if status == 1 {
+     result = true;
+     done = true;
+    } else if status == -1 {
+     done = true;
+    } else {
+     await yield_now();
+    }
+   }
+  }
+  result
+ }
+
+ /// Half-close the write side while keeping the read side open.
+ pub fn shutdown_write(&self) -> bool {
+  saq_tcp_stream_shutdown_write(self.ptr) == 1
+ }
+
  pub fn free(self) {
   tcp_stream_free(self.ptr);
  }
@@ -2502,6 +2703,21 @@ pub async fn tcp_read_line_timeout(stream: TcpStream, ms: i32) -> TcpLine {
 /// Free-function async line write with timeout for cross-module use.
 pub async fn tcp_write_line_timeout(stream: TcpStream, line: String, ms: i32) -> i32 {
  stream.write_line_timeout(line, ms).await
+}
+
+/// Free-function raw byte read for cross-module use.
+pub async fn tcp_read_bytes(stream: TcpStream, buffer: &ByteBuf) -> i32 {
+ stream.read_bytes_into(buffer).await
+}
+
+/// Free-function raw byte write for cross-module use.
+pub async fn tcp_write_bytes(stream: TcpStream, buffer: &ByteBuf) -> bool {
+ stream.write_bytes(buffer).await
+}
+
+/// Free-function TCP half-close for cross-module use.
+pub fn tcp_shutdown_write(stream: TcpStream) -> bool {
+ stream.shutdown_write()
 }
 
 /// Result of a UDP datagram receive.
@@ -2684,6 +2900,66 @@ impl UdpSocket {
   result
  }
 
+ /// Try to receive one datagram into `buffer`.
+ /// Returns 1 on a datagram, 0 while pending, -1 on error.
+ pub fn try_recv_from_bytes(&self, buffer: &ByteBuf) -> i32 {
+  saq_udp_socket_try_recv_bytes(self.ptr, buffer.ptr)
+ }
+
+ /// Cooperatively receive one datagram into `buffer`.
+ /// Returns the datagram length or -1 on error.
+ pub async fn recv_from_bytes(&self, buffer: &ByteBuf) -> i32 {
+  var result = -1;
+  var done = false;
+  while !done {
+   let status = saq_udp_socket_try_recv_bytes(self.ptr, buffer.ptr);
+   if status == 1 {
+    result = buffer.len();
+    done = true;
+   } else if status == -1 {
+    result = -1;
+    done = true;
+   } else {
+    await yield_now();
+   }
+  }
+  result
+ }
+
+ /// Try to send `buffer` as one datagram.
+ /// Returns 1 when sent, 0 while pending, -1 on error.
+ pub fn try_send_bytes_to(&self, host: String, port: i32, buffer: &ByteBuf) -> i32 {
+  saq_udp_socket_send_bytes_to(self.ptr, &host, port, buffer.ptr)
+ }
+
+ /// Flush a datagram queued by `try_send_bytes_to`.
+ pub fn flush_bytes(&self) -> i32 {
+  saq_udp_socket_flush_bytes(self.ptr)
+ }
+
+ /// Cooperatively send `buffer` as one datagram.
+ pub async fn send_bytes_to(&self, host: String, port: i32, buffer: &ByteBuf) -> bool {
+  var result = false;
+  let first = saq_udp_socket_send_bytes_to(self.ptr, &host, port, buffer.ptr);
+  if first == 1 {
+   result = true;
+  } else if first != -1 {
+   var done = false;
+   while !done {
+    let status = saq_udp_socket_flush_bytes(self.ptr);
+    if status == 1 {
+     result = true;
+     done = true;
+    } else if status == -1 {
+     done = true;
+    } else {
+     await yield_now();
+    }
+   }
+  }
+  result
+ }
+
  pub fn free(self) {
   udp_socket_free(self.ptr);
  }
@@ -2707,6 +2983,16 @@ pub async fn udp_recv_from_timeout(socket: UdpSocket, ms: i32) -> UdpPacket {
 /// Free-function async UDP send with timeout for cross-module use.
 pub async fn udp_send_to_timeout(socket: UdpSocket, host: String, port: i32, line: String, ms: i32) -> i32 {
  socket.send_to_timeout(host, port, line, ms).await
+}
+
+/// Free-function raw datagram receive for cross-module use.
+pub async fn udp_recv_bytes(socket: UdpSocket, buffer: &ByteBuf) -> i32 {
+ socket.recv_from_bytes(buffer).await
+}
+
+/// Free-function raw datagram send for cross-module use.
+pub async fn udp_send_bytes(socket: UdpSocket, host: String, port: i32, buffer: &ByteBuf) -> bool {
+ socket.send_bytes_to(host, port, buffer).await
 }
 
 /// Result of a file line read.
@@ -2805,6 +3091,69 @@ impl File {
   ok
  }
 
+ /// Poll one raw byte read into `buffer`.
+ /// Returns 1 when bytes were read, 0 while pending, 2 at EOF, -1 on error.
+ pub fn try_read_bytes(&self, buffer: &ByteBuf) -> i32 {
+  saq_file_try_read_bytes(self.ptr, buffer.ptr)
+ }
+
+ /// Cooperatively read one chunk into `buffer`.
+ /// Returns the number of bytes read, 0 at EOF, -1 on error.
+ pub async fn read_bytes_into(&self, buffer: &ByteBuf) -> i32 {
+  var result = -1;
+  var done = false;
+  while !done {
+   let status = saq_file_try_read_bytes(self.ptr, buffer.ptr);
+   if status == 1 {
+    result = buffer.len();
+    done = true;
+   } else if status == 2 {
+    result = 0;
+    done = true;
+   } else if status == -1 {
+    result = -1;
+    done = true;
+   } else {
+    await yield_now();
+   }
+  }
+  result
+ }
+
+ /// Try to queue `buffer` for writing.
+ /// Returns 1 when fully written, 0 while pending, -1 on error.
+ pub fn try_write_bytes(&self, buffer: &ByteBuf) -> i32 {
+  saq_file_write_bytes(self.ptr, buffer.ptr)
+ }
+
+ /// Flush bytes queued by `try_write_bytes`.
+ pub fn flush_bytes(&self) -> i32 {
+  saq_file_flush_bytes(self.ptr)
+ }
+
+ /// Cooperatively write all bytes in `buffer`.
+ pub async fn write_bytes(&self, buffer: &ByteBuf) -> bool {
+  var result = false;
+  let first = saq_file_write_bytes(self.ptr, buffer.ptr);
+  if first == 1 {
+   result = true;
+  } else if first != -1 {
+   var done = false;
+   while !done {
+    let status = saq_file_flush_bytes(self.ptr);
+    if status == 1 {
+     result = true;
+     done = true;
+    } else if status == -1 {
+     done = true;
+    } else {
+     await yield_now();
+    }
+   }
+  }
+  result
+ }
+
  pub fn flush(&self) -> i32 {
   file_flush(self.ptr)
  }
@@ -2822,6 +3171,16 @@ pub async fn read_file_line(file: File) -> FileLine {
 /// Free-function async file line write for cross-module use.
 pub async fn write_file_line(file: File, line: String) -> bool {
  file.write_line(line).await
+}
+
+/// Free-function raw file byte read for cross-module use.
+pub async fn read_file_bytes(file: File, buffer: &ByteBuf) -> i32 {
+ file.read_bytes_into(buffer).await
+}
+
+/// Free-function raw file byte write for cross-module use.
+pub async fn write_file_bytes(file: File, buffer: &ByteBuf) -> bool {
+ file.write_bytes(buffer).await
 }
 
 /// Remove a filesystem path.
@@ -3075,6 +3434,74 @@ impl UnixStream {
   result
  }
 
+ /// Poll one raw byte read into `buffer`.
+ /// Returns 1 when bytes were read, 0 while pending, 2 at EOF, -1 on error.
+ pub fn try_read_bytes(&self, buffer: &ByteBuf) -> i32 {
+  saq_unix_stream_try_read_bytes(self.ptr, buffer.ptr)
+ }
+
+ /// Cooperatively read one chunk into `buffer`.
+ /// Returns the number of bytes read, 0 at EOF, -1 on error.
+ pub async fn read_bytes_into(&self, buffer: &ByteBuf) -> i32 {
+  var result = -1;
+  var done = false;
+  while !done {
+   let status = saq_unix_stream_try_read_bytes(self.ptr, buffer.ptr);
+   if status == 1 {
+    result = buffer.len();
+    done = true;
+   } else if status == 2 {
+    result = 0;
+    done = true;
+   } else if status == -1 {
+    result = -1;
+    done = true;
+   } else {
+    await yield_now();
+   }
+  }
+  result
+ }
+
+ /// Try to queue `buffer` for writing.
+ /// Returns 1 when fully sent, 0 while pending, -1 on error.
+ pub fn try_write_bytes(&self, buffer: &ByteBuf) -> i32 {
+  saq_unix_stream_write_bytes(self.ptr, buffer.ptr)
+ }
+
+ /// Flush bytes queued by `try_write_bytes`.
+ pub fn flush_bytes(&self) -> i32 {
+  saq_unix_stream_flush_bytes(self.ptr)
+ }
+
+ /// Cooperatively write all bytes in `buffer`.
+ pub async fn write_bytes(&self, buffer: &ByteBuf) -> bool {
+  var result = false;
+  let first = saq_unix_stream_write_bytes(self.ptr, buffer.ptr);
+  if first == 1 {
+   result = true;
+  } else if first != -1 {
+   var done = false;
+   while !done {
+    let status = saq_unix_stream_flush_bytes(self.ptr);
+    if status == 1 {
+     result = true;
+     done = true;
+    } else if status == -1 {
+     done = true;
+    } else {
+     await yield_now();
+    }
+   }
+  }
+  result
+ }
+
+ /// Half-close the write side while keeping the read side open.
+ pub fn shutdown_write(&self) -> bool {
+  saq_unix_stream_shutdown_write(self.ptr) == 1
+ }
+
  pub fn free(self) {
   unix_stream_free(self.ptr);
  }
@@ -3105,6 +3532,21 @@ pub async fn unix_write_line_timeout(stream: UnixStream, line: String, ms: i32) 
  stream.write_line_timeout(line, ms).await
 }
 
+/// Free-function raw Unix byte read for cross-module use.
+pub async fn unix_read_bytes(stream: UnixStream, buffer: &ByteBuf) -> i32 {
+ stream.read_bytes_into(buffer).await
+}
+
+/// Free-function raw Unix byte write for cross-module use.
+pub async fn unix_write_bytes(stream: UnixStream, buffer: &ByteBuf) -> bool {
+ stream.write_bytes(buffer).await
+}
+
+/// Free-function Unix half-close for cross-module use.
+pub fn unix_shutdown_write(stream: UnixStream) -> bool {
+ stream.shutdown_write()
+}
+
 /// Result of a child-process line read.
 pub struct ProcessLine {
  /// 1 when a line is available, 2 at EOF/failure.
@@ -3121,6 +3563,37 @@ impl ProcessLine {
  pub fn is_closed(&self) -> bool {
   self.status == 2
  }
+}
+
+/// Create a length-prefixed vector builder.
+pub fn new_process_vector() -> ProcessVector !{Process} {
+ ProcessVector { ptr: process_vector_new() }
+}
+
+/// Length-prefixed vector builder for exact argv/environment entries.
+pub struct ProcessVector {
+ ptr: u64,
+}
+
+impl ProcessVector {
+ pub fn new() -> ProcessVector !{Process} {
+  ProcessVector { ptr: process_vector_new() }
+ }
+
+ pub fn push(&self, value: String) -> bool !{Process} {
+  process_vector_push(self.ptr, value) == 1
+ }
+
+ pub fn free(self) !{Process} {
+  process_vector_free(self.ptr);
+ }
+}
+
+/// Spawn using length-prefixed argv/environment vectors. Entries may contain
+/// spaces, colons, quotes or newlines. `env` entries are `KEY=VALUE`; PATH is
+/// inherited when the vector does not set it.
+pub fn spawn_process_vectors(program: String, argv: ProcessVector, cwd: String, env: ProcessVector) -> Child !{Process} {
+ Child { ptr: process_spawn_vectors(program, argv.ptr, cwd, env.ptr) }
 }
 
 /// A spawned child process with piped stdio.
@@ -3206,6 +3679,98 @@ impl Child {
    }
   }
   ok
+ }
+
+ /// Poll one raw stdout byte read into `buffer`.
+ /// Returns 1 when bytes were read, 0 while pending, 2 at EOF, -1 on error.
+ pub fn try_read_bytes(&self, buffer: &ByteBuf) -> i32 !{Process} {
+  saq_process_try_read_bytes(self.ptr, buffer.ptr)
+ }
+
+ /// Cooperatively read one stdout byte chunk into `buffer`.
+ /// Returns the number of bytes read, 0 at EOF, -1 on error.
+ pub async fn read_bytes_into(&self, buffer: &ByteBuf) -> i32 !{Process} {
+  var result = -1;
+  var done = false;
+  while !done {
+   let status = saq_process_try_read_bytes(self.ptr, buffer.ptr);
+   if status == 1 {
+    result = buffer.len();
+    done = true;
+   } else if status == 2 {
+    result = 0;
+    done = true;
+   } else if status == -1 {
+    result = -1;
+    done = true;
+   } else {
+    await yield_now();
+   }
+  }
+  result
+ }
+
+ /// Poll one raw stderr byte read into `buffer`.
+ /// Returns 1 when bytes were read, 0 while pending, 2 at EOF, -1 on error.
+ pub fn try_read_stderr_bytes(&self, buffer: &ByteBuf) -> i32 !{Process} {
+  saq_process_try_read_stderr_bytes(self.ptr, buffer.ptr)
+ }
+
+ /// Cooperatively read one stderr byte chunk into `buffer`.
+ /// Returns the number of bytes read, 0 at EOF, -1 on error.
+ pub async fn read_stderr_bytes_into(&self, buffer: &ByteBuf) -> i32 !{Process} {
+  var result = -1;
+  var done = false;
+  while !done {
+   let status = saq_process_try_read_stderr_bytes(self.ptr, buffer.ptr);
+   if status == 1 {
+    result = buffer.len();
+    done = true;
+   } else if status == 2 {
+    result = 0;
+    done = true;
+   } else if status == -1 {
+    result = -1;
+    done = true;
+   } else {
+    await yield_now();
+   }
+  }
+  result
+ }
+
+ /// Try to queue `buffer` for writing to child stdin.
+ /// Returns 1 when fully written, 0 while pending, -1 on error.
+ pub fn try_write_bytes(&self, buffer: &ByteBuf) -> i32 !{Process} {
+  saq_process_write_bytes(self.ptr, buffer.ptr)
+ }
+
+ /// Flush bytes queued by `try_write_bytes`.
+ pub fn flush_bytes(&self) -> i32 !{Process} {
+  saq_process_flush_bytes(self.ptr)
+ }
+
+ /// Cooperatively write all bytes in `buffer` to child stdin.
+ pub async fn write_bytes(&self, buffer: &ByteBuf) -> bool !{Process} {
+  var result = false;
+  let first = saq_process_write_bytes(self.ptr, buffer.ptr);
+  if first == 1 {
+   result = true;
+  } else if first != -1 {
+   var done = false;
+   while !done {
+    let status = saq_process_flush_bytes(self.ptr);
+    if status == 1 {
+     result = true;
+     done = true;
+    } else if status == -1 {
+     done = true;
+    } else {
+     await yield_now();
+    }
+   }
+  }
+  result
  }
 
  pub fn close_stdin(&self) !{Process} {
@@ -3315,6 +3880,26 @@ pub async fn process_wait(child: Child) -> i32 !{Process} {
 /// Free-function async stderr read for cross-module use.
 pub async fn process_read_stderr_line(child: Child) -> ProcessLine !{Process} {
  child.read_stderr_line().await
+}
+
+/// Free-function raw process stdout read for cross-module use.
+pub async fn process_read_bytes(child: Child, buffer: &ByteBuf) -> i32 !{Process} {
+ child.read_bytes_into(buffer).await
+}
+
+/// Free-function raw process stderr read for cross-module use.
+pub async fn process_read_stderr_bytes(child: Child, buffer: &ByteBuf) -> i32 !{Process} {
+ child.read_stderr_bytes_into(buffer).await
+}
+
+/// Free-function raw process stdin write for cross-module use.
+pub async fn process_write_bytes(child: Child, buffer: &ByteBuf) -> bool !{Process} {
+ child.write_bytes(buffer).await
+}
+
+/// Free-function raw process stdin flush for cross-module use.
+pub fn process_flush_bytes(child: Child) -> i32 !{Process} {
+ child.flush_bytes()
 }
 
 /// String length helper for line-oriented protocols and tests.
@@ -4116,6 +4701,36 @@ fn sync_bound_accepts_references() {
 }
 
 #[test]
+fn byte_buf_reuses_storage() {
+ let buffer = byte_buf(2);
+ assert(buffer.is_valid());
+ assert(buffer.capacity() >= 2);
+ assert(buffer.push(0));
+ assert(buffer.push(255));
+ assert(buffer.push(65));
+ assert_eq_i32(buffer.len(), 3);
+ assert_eq_i32(buffer.get(0), 0);
+ assert_eq_i32(buffer.get(1), 255);
+ assert_eq_i32(buffer.get(2), 65);
+ assert(buffer.set(2, 66));
+ assert_eq_i32(buffer.get(2), 66);
+ assert(buffer.resize(5));
+ assert_eq_i32(buffer.len(), 5);
+ assert_eq_i32(buffer.get(4), 0);
+ assert(buffer.resize(200));
+ assert(buffer.capacity() >= 200);
+ assert(buffer.set(199, 77));
+ assert_eq_i32(buffer.get(199), 77);
+ assert(buffer.load_string("hello"));
+ assert_eq_i32(buffer.len(), 5);
+ assert_eq_i32(buffer.get(0), 104);
+ assert_eq_i32(buffer.get(4), 111);
+ buffer.clear();
+ assert_eq_i32(buffer.len(), 0);
+ buffer.free();
+}
+
+#[test]
 fn string_helpers_work() {
  assert_eq_i32(string_len("hello"), 5);
  assert(string_eq("hello", "hello"));
@@ -4176,6 +4791,78 @@ async fn tcp_write_line_timeout_expires() {
   i = i + 1;
  }
  assert(timed_out);
+ client.free();
+ server.free();
+ listener.free();
+}
+
+#[test]
+async fn tcp_byte_roundtrip_and_half_close() {
+ let listener = tcp_listen("127.0.0.1", 0);
+ let port = listener.port();
+ let client = tcp_connect("127.0.0.1", port).await;
+ let server = tcp_accept(listener).await;
+ let outbound = byte_buf_from_string("hello");
+ assert(client.write_bytes(&outbound));
+ assert(client.shutdown_write());
+ let inbound = byte_buf(16);
+ assert_eq_i32(server.read_bytes_into(&inbound), 5);
+ assert_eq_i32(inbound.get(0), 104);
+ assert_eq_i32(inbound.get(4), 111);
+ assert_eq_i32(server.read_bytes_into(&inbound), 0);
+ let reply = byte_buf(3);
+ assert(reply.push(0));
+ assert(reply.push(255));
+ assert(reply.push(65));
+ assert(server.write_bytes(&reply));
+ let received = byte_buf(3);
+ assert_eq_i32(client.read_bytes_into(&received), 3);
+ assert_eq_i32(received.get(0), 0);
+ assert_eq_i32(received.get(1), 255);
+ assert_eq_i32(received.get(2), 65);
+ outbound.free();
+ inbound.free();
+ reply.free();
+ received.free();
+ client.free();
+ server.free();
+ listener.free();
+}
+
+#[test]
+async fn tcp_byte_large_write_reuses_read_buffer() {
+ let listener = tcp_listen("127.0.0.1", 0);
+ let port = listener.port();
+ let client = tcp_connect("127.0.0.1", port).await;
+ let server = tcp_accept(listener).await;
+ let large = byte_buf(8192);
+ assert(large.resize(8192));
+ var i = 0;
+ while i < 8192 {
+  assert(large.set(i, i % 251));
+  i = i + 1;
+ }
+ assert(client.write_bytes(&large));
+ assert(client.shutdown_write());
+ let chunk = byte_buf(1024);
+ var total = 0;
+ var first = -1;
+ var done = false;
+ while !done {
+  let count = server.read_bytes_into(&chunk);
+  if count > 0 {
+   if first < 0 {
+    first = chunk.get(0);
+   }
+   total = total + count;
+  } else {
+   done = true;
+  }
+ }
+ assert_eq_i32(total, 8192);
+ assert_eq_i32(first, 0);
+ large.free();
+ chunk.free();
  client.free();
  server.free();
  listener.free();
@@ -4326,6 +5013,33 @@ async fn unix_write_line_timeout_expires() {
 }
 
 #[test]
+async fn unix_byte_roundtrip_and_half_close() {
+ let _ = remove_file("/tmp/saqima-network-unix-bytes.sock");
+ let listener = unix_listen("/tmp/saqima-network-unix-bytes.sock");
+ let client = unix_connect("/tmp/saqima-network-unix-bytes.sock").await;
+ let server = unix_accept(listener).await;
+ let outbound = byte_buf_from_string("hello");
+ assert(client.write_bytes(&outbound));
+ assert(client.shutdown_write());
+ let inbound = byte_buf(16);
+ assert_eq_i32(server.read_bytes_into(&inbound), 5);
+ assert_eq_i32(inbound.get(0), 104);
+ assert_eq_i32(server.read_bytes_into(&inbound), 0);
+ assert(server.write_bytes(&outbound));
+ let received = byte_buf(5);
+ assert_eq_i32(client.read_bytes_into(&received), 5);
+ assert_eq_i32(received.get(0), 104);
+ assert_eq_i32(received.get(4), 111);
+ outbound.free();
+ inbound.free();
+ received.free();
+ client.free();
+ server.free();
+ listener.free();
+ let _ = remove_file("/tmp/saqima-network-unix-bytes.sock");
+}
+
+#[test]
 async fn unix_loopback_line() {
  let _ = remove_file("/tmp/saqima-network-unix-basic.sock");
  let listener = unix_listen("/tmp/saqima-network-unix-basic.sock");
@@ -4430,6 +5144,30 @@ async fn udp_send_to_timeout_success() {
  let text_ok = string_eq(packet.line, "fast");
  assert(packet_ok);
  assert(text_ok);
+ a.free();
+ b.free();
+}
+
+#[test]
+async fn udp_byte_roundtrip() {
+ let a = udp_bind("127.0.0.1", 0);
+ let b = udp_bind("127.0.0.1", 0);
+ let b_port = b.port();
+ let payload = byte_buf(5);
+ assert(payload.push(0));
+ assert(payload.push(1));
+ assert(payload.push(2));
+ assert(payload.push(254));
+ assert(payload.push(255));
+ assert(a.send_bytes_to("127.0.0.1", b_port, &payload));
+ let received = byte_buf(8);
+ assert_eq_i32(b.recv_from_bytes(&received), 5);
+ assert_eq_i32(received.get(0), 0);
+ assert_eq_i32(received.get(1), 1);
+ assert_eq_i32(received.get(3), 254);
+ assert_eq_i32(received.get(4), 255);
+ payload.free();
+ received.free();
  a.free();
  b.free();
 }

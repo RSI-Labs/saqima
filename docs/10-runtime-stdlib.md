@@ -102,6 +102,10 @@ EffectContext
 - `spawn_process_argv(program, args, cwd, env)` treats `args` and `env` as
   newline-separated vectors (arg lines preserve spaces), optionally changes
   directory, and replaces the environment when `env` is non-empty.
+- `new_process_vector()` + `ProcessVector::push` + `spawn_process_vectors`
+  use a length-prefixed encoding. Entries may contain spaces, colons, quotes
+  and literal newlines. Non-empty environment vectors automatically inherit
+  `PATH` unless the vector defines it.
 - stderr is piped independently: `try_read_stderr_line`/`read_stderr_line` and
   `process_read_stderr_line` mirror the stdout helpers.
 

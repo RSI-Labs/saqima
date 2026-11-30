@@ -5079,8 +5079,11 @@ process_stderr_line(handle) -> String
 ```
 
 `args` and `env` are newline-separated vectors; each argument line preserves
-spaces. A non-empty `env` replaces the environment. stderr has its own
-nonblocking pipe and line buffer.
+spaces. A non-empty `env` replaces the environment but automatically inherits
+`PATH` unless `PATH=...` is supplied. For arbitrary entries (including literal
+newlines), `new_process_vector()`/`ProcessVector::push` build a length-prefixed
+vector consumed by `process_spawn_vectors`; each entry is `u32 length + bytes`.
+stderr has its own nonblocking pipe and line buffer.
 
 The project test spawns:
 
@@ -5089,6 +5092,11 @@ The project test spawns:
 - `/bin/pwd` with cwd `/`;
 - `/usr/bin/env` with `SAQ_PROCESS_TEST=works`;
 - a missing program, expecting exit status 127.
+
+A second project test builds an argv vector whose single entry contains
+`line1\nline2`, verifies printf preserved it as one argument across two output
+lines, and checks that an environment vector with only `SAQ_VECTOR_ENV=works`
+still exposes `PATH` and returns 42.
 
 ```text
 $ cargo test -p saqima-driver --quiet builds_and_runs_process_argv
@@ -5103,13 +5111,15 @@ Coverage: `process_lifecycle_reports_exit_codes_and_signals`,
 `process_scope_cleans_up_on_early_return`,
 `builds_and_runs_process_cancel_scope_and_exit_status`,
 `builds_and_runs_process_argv_env_cwd_and_stderr`,
+`builds_and_runs_process_vectors_with_newlines_and_path`,
 `accepts_process_scope_and_lifecycle_builtins`,
 `rejects_invalid_process_builtin_arguments`,
 `rejects_process_builtins_without_the_process_effect`,
 `rejects_process_wrapper_calls_without_the_process_effect`.
 
-Limitations: environment replacement is a `KEY=VALUE` line vector, and argv
-lines cannot contain literal newlines.
+Limitations: ProcessVector entries cannot contain an embedded NUL because
+Saqima strings are NUL-terminated; environment replacement is a `KEY=VALUE`
+vector and only PATH is inherited automatically.
 
 
 ## 4bg. WinDbg async/process pretty printers

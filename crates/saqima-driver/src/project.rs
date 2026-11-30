@@ -2746,6 +2746,92 @@ mod tests {
     }
 
     #[test]
+    fn builds_and_runs_cross_module_byte_io() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn main() -> i32 {
+                let listener = tcp_listen("127.0.0.1", 0);
+                let port = listener.port();
+                let client = tcp_connect("127.0.0.1", port).await;
+                let server = tcp_accept(listener).await;
+                let outbound = byte_buf_from_string("hello");
+                let tcp_sent = tcp_write_bytes(client, &outbound);
+                let tcp_closed = tcp_shutdown_write(client);
+                let inbound = byte_buf(16);
+                let tcp_len = tcp_read_bytes(server, &inbound);
+                let tcp_text = inbound.get(0) == 104 && inbound.get(4) == 111;
+                let tcp_eof = tcp_read_bytes(server, &inbound) == 0;
+                let reply = byte_buf(2);
+                let pushed = reply.push(7) && reply.push(255);
+                let reply_sent = tcp_write_bytes(server, &reply);
+                let reply_in = byte_buf(2);
+                let reply_len = tcp_read_bytes(client, &reply_in);
+                let reply_ok = reply_in.get(0) == 7 && reply_in.get(1) == 255;
+                outbound.free();
+                inbound.free();
+                reply.free();
+                reply_in.free();
+                client.free();
+                server.free();
+                listener.free();
+
+                let a = udp_bind("127.0.0.1", 0);
+                let b = udp_bind("127.0.0.1", 0);
+                let b_port = b.port();
+                let datagram = byte_buf_from_string("udp-bytes");
+                let udp_sent = udp_send_bytes(a, "127.0.0.1", b_port, &datagram);
+                let datagram_in = byte_buf(16);
+                let udp_len = udp_recv_bytes(b, &datagram_in);
+                let udp_text = datagram_in.get(0) == 117 && datagram_in.get(8) == 115;
+                datagram.free();
+                datagram_in.free();
+                a.free();
+                b.free();
+
+                let _ = remove_file("/tmp/saqima-network-driver-bytes.sock");
+                let unix_listener = unix_listen("/tmp/saqima-network-driver-bytes.sock");
+                let unix_client = unix_connect("/tmp/saqima-network-driver-bytes.sock").await;
+                let unix_server = unix_accept(unix_listener).await;
+                let unix_out = byte_buf_from_string("unix");
+                let unix_sent = unix_write_bytes(unix_client, &unix_out);
+                let unix_closed = unix_shutdown_write(unix_client);
+                let unix_in = byte_buf(8);
+                let unix_len = unix_read_bytes(unix_server, &unix_in);
+                let unix_text = unix_in.get(0) == 117 && unix_in.get(3) == 120;
+                let unix_eof = unix_read_bytes(unix_server, &unix_in) == 0;
+                unix_out.free();
+                unix_in.free();
+                unix_client.free();
+                unix_server.free();
+                unix_listener.free();
+                let _ = remove_file("/tmp/saqima-network-driver-bytes.sock");
+
+                let tcp_ok = tcp_sent && tcp_closed && tcp_len == 5 && tcp_text && tcp_eof;
+                let reply_ok = pushed && reply_sent && reply_len == 2 && reply_ok;
+                let udp_ok = udp_sent && udp_len == 9 && udp_text;
+                let unix_ok = unix_sent && unix_closed && unix_len == 4 && unix_text && unix_eof;
+                if tcp_ok && reply_ok && udp_ok && unix_ok { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
     fn builds_and_runs_cross_module_udp_unix_timeouts() {
         let dir = tempfile::tempdir().unwrap();
         let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3730,6 +3816,68 @@ mod tests {
                 } else {
                     1
                 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_process_vectors_with_newlines_and_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn main() -> i32 !{Process} {
+                let argv = new_process_vector();
+                let _ = argv.push("[%s]");
+                let _ = argv.push("line1\nline2");
+                let empty_env = new_process_vector();
+                let printf = spawn_process_vectors("/usr/bin/printf", argv, "", empty_env);
+                let first = process_read_line(printf).await;
+                let second = process_read_line(printf).await;
+                let printf_status = process_wait(printf).await;
+                printf.free();
+                let first_has_line = first.is_line();
+                let first_text = first.line;
+                let second_has_line = second.is_line();
+                let second_text = second.line;
+                let newline_ok = first_has_line
+                    && string_eq(first_text, "[line1")
+                    && second_has_line
+                    && string_eq(second_text, "line2]")
+                    && printf_status == 0;
+
+                let env = new_process_vector();
+                let _ = env.push("SAQ_VECTOR_ENV=works");
+                let env_child = spawn_process_vectors("/usr/bin/env", new_process_vector(), "", env);
+                let env_line = process_read_line(env_child).await;
+                let path_line = process_read_line(env_child).await;
+                let env_status = process_wait(env_child).await;
+                env_child.free();
+                let env_has_line = env_line.is_line();
+                let env_text = env_line.line;
+                let path_has_line = path_line.is_line();
+                let path_text = path_line.line;
+                let env_ok = env_has_line
+                    && string_eq(env_text, "SAQ_VECTOR_ENV=works")
+                    && path_has_line
+                    && str_len(path_text) > 5
+                    && env_status == 0;
+
+                if newline_ok && env_ok { 42 } else { 1 }
             }
             "#,
         )
