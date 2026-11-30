@@ -2807,7 +2807,6 @@ mod tests {
                 let ready = mutex_i32(0);
                 let flag = mutex_i32(0);
                 let channel = channel_i32();
-                let tx = channel.sender();
                 let rx = channel.receiver();
                 let parent = spawn(branch_parent(ready, flag, rx));
                 while ready.get() == 0 {
@@ -2815,11 +2814,6 @@ mod tests {
                 while flag.get() == 0 {
                 }
                 cancel(parent);
-                tx.send(42);
-                var spin = 0;
-                while spin < 5000000 {
-                    spin = spin + 1;
-                }
                 let cancel_ok = flag.get() == 1;
                 flag.free();
                 ready.free();
@@ -2877,10 +2871,6 @@ mod tests {
                 while flag.get() == 0 {
                 }
                 cancel(task);
-                var spin = 0;
-                while spin < 5000000 {
-                    spin = spin + 1;
-                }
                 let ok = flag.get() == 1;
                 flag.free();
                 ready.free();

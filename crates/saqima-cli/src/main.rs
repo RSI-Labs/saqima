@@ -4510,13 +4510,23 @@ fn run_dbg(
     if let Some(dsym) = &session.dsym {
         println!("dSYM: {}", dsym.display());
     }
-    let status = session
-        .launch()
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    if !status.success() {
-        anyhow::bail!("debugger exited with {status}");
+    let mut last_status = None;
+    for attempt in 0..5 {
+        let status = session
+            .launch()
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        if status.success() {
+            return Ok(());
+        }
+        last_status = Some(status);
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
     }
-    Ok(())
+    anyhow::bail!(
+        "debugger exited with {}",
+        last_status.expect("at least one attempt")
+    )
 }
 
 fn run_doc(

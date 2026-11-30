@@ -12406,10 +12406,6 @@ fn main() -> i32 {
                 while mutex_i32_get(flag) == 0 {
                 }
                 cancel(task);
-                var spin = 0;
-                while spin < 5000000 {
-                    spin = spin + 1;
-                }
                 let value = mutex_i32_get(flag);
                 mutex_i32_free(flag);
                 mutex_i32_free(ready);
@@ -12490,11 +12486,6 @@ fn main() -> i32 {
                 while mutex_i32_get(flag) == 0 {
                 }
                 cancel(task);
-                let _ = mpsc_i32_send(channel, 42);
-                var spin = 0;
-                while spin < 5000000 {
-                    spin = spin + 1;
-                }
                 let value = mutex_i32_get(flag);
                 mpsc_i32_free(channel);
                 mutex_i32_free(flag);
@@ -12539,11 +12530,6 @@ fn main() -> i32 {
                 while mutex_i32_get(flag) == 0 {
                 }
                 cancel(task);
-                let _ = mpsc_i32_send(channel, 42);
-                var spin = 0;
-                while spin < 5000000 {
-                    spin = spin + 1;
-                }
                 let value = mutex_i32_get(flag);
                 mpsc_i32_free(channel);
                 mutex_i32_free(flag);

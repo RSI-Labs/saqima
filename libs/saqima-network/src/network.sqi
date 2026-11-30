@@ -4362,7 +4362,6 @@ fn scope_cancels_child_inside_if() {
  let ready = mutex_i32(0);
  let flag = mutex_i32(0);
  let ch = channel_i32();
- let tx = ch.sender();
  let rx = ch.receiver();
  let parent = spawn(scope_if_parent(ready, flag, rx));
  while ready.get() == 0 {
@@ -4370,11 +4369,6 @@ fn scope_cancels_child_inside_if() {
  while flag.get() == 0 {
  }
  cancel(parent);
- tx.send(42);
- var spin = 0;
- while spin < 5000000 {
-  spin = spin + 1;
- }
  assert_eq_i32(flag.get(), 1);
  flag.free();
  ready.free();
@@ -4397,7 +4391,6 @@ fn scope_cancels_child_inside_for() {
  let ready = mutex_i32(0);
  let flag = mutex_i32(0);
  let ch = channel_i32();
- let tx = ch.sender();
  let rx = ch.receiver();
  let parent = spawn(scope_for_parent(ready, flag, rx));
  while ready.get() == 0 {
@@ -4405,11 +4398,6 @@ fn scope_cancels_child_inside_for() {
  while flag.get() == 0 {
  }
  cancel(parent);
- tx.send(42);
- var spin = 0;
- while spin < 5000000 {
-  spin = spin + 1;
- }
  assert_eq_i32(flag.get(), 1);
  flag.free();
  ready.free();
@@ -4445,10 +4433,6 @@ fn scope_cancels_child_while_parent_suspended() {
  while flag.get() == 0 {
  }
  cancel(parent);
- var spin = 0;
- while spin < 5000000 {
-  spin = spin + 1;
- }
  assert_eq_i32(flag.get(), 1);
  flag.free();
  ready.free();
