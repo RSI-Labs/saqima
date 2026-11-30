@@ -555,7 +555,6 @@ void saq_task_destroy(void *handle) {
     }
     atomic_store(&task->cancel, 1);
     task_cancel_scopes(task);
-    saq_timer_cancel_waiters(task);
     int wake = 0;
     pthread_mutex_lock(&task->wait_lock);
     if (!task->wait_running && task->wait_parked == 1) {
@@ -567,6 +566,7 @@ void saq_task_destroy(void *handle) {
         task_enqueue(task);
     }
     task_wait_done(task);
+    saq_timer_cancel_waiters(task);
     task_release(task);
 }
 
@@ -2140,6 +2140,7 @@ typedef struct saq_timer {
     int64_t deadline_ns;
     int active;
     int expired;
+    saq_task *owner;
     saq_task *waiter;
     saq_task *cancel_task;
 } saq_timer;
@@ -2254,6 +2255,7 @@ uint64_t saq_timer_after_ns(int64_t delay_ns) {
     }
     timer->deadline_ns = saq_timer_now_ns() + delay_ns;
     timer->active = 1;
+    timer->owner = g_current_task;
     pthread_mutex_lock(&g_timer_lock);
     if (!saq_timer_reserve(g_timer_len + 1)) {
         pthread_mutex_unlock(&g_timer_lock);
@@ -2393,17 +2395,18 @@ int32_t saq_task_park_timer(uint64_t handle) {
         }
         return 0;
     }
+    pthread_mutex_lock(&g_timer_lock);
+    if (atomic_load(&task->cancel)) {
+        pthread_mutex_unlock(&g_timer_lock);
+        return 1;
+    }
+    if (timer->expired || !timer->active) {
+        pthread_mutex_unlock(&g_timer_lock);
+        return 0;
+    }
     pthread_mutex_lock(&task->wait_lock);
     task->wait_parked = 1;
     pthread_mutex_unlock(&task->wait_lock);
-    pthread_mutex_lock(&g_timer_lock);
-    if (timer->expired || !timer->active) {
-        pthread_mutex_unlock(&g_timer_lock);
-        pthread_mutex_lock(&task->wait_lock);
-        task->wait_parked = 0;
-        pthread_mutex_unlock(&task->wait_lock);
-        return 0;
-    }
     timer->waiter = task;
     g_timer_parks += 1;
     pthread_mutex_unlock(&g_timer_lock);
@@ -2420,8 +2423,9 @@ void saq_timer_cancel_waiters(saq_task *task) {
     size_t index = 0;
     while (index < g_timer_len) {
         saq_timer *timer = g_timers[index];
-        if (timer->waiter == task) {
+        if (timer->waiter == task || timer->owner == task) {
             timer->waiter = NULL;
+            timer->owner = NULL;
             timer->active = 0;
             saq_timer_remove(index);
             if (free_count < sizeof(free_list) / sizeof(free_list[0])) {
