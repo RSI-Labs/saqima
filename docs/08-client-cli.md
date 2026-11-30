@@ -97,7 +97,7 @@ saq build <path> [--optimization] [--thin-lto] [--backend llvm|stub] [--output]
 saq worker --server URL [--kind KIND] [--endpoint URL]
                        [--capability TAG]... [--cpus N] [--memory-mb N]
                        [--sandbox] [--sandbox-root DIR] [--keep-sandbox]
-                       [--cpu-limit-secs N] [--once] [--poll-ms N]
+                       [--cpu-limit-secs N] [--token TOKEN] [--once] [--poll-ms N]
 saq run <path> [--optimization] [--thin-lto] [--query-db <db>] [-- program args]
 saq lto-index <project> [--optimization] [--root DIR] [--output FILE]
                        [--server URL]
@@ -121,6 +121,7 @@ saq query evict [--db <db>] [--max-entries N] [--max-bytes N]
 saq query prune <kind> [--db <db>]
 saq query clear [--db <db>]
 saq server [--bind] [--db] [--cas] [--lease-ttl] [--gc-grace]
+                  [--worker-token TOKEN]
 saq client register [--server] [--path] [--kind] [--endpoint]
 saq client heartbeat [--server] [--client-id]
 saq registry [--index registry.toml] [--bind 127.0.0.1:7879]
@@ -150,6 +151,11 @@ the deterministic stub path for cache experiments. Async functions are executed
 as resumable state machines in v0; synchronous callers use an inline poll
 bridge and async callers propagate `Pending`. `--server`
 enables shared action lookup and publication through the Global Manager.
+Worker control-plane endpoints accept an optional bearer token
+(`--worker-token` on the server, `--token` or `SAQIMA_WORKER_TOKEN` on the
+worker). Without a configured server token the manager runs in open development
+mode.
+
 `--remote` queues an `ActionSpec` v2 on the manager and waits for a worker to
 publish the binary. `--require-capability`, `--min-cpus`, `--min-memory-mb` and
 `--require-sandbox` become scheduler admission requirements; a worker that does

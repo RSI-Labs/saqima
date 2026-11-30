@@ -5,11 +5,18 @@ use saqima_common::{hash_bytes, ActionRequirements, ContentHash, WorkerResources
 use saqima_server::{router, AppState, ServerConfig};
 
 async fn start_server() -> (String, tokio::task::JoinHandle<()>, tempfile::TempDir) {
+    start_server_with_token(None).await
+}
+
+async fn start_server_with_token(
+    token: Option<&str>,
+) -> (String, tokio::task::JoinHandle<()>, tempfile::TempDir) {
     let directory = tempfile::tempdir().unwrap();
     let config = ServerConfig {
         bind: "127.0.0.1:0".to_string(),
         db_path: directory.path().join("manager.db"),
         cas_root: directory.path().join("cas"),
+        worker_token: token.map(str::to_string),
         ..ServerConfig::default()
     };
     let state = AppState::new(config).unwrap();
@@ -184,6 +191,34 @@ async fn underpowered_worker_receives_a_blocked_report_over_http() {
             .expect("get action")
             .expect("action");
         assert_eq!(action.state, "queued");
+    })
+    .await;
+    server.abort();
+    result.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_control_plane_rejects_anonymous_and_accepts_token_over_http() {
+    let (url, server, _directory) = start_server_with_token(Some("secret")).await;
+    let result = tokio::task::spawn_blocking(move || {
+        let anonymous = HttpGlobalManager::new(&url);
+        assert!(anonymous
+            .register_worker("remote", "http://anonymous", &[])
+            .is_err());
+
+        let manager = HttpGlobalManager::with_token(&url, "secret");
+        let worker = manager
+            .register_worker_with_resources(
+                "remote",
+                "http://worker",
+                &["arm64".to_string()],
+                &WorkerResources::new(2, 2048, false),
+            )
+            .expect("authenticated registration");
+        let report = manager
+            .claim_action_report(&worker.worker_id)
+            .expect("authenticated claim report");
+        assert!(report.action.is_none());
     })
     .await;
     server.abort();

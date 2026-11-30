@@ -264,12 +264,22 @@ pub trait GlobalManager {
 #[derive(Debug, Clone)]
 pub struct HttpGlobalManager {
     base_url: String,
+    token: Option<String>,
 }
 
 impl HttpGlobalManager {
     pub fn new(server_url: impl Into<String>) -> Self {
         Self {
             base_url: server_url.into().trim_end_matches('/').to_string(),
+            token: None,
+        }
+    }
+
+    /// Attach a bearer token used by worker control-plane endpoints.
+    pub fn with_token(server_url: impl Into<String>, token: impl Into<String>) -> Self {
+        Self {
+            base_url: server_url.into().trim_end_matches('/').to_string(),
+            token: Some(token.into()),
         }
     }
 
@@ -279,6 +289,13 @@ impl HttpGlobalManager {
 
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.base_url, path)
+    }
+
+    fn authorize(&self, request: ureq::Request) -> ureq::Request {
+        match &self.token {
+            Some(token) => request.set("authorization", &format!("Bearer {token}")),
+            None => request,
+        }
     }
 }
 
@@ -397,7 +414,9 @@ impl GlobalManager for HttpGlobalManager {
             "endpoint": endpoint,
             "capabilities": capabilities,
         });
-        let response = ureq::post(&self.url("/v1/workers")).send_json(payload)?;
+        let response = self
+            .authorize(ureq::post(&self.url("/v1/workers")))
+            .send_json(payload)?;
         Ok(response.into_json()?)
     }
 
@@ -416,13 +435,18 @@ impl GlobalManager for HttpGlobalManager {
             "memory_mb": resources.memory_mb,
             "sandbox": resources.sandbox,
         });
-        let response = ureq::post(&self.url("/v1/workers")).send_json(payload)?;
+        let response = self
+            .authorize(ureq::post(&self.url("/v1/workers")))
+            .send_json(payload)?;
         Ok(response.into_json()?)
     }
 
     fn heartbeat_worker(&self, worker_id: &str) -> Result<WorkerHeartbeat, ClientError> {
-        let response =
-            ureq::post(&self.url(&format!("/v1/workers/{worker_id}/heartbeat"))).send_string("")?;
+        let response = self
+            .authorize(ureq::post(
+                &self.url(&format!("/v1/workers/{worker_id}/heartbeat")),
+            ))
+            .send_string("")?;
         Ok(response.into_json()?)
     }
 
@@ -459,13 +483,19 @@ impl GlobalManager for HttpGlobalManager {
     }
 
     fn claim_action(&self, worker_id: &str) -> Result<Option<ActionRecord>, ClientError> {
-        let response =
-            ureq::post(&self.url(&format!("/v1/workers/{worker_id}/claim"))).send_string("")?;
+        let response = self
+            .authorize(ureq::post(
+                &self.url(&format!("/v1/workers/{worker_id}/claim")),
+            ))
+            .send_string("")?;
         Ok(response.into_json()?)
     }
 
     fn claim_action_report(&self, worker_id: &str) -> Result<ClaimReport, ClientError> {
-        let response = ureq::post(&self.url(&format!("/v1/workers/{worker_id}/claim-report")))
+        let response = self
+            .authorize(ureq::post(
+                &self.url(&format!("/v1/workers/{worker_id}/claim-report")),
+            ))
             .send_string("")?;
         Ok(response.into_json()?)
     }
@@ -476,7 +506,10 @@ impl GlobalManager for HttpGlobalManager {
         worker_id: &str,
     ) -> Result<ActionRecord, ClientError> {
         let payload = serde_json::json!({ "worker_id": worker_id });
-        let response = ureq::post(&self.url(&format!("/v1/actions/{action_key}/heartbeat")))
+        let response = self
+            .authorize(ureq::post(
+                &self.url(&format!("/v1/actions/{action_key}/heartbeat")),
+            ))
             .send_json(payload)?;
         Ok(response.into_json()?)
     }
@@ -497,7 +530,10 @@ impl GlobalManager for HttpGlobalManager {
             "kind": kind,
             "error": error,
         });
-        let response = ureq::post(&self.url(&format!("/v1/actions/{action_key}/complete")))
+        let response = self
+            .authorize(ureq::post(
+                &self.url(&format!("/v1/actions/{action_key}/complete")),
+            ))
             .send_json(payload)?;
         Ok(response.into_json()?)
     }

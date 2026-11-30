@@ -456,6 +456,7 @@ mkdir -p /tmp/saqima-check-sched
 ./target/debug/saq server --bind 127.0.0.1:18777 \
   --db /tmp/saqima-check-sched/manager.db \
   --cas /tmp/saqima-check-sched/cas \
+  --worker-token sched-secret \
   > /tmp/saqima-check-sched/server.log 2>&1 &
 SERVER_PID=$!
 cleanup_scheduler() {
@@ -488,9 +489,18 @@ grep -q "remote action: queued" /tmp/saqima-check-sched/build.log
 ACTION_KEY=$(grep -oE 'queued \([a-f0-9]+' /tmp/saqima-check-sched/build.log | head -1 | cut -d'(' -f2)
 test -n "$ACTION_KEY"
 
+if ./target/debug/saq worker --server http://127.0.0.1:18777 \
+  --endpoint http://anonymous --capability sched --once \
+  > /tmp/saqima-check-sched/anonymous.log 2>&1; then
+  echo "anonymous worker unexpectedly registered"
+  exit 1
+fi
+grep -q "401" /tmp/saqima-check-sched/anonymous.log
+
 ./target/debug/saq worker --server http://127.0.0.1:18777 \
   --endpoint http://worker-mismatch --capability wrong --cpus 8 --memory-mb 8192 \
   --sandbox --sandbox-root /tmp/saqima-check-sched/sandboxes --once \
+  --token sched-secret \
   > /tmp/saqima-check-sched/mismatch.log 2>&1
 grep -q "worker blocked: $ACTION_KEY" /tmp/saqima-check-sched/mismatch.log
 grep -q "missing capabilities: sched" /tmp/saqima-check-sched/mismatch.log
@@ -499,6 +509,7 @@ curl -sf "http://127.0.0.1:18777/v1/actions/$ACTION_KEY" | grep -q '"state":"que
 ./target/debug/saq worker --server http://127.0.0.1:18777 \
   --endpoint http://worker-match --capability sched --cpus 4 --memory-mb 4096 \
   --sandbox --sandbox-root /tmp/saqima-check-sched/sandboxes --once \
+  --token sched-secret \
   > /tmp/saqima-check-sched/match.log 2>&1
 grep -q "worker complete: $ACTION_KEY" /tmp/saqima-check-sched/match.log
 wait "$BUILD_PID"

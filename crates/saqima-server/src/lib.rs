@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -33,6 +33,9 @@ pub struct ServerConfig {
     pub default_root_ttl_secs: i64,
     pub worker_lease_ttl_secs: i64,
     pub action_lease_ttl_secs: i64,
+    /// Optional bearer token required by worker control-plane endpoints.
+    /// `None` keeps the development open mode.
+    pub worker_token: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -46,6 +49,7 @@ impl Default for ServerConfig {
             default_root_ttl_secs: 3_600,
             worker_lease_ttl_secs: 60,
             action_lease_ttl_secs: 60,
+            worker_token: None,
         }
     }
 }
@@ -139,6 +143,14 @@ impl ApiError {
         Self {
             status: StatusCode::NOT_FOUND,
             code,
+            message: message.into(),
+        }
+    }
+
+    fn unauthorized(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            code: "unauthorized",
             message: message.into(),
         }
     }
@@ -787,8 +799,10 @@ async fn list_actions(
 async fn start_action(
     State(state): State<AppState>,
     Path(key): Path<String>,
+    headers: HeaderMap,
     Json(request): Json<StartActionRequest>,
 ) -> Result<Json<ActionRecord>, ApiError> {
+    authorize_worker(&state, &headers)?;
     let now = now_unix();
     let mut db = lock_db(&state)?;
     db.start_action(&key, &request.worker_id, now)?;
@@ -801,8 +815,10 @@ async fn start_action(
 async fn heartbeat_action(
     State(state): State<AppState>,
     Path(key): Path<String>,
+    headers: HeaderMap,
     Json(request): Json<ActionHeartbeatRequest>,
 ) -> Result<Json<ActionRecord>, ApiError> {
+    authorize_worker(&state, &headers)?;
     let mut db = lock_db(&state)?;
     let action = db.heartbeat_action(
         &key,
@@ -816,8 +832,10 @@ async fn heartbeat_action(
 async fn complete_action(
     State(state): State<AppState>,
     Path(key): Path<String>,
+    headers: HeaderMap,
     request: Option<Json<CompleteActionRequest>>,
 ) -> Result<Json<ActionRecord>, ApiError> {
+    authorize_worker(&state, &headers)?;
     let now = now_unix();
     let mut db = lock_db(&state)?;
     let Some(Json(request)) = request else {
@@ -870,10 +888,45 @@ async fn complete_action(
     Ok(Json(action))
 }
 
+fn authorize_worker(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    let Some(expected) = state
+        .config
+        .worker_token
+        .as_deref()
+        .filter(|token| !token.is_empty())
+    else {
+        return Ok(());
+    };
+    let provided = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::trim)
+        .unwrap_or_default();
+    if constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+        Ok(())
+    } else {
+        Err(ApiError::unauthorized("worker token is missing or invalid"))
+    }
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (left, right) in left.iter().zip(right) {
+        difference |= left ^ right;
+    }
+    difference == 0
+}
+
 async fn register_worker(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(request): Json<RegisterWorkerRequest>,
 ) -> Result<(StatusCode, Json<RegisterWorkerResponse>), ApiError> {
+    authorize_worker(&state, &headers)?;
     if request.endpoint.trim().is_empty() {
         return Err(ApiError::bad_request(
             "invalid_endpoint",
@@ -918,7 +971,9 @@ async fn register_worker(
 async fn heartbeat_worker(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Json<WorkerHeartbeatResponse>, ApiError> {
+    authorize_worker(&state, &headers)?;
     let mut db = lock_db(&state)?;
     db.heartbeat_worker_with_lease(&id, now_unix(), state.config.worker_lease_ttl_secs)?;
     let worker = db
@@ -933,7 +988,9 @@ async fn heartbeat_worker(
 async fn claim_action(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Json<Option<ActionRecord>>, ApiError> {
+    authorize_worker(&state, &headers)?;
     let mut db = lock_db(&state)?;
     let action = db.claim_action(&id, now_unix(), state.config.action_lease_ttl_secs)?;
     Ok(Json(action))
@@ -944,13 +1001,19 @@ async fn claim_action(
 async fn claim_action_report(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Json<ClaimReport>, ApiError> {
+    authorize_worker(&state, &headers)?;
     let mut db = lock_db(&state)?;
     let report = db.claim_action_report(&id, now_unix(), state.config.action_lease_ttl_secs)?;
     Ok(Json(report))
 }
 
-async fn list_workers(State(state): State<AppState>) -> Result<Json<Vec<WorkerRecord>>, ApiError> {
+async fn list_workers(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<WorkerRecord>>, ApiError> {
+    authorize_worker(&state, &headers)?;
     let db = lock_db(&state)?;
     Ok(Json(db.list_workers()?))
 }
@@ -1030,8 +1093,17 @@ mod tests {
             default_root_ttl_secs: 60,
             worker_lease_ttl_secs: 60,
             action_lease_ttl_secs: 60,
+            worker_token: None,
         };
         let state = AppState::new(config).unwrap();
+        (dir, state)
+    }
+
+    fn test_state_with_token(token: &str) -> (tempfile::TempDir, AppState) {
+        let (dir, mut state) = test_state();
+        let mut config = (*state.config).clone();
+        config.worker_token = Some(token.to_string());
+        state.config = Arc::new(config);
         (dir, state)
     }
 
@@ -1860,6 +1932,96 @@ mod tests {
         let claimed = report.action.expect("matching worker claims the action");
         assert_eq!(claimed.action_key, "gpu-build");
         assert_eq!(claimed.state, "running");
+    }
+
+    #[tokio::test]
+    async fn worker_control_plane_requires_the_configured_bearer_token() {
+        let (_dir, state) = test_state_with_token("secret-token");
+        let app = router(state);
+        let body = r#"{"kind":"remote","endpoint":"http://worker","cpus":1,"memory_mb":1024}"#;
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/workers")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/workers")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer wrong-token")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/workers")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer secret-token")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let worker: RegisterWorkerResponse = body_json(response).await;
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/workers")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/workers/{}/claim-report", worker.worker_id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/workers/{}/claim-report", worker.worker_id))
+                    .header("authorization", "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]

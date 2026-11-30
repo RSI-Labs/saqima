@@ -74,6 +74,25 @@ control, not a substitute for OS isolation.
 - A hash collision is not the threat; a missing key input is. Sandboxing and key
   audits address that.
 
+## Worker authentication
+
+A shared manager can require a bearer token for the worker control plane:
+
+```text
+saq server ... --worker-token secret        # or SAQIMA_WORKER_TOKEN
+saq worker ... --token secret               # or SAQIMA_WORKER_TOKEN
+```
+
+- Protected: worker registration, worker heartbeat, claim/claim-report,
+  action start/heartbeat/complete and the worker list.
+- Tokens are compared in constant time.
+- A missing or wrong token returns HTTP 401 before any database mutation.
+- Without `--worker-token` the manager runs in an explicit open development
+  mode; deployments must set a token or place the manager behind an
+  authenticated proxy.
+- Token rotation, per-worker credentials and mTLS are not implemented yet; a
+  single shared token is the v0 boundary.
+
 ## Package signatures and vendoring
 
 - Package metadata is signed with Ed25519 over canonical JSON including name,

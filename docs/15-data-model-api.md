@@ -158,6 +158,11 @@ ORDER BY recompute_cost_ms ASC, last_used ASC, size DESC;
 
 Base URL: `http://127.0.0.1:7878` by default.
 
+When the server is started with `--worker-token`, worker control-plane calls
+(worker register/list/heartbeat/claim/claim-report and action
+start/heartbeat/complete) require `Authorization: Bearer <token>`. A missing or
+invalid token returns `401 {"error":{"code":"unauthorized",...}}`.
+
 ### Health
 
 ```http

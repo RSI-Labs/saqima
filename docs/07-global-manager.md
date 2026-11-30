@@ -214,6 +214,12 @@ Worker
   last_seen
 ```
 
+- When the manager is started with `--worker-token` (or
+  `SAQIMA_WORKER_TOKEN`), every worker control-plane endpoint requires
+  `Authorization: Bearer <token>`: register, heartbeat, claim/claim-report,
+  start/heartbeat/complete and the worker list. Tokens are compared in constant
+  time. Without a configured token the manager keeps an explicit development
+  open mode.
 - Workers poll `/v1/workers/{id}/claim` (or `/claim-report` for admission
   diagnostics). The claim atomically moves the oldest *matching* queued action
   to `running` and records worker + action leases.
@@ -296,6 +302,7 @@ client.
 | POST | `/v1/workers/{id}/heartbeat` | renew worker lease |
 | POST | `/v1/workers/{id}/claim` | atomically claim the oldest matching queued action |
 | POST | `/v1/workers/{id}/claim-report` | claim plus blocked-action admission diagnostics |
+| — | all `/v1/workers*` and action lease endpoints | bearer token when `worker_token` is configured |
 | POST | `/v1/reconcile` | stale-client and lease reconciliation |
 | POST | `/v1/gc` | run GC / purge |
 | GET | `/` | read-only HTML dashboard |
@@ -365,6 +372,7 @@ Do not pretend SQLite is HA. Document the recovery procedure instead.
 | remote source action execution | implemented (polling worker, compiler fingerprint check) |
 | resource-aware worker pool (CPU/RAM/capabilities/sandbox admission) | implemented |
 | worker sandbox (`saqima-worker`: isolated dirs/env/limits/logs) | implemented |
+| worker bearer-token authentication | implemented (optional; open without a token) |
 | read-only web dashboard | implemented |
 | Prometheus metrics | implemented |
 | structured tracing | partial (server startup; request spans planned) |

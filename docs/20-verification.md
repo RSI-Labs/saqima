@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 550
+total tests: 552
 ```
 
 Coverage includes:
@@ -97,8 +97,10 @@ Coverage includes:
   blocked-action diagnostics;
 - process-level worker sandboxing with isolated directories, environment
   allowlists, OS limits and retained failure logs;
+- optional worker bearer-token authentication for the control plane;
 - Ed25519 package signing, registry publish verification, a persistent package
   metadata cache and verified offline vendor bundles;
+- path-sensitive async drop with recursive field and generic destructor glue;
 - versioned cross-compiler ABI admission and a real old-artifact/current-module
   stable-boundary link and run;
 - method-bearing disjoint trait impls with impl-self-type method keys, static
@@ -3639,7 +3641,7 @@ running 1 test
 test result: ok. 1 passed
 
 $ cargo test --workspace --quiet
-tests=550
+tests=552
 ```
 
 Coverage:
@@ -3655,6 +3657,70 @@ Limitations: trait methods and effect handler methods are not reconstructed from
 `.smi` textual method lists yet; function-type/slice syntax is not parsed back;
 the encoding is JSON, and interface signatures/provenance are not signed. These
 remain on the P6 conformance roadmap.
+
+## 4an. Worker bearer-token authentication
+
+The manager can require a shared bearer token for the worker control plane:
+
+```text
+saq server --bind 127.0.0.1:18990 --db manager.db --cas cas \
+  --worker-token demo-secret
+saq worker --server http://127.0.0.1:18990 --endpoint http://worker \
+  --capability demo --cpus 2 --memory-mb 2048 --token demo-secret --once
+```
+
+Protected endpoints: worker registration, worker list, worker heartbeat,
+claim/claim-report, action start/heartbeat/complete. The token is compared in
+constant time before any database mutation.
+
+### Anonymous request
+
+```text
+$ saq worker --server http://127.0.0.1:18990 --endpoint http://anon --once
+Error: HTTP status 401: {"error":{"code":"unauthorized",
+  "message":"worker token is missing or invalid"}}
+```
+
+### Authenticated request
+
+```text
+$ saq worker --server http://127.0.0.1:18990 --endpoint http://auth \
+    --capability demo --cpus 2 --memory-mb 2048 --once --token demo-secret
+worker: 31756d45-... (state=idle, cpus=2, memory_mb=2048, sandbox=false,
+        capabilities=[demo], lease=...)
+worker idle
+```
+
+Without a configured `--worker-token`, the manager keeps the previous open
+development behavior for existing tests and local use. `SAQIMA_WORKER_TOKEN`
+sets the same value for the server and worker commands.
+
+### Evidence
+
+```text
+$ cargo test -p saqima-server --quiet worker_control_plane
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-server --test remote_worker --quiet
+running 4 tests
+....
+test result: ok. 4 passed
+```
+
+Coverage:
+
+- `worker_control_plane_requires_the_configured_bearer_token`
+- `worker_control_plane_rejects_anonymous_and_accepts_token_over_http`
+
+`scripts/check.sh` starts its scheduler manager with `--worker-token
+sched-secret`, asserts an anonymous worker exits non-zero with HTTP 401, and
+runs the mismatch/match workers with `--token sched-secret`.
+
+Limitations: one shared token, no rotation, per-worker identity, key expiry,
+revocation or mTLS. Artifact CAS reads/writes are still separate from this
+control-plane token.
 
 ## 5. Global Manager end-to-end
 
@@ -3759,7 +3825,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 27 workspace crates
-~55,100 lines of Rust
+~55,700 lines of Rust
 ```
 
 ## 7. What this does not prove

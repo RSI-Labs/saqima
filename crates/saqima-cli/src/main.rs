@@ -280,6 +280,9 @@ enum Command {
         lease_ttl: i64,
         #[arg(long, default_value_t = 86400)]
         gc_grace: i64,
+        /// Bearer token required from worker control-plane requests.
+        #[arg(long, env = "SAQIMA_WORKER_TOKEN")]
+        worker_token: Option<String>,
     },
     /// Register as a remote compiling worker and execute claimed actions.
     Worker {
@@ -315,6 +318,9 @@ enum Command {
         /// Hard CPU-time limit for a sandboxed action.
         #[arg(long, default_value_t = 600)]
         cpu_limit_secs: u64,
+        /// Bearer token for worker control-plane requests.
+        #[arg(long, env = "SAQIMA_WORKER_TOKEN")]
+        token: Option<String>,
     },
     /// Internal: execute one sandboxed action payload.
     #[command(hide = true)]
@@ -713,6 +719,7 @@ async fn main() -> Result<()> {
             cas,
             lease_ttl,
             gc_grace,
+            worker_token,
         } => {
             init_tracing();
             let config = ServerConfig {
@@ -721,6 +728,7 @@ async fn main() -> Result<()> {
                 cas_root: cas,
                 lease_ttl_secs: lease_ttl,
                 gc_grace_secs: gc_grace,
+                worker_token,
                 ..ServerConfig::default()
             };
             saqima_server::run(config).await
@@ -738,6 +746,7 @@ async fn main() -> Result<()> {
             sandbox_root,
             keep_sandbox,
             cpu_limit_secs,
+            token,
         } => run_worker(
             &server,
             &kind,
@@ -751,6 +760,7 @@ async fn main() -> Result<()> {
             &sandbox_root,
             keep_sandbox,
             cpu_limit_secs,
+            token.as_deref(),
         ),
         Command::WorkerExec { payload, output } => run_worker_exec(&payload, &output),
         Command::Client { command } => run_client(command),
@@ -1833,6 +1843,7 @@ fn run_worker(
     sandbox_root: &std::path::Path,
     keep_sandbox: bool,
     cpu_limit_secs: u64,
+    token: Option<&str>,
 ) -> Result<()> {
     let detected = detect_resources();
     let resources = WorkerResources::new(
@@ -1845,7 +1856,10 @@ fn run_worker(
         .map_err(|message| anyhow::anyhow!("invalid worker resources: {message}"))?;
     let normalized_capabilities = saqima_common::normalize_capabilities(capabilities)
         .map_err(|message| anyhow::anyhow!("invalid worker capability: {message}"))?;
-    let manager = HttpGlobalManager::new(server);
+    let manager = match token {
+        Some(token) => HttpGlobalManager::with_token(server, token),
+        None => HttpGlobalManager::new(server),
+    };
     let worker = manager.register_worker_with_resources(
         kind,
         endpoint,
@@ -3791,6 +3805,7 @@ mod tests {
             &directory.path().join("worker-sandbox"),
             false,
             600,
+            None,
         )
         .unwrap();
         client.join().unwrap().unwrap();
