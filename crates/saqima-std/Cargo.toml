@@ -6,3 +6,6 @@ license.workspace = true
 
 [dependencies]
 saqima-runtime = { path = "../saqima-runtime" }
+
+[dev-dependencies]
+tempfile.workspace = true

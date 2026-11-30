@@ -1,12 +1,14 @@
-//! Standard library facade.
+//! Standard library modules.
 //!
-//! The real `std` will be a set of independently compiled modules (`core`,
-//! `collections`, `io`, `network`, `async`, ...). This crate is the placeholder
-//! that pins the intended public surface and re-exports runtime primitives.
+//! `math`, `io` and `time` have real Rust implementations alongside their
+//! compiled Saqima modules; `collections` and the remaining surfaces are still
+//! planned. The crate also re-exports the runtime primitives.
 
 pub use saqima_runtime::{block_on, CapabilitySet, EffectContext, Runtime};
 
+pub mod io;
 pub mod math;
+pub mod time;
 
 pub mod prelude {
     pub use crate::{block_on, CapabilitySet, EffectContext, Runtime};

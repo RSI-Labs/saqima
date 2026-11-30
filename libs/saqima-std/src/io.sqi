@@ -1,0 +1,110 @@
+module io;
+
+/// Result of one line read.
+pub struct Line {
+ /// 1 when a line is available, 2 at EOF/error, 0 while pending.
+ pub status: i32,
+ /// Payload without the trailing newline.
+ pub text: String,
+}
+
+impl Line {
+ pub fn is_line(&self) -> bool {
+  self.status == 1
+ }
+
+ pub fn is_pending(&self) -> bool {
+  self.status == 0
+ }
+
+ pub fn is_eof(&self) -> bool {
+  self.status == 2
+ }
+}
+
+/// A line-oriented file handle.
+pub struct File {
+ ptr: u64,
+}
+
+/// Open `path` with `mode` (`"r"`, `"w"` or `"a"`).
+pub fn open(path: String, mode: String) -> File {
+ File { ptr: file_open(path, mode) }
+}
+
+impl File {
+ pub fn is_valid(&self) -> bool {
+  self.ptr != (0 as u64)
+ }
+
+ /// Poll one line without suspending.
+ pub fn try_read_line(&self) -> Line {
+  let status = file_try_read_line(self.ptr);
+  if status == 1 {
+   Line { status: 1, text: file_line(self.ptr) }
+  } else if status == 2 {
+   Line { status: 2, text: "" }
+  } else {
+   Line { status: 0, text: "" }
+  }
+ }
+
+ /// Reactor-backed line read.
+ pub async fn read_line(&self) -> Line {
+  var result = Line { status: 0, text: "" };
+  var done = false;
+  while !done {
+   let status = file_try_read_line(self.ptr);
+   if status == 1 {
+    result = Line { status: 1, text: file_line(self.ptr) };
+    done = true;
+   } else if status == 2 {
+    result = Line { status: 2, text: "" };
+    done = true;
+   } else {
+    await wait_io(7, self.ptr, -1 as i64);
+   }
+  }
+  result
+ }
+
+ /// Queue one newline-terminated line; 1 written, 0 pending, -1 error.
+ pub fn try_write_line(&self, value: String) -> i32 {
+  file_write_line(self.ptr, value)
+ }
+
+ /// Reactor-backed line write.
+ pub async fn write_line(&self, value: String) -> bool {
+  var ok = false;
+  let first = file_write_line(self.ptr, value);
+  if first == 1 {
+   ok = true;
+  } else if first != -1 {
+   var done = false;
+   while !done {
+    let status = file_flush(self.ptr);
+    if status == 1 {
+     ok = true;
+     done = true;
+    } else if status == -1 {
+     done = true;
+    } else {
+     await wait_io(8, self.ptr, -1 as i64);
+    }
+   }
+  }
+  ok
+ }
+
+ /// Flush pending bytes.
+ pub fn flush(&self) -> i32 {
+  file_flush(self.ptr)
+ }
+
+ /// Close and release the handle. The value is consumed.
+ pub fn close(self) {
+  if self.ptr != (0 as u64) {
+   file_free(self.ptr);
+  }
+ }
+}

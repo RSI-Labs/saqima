@@ -1,0 +1,55 @@
+module time;
+
+struct Timespec {
+ tv_sec: i64,
+ tv_nsec: i64,
+}
+
+extern "C" fn clock_gettime(clk_id: i32, tp: &mut Timespec) -> i32;
+extern "C" fn saq_timer_after_ns(delay_ns: i64) -> u64;
+extern "C" fn saq_timer_free(ptr: u64);
+
+/// Wall-clock time in nanoseconds (CLOCK_REALTIME).
+pub fn now_ns() -> i64 {
+ var stamp = Timespec { tv_sec: 0, tv_nsec: 0 };
+ let rc = clock_gettime(0, &mut stamp);
+ assert_eq_i32(rc, 0);
+ stamp.tv_sec * 1000000000 + stamp.tv_nsec
+}
+
+/// Wall-clock time in milliseconds.
+pub fn now_ms() -> i64 {
+ now_ns() / 1000000
+}
+
+/// Milliseconds elapsed since `start_ns`.
+pub fn elapsed_ms(start_ns: i64) -> i64 {
+ (now_ns() - start_ns) / 1000000
+}
+
+/// A deadline `ms` milliseconds from now, in nanoseconds.
+pub fn deadline_after_ms(ms: i32) -> i64 {
+ let delta = if ms < 0 { 0 as i64 } else { (ms as i64) * 1000000 };
+ now_ns() + delta
+}
+
+/// Whether the deadline has passed.
+pub fn is_past(deadline_ns: i64) -> bool {
+ now_ns() >= deadline_ns
+}
+
+/// Park the current task until the runtime timer fires.
+pub async fn sleep_ns(ns: i64) {
+ if ns > 0 {
+  let timer = saq_timer_after_ns(ns);
+  timer_park(timer).await;
+  saq_timer_free(timer);
+ }
+}
+
+/// Park the current task for `ms` milliseconds.
+pub async fn sleep_ms(ms: i32) {
+ if ms > 0 {
+  sleep_ns((ms as i64) * 1000000).await;
+ }
+}

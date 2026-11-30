@@ -3040,6 +3040,9 @@ typedef struct {
     int state; /* 0 connecting, 1 connected, -1 failed */
     size_t line_len;
     char line[SAQ_TCP_BUFFER];
+    char line_history[4][SAQ_TCP_BUFFER];
+    int line_next;
+    int line_ready;
     size_t out_off;
     size_t out_len;
     char out[SAQ_TCP_BUFFER];
@@ -3290,14 +3293,14 @@ int32_t saq_tcp_stream_wait_writable(uint64_t handle, int32_t millis) {
     return saq_stream_wait(handle, millis, POLLOUT);
 }
 
-int32_t saq_tcp_stream_try_read_line(uint64_t handle) {
-    saq_tcp_stream *stream = (saq_tcp_stream *)(uintptr_t)handle;
-    if (!stream || stream->fd < 0 || stream->state < 0) {
-        return -1;
-    }
-    if (stream->eof) {
-        return -1;
-    }
+static void saq_tcp_stream_save_line(saq_tcp_stream *stream, const char *line) {
+    int slot = stream->line_next;
+    snprintf(stream->line_history[slot], SAQ_TCP_BUFFER, "%s", line);
+    stream->line_ready = slot;
+    stream->line_next = (slot + 1) % 4;
+}
+
+static int32_t saq_tcp_stream_read_line(saq_tcp_stream *stream) {
     while (stream->line_len < sizeof(stream->line) - 1) {
         char byte = 0;
         ssize_t read_count = recv(stream->fd, &byte, 1, 0);
@@ -3339,9 +3342,24 @@ int32_t saq_tcp_stream_try_read_line(uint64_t handle) {
     return 1;
 }
 
+int32_t saq_tcp_stream_try_read_line(uint64_t handle) {
+    saq_tcp_stream *stream = (saq_tcp_stream *)(uintptr_t)handle;
+    if (!stream || stream->fd < 0 || stream->state < 0) {
+        return -1;
+    }
+    if (stream->eof) {
+        return -1;
+    }
+    int32_t status = saq_tcp_stream_read_line(stream);
+    if (status == 1) {
+        saq_tcp_stream_save_line(stream, stream->line);
+    }
+    return status;
+}
+
 const char *saq_tcp_stream_line(uint64_t handle) {
     saq_tcp_stream *stream = (saq_tcp_stream *)(uintptr_t)handle;
-    return stream ? stream->line : "";
+    return stream ? stream->line_history[stream->line_ready] : "";
 }
 
 int32_t saq_tcp_stream_flush(uint64_t handle) {
@@ -3860,6 +3878,9 @@ typedef struct {
     int eof;
     size_t line_len;
     char line[SAQ_TCP_BUFFER];
+    char line_history[4][SAQ_TCP_BUFFER];
+    int line_next;
+    int line_ready;
     size_t out_off;
     size_t out_len;
     char out[SAQ_TCP_BUFFER];
@@ -3896,11 +3917,14 @@ uint64_t saq_file_open(const char *path, const char *mode) {
     return (uint64_t)(uintptr_t)file;
 }
 
-int32_t saq_file_try_read_line(uint64_t handle) {
-    saq_file *file = (saq_file *)(uintptr_t)handle;
-    if (!file || file->fd < 0) {
-        return 2;
-    }
+static void saq_file_save_line(saq_file *file, const char *line) {
+    int slot = file->line_next;
+    snprintf(file->line_history[slot], SAQ_TCP_BUFFER, "%s", line);
+    file->line_ready = slot;
+    file->line_next = (slot + 1) % 4;
+}
+
+static int32_t saq_file_read_line(saq_file *file) {
     if (file->eof && file->line_len == 0) {
         return 2;
     }
@@ -3941,9 +3965,21 @@ int32_t saq_file_try_read_line(uint64_t handle) {
     return 0;
 }
 
+int32_t saq_file_try_read_line(uint64_t handle) {
+    saq_file *file = (saq_file *)(uintptr_t)handle;
+    if (!file || file->fd < 0) {
+        return 2;
+    }
+    int32_t status = saq_file_read_line(file);
+    if (status == 1) {
+        saq_file_save_line(file, file->line);
+    }
+    return status;
+}
+
 const char *saq_file_line(uint64_t handle) {
     saq_file *file = (saq_file *)(uintptr_t)handle;
-    return file ? file->line : "";
+    return file ? file->line_history[file->line_ready] : "";
 }
 
 int32_t saq_file_flush(uint64_t handle) {

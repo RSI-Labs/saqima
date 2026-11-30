@@ -239,7 +239,7 @@ executor_shutdown()  -> i32   stop/cancel/join; returns dropped states
 | reactor/timer | implemented: `poll(2)` readiness for TCP/Unix streams + millisecond timer primitive |
 | task-level async drop | implemented (cancel/await/shutdown destroys state) |
 | user-defined async destructors (`impl Drop { async fn drop }`) | implemented for live parameters/locals/results (path-insensitive move analysis) |
-| stdlib modules | `std.math` has a real Rust implementation and a compiled `.sqi` module; other modules remain facades |
+| stdlib modules | `std.math`, `std.io` and `std.time` have real Rust implementations and compiled `.sqi` modules; `collections` remains planned |
 | panic strategy | `--panic unwind` (exit 101) and `--panic abort` (SIGABRT), including worker-task propagation |
 | allocator interface | implemented: system/tracking modes, fail-after injection, hook table, arena and pointer access helpers |
 | process APIs + structured process scopes | implemented |
@@ -304,10 +304,22 @@ so they exit 101 in unwind mode and abort in abort mode.
 
 ## Standard library modules
 
-`crates/saqima-std/src/math.rs` and `libs/saqima-std/src/math.sqi` provide real
-`gcd`, `lcm`, `is_prime`, `clamp` and `abs` implementations. A project-level
-test imports the compiled math module and exercises every function. Other std
-modules (`collections`, `io`, `time`, ...) remain facade surfaces.
+- `math`: `crates/saqima-std/src/math.rs` and
+  `libs/saqima-std/src/math.sqi` provide `gcd`, `lcm`, `is_prime`, `clamp`
+  and `abs`.
+- `io`: `libs/saqima-std/src/io.sqi` exposes line-oriented `File` handles
+  (`open`, `try_read_line`, async `read_line`, async `write_line`, `flush`,
+  `close`) with `Line` status/EOF helpers. Reads and writes park on the
+  runtime's file reactor. The Rust surface provides `read_lines`,
+  `write_lines` and `append_lines`.
+- `time`: `libs/saqima-std/src/time.sqi` exposes `now_ns`, `now_ms`,
+  `elapsed_ms`, `deadline_after_ms`, `is_past`, async `sleep_ns` and
+  async `sleep_ms` backed by the timer queue. The Rust surface provides the
+  same clock helpers plus `measure_ns`.
+
+Project-level tests import and exercise each compiled module. Other std
+modules (`collections`, ...) remain planned. Consecutive file/TCP line reads
+keep the four most recent payloads stable; older payloads are overwritten.
 
 ## Structured concurrency scopes
 

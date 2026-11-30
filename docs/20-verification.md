@@ -5332,3 +5332,62 @@ internal runtime allocation; the hook table is process-global. Explicit
 `dealloc` does not change the static ownership model (there is no linear/unique
 pointer type yet).
 
+## 4bk. Real `std.io` and `std.time` modules
+
+`libs/saqima-std/src/io.sqi` provides line-oriented file IO:
+
+```text
+open(path, "r"|"w"|"a") -> File
+File::try_read_line / async read_line -> Line { status, text }
+File::try_write_line / async write_line
+File::flush / File::close
+Line::is_line / is_pending / is_eof
+```
+
+Reads and writes use `wait_io` file readiness. The Rust surface has
+`read_lines`, `write_lines` and `append_lines`.
+
+`libs/saqima-std/src/time.sqi` provides `now_ns`, `now_ms`, `elapsed_ms`,
+`deadline_after_ms`, `is_past`, and async `sleep_ns`/`sleep_ms` backed by the
+runtime timer queue. The Rust surface adds `measure_ns`.
+
+The project test also exposed and fixed two real bugs:
+
+- imported async methods were lowered as synchronous calls because
+  `async_call_target` did not search `external_method_bodies`; cross-module
+  `File::read_line` now uses `_create/_poll/_result`;
+- consecutive file and TCP line reads shared one buffer, so earlier `Line`
+  values changed after later reads; both handles now keep a four-line history.
+
+### Evidence
+
+```text
+$ cargo test -p saqima-std --quiet
+running 6 tests
+......
+test result: ok. 6 passed
+
+$ cargo test -p saqima-driver --quiet builds_and_runs_std_io
+running 1 test
+.
+test result: ok. 1 passed   # write 2 lines, append 1, read 3 + EOF, compare text
+
+$ cargo test -p saqima-driver --quiet builds_and_runs_std_time
+running 1 test
+.
+test result: ok. 1 passed   # 30 ms timer, deadline and elapsed checks
+
+$ cargo test -p saqima-driver --quiet tcp
+running 2 tests
+..
+test result: ok. 2 passed
+$ cargo test -p saqima-driver --quiet unix
+running 2 tests
+..
+test result: ok. 2 passed
+```
+
+Limitations: `File::close` is explicit (no `Drop` glue in the Saqima module);
+only the four most recent line payloads stay stable; `collections` is still
+planned.
+

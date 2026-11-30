@@ -1265,6 +1265,7 @@ entry:
             .program
             .external_function_bodies
             .values()
+            .chain(self.program.external_method_bodies.values())
             .find(|candidate| {
                 candidate.module == module && candidate.name == function && candidate.is_async
             })
@@ -1273,6 +1274,7 @@ entry:
                     self.program
                         .external_function_bodies
                         .values()
+                        .chain(self.program.external_method_bodies.values())
                         .find(|candidate| {
                             candidate.name == function
                                 && candidate.is_async
@@ -1282,6 +1284,7 @@ entry:
                             self.program
                                 .external_function_bodies
                                 .values()
+                                .chain(self.program.external_method_bodies.values())
                                 .find(|candidate| candidate.name == function && candidate.is_async)
                         })
                 } else {
@@ -1298,6 +1301,7 @@ entry:
         self.program
             .externals
             .get(function)
+            .or_else(|| self.program.external_methods.get(function))
             .filter(|signature| signature.module == module && signature.is_async)
             .map(|signature| {
                 (

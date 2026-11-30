@@ -1,0 +1,137 @@
+//! Integration tests for the compiled `std` modules.
+
+use std::process::Command;
+
+use saqima_codegen_llvm::{CodegenOptions, OptLevel};
+use saqima_driver::Project;
+
+fn options() -> CodegenOptions {
+    CodegenOptions {
+        opt_level: OptLevel::O0,
+        debug_info: false,
+        target: "host".to_string(),
+        ..CodegenOptions::default()
+    }
+}
+
+#[test]
+fn builds_and_runs_std_time_module() {
+    let dir = tempfile::tempdir().unwrap();
+    let library =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../libs/saqima-std/src/time.sqi");
+    std::fs::copy(library, dir.path().join("time.sqi")).unwrap();
+    std::fs::write(
+        dir.path().join("main.sqi"),
+        r#"
+        module app.main;
+        import time;
+
+        async fn main() -> i32 {
+            let start = now_ns();
+            let deadline = deadline_after_ms(30);
+            sleep_ms(30).await;
+            let elapsed = elapsed_ms(start);
+            let ok = elapsed >= 10
+                && is_past(deadline)
+                && now_ms() > 0
+                && now_ns() > start;
+            if ok { 42 } else { 1 }
+        }
+        "#,
+    )
+    .unwrap();
+    let project = Project::load(dir.path()).unwrap();
+    let output = dir.path().join("app");
+    let checked = project.build(&output, &options()).unwrap();
+    assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+    let result = Command::new(&output).output().unwrap();
+    assert_eq!(result.status.code(), Some(42));
+}
+
+#[test]
+fn builds_and_runs_std_io_module() {
+    let dir = tempfile::tempdir().unwrap();
+    let library =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../libs/saqima-std/src/io.sqi");
+    std::fs::copy(library, dir.path().join("io.sqi")).unwrap();
+    let file = dir.path().join("lines.txt");
+    std::fs::write(
+        dir.path().join("main.sqi"),
+        format!(
+            r#"
+        module app.main;
+        import io;
+
+        async fn main() -> i32 {{
+            let writer = open("{}", "w");
+            let writer_ok = writer.is_valid();
+            var wrote_first = false;
+            var wrote_second = false;
+            if writer_ok {{
+                wrote_first = writer.write_line("alpha").await;
+                wrote_second = writer.write_line("beta").await;
+                writer.close();
+            }}
+
+            let appender = open("{}", "a");
+            let appender_ok = appender.is_valid();
+            var appended = false;
+            if appender_ok {{
+                appended = appender.write_line("gamma").await;
+                appender.close();
+            }}
+
+            let reader = open("{}", "r");
+            let reader_ok = reader.is_valid();
+            var first_ok = false;
+            var second_ok = false;
+            var third_ok = false;
+            var eof_ok = false;
+            var text_ok = false;
+            if reader_ok {{
+                let first = reader.read_line().await;
+                let second = reader.read_line().await;
+                let third = reader.read_line().await;
+                let eof = reader.read_line().await;
+                first_ok = first.is_line();
+                second_ok = second.is_line();
+                third_ok = third.is_line();
+                eof_ok = eof.is_eof();
+                let first_text = first.text;
+                let second_text = second.text;
+                let third_text = third.text;
+                text_ok = str_eq(first_text, "alpha")
+                    && str_eq(second_text, "beta")
+                    && str_eq(third_text, "gamma");
+                reader.close();
+            }}
+
+            let result = if !writer_ok {{
+                1
+            }} else if !appender_ok {{
+                2
+            }} else if !reader_ok {{
+                3
+            }} else if wrote_first && wrote_second && appended
+                && first_ok && second_ok && third_ok && eof_ok && text_ok
+            {{
+                42
+            }} else {{
+                4
+            }};
+            result
+        }}
+        "#,
+            file.display(),
+            file.display(),
+            file.display()
+        ),
+    )
+    .unwrap();
+    let project = Project::load(dir.path()).unwrap();
+    let output = dir.path().join("app");
+    let checked = project.build(&output, &options()).unwrap();
+    assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+    let result = Command::new(&output).output().unwrap();
+    assert_eq!(result.status.code(), Some(42));
+}
