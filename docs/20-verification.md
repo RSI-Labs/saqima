@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 701
+total tests: 708
 ```
 
 Coverage includes:
@@ -4497,9 +4497,9 @@ pointers, function values and non-`Send` `dyn` values are rejected.
 
 ```text
 $ cargo test -p saqima-codegen-llvm --quiet structured_scope
-running 5 tests
-.....
-test result: ok. 5 passed
+running 8 tests
+........
+test result: ok. 8 passed
 
 $ cargo test -p saqima-typeck --quiet send_spawn
 running 2 tests
@@ -4517,6 +4517,9 @@ Coverage:
 - `structured_scope_parent_cancel_propagates`
 - `structured_scope_parent_cancel_runs_drop_glue`
 - `structured_scope_await_and_mid_suspension_cancel`
+- `structured_scope_await_if_match_for`
+- `structured_scope_cancel_inside_if`
+- `structured_scope_cancel_inside_for`
 - `rejects_non_send_spawn_arguments`
 - `accepts_send_spawn_arguments_and_scopes`
 
@@ -4526,7 +4529,8 @@ task printed `7`.
 Limitations: normal scope exit joins children; `await` inside scope bodies is
 lowered and the scope handle persists across suspension points, and parent
 cancellation while suspended cancels/reaps the children. `await` inside
-`if`/`match`/`for` scope bodies is still not lowered; `Send` is a conservative
+`if`/`match`/array-`for` scope bodies is lowered with persisted branch/loop
+state; non-array async iteration is still unsupported. `Send` is a conservative
 syntactic/field check, not a full auto-trait/negative-impl system.
 
 ## 4ax. Server/client audit and hardening
@@ -4824,6 +4828,36 @@ probe; 401/403 is logged and does not renew.
 
 Remaining explicit deferrals are TLS termination/mutual client auth, a
 packaged agent SDK, and multi-package workspace resolution (docs/17 section F).
+
+## 4bf. Real-process 10-client repository test
+
+`scripts/e2e-10-clients.sh` starts a real manager and worker, creates ten
+repositories containing the same `shared` module, and runs ten concurrent
+`saq build --remote` commands. A fresh probe repository then verifies the
+server cache without the worker.
+
+```text
+$ scripts/e2e-10-clients.sh
+server action: state=done waiters=10 attempts=1
+binary: all 10 executables identical and return 42
+server stats after builds: {"active_leases":10,"artifacts":2,"clients":10,
+  "module_references":10,"roots":11,...}
+artifacts: [{"kind":"binary","state":"ready"},{"kind":"source","state":"ready"}]
+module references after one delete: [{"module":"shared","clients":9}]
+cache probe: server cache hit (client ...)
+server stats after client deletes: {"active_leases":0,"clients":11,
+  "module_references":0,"roots":1,...}
+server stats after GC: {"artifacts":0,"clients":11,"module_references":0,
+  "roots":0,"total_bytes":0,...}
+PASS: 10 clients shared one compile, cache hit verified, deletion and GC
+released all state.
+```
+
+The remaining one root before GC is the stopped worker's short result lease;
+the GC expire pass removes it. `DELETE /v1/clients/{id}` marks clients offline
+and releases their roots/references rather than deleting the client history row.
+The worker result lease can be shortened with
+`SAQ_WORKER_RESULT_LEASE_SECS` for deterministic tests.
 
 ## 5. Global Manager end-to-end
 
