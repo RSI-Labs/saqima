@@ -154,7 +154,7 @@ flowchart LR
 | P3 | incremental compiler | partial: ActionKey, interface split, canonical IR, persistent check queries, function-granular value/body reuse, project-wide module/function dependency cache, cross-package graph invalidation, IR-keyed codegen cache, incremental project linking, LRU/byte quotas and a persistent package metadata cache with signing/vendoring |
 | P4 | multi-agent cache | partial: server/client, leases, roots, GC, actions, worker claim/lease/heartbeat/complete, resource-aware admission (capabilities/CPU/memory/sandbox), sandboxed worker execution with logs, remote source build and dashboard; live pressure scheduling and quota enforcement pending |
 | P5 | packages and tools | partial: manifest/lockfile/resolver, registry, LSP diagnostics + formatting/code actions + definition/completion/rename/hover/signature help/semantic tokens + workspace index/references and mid-request cancellation, canonical formatter, AST linter, test runner, docs generator and `saqdbg`; completion resolve pending |
-| P6 | stable ABI | partial: versioned host/artifact descriptors, minor-range admission, cross-compiler stable-boundary checks, fixtures and an old-artifact/current-module link+run; full conformance matrix, cross-version trait/effect interface reconstruction and async/effect/generic ABI conformance pending |
+| P6 | stable ABI | partial: versioned host/artifact descriptors, minor-range admission, cross-compiler stable-boundary checks, fixtures and an old-artifact/current-module link+run; full conformance matrix, cross-version associated-type/impl reconstruction and async/effect/generic ABI conformance pending |
 
 Detailed exit criteria are in [`docs/14-roadmap.md`](docs/14-roadmap.md).
 

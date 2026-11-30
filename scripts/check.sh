@@ -416,6 +416,37 @@ cargo run --quiet -p saqima-cli -- interface-check \
   crates/saqima-interface/fixtures/old-lib.smi.json \
   /tmp/saqima-check-iface-app.sqi > /tmp/saqima-check-old-smi.log
 grep -q "cross-version: true" /tmp/saqima-check-old-smi.log
+cat > /tmp/saqima-check-iface-trait.sqi <<'EOF'
+module app;
+import lib;
+struct Local { x: i32 }
+impl Show for Local {
+    fn show(&self) -> i32 { self.x }
+    fn label(&self, prefix: i32) -> i32 { prefix + self.x }
+}
+fn describe<T: Show>(value: T) -> i32 { value.show() + value.label(1) }
+fn emit() -> i32 !{Telemetry} { Telemetry.record("boot") }
+fn main() -> i32 { describe(Local { x: 40 }) }
+EOF
+cargo run --quiet -p saqima-cli -- interface-check \
+  crates/saqima-interface/fixtures/old-trait-lib.smi.json \
+  /tmp/saqima-check-iface-trait.sqi > /tmp/saqima-check-old-trait-smi.log
+grep -q "cross-version: true" /tmp/saqima-check-old-trait-smi.log
+cat > /tmp/saqima-check-iface-trait-bad.sqi <<'EOF'
+module app;
+import lib;
+fn bad<T: Show>(value: T) -> i32 { value.show(1) }
+fn main() -> i32 { 0 }
+EOF
+if cargo run --quiet -p saqima-cli -- interface-check \
+  crates/saqima-interface/fixtures/old-trait-lib.smi.json \
+  /tmp/saqima-check-iface-trait-bad.sqi \
+  > /tmp/saqima-check-old-trait-bad.log 2>&1; then
+  echo "wrong trait method arity unexpectedly passed"
+  exit 1
+fi
+grep -q "SAQ1005" /tmp/saqima-check-old-trait-bad.log
+
 if cargo run --quiet -p saqima-cli -- interface-check \
   crates/saqima-interface/fixtures/future-format-minor.smi.json \
   /tmp/saqima-check-iface-app.sqi \

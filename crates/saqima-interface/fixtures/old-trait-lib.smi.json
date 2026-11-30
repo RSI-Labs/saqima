@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "format_version": 1,
+  "format_minor": 0,
+  "module_abi_version": 1,
+  "module_abi_minor": 0,
+  "language_edition": "2026",
+  "producer_version": "0.0.9",
+  "runtime_abi_requirements": [
+    "effects"
+  ],
+  "interface_hash": "21c1b247a6d0edf4ee8df3a2a8f0b1d024f5679e282b21cc21d3d4d9b141b846",
+  "interface": {
+    "format_version": 1,
+    "module": "lib",
+    "language_edition": "2026",
+    "module_abi_version": 1,
+    "runtime_abi_requirements": [
+      "effects"
+    ],
+    "dependencies": [],
+    "imports": [],
+    "items": [
+      {
+        "kind": "struct",
+        "name": "Point",
+        "layout": "opaque",
+        "generics": [],
+        "fields": [
+          {
+            "name": "x",
+            "ty": "i32",
+            "public": true
+          }
+        ]
+      },
+      {
+        "kind": "trait",
+        "name": "Show",
+        "generics": [],
+        "supertraits": [],
+        "assoc_types": [],
+        "methods": [
+          "fn show(&self) -> i32",
+          "fn label(&self, prefix: i32) -> i32"
+        ]
+      },
+      {
+        "kind": "effect",
+        "name": "Telemetry",
+        "methods": [
+          "fn record(event: String) -> i32"
+        ]
+      }
+    ]
+  }
+}

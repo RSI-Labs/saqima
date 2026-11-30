@@ -822,12 +822,24 @@ Type strings are parsed back into `Ty` for primitives, structs/enums, generic
 instances, `&`/`&mut`, raw pointers, arrays, `Task<T>` and `dyn` trait names.
 Unresolved type names are a structured `SAQ2001` error.
 
+Trait and effect metadata is reconstructed from the textual interface:
+
+- trait generic parameters and bounds;
+- supertraits and associated-type names;
+- trait method signatures (`&self`/`&mut self`/`self` receivers, parameters,
+  return type, async marker and effects);
+- effect operation signatures (receiver-free).
+
+This makes cross-version trait bounds (`fn f<T: Show>(v: T) { v.show() }`) and
+effect operations (`Telemetry.record(...)`) typecheck from `.smi` alone.
+
 Limitations:
 
-- trait method signatures and effect handler methods are not reconstructed from
-  the textual interface method lists yet, so cross-version trait/effect calls
-  are not typechecked through `.smi`;
-- function-type and slice type syntax are not part of the imported type parser
+- associated-type projections such as `Self::Item` in method signatures are
+  not parsed back yet;
+- trait impl records are not reconstructed, so concrete impl method lookup and
+  `dyn` coercion through old `.smi` metadata remain incomplete;
+- function-type and slice type syntax is not part of the imported type parser
   yet;
 - the decoder is JSON-backed; a binary `.smi` encoding and signature/provenance
   metadata are future work.

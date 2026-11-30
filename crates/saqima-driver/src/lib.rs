@@ -983,10 +983,59 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                     ));
                 }
             }
-            InterfaceItem::Trait { name, .. } => {
+            InterfaceItem::Trait {
+                name,
+                generics,
+                supertraits,
+                assoc_types,
+                methods,
+            } => {
+                let (owner_params, owner_bounds) = interface_generics(generics)?;
+                let mut parsed = BTreeMap::new();
+                for method in methods {
+                    let (method_name, signature) = parse_interface_signature(
+                        method,
+                        &interface.module,
+                        name,
+                        &known,
+                        &owner_params,
+                        &owner_bounds,
+                        true,
+                    )?;
+                    if parsed.insert(method_name.clone(), signature).is_some() {
+                        return Err(format!(
+                            "trait `{name}` declares method `{method_name}` more than once"
+                        ));
+                    }
+                }
+                externals
+                    .trait_supertraits
+                    .insert(name.clone(), supertraits.iter().cloned().collect());
+                externals
+                    .trait_assoc_types
+                    .insert(name.clone(), assoc_types.clone());
+                externals.trait_methods.insert(name.clone(), parsed);
                 externals.traits.insert(name.clone());
             }
-            InterfaceItem::Effect { name, .. } => {
+            InterfaceItem::Effect { name, methods } => {
+                let mut parsed = BTreeMap::new();
+                for method in methods {
+                    let (method_name, signature) = parse_interface_signature(
+                        method,
+                        &interface.module,
+                        name,
+                        &known,
+                        &[],
+                        &BTreeMap::new(),
+                        false,
+                    )?;
+                    if parsed.insert(method_name.clone(), signature).is_some() {
+                        return Err(format!(
+                            "effect `{name}` declares operation `{method_name}` more than once"
+                        ));
+                    }
+                }
+                externals.effect_methods.insert(name.clone(), parsed);
                 externals.effects.insert(name.clone());
             }
             InterfaceItem::Impl { .. }
@@ -995,6 +1044,153 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
         }
     }
     Ok(externals)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_interface_signature(
+    text: &str,
+    module: &str,
+    owner: &str,
+    known: &BTreeMap<String, bool>,
+    owner_generics: &[String],
+    owner_bounds: &BTreeMap<String, Vec<String>>,
+    allow_self: bool,
+) -> Result<(String, FnSig), String> {
+    let mut rest = text.trim();
+    let mut is_async = false;
+    if let Some(stripped) = rest.strip_prefix("async ") {
+        is_async = true;
+        rest = stripped;
+    }
+    if let Some(stripped) = rest.strip_prefix("unsafe ") {
+        rest = stripped;
+    }
+    let mut rest = rest
+        .strip_prefix("fn ")
+        .ok_or_else(|| format!("invalid method signature `{text}`"))?;
+    let name_end = rest
+        .find(['<', '('])
+        .ok_or_else(|| format!("method signature `{text}` has no parameter list"))?;
+    let method_name = rest[..name_end].trim();
+    if method_name.is_empty() {
+        return Err(format!("method signature `{text}` has an empty name"));
+    }
+    rest = &rest[name_end..];
+    let mut method_generics = Vec::new();
+    let mut method_bounds = BTreeMap::new();
+    if rest.starts_with('<') {
+        let (group, after) = take_balanced(rest, '<', '>')
+            .ok_or_else(|| format!("method `{method_name}` has an unterminated generic list"))?;
+        let generic_texts = split_top_level(group, ',')
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let parsed = interface_generics(&generic_texts)?;
+        method_generics = parsed.0;
+        method_bounds = parsed.1;
+        rest = after;
+    }
+    if !rest.starts_with('(') {
+        return Err(format!("method `{method_name}` has no parameter list"));
+    }
+    let (params_text, after) = take_balanced(rest, '(', ')')
+        .ok_or_else(|| format!("method `{method_name}` has an unterminated parameter list"))?;
+    rest = after.trim();
+
+    let (ret_text, effect_text) = match rest.find(" !{") {
+        Some(index) => {
+            let effects = rest[index + 3..]
+                .strip_suffix('}')
+                .ok_or_else(|| format!("method `{method_name}` has an unterminated effect list"))?;
+            (rest[..index].trim(), Some(effects))
+        }
+        None => (rest, None),
+    };
+    let ret_text = ret_text.strip_prefix("-> ").map(str::trim);
+    let mut generics = owner_generics.to_vec();
+    generics.extend(method_generics);
+    let mut generic_bounds = owner_bounds.clone();
+    generic_bounds.extend(method_bounds);
+    let mut type_generics = generics.clone();
+    type_generics.push("Self".to_string());
+
+    let mut params = Vec::new();
+    for param in split_top_level(params_text, ',') {
+        let param = param.trim();
+        if param.is_empty() {
+            continue;
+        }
+        match param {
+            "&self" => params.push(Ty::Ref {
+                mutable: false,
+                inner: Box::new(Ty::Param("Self".to_string())),
+            }),
+            "&mut self" => params.push(Ty::Ref {
+                mutable: true,
+                inner: Box::new(Ty::Param("Self".to_string())),
+            }),
+            "self" | "mut self" => params.push(Ty::Param("Self".to_string())),
+            other => {
+                if !allow_self && (other == "self" || other.ends_with(" self")) {
+                    return Err(format!("effect operation `{method_name}` cannot take self"));
+                }
+                let (_, ty) = other
+                    .split_once(':')
+                    .ok_or_else(|| format!("malformed parameter `{other}` in `{text}`"))?;
+                let ty = ty.trim().strip_prefix("mut ").unwrap_or(ty.trim());
+                params.push(parse_interface_type(ty, &type_generics, known)?);
+            }
+        }
+    }
+    let ret = match ret_text {
+        Some(ret) => parse_interface_type(ret, &type_generics, known)?,
+        None => Ty::Unit,
+    };
+    let effects = effect_text
+        .map(|text| {
+            split_top_level(text, ',')
+                .into_iter()
+                .map(str::trim)
+                .filter(|effect| !effect.is_empty())
+                .map(str::to_string)
+                .collect::<BTreeSet<_>>()
+        })
+        .unwrap_or_default();
+    Ok((
+        method_name.to_string(),
+        FnSig {
+            module: module.to_string(),
+            name: format!("{owner}::{method_name}"),
+            params,
+            ret,
+            effects,
+            generic_params: generics,
+            generic_bounds,
+            is_async,
+            is_public: true,
+        },
+    ))
+}
+
+fn take_balanced(text: &str, open: char, close: char) -> Option<(&str, &str)> {
+    if !text.starts_with(open) {
+        return None;
+    }
+    let mut depth = 0i32;
+    for (index, ch) in text.char_indices() {
+        if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some((
+                    &text[open.len_utf8()..index],
+                    &text[index + close.len_utf8()..],
+                ));
+            }
+        }
+    }
+    None
 }
 
 pub fn externals_from_interfaces(interfaces: &[ModuleInterface]) -> Result<Externals, String> {
@@ -1900,6 +2096,67 @@ mod tests {
             .diagnostics
             .iter()
             .any(|diagnostic| diagnostic.code == "SAQ1004"));
+    }
+
+    #[test]
+    fn cross_version_smi_reconstructs_trait_and_effect_methods() {
+        use saqima_interface::{InterfaceArtifact, InterfaceHost};
+
+        let artifact = InterfaceArtifact::decode_json(include_str!(
+            "../../saqima-interface/fixtures/old-trait-lib.smi.json"
+        ))
+        .unwrap();
+        let report = artifact.check_compatibility(&InterfaceHost::current());
+        assert!(report.compatible, "{:?}", report.errors);
+        assert!(report.cross_version);
+
+        let compiler = Compiler::new();
+        let source = r#"
+            module app;
+            import lib;
+            struct Local { x: i32 }
+            impl Show for Local {
+                fn show(&self) -> i32 { self.x }
+                fn label(&self, prefix: i32) -> i32 { prefix + self.x }
+            }
+            fn describe<T: Show>(value: T) -> i32 {
+                value.show() + value.label(1)
+            }
+            fn emit() -> i32 !{Telemetry} {
+                Telemetry.record("boot")
+            }
+            fn main() -> i32 { describe(Local { x: 40 }) }
+        "#;
+        let output = compiler.check_source_with_interface(source, "app.sqi", &artifact.interface);
+        assert!(output.is_ok(), "{:?}", output.diagnostics);
+
+        let wrong_trait_arity = compiler.check_source_with_interface(
+            r#"
+            module app;
+            import lib;
+            fn bad<T: Show>(value: T) -> i32 { value.show(1) }
+            fn main() -> i32 { 0 }
+            "#,
+            "app.sqi",
+            &artifact.interface,
+        );
+        assert!(!wrong_trait_arity.is_ok());
+        assert!(wrong_trait_arity
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "SAQ1005"));
+
+        let wrong_effect_arg = compiler.check_source_with_interface(
+            r#"
+            module app;
+            import lib;
+            fn emit() -> i32 !{Telemetry} { Telemetry.record(1) }
+            fn main() -> i32 { 0 }
+            "#,
+            "app.sqi",
+            &artifact.interface,
+        );
+        assert!(!wrong_effect_arg.is_ok());
     }
 
     #[test]

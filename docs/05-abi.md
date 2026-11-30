@@ -445,11 +445,12 @@ runs. Source-level compilation alone is not sufficient.
    executor shutdown. Initialization/move flags cover owned parameters,
    locals and results. The async-drop ABI is internal (not a stable boundary).
 2. **Cross-version metadata.** Stable binary linking, ABI admission, a versioned
-   `.smi` decoder/gate and consumer type checking for functions/structs/enums
-   are implemented. The interface-to-externals parser currently covers the
+   `.smi` decoder/gate and consumer type checking for functions/structs/enums,
+   trait method signatures, supertraits/associated-type names and effect
+   operations are implemented. The interface-to-externals parser covers the
    concrete type surface used by the checker (primitives, refs/pointers, arrays,
-   `Task`, generics and `dyn` names); cross-version trait-method/effect-handler
-   reconstruction and the full type syntax remain pending.
+   `Task`, generics and `dyn` names); associated-type projections such as
+   `Self::Item`, trait impl records and the full type syntax remain pending.
 3. **Trait object layout.** Freeze it or require explicit vtables.
 4. **Unwinding.** v1 uses abort at the stable boundary or catches into status.
 5. **LTO.** Cross-module LTO is not compatible with a frozen boundary; it is an

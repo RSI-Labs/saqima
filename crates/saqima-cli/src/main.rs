@@ -3359,6 +3359,28 @@ mod tests {
     }
 
     #[test]
+    fn interface_check_cli_reconstructs_trait_and_effect_methods() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("trait-app.sqi");
+        std::fs::write(
+            &source,
+            "module app;\nimport lib;\nstruct Local { x: i32 }\nimpl Show for Local {\n    fn show(&self) -> i32 { self.x }\n    fn label(&self, prefix: i32) -> i32 { prefix + self.x }\n}\nfn describe<T: Show>(value: T) -> i32 { value.show() + value.label(1) }\nfn emit() -> i32 !{Telemetry} { Telemetry.record(\"boot\") }\nfn main() -> i32 { describe(Local { x: 40 }) }\n",
+        )
+        .unwrap();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../saqima-interface/fixtures/old-trait-lib.smi.json");
+        run_interface_check(&fixture, &source, false).unwrap();
+
+        let bad = directory.path().join("trait-bad.sqi");
+        std::fs::write(
+            &bad,
+            "module app;\nimport lib;\nfn bad<T: Show>(value: T) -> i32 { value.show(1) }\nfn main() -> i32 { 0 }\n",
+        )
+        .unwrap();
+        assert!(run_interface_check(&fixture, &bad, false).is_err());
+    }
+
+    #[test]
     fn abi_check_cli_accepts_stable_cross_compiler_and_rejects_major_mismatch() {
         let directory = tempfile::tempdir().unwrap();
         let mut artifact = saqima_abi::ModuleAbiDescriptor::v0("demo.cross");

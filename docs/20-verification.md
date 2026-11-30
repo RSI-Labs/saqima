@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 561
+total tests: 563
 ```
 
 Coverage includes:
@@ -3633,18 +3633,38 @@ running 12 tests
 test result: ok. 12 passed
 
 $ cargo test -p saqima-driver --quiet cross_version_smi
-running 1 test
-.
-test result: ok. 1 passed
+running 2 tests
+..
+test result: ok. 2 passed
 
 $ cargo test -p saqima-cli --quiet interface_check_cli
-running 1 test
-.
-test result: ok. 1 passed
+running 2 tests
+..
+test result: ok. 2 passed
 
 $ cargo test --workspace --quiet
-tests=561
+tests=563
 ```
+
+`old-trait-lib.smi.json` (producer `0.0.9`) declares `Point`, trait `Show`
+with `show`/`label`, and effect `Telemetry` with `record`. The consumer defines
+a local `impl Show for Local` and typechecks:
+
+```saqima
+fn describe<T: Show>(value: T) -> i32 { value.show() + value.label(1) }
+fn emit() -> i32 !{Telemetry} { Telemetry.record("boot") }
+```
+
+```text
+$ saq interface-check crates/saqima-interface/fixtures/old-trait-lib.smi.json \
+    /tmp/saqima-check-iface-trait.sqi
+...
+typecheck: ok (cross-version: true)
+```
+
+A wrong trait arity (`value.show(1)`) fails with `SAQ1005`, and a wrong effect
+argument type fails. Associated-type projections (`Self::Item`) and imported
+impl records are not reconstructed yet.
 
 Coverage:
 
@@ -3653,12 +3673,14 @@ Coverage:
 - `cross_version_minor_and_older_producer_are_compatible`
 - `future_versions_editions_and_runtime_are_rejected`
 - `cross_version_smi_interface_import_typechecks`
+- `cross_version_smi_reconstructs_trait_and_effect_methods`
 - `interface_check_cli_accepts_old_smi_and_rejects_future_or_bad_source`
+- `interface_check_cli_reconstructs_trait_and_effect_methods`
 
-Limitations: trait methods and effect handler methods are not reconstructed from
-`.smi` textual method lists yet; function-type/slice syntax is not parsed back;
-the encoding is JSON, and interface signatures/provenance are not signed. These
-remain on the P6 conformance roadmap.
+Limitations: associated-type projections (`Self::Item`) and trait impl records
+are not reconstructed from `.smi`; function-type/slice syntax is not parsed
+back; the encoding is JSON, and interface signatures/provenance are not signed.
+These remain on the P6 conformance roadmap.
 
 ## 4an. Worker bearer-token authentication
 
@@ -4021,7 +4043,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 27 workspace crates
-~57,400 lines of Rust
+~57,800 lines of Rust
 ```
 
 ## 7. What this does not prove
