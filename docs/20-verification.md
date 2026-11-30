@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 563
+total tests: 565
 ```
 
 Coverage includes:
@@ -2732,6 +2732,8 @@ Destruction glue is recursive:
 - a custom `Drop` impl is invoked first;
 - struct fields that need glue are dropped after it, including instantiated
   generic fields (`Holder<Inner>`);
+- enum locals switch on the runtime tag and drop payload fields of the active
+  variant, including instantiated generic enums (`Maybe<Inner>`);
 - generic `Drop` impls (`impl<T> Drop for Wrapper<T>`) are monomorphized for
   concrete async locals/parameters/results and nested field types;
 - locals drop in reverse declaration order, then a live result value;
@@ -2772,6 +2774,7 @@ The same `40/41` output occurs for:
   once;
 - `Outer { inner: Resource }` drops `inner` even though `Outer` has no `Drop`;
 - `Holder<Resource>` generic field glue is instantiated;
+- `Maybe::Some(Resource)` enum payload glue drops only the active payload;
 - `impl<T> Drop for Wrapper<T>` runs for `Wrapper<i32>`;
 - two locals drop in reverse declaration order (`2` then `1`);
 - a moved struct field is not dropped again with the remaining owner;
@@ -2872,6 +2875,8 @@ Coverage:
 - `generic_struct_field_drop_glue_is_instantiated`
 - `generic_drop_impl_is_monomorphized`
 - `locals_drop_in_reverse_declaration_order`
+- `enum_payload_async_drop_glue_runs_for_the_active_variant`
+- `generic_enum_payload_async_drop_is_instantiated`
 - `moving_a_field_clears_the_owner_ownership_flag`
 - `result_async_drop_glue_is_generated`
 - `builds_and_runs_cross_module_async_drop`
@@ -2882,10 +2887,9 @@ Coverage:
 asserts `40`/`41`; the second completes a task containing a generic `Drop` local
 and a struct field with an async destructor, asserting both run.
 
-Limitations: enum payload fields do not yet have recursive drop glue; a partial
-move clears the whole owner's flag, so other droppable fields are conservatively
-not dropped; overwriting an existing droppable field/local does not run the old
-value's destructor. The async-drop ABI is internal, not a stable boundary.
+Limitations: a partial move clears the whole owner's flag, so other droppable
+fields are conservatively not dropped; overwriting an existing droppable
+field/local does not run the old value's destructor. The async-drop ABI is internal, not a stable boundary.
 
 ## 4ah. Worker sandboxing and resource-aware scheduling
 
@@ -3643,7 +3647,7 @@ running 2 tests
 test result: ok. 2 passed
 
 $ cargo test --workspace --quiet
-tests=563
+tests=565
 ```
 
 `old-trait-lib.smi.json` (producer `0.0.9`) declares `Point`, trait `Show`
@@ -4043,7 +4047,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 27 workspace crates
-~57,800 lines of Rust
+~58,000 lines of Rust
 ```
 
 ## 7. What this does not prove

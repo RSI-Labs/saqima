@@ -472,6 +472,8 @@ struct EnumInstance {
 struct DropPlan {
     method: Option<(String, bool)>,
     fields: Vec<(usize, Ty)>,
+    /// Active-variant payload fields as `(byte offset into payload, type)`.
+    enum_variants: Vec<Vec<(usize, Ty)>>,
 }
 
 struct Emitter<'a> {
@@ -1279,25 +1281,40 @@ entry:
     fn drop_plan(&self, ty: &Ty) -> Option<DropPlan> {
         let method = self.custom_drop_method(ty);
         let mut fields = Vec::new();
-        if let Ty::Struct(name) | Ty::Generic(name, _) = ty {
-            if let Some(info) = self.program.structs.get(name) {
-                let args = match ty {
-                    Ty::Generic(_, args) => args.clone(),
-                    _ => Vec::new(),
-                };
-                if let Ok(instantiated) = instantiate_struct_fields(info, &args) {
-                    for field in instantiated {
-                        if self.drop_plan(&field.ty).is_some() {
-                            fields.push((field.index, field.ty));
-                        }
+        let mut enum_variants = Vec::new();
+        let (name, args) = match ty {
+            Ty::Struct(name) | Ty::Enum(name) => (name.as_str(), Vec::new()),
+            Ty::Generic(name, args) => (name.as_str(), args.clone()),
+            _ => ("", Vec::new()),
+        };
+        if let Some(info) = self.program.structs.get(name) {
+            if let Ok(instantiated) = instantiate_struct_fields(info, &args) {
+                for field in instantiated {
+                    if self.drop_plan(&field.ty).is_some() {
+                        fields.push((field.index, field.ty));
                     }
                 }
             }
+        } else if let Some(info) = self.program.enums.get(name) {
+            let _ = info;
+            let (_, _, layouts) = enum_payload_layout(self.program, name, &args).ok()?;
+            for layout in layouts {
+                let variant = layout
+                    .into_iter()
+                    .filter(|(ty, _)| self.drop_plan(ty).is_some())
+                    .map(|(ty, offset)| (offset, ty))
+                    .collect::<Vec<_>>();
+                enum_variants.push(variant);
+            }
         }
-        if method.is_none() && fields.is_empty() {
+        if method.is_none() && fields.is_empty() && enum_variants.iter().all(Vec::is_empty) {
             None
         } else {
-            Some(DropPlan { method, fields })
+            Some(DropPlan {
+                method,
+                fields,
+                enum_variants,
+            })
         }
     }
 
@@ -1325,6 +1342,42 @@ entry:
                 "  {field_slot} = getelementptr inbounds {llvm_ty}, ptr {slot}, i32 0, i32 {index}\n"
             ));
             self.emit_drop_plan(&field_slot, &field_ty, flags, mask_value, bit)?;
+        }
+        if plan.enum_variants.iter().any(|variant| !variant.is_empty()) {
+            let enum_ty = self.llvm_ty(ty)?;
+            let tag_ptr = self.new_temp();
+            let tag = self.new_temp();
+            let payload = self.new_temp();
+            self.out.push_str(&format!(
+                "  {tag_ptr} = getelementptr inbounds {enum_ty}, ptr {slot}, i32 0, i32 0\n  {tag} = load i32, ptr {tag_ptr}\n  {payload} = getelementptr inbounds {enum_ty}, ptr {slot}, i32 0, i32 2\n"
+            ));
+            let done = self.new_label();
+            let mut cases = Vec::new();
+            let mut bodies = Vec::new();
+            for (index, variant) in plan.enum_variants.iter().enumerate() {
+                if variant.is_empty() {
+                    continue;
+                }
+                let label = self.new_label();
+                cases.push(format!("    i32 {index}, label %{label}\n"));
+                bodies.push((label, variant.clone()));
+            }
+            self.out.push_str(&format!(
+                "  switch i32 {tag}, label %{done} [\n{}  ]\n",
+                cases.join("")
+            ));
+            for (label, variant) in bodies {
+                self.out.push_str(&format!("{label}:\n"));
+                for (offset, field_ty) in variant {
+                    let field_slot = self.new_temp();
+                    self.out.push_str(&format!(
+                        "  {field_slot} = getelementptr inbounds i8, ptr {payload}, i64 {offset}\n"
+                    ));
+                    self.emit_drop_plan(&field_slot, &field_ty, flags, mask_value, bit)?;
+                }
+                self.out.push_str(&format!("  br label %{done}\n"));
+            }
+            self.out.push_str(&format!("{done}:\n"));
         }
         Ok(())
     }
@@ -8218,6 +8271,59 @@ mod tests {
             "#);
         assert_eq!(code, 0);
         assert_eq!(stdout, "41\n42\n");
+    }
+
+    #[test]
+    fn enum_payload_async_drop_glue_runs_for_the_active_variant() {
+        let (code, stdout) = run(r#"
+            module demo;
+            struct Inner { value: i32 }
+            impl Drop for Inner {
+                async fn drop(&mut self) {
+                    println_i32(self.value);
+                }
+            }
+            enum Maybe { None, Some(Inner) }
+            async fn work() -> i32 {
+                let value = Maybe::Some(Inner { value: 40 });
+                await yield_now();
+                let _ = value;
+                1
+            }
+            fn main() -> i32 {
+                let task = spawn(work());
+                let _ = await task;
+                0
+            }
+            "#);
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "40\n");
+    }
+
+    #[test]
+    fn generic_enum_payload_async_drop_is_instantiated() {
+        let (code, stdout) = run(r#"
+            module demo;
+            struct Inner { value: i32 }
+            impl Drop for Inner {
+                async fn drop(&mut self) {
+                    println_i32(self.value);
+                }
+            }
+            enum Maybe<T> { None, Some(T) }
+            async fn work() -> i32 {
+                let value: Maybe<Inner> = Maybe::Some(Inner { value: 40 });
+                await yield_now();
+                1
+            }
+            fn main() -> i32 {
+                let task = spawn(work());
+                let _ = await task;
+                0
+            }
+            "#);
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "40\n");
     }
 
     #[test]

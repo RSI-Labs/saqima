@@ -927,6 +927,8 @@ droppable owned parameter/local and to a droppable result:
   the whole function;
 - structs without their own `Drop` still drop fields that need glue, including
   instantiated generic fields;
+- enums drop the payload fields of the active variant, including instantiated
+  generic enum payloads;
 - `impl<T> Drop for Wrapper<T>` is monomorphized for each concrete async
   local/parameter/result type (and nested field type) that uses it.
 
@@ -947,8 +949,6 @@ layout, so they drop last), then a live result value.
 
 Limitations:
 
-- enum payload fields do not yet have recursive drop glue; only a custom `Drop`
-  impl on the enum is invoked;
 - a partial move (`let inner = outer.inner`) clears the whole owner's bit, so
   other droppable fields of the partially moved struct are conservatively not
   dropped (they are never dropped twice);

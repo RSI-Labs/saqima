@@ -127,7 +127,7 @@ saq run examples/features.sqi
 1. Nested enum payloads and `std.*` type checking.
 2. Explicit lifetime parameters, higher-ranked lifetimes and two-phase borrows.
 3. Nested enum payloads in codegen.
-4. Structured-concurrency scopes, `Send` checking, enum-payload async drop glue, and answer-type polymorphism; escaping continuations and aggregate continuation values.
+4. Structured-concurrency scopes, `Send` checking, and answer-type polymorphism; escaping continuations and aggregate continuation values.
 5. A fully independent canonical IR type system.
 6. Debugger, workspace index and cancellation in the LSP.
 7. Durable publisher account/rotation logs and cross-registry key distribution.
