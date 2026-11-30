@@ -18,7 +18,7 @@ pub use hash::{
 };
 pub use scheduling::{
     normalize_capabilities, normalize_capability, validate_capability, ActionRequirements,
-    WorkerResources,
+    WorkerPressure, WorkerResources,
 };
 pub use span::Span;
 pub use version::{

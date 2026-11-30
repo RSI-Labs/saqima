@@ -231,6 +231,14 @@ Worker
   `memory_mb`; `requirements.sandbox` only matches workers with
   `sandbox=true`. A worker declaration is validated on registration and on
   every local execution as defense in depth.
+- A worker registers a `host` identity. `--max-actions-per-host N` limits
+  concurrently running actions across every worker on that host; the claim
+  returns a blocked diagnostic with the quota.
+- Worker heartbeats carry live pressure (`load_percent` = load average × 100 and
+  `available_memory_mb`). With `--enforce-pressure`, a claim is blocked when the
+  host load reaches the worker CPU budget or the action's minimum memory
+  exceeds available memory. Pressure scheduling is opt-in because build hosts
+  often run other jobs.
 - Requirements are merged conservatively when a deduplicated action is queued
   again: a later client cannot weaken them.
 - Heartbeats extend both leases. A stale worker cannot complete after its
@@ -373,6 +381,8 @@ Do not pretend SQLite is HA. Document the recovery procedure instead.
 | resource-aware worker pool (CPU/RAM/capabilities/sandbox admission) | implemented |
 | worker sandbox (`saqima-worker`: isolated dirs/env/limits/logs) | implemented |
 | worker bearer-token authentication | implemented (optional; open without a token) |
+| per-host running-action quota | implemented (`--max-actions-per-host`) |
+| live load/memory-pressure admission | implemented (opt-in `--enforce-pressure`) |
 | read-only web dashboard | implemented |
 | Prometheus metrics | implemented |
 | structured tracing | partial (server startup; request spans planned) |

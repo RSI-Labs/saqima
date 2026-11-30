@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use saqima_cas::{CasError, ContentAddressedStore};
-use saqima_common::{ActionRequirements, ContentHash, WorkerResources};
+use saqima_common::{ActionRequirements, ContentHash, WorkerPressure, WorkerResources};
 use saqima_db::{ActionRecord, ClaimReport, ClientKind};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -190,6 +190,28 @@ pub trait GlobalManager {
     ) -> Result<WorkerRegistration, ClientError> {
         let _ = resources;
         self.register_worker(kind, endpoint, capabilities)
+    }
+
+    /// Register a worker with a host identity and initial pressure report.
+    fn register_worker_with_identity(
+        &self,
+        kind: &str,
+        endpoint: &str,
+        _host: &str,
+        capabilities: &[String],
+        resources: &WorkerResources,
+        _pressure: &WorkerPressure,
+    ) -> Result<WorkerRegistration, ClientError> {
+        self.register_worker_with_resources(kind, endpoint, capabilities, resources)
+    }
+
+    /// Heartbeat with live host pressure.
+    fn heartbeat_worker_pressure(
+        &self,
+        worker_id: &str,
+        _pressure: &WorkerPressure,
+    ) -> Result<WorkerHeartbeat, ClientError> {
+        self.heartbeat_worker(worker_id)
     }
 
     /// Queue an action with explicit scheduler admission requirements.
@@ -437,6 +459,49 @@ impl GlobalManager for HttpGlobalManager {
         });
         let response = self
             .authorize(ureq::post(&self.url("/v1/workers")))
+            .send_json(payload)?;
+        Ok(response.into_json()?)
+    }
+
+    fn register_worker_with_identity(
+        &self,
+        kind: &str,
+        endpoint: &str,
+        host: &str,
+        capabilities: &[String],
+        resources: &WorkerResources,
+        pressure: &WorkerPressure,
+    ) -> Result<WorkerRegistration, ClientError> {
+        let payload = serde_json::json!({
+            "kind": kind,
+            "endpoint": endpoint,
+            "host": host,
+            "capabilities": capabilities,
+            "cpus": resources.cpus,
+            "memory_mb": resources.memory_mb,
+            "sandbox": resources.sandbox,
+            "load_percent": pressure.load_percent,
+            "available_memory_mb": pressure.available_memory_mb,
+        });
+        let response = self
+            .authorize(ureq::post(&self.url("/v1/workers")))
+            .send_json(payload)?;
+        Ok(response.into_json()?)
+    }
+
+    fn heartbeat_worker_pressure(
+        &self,
+        worker_id: &str,
+        pressure: &WorkerPressure,
+    ) -> Result<WorkerHeartbeat, ClientError> {
+        let payload = serde_json::json!({
+            "load_percent": pressure.load_percent,
+            "available_memory_mb": pressure.available_memory_mb,
+        });
+        let response = self
+            .authorize(ureq::post(
+                &self.url(&format!("/v1/workers/{worker_id}/heartbeat")),
+            ))
             .send_json(payload)?;
         Ok(response.into_json()?)
     }

@@ -14,7 +14,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use saqima_cas::ContentAddressedStore;
-use saqima_common::{hash_bytes, ActionRequirements, ContentHash, WorkerResources};
+use saqima_common::{hash_bytes, ActionRequirements, ContentHash, WorkerPressure, WorkerResources};
 use saqima_db::{
     now_unix, ActionRecord, ArtifactRecord, ClaimReport, ClientKind, ClientRecord, Database,
     GcReport, QueueOutcome, RootKind, Stats, WorkerRecord,
@@ -36,6 +36,10 @@ pub struct ServerConfig {
     /// Optional bearer token required by worker control-plane endpoints.
     /// `None` keeps the development open mode.
     pub worker_token: Option<String>,
+    /// Maximum running actions per worker host. `None` means unlimited.
+    pub max_actions_per_host: Option<u32>,
+    /// Whether live load/memory pressure blocks claims.
+    pub enforce_pressure: bool,
 }
 
 impl Default for ServerConfig {
@@ -50,6 +54,8 @@ impl Default for ServerConfig {
             worker_lease_ttl_secs: 60,
             action_lease_ttl_secs: 60,
             worker_token: None,
+            max_actions_per_host: None,
+            enforce_pressure: false,
         }
     }
 }
@@ -333,6 +339,23 @@ pub struct RegisterWorkerRequest {
     /// Whether this worker executes claimed actions in an isolated sandbox.
     #[serde(default)]
     pub sandbox: bool,
+    /// Host identity used for per-host quotas. Defaults to `unknown`.
+    #[serde(default)]
+    pub host: Option<String>,
+    /// System load average scaled by 100 at registration.
+    #[serde(default)]
+    pub load_percent: Option<u32>,
+    /// Available host memory at registration.
+    #[serde(default)]
+    pub available_memory_mb: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct WorkerHeartbeatRequest {
+    #[serde(default)]
+    pub load_percent: Option<u32>,
+    #[serde(default)]
+    pub available_memory_mb: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -949,12 +972,25 @@ async fn register_worker(
         .map_err(|message| ApiError::bad_request("invalid_resources", message))?;
     let capabilities = saqima_common::normalize_capabilities(&request.capabilities)
         .map_err(|message| ApiError::bad_request("invalid_capability", message))?;
+    let host = request.host.as_deref().unwrap_or("unknown").trim();
+    if host.is_empty() || host.len() > 255 {
+        return Err(ApiError::bad_request(
+            "invalid_host",
+            "worker host must be 1..=255 characters",
+        ));
+    }
+    let pressure = WorkerPressure::new(
+        request.load_percent.unwrap_or(0),
+        request.available_memory_mb.unwrap_or(0),
+    );
     let mut db = lock_db(&state)?;
-    let worker = db.register_worker_with_resources(
+    let worker = db.register_worker_with_host(
         &request.kind,
         &request.endpoint,
+        host,
         &capabilities,
         &resources,
+        &pressure,
         now_unix(),
         state.config.worker_lease_ttl_secs,
     )?;
@@ -972,10 +1008,24 @@ async fn heartbeat_worker(
     State(state): State<AppState>,
     Path(id): Path<String>,
     headers: HeaderMap,
+    request: Option<Json<WorkerHeartbeatRequest>>,
 ) -> Result<Json<WorkerHeartbeatResponse>, ApiError> {
     authorize_worker(&state, &headers)?;
     let mut db = lock_db(&state)?;
-    db.heartbeat_worker_with_lease(&id, now_unix(), state.config.worker_lease_ttl_secs)?;
+    if let Some(Json(request)) = request {
+        let pressure = WorkerPressure::new(
+            request.load_percent.unwrap_or(0),
+            request.available_memory_mb.unwrap_or(0),
+        );
+        db.heartbeat_worker_pressure(
+            &id,
+            now_unix(),
+            state.config.worker_lease_ttl_secs,
+            &pressure,
+        )?;
+    } else {
+        db.heartbeat_worker_with_lease(&id, now_unix(), state.config.worker_lease_ttl_secs)?;
+    }
     let worker = db
         .worker(&id)?
         .ok_or_else(|| ApiError::not_found("worker_not_found", format!("worker `{id}`")))?;
@@ -992,8 +1042,14 @@ async fn claim_action(
 ) -> Result<Json<Option<ActionRecord>>, ApiError> {
     authorize_worker(&state, &headers)?;
     let mut db = lock_db(&state)?;
-    let action = db.claim_action(&id, now_unix(), state.config.action_lease_ttl_secs)?;
-    Ok(Json(action))
+    let report = db.claim_action_report_limited(
+        &id,
+        now_unix(),
+        state.config.action_lease_ttl_secs,
+        state.config.max_actions_per_host,
+        state.config.enforce_pressure,
+    )?;
+    Ok(Json(report.action))
 }
 
 /// Claim with admission diagnostics. Non-matching actions stay queued and are
@@ -1005,7 +1061,13 @@ async fn claim_action_report(
 ) -> Result<Json<ClaimReport>, ApiError> {
     authorize_worker(&state, &headers)?;
     let mut db = lock_db(&state)?;
-    let report = db.claim_action_report(&id, now_unix(), state.config.action_lease_ttl_secs)?;
+    let report = db.claim_action_report_limited(
+        &id,
+        now_unix(),
+        state.config.action_lease_ttl_secs,
+        state.config.max_actions_per_host,
+        state.config.enforce_pressure,
+    )?;
     Ok(Json(report))
 }
 
@@ -1094,8 +1156,19 @@ mod tests {
             worker_lease_ttl_secs: 60,
             action_lease_ttl_secs: 60,
             worker_token: None,
+            max_actions_per_host: None,
+            enforce_pressure: false,
         };
         let state = AppState::new(config).unwrap();
+        (dir, state)
+    }
+
+    fn test_state_with_limits(max_actions_per_host: Option<u32>) -> (tempfile::TempDir, AppState) {
+        let (dir, mut state) = test_state();
+        let mut config = (*state.config).clone();
+        config.max_actions_per_host = max_actions_per_host;
+        config.enforce_pressure = true;
+        state.config = Arc::new(config);
         (dir, state)
     }
 
@@ -1932,6 +2005,171 @@ mod tests {
         let claimed = report.action.expect("matching worker claims the action");
         assert_eq!(claimed.action_key, "gpu-build");
         assert_eq!(claimed.state, "running");
+    }
+
+    #[tokio::test]
+    async fn per_host_quota_and_live_pressure_block_claims() {
+        let (_dir, state) = test_state_with_limits(Some(1));
+        let app = router(state);
+        let register = |endpoint: &str, host: &str| {
+            Request::builder()
+                .method("POST")
+                .uri("/v1/workers")
+                .header("content-type", "application/json")
+                .body(Body::from(format!(
+                    r#"{{"kind":"remote","endpoint":"{endpoint}","host":"{host}","cpus":4,"memory_mb":4096}}"#
+                )))
+                .unwrap()
+        };
+        let response = app
+            .clone()
+            .oneshot(register("http://one", "host-a"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let one: RegisterWorkerResponse = body_json(response).await;
+        let response = app
+            .clone()
+            .oneshot(register("http://two", "host-a"))
+            .await
+            .unwrap();
+        let two: RegisterWorkerResponse = body_json(response).await;
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/actions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"action_key":"quota-one"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/workers/{}/claim-report", one.worker_id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let report: ClaimReport = body_json(response).await;
+        assert_eq!(report.action.unwrap().action_key, "quota-one");
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/workers/{}/claim-report", two.worker_id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let report: ClaimReport = body_json(response).await;
+        assert!(report.action.is_none());
+        assert!(report.blocked[0].reason.contains("quota 1"));
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/actions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"action_key":"pressure","requirements":{"min_memory_mb":1024}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let pressure_worker = {
+            let response = app
+                .clone()
+                .oneshot(register("http://three", "host-b"))
+                .await
+                .unwrap();
+            let worker: RegisterWorkerResponse = body_json(response).await;
+            worker
+        };
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/v1/workers/{}/heartbeat",
+                        pressure_worker.worker_id
+                    ))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"load_percent":500,"available_memory_mb":128}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/v1/workers/{}/claim-report",
+                        pressure_worker.worker_id
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let report: ClaimReport = body_json(response).await;
+        assert!(report.action.is_none());
+        assert!(report.blocked[0].reason.contains("500%"));
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/v1/workers/{}/heartbeat",
+                        pressure_worker.worker_id
+                    ))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"load_percent":10,"available_memory_mb":8192}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/v1/workers/{}/claim-report",
+                        pressure_worker.worker_id
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let report: ClaimReport = body_json(response).await;
+        assert_eq!(report.action.unwrap().action_key, "pressure");
     }
 
     #[tokio::test]

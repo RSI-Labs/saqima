@@ -34,7 +34,7 @@ use saqima_package::{
 use saqima_query::QueryDatabase;
 use saqima_server::ServerConfig;
 use saqima_test::{discover_tests, run_path, TestOptions};
-use saqima_worker::{detect_resources, Sandbox, SandboxConfig};
+use saqima_worker::{detect_hostname, detect_pressure, detect_resources, Sandbox, SandboxConfig};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -283,6 +283,12 @@ enum Command {
         /// Bearer token required from worker control-plane requests.
         #[arg(long, env = "SAQIMA_WORKER_TOKEN")]
         worker_token: Option<String>,
+        /// Maximum running actions per worker host (0 or omitted = unlimited).
+        #[arg(long)]
+        max_actions_per_host: Option<u32>,
+        /// Let live load/memory pressure block worker claims.
+        #[arg(long)]
+        enforce_pressure: bool,
     },
     /// Register as a remote compiling worker and execute claimed actions.
     Worker {
@@ -321,6 +327,9 @@ enum Command {
         /// Bearer token for worker control-plane requests.
         #[arg(long, env = "SAQIMA_WORKER_TOKEN")]
         token: Option<String>,
+        /// Host identity used for per-host scheduling quotas.
+        #[arg(long)]
+        host: Option<String>,
     },
     /// Internal: execute one sandboxed action payload.
     #[command(hide = true)]
@@ -720,6 +729,8 @@ async fn main() -> Result<()> {
             lease_ttl,
             gc_grace,
             worker_token,
+            max_actions_per_host,
+            enforce_pressure,
         } => {
             init_tracing();
             let config = ServerConfig {
@@ -729,6 +740,8 @@ async fn main() -> Result<()> {
                 lease_ttl_secs: lease_ttl,
                 gc_grace_secs: gc_grace,
                 worker_token,
+                max_actions_per_host,
+                enforce_pressure,
                 ..ServerConfig::default()
             };
             saqima_server::run(config).await
@@ -747,6 +760,7 @@ async fn main() -> Result<()> {
             keep_sandbox,
             cpu_limit_secs,
             token,
+            host,
         } => run_worker(
             &server,
             &kind,
@@ -761,6 +775,7 @@ async fn main() -> Result<()> {
             keep_sandbox,
             cpu_limit_secs,
             token.as_deref(),
+            host.as_deref(),
         ),
         Command::WorkerExec { payload, output } => run_worker_exec(&payload, &output),
         Command::Client { command } => run_client(command),
@@ -1844,6 +1859,7 @@ fn run_worker(
     keep_sandbox: bool,
     cpu_limit_secs: u64,
     token: Option<&str>,
+    host: Option<&str>,
 ) -> Result<()> {
     let detected = detect_resources();
     let resources = WorkerResources::new(
@@ -1860,23 +1876,32 @@ fn run_worker(
         Some(token) => HttpGlobalManager::with_token(server, token),
         None => HttpGlobalManager::new(server),
     };
-    let worker = manager.register_worker_with_resources(
+    let host = host.map(str::to_string).unwrap_or_else(detect_hostname);
+    let pressure = detect_pressure();
+    let worker = manager.register_worker_with_identity(
         kind,
         endpoint,
+        &host,
         &normalized_capabilities,
         &resources,
+        &pressure,
     )?;
     println!(
-        "worker: {} (state={}, cpus={}, memory_mb={}, sandbox={}, capabilities=[{}], lease={:?})",
+        "worker: {} (state={}, host={}, cpus={}, memory_mb={}, sandbox={}, load={}%, available_memory={}MiB, capabilities=[{}], lease={:?})",
         worker.worker_id,
         worker.state,
+        host,
         resources.cpus,
         resources.memory_mb,
         resources.sandbox,
+        pressure.load_percent,
+        pressure.available_memory_mb,
         normalized_capabilities.join(","),
         worker.lease_expires_at
     );
     loop {
+        let pressure = detect_pressure();
+        let _ = manager.heartbeat_worker_pressure(&worker.worker_id, &pressure);
         let report = manager.claim_action_report(&worker.worker_id)?;
         for blocked in &report.blocked {
             println!("worker blocked: {}: {}", blocked.action_key, blocked.reason);
@@ -3805,6 +3830,7 @@ mod tests {
             &directory.path().join("worker-sandbox"),
             false,
             600,
+            None,
             None,
         )
         .unwrap();

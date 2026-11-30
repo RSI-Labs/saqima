@@ -63,7 +63,7 @@ Status values:
 | L135 | database for clients/deps | docs/15, crates/saqima-db | done (SQLite) |
 | L137 | request handling + one compile per module | docs/07, crates/saqima-build/db | changed: ActionKey single-flight |
 | L139 | server config file | docs/08, 15 | partial (CLI flags) |
-| L141–143 | actions, workers, local/remote execution | docs/07, 20 | action queue, worker registry, resource-aware claim/lease/heartbeat/complete, sandboxed remote source build and blocked-action diagnostics done; distributed live-pressure scheduling pending |
+| L141–143 | actions, workers, local/remote execution | docs/07, 20 | action queue, worker registry, resource-aware claim/lease/heartbeat/complete, sandboxed remote source build, blocked-action diagnostics, per-host quotas and opt-in live-pressure admission done; priority preemption/push notifications pending |
 | L145 | web UI | docs/11, 14 | read-only dashboard implemented; full UI P5 |
 | L147 | logging system | docs/12 | planned (structured logs) |
 | L149 | cache size and log size limits | docs/07, 12 | quotas/watermarks designed |
@@ -77,7 +77,7 @@ Status values:
 |---|---|---|---|
 | P1 | stable module ABI | docs/05, ADR-0003 | boundary designed and versioned; cross-version stable link/run, `.smi` gate and consumer type checking implemented; full matrix pending |
 | P2 | explicit dependencies | docs/04 | parser done; resolver planned |
-| P3 | parallel compilation | docs/03, 06, 24 | query DB, action cache and sandboxed remote worker execution done; live-pressure parallel scheduling pending |
+| P3 | parallel compilation | docs/03, 06, 24 | query DB, action cache, sandboxed remote worker execution, per-host quotas and opt-in live pressure done; preemption pending |
 | P4 | immutable interfaces | docs/05, crates/saqima-interface | done |
 | P5 | deterministic builds | docs/06, 13 | key design done; reproducibility suite planned |
 | P6 | explicit effects | docs/04, 05 | syntax/ABI designed; checker planned |
@@ -103,7 +103,7 @@ Status values:
 | Part XVII | diagnostics/LSP/agent interface | docs/03, 11, crates/saqima-lsp | diagnostics, JSON-RPC, formatting, lint quick fixes, definition/completion/rename, hover/signature help, semantic tokens, workspace index/references and cooperative mid-request cancellation done; completion resolve pending |
 | Part XVIII | runtime/platform | docs/10, crates/saqima-runtime | block_on done |
 | Part XIX | versioning | docs/05, crates/saqima-common | constants done |
-| Part XX | testing/conformance | docs/13 | 552 tests; full conformance suites planned |
+| Part XX | testing/conformance | docs/13 | 555 tests; full conformance suites planned |
 | Part XXI | example program | examples/hello.sqi | subset done |
 | Part XXII | roadmap | docs/14 | done |
 | Part XXIII | decisions/deferred | docs/16 | done |

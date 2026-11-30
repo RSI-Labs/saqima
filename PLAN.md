@@ -102,8 +102,8 @@ Implemented now:
 - `saqima-runtime` (`block_on`, capabilities), `saqima-lsp` JSON-RPC loop with formatting/code actions, `saqima-worker` sandbox/execution boundary, and `saqima-dbg`/`saqdbg` debug builds + LLDB integration.
 
 Not implemented yet: explicit lifetime syntax, aggregate continuation values,
-live CPU/memory-pressure scheduling and full cross-version trait/effect
-interface conformance.
+priority preemption and full cross-version trait/effect interface
+conformance.
 
 ## 3. The architecture in one diagram
 

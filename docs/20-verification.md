@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 552
+total tests: 555
 ```
 
 Coverage includes:
@@ -898,9 +898,9 @@ Tests:
   `command_uses_an_environment_allowlist_and_the_sandbox_cwd`,
   `applies_cpu_limit_and_runs_in_the_sandbox`
 
-Not implemented yet: live CPU/memory-pressure placement, priority preemption,
-inbound callbacks/push notifications, worker authentication, and multi-worker
-per-host quotas.
+Not implemented yet: priority preemption and inbound callbacks/push
+notifications. Worker authentication, per-host quotas and opt-in live
+load/memory-pressure admission are implemented.
 
 ## 4o. Work-stealing executor, shutdown and async drop
 
@@ -3064,9 +3064,10 @@ Coverage:
 sandbox-required action, verifies an underpowered worker is blocked, then runs a
 matching sandboxed worker and executes the resulting binary.
 
-Limitations: admission is static (no live CPU/memory pressure or disk I/O
-accounting), quotas are per declaration rather than per action, and the sandbox
-does not create a network or filesystem namespace. `RLIMIT_AS` is applied on
+Limitations: live pressure is a host-load/available-memory snapshot, not
+cgroup/disk-I/O aware; the per-host quota counts running action rows, not
+process CPU time. The sandbox does not create a network or filesystem
+namespace. `RLIMIT_AS` is applied on
 Linux only because macOS ignores it for most processes. Hard multi-tenant
 isolation still belongs in a container/VM or `sandbox-exec` profile.
 
@@ -3641,7 +3642,7 @@ running 1 test
 test result: ok. 1 passed
 
 $ cargo test --workspace --quiet
-tests=552
+tests=555
 ```
 
 Coverage:
@@ -3721,6 +3722,68 @@ runs the mismatch/match workers with `--token sched-secret`.
 Limitations: one shared token, no rotation, per-worker identity, key expiry,
 revocation or mTLS. Artifact CAS reads/writes are still separate from this
 control-plane token.
+
+## 4ao. Per-host quotas and live-pressure admission
+
+Workers register a host identity; running actions are counted per host.
+`--max-actions-per-host N` rejects a claim once that host already has `N`
+running actions, even when the worker itself has spare declared capacity.
+
+Worker heartbeats carry:
+
+```json
+{"load_percent": 250, "available_memory_mb": 8192}
+```
+
+`load_percent` is the host load average × 100. With `--enforce-pressure`, the
+scheduler blocks a claim when:
+
+- `load_percent >= worker.cpus * 100` (host load reaches the CPU budget), or
+- an action's `min_memory_mb` exceeds `available_memory_mb`.
+
+Pressure scheduling is opt-in because build hosts commonly run unrelated jobs.
+The worker CLI samples `vm.loadavg`/`/proc/loadavg` and
+`vm_stat`/`MemAvailable`; `--host` overrides the detected hostname.
+
+```text
+$ saq server ... --max-actions-per-host 1 --enforce-pressure
+$ saq worker --server ... --host host-a --cpus 4 --memory-mb 4096 --once
+worker: dfd8e8f0-... (state=idle, host=host-a, cpus=4, memory_mb=4096,
+        sandbox=false, load=1021%, available_memory=6249MiB,
+        capabilities=[demo], lease=...)
+```
+
+A second worker on `host-a` receives a blocked diagnostic with `quota 1` once
+the first action is running. A worker on `host-b` is unaffected.
+
+### Evidence
+
+```text
+$ cargo test -p saqima-db --quiet
+running 17 tests
+.................
+test result: ok. 17 passed
+
+$ cargo test -p saqima-server --quiet per_host_quota_and_live
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-server --test remote_worker --quiet
+running 4 tests
+....
+test result: ok. 4 passed
+```
+
+Coverage:
+
+- `per_host_quota_blocks_additional_running_actions`
+- `live_pressure_blocks_admission_until_it_recovers`
+- `per_host_quota_and_live_pressure_block_claims`
+
+Limitations: pressure uses a host-wide load average and available-memory
+snapshot; cgroup limits, disk I/O, per-action CPU time and priority preemption
+are not implemented. Quotas count running action rows, not OS processes.
 
 ## 5. Global Manager end-to-end
 
@@ -3825,7 +3888,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 27 workspace crates
-~55,700 lines of Rust
+~56,000 lines of Rust
 ```
 
 ## 7. What this does not prove
@@ -3843,8 +3906,7 @@ all relative links resolve
   and GC for relocatable bundles;
 - a fully independent canonical IR type system (`IrProgram` shares `Ty`,
   layout and signature types with `saqima-typeck`);
-- live-pressure remote scheduling, priority preemption, worker authentication
-  and push/callback notifications;
+- priority preemption and push/callback notifications;
 - cross-compiler-version ABI conformance.
 
 Those are tracked in [`14-roadmap.md`](14-roadmap.md) and

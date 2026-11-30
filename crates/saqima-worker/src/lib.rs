@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use saqima_common::WorkerResources;
+use saqima_common::{WorkerPressure, WorkerResources};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -272,6 +272,101 @@ pub fn detect_memory_mb() -> u64 {
     )
 }
 
+/// Stable host identity for per-host scheduling quotas.
+pub fn detect_hostname() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("HOST"))
+        .ok()
+        .filter(|host| !host.trim().is_empty())
+        .or_else(|| {
+            Command::new("hostname")
+                .output()
+                .ok()
+                .and_then(|output| String::from_utf8(output.stdout).ok())
+                .map(|host| host.trim().to_string())
+                .filter(|host| !host.is_empty())
+        })
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Sample live host pressure for a heartbeat.
+pub fn detect_pressure() -> WorkerPressure {
+    WorkerPressure::new(detect_load_percent(), detect_available_memory_mb())
+}
+
+/// Host load average scaled by 100 (load 2.5 -> 250).
+pub fn detect_load_percent() -> u32 {
+    let load = if cfg!(target_os = "macos") {
+        Command::new("sysctl")
+            .args(["-n", "vm.loadavg"])
+            .output()
+            .ok()
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .and_then(|text| {
+                text.split_whitespace()
+                    .find_map(|part| part.parse::<f64>().ok())
+            })
+    } else if cfg!(target_os = "linux") {
+        std::fs::read_to_string("/proc/loadavg")
+            .ok()
+            .and_then(|text| text.split_whitespace().next()?.parse::<f64>().ok())
+    } else {
+        None
+    };
+    load.map(|load| (load * 100.0).round().clamp(0.0, u32::MAX as f64) as u32)
+        .unwrap_or(0)
+}
+
+/// Memory currently available for new work, in MiB.
+pub fn detect_available_memory_mb() -> u64 {
+    let available = if cfg!(target_os = "macos") {
+        let page_size = Command::new("sysctl")
+            .args(["-n", "hw.pagesize"])
+            .output()
+            .ok()
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .unwrap_or(4096);
+        Command::new("vm_stat")
+            .output()
+            .ok()
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .and_then(|text| {
+                let mut pages = 0u64;
+                for line in text.lines() {
+                    let is_available = line.starts_with("Pages free:")
+                        || line.starts_with("Pages inactive:")
+                        || line.starts_with("Pages speculative:");
+                    if !is_available {
+                        continue;
+                    }
+                    let value = line
+                        .split(':')
+                        .nth(1)?
+                        .trim()
+                        .trim_end_matches('.')
+                        .parse::<u64>()
+                        .ok()?;
+                    pages = pages.saturating_add(value);
+                }
+                Some(pages.saturating_mul(page_size) / (1024 * 1024))
+            })
+    } else if cfg!(target_os = "linux") {
+        std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|text| {
+                text.lines().find_map(|line| {
+                    let rest = line.strip_prefix("MemAvailable:")?;
+                    let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+                    Some(kib / 1024)
+                })
+            })
+    } else {
+        None
+    };
+    available.unwrap_or_else(detect_memory_mb)
+}
+
 fn sanitize(value: &str) -> String {
     let mut sanitized = value
         .chars()
@@ -456,5 +551,7 @@ mod tests {
         assert!(resources.validate().is_ok());
         assert!(resources.cpus >= 1);
         assert!(resources.memory_mb >= 64);
+        let pressure = detect_pressure();
+        assert!(pressure.available_memory_mb >= 1);
     }
 }

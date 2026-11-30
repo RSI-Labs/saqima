@@ -92,11 +92,14 @@ CREATE TABLE workers (
     lease_expires_at INTEGER,
     cpus INTEGER NOT NULL DEFAULT 1,
     memory_mb INTEGER NOT NULL DEFAULT 1024,
-    sandbox INTEGER NOT NULL DEFAULT 0
+    sandbox INTEGER NOT NULL DEFAULT 0,
+    host TEXT NOT NULL DEFAULT 'unknown',
+    load_percent INTEGER NOT NULL DEFAULT 0,
+    available_memory_mb INTEGER NOT NULL DEFAULT 0
 );
 ```
 
-`schema_meta` records `schema_version = 3`; opening an earlier database adds the
+`schema_meta` records `schema_version = 4`; opening an earlier database adds the
 new worker/action columns with their conservative defaults.
 
 Indexes cover content hash, artifact state, root artifact/owner/expiry, reverse
@@ -348,15 +351,17 @@ Queueing the same action key twice returns `"outcome":"deduplicated"`; the
 ### Workers
 
 ```http
-POST /v1/workers          {"kind":"local","endpoint":"...","capabilities":["arm64"],"cpus":8,"memory_mb":8192,"sandbox":true}
+POST /v1/workers          {"kind":"local","endpoint":"...","host":"build-1","capabilities":["arm64"],"cpus":8,"memory_mb":8192,"sandbox":true,"load_percent":25,"available_memory_mb":16000}
 GET  /v1/workers
-POST /v1/workers/{id}/heartbeat
+POST /v1/workers/{id}/heartbeat  {"load_percent":25,"available_memory_mb":16000}
 POST /v1/workers/{id}/claim
 POST /v1/workers/{id}/claim-report
 ```
 
 `/claim-report` returns `{"action": <record|null>, "blocked": [{"action_key",
-"reason"}]}`. Blocked actions remain `queued`. Capability tags are lowercased,
+"reason"}]}`. Blocked actions remain `queued`. With `--max-actions-per-host`,
+`blocked` also reports the host quota; with `--enforce-pressure`, it reports
+host load or available-memory rejection. Capability tags are lowercased,
 trimmed, sorted and deduplicated; requirements are merged conservatively when
 the same action is queued again.
 

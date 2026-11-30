@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use saqima_common::{ActionRequirements, WorkerResources};
+use saqima_common::{ActionRequirements, WorkerPressure, WorkerResources};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -115,6 +115,9 @@ pub struct WorkerRecord {
     pub cpus: u32,
     pub memory_mb: u64,
     pub sandbox: bool,
+    pub host: String,
+    pub load_percent: u32,
+    pub available_memory_mb: u64,
     pub state: String,
     pub created_at: Timestamp,
     pub last_seen: Timestamp,
@@ -124,6 +127,10 @@ pub struct WorkerRecord {
 impl WorkerRecord {
     pub fn resources(&self) -> WorkerResources {
         WorkerResources::new(self.cpus, self.memory_mb, self.sandbox)
+    }
+
+    pub fn pressure(&self) -> WorkerPressure {
+        WorkerPressure::new(self.load_percent, self.available_memory_mb)
     }
 }
 
@@ -270,6 +277,13 @@ impl Database {
         self.ensure_column("workers", "cpus", "INTEGER NOT NULL DEFAULT 1")?;
         self.ensure_column("workers", "memory_mb", "INTEGER NOT NULL DEFAULT 1024")?;
         self.ensure_column("workers", "sandbox", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("workers", "host", "TEXT NOT NULL DEFAULT 'unknown'")?;
+        self.ensure_column("workers", "load_percent", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column(
+            "workers",
+            "available_memory_mb",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         self.ensure_column(
             "build_actions",
             "required_capabilities",
@@ -287,8 +301,8 @@ impl Database {
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         self.conn.execute(
-            "INSERT INTO schema_meta(key, value) VALUES('schema_version', '3')
-             ON CONFLICT(key) DO UPDATE SET value = '3'",
+            "INSERT INTO schema_meta(key, value) VALUES('schema_version', '4')
+             ON CONFLICT(key) DO UPDATE SET value = '4'",
             [],
         )?;
         Ok(())
@@ -815,6 +829,19 @@ impl Database {
         now: Timestamp,
         lease_ttl_secs: i64,
     ) -> Result<ClaimReport> {
+        self.claim_action_report_limited(worker_id, now, lease_ttl_secs, None, false)
+    }
+
+    /// Claim with a per-host running-action quota and optional live pressure
+    /// admission.
+    pub fn claim_action_report_limited(
+        &mut self,
+        worker_id: &str,
+        now: Timestamp,
+        lease_ttl_secs: i64,
+        max_actions_per_host: Option<u32>,
+        enforce_pressure: bool,
+    ) -> Result<ClaimReport> {
         let worker = self
             .worker(worker_id)?
             .ok_or_else(|| DbError::ClientNotFound(worker_id.to_string()))?;
@@ -827,6 +854,27 @@ impl Database {
             )));
         }
         self.requeue_expired_actions(now)?;
+        if let Some(limit) = max_actions_per_host.filter(|limit| *limit > 0) {
+            let active: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM build_actions a
+                 JOIN workers w ON a.worker_id = w.id
+                 WHERE a.state = 'running' AND w.host = ?1",
+                params![worker.host],
+                |row| row.get(0),
+            )?;
+            if active >= limit as i64 {
+                return Ok(ClaimReport {
+                    action: None,
+                    blocked: vec![BlockedAction {
+                        action_key: format!("host:{}", worker.host),
+                        reason: format!(
+                            "host `{}` already has {active} running action(s), quota {limit}",
+                            worker.host
+                        ),
+                    }],
+                });
+            }
+        }
         let queued = {
             let mut statement = self.conn.prepare(
                 "SELECT action_key, state, worker_id, created_at,
@@ -843,11 +891,19 @@ impl Database {
         let resources = worker.resources();
         let mut blocked = Vec::new();
         let mut admitted = None;
+        let pressure = worker.pressure();
         for action in queued {
-            if let Some(reason) = action
+            let failure = action
                 .requirements
                 .admission_failure(&worker.capabilities, &resources)
-            {
+                .or_else(|| {
+                    if enforce_pressure {
+                        pressure.admission_failure(&resources, action.requirements.min_memory_mb)
+                    } else {
+                        None
+                    }
+                });
+            if let Some(reason) = failure {
                 blocked.push(BlockedAction {
                     action_key: action.action_key.clone(),
                     reason,
@@ -1040,16 +1096,52 @@ impl Database {
         now: Timestamp,
         lease_ttl_secs: i64,
     ) -> Result<WorkerRecord> {
+        self.register_worker_with_host(
+            kind,
+            endpoint,
+            "unknown",
+            capabilities,
+            resources,
+            &WorkerPressure::default(),
+            now,
+            lease_ttl_secs,
+        )
+    }
+
+    /// Register a worker with a host identity and initial pressure report.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_worker_with_host(
+        &mut self,
+        kind: &str,
+        endpoint: &str,
+        host: &str,
+        capabilities: &[String],
+        resources: &WorkerResources,
+        pressure: &WorkerPressure,
+        now: Timestamp,
+        lease_ttl_secs: i64,
+    ) -> Result<WorkerRecord> {
         resources.validate().map_err(DbError::Invalid)?;
+        if host.trim().is_empty() || host.len() > 255 {
+            return Err(DbError::Invalid(
+                "worker host must be 1..=255 characters".to_string(),
+            ));
+        }
         let capabilities =
             saqima_common::normalize_capabilities(capabilities).map_err(DbError::Invalid)?;
         let id = Uuid::new_v4().to_string();
         let capabilities = capabilities.join(",");
+        let available_memory_mb = if pressure.available_memory_mb == 0 {
+            resources.memory_mb
+        } else {
+            pressure.available_memory_mb
+        };
         self.conn.execute(
             "INSERT INTO workers(
                  id, kind, endpoint, capabilities, state, created_at, last_seen,
-                 lease_expires_at, cpus, memory_mb, sandbox
-             ) VALUES(?1, ?2, ?3, ?4, 'idle', ?5, ?5, ?6, ?7, ?8, ?9)",
+                 lease_expires_at, cpus, memory_mb, sandbox, host, load_percent,
+                 available_memory_mb
+             ) VALUES(?1, ?2, ?3, ?4, 'idle', ?5, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 id,
                 kind,
@@ -1059,7 +1151,10 @@ impl Database {
                 now + lease_ttl_secs,
                 resources.cpus,
                 resources.memory_mb as i64,
-                i64::from(resources.sandbox)
+                i64::from(resources.sandbox),
+                host,
+                pressure.load_percent as i64,
+                available_memory_mb as i64
             ],
         )?;
         self.worker(&id)?.ok_or_else(|| DbError::ClientNotFound(id))
@@ -1085,11 +1180,41 @@ impl Database {
         Ok(())
     }
 
+    /// Heartbeat plus live pressure. A zero `available_memory_mb` keeps the
+    /// previously reported availability.
+    pub fn heartbeat_worker_pressure(
+        &mut self,
+        worker_id: &str,
+        now: Timestamp,
+        lease_ttl_secs: i64,
+        pressure: &WorkerPressure,
+    ) -> Result<()> {
+        let updated = self.conn.execute(
+            "UPDATE workers
+             SET last_seen = ?1, lease_expires_at = ?2, load_percent = ?3,
+                 available_memory_mb = CASE WHEN ?4 = 0
+                     THEN available_memory_mb ELSE ?4 END
+             WHERE id = ?5",
+            params![
+                now,
+                now + lease_ttl_secs,
+                pressure.load_percent as i64,
+                pressure.available_memory_mb as i64,
+                worker_id
+            ],
+        )?;
+        if updated == 0 {
+            return Err(DbError::ClientNotFound(worker_id.to_string()));
+        }
+        Ok(())
+    }
+
     pub fn worker(&self, worker_id: &str) -> Result<Option<WorkerRecord>> {
         self.conn
             .query_row(
                 "SELECT id, kind, endpoint, capabilities, cpus, memory_mb, sandbox,
-                        state, created_at, last_seen, lease_expires_at
+                        state, created_at, last_seen, lease_expires_at, host,
+                        load_percent, available_memory_mb
                  FROM workers WHERE id = ?1",
                 params![worker_id],
                 worker_from_row,
@@ -1101,7 +1226,8 @@ impl Database {
     pub fn list_workers(&self) -> Result<Vec<WorkerRecord>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, kind, endpoint, capabilities, cpus, memory_mb, sandbox,
-                    state, created_at, last_seen, lease_expires_at
+                    state, created_at, last_seen, lease_expires_at, host,
+                    load_percent, available_memory_mb
              FROM workers ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], worker_from_row)?;
@@ -1172,6 +1298,9 @@ fn worker_from_row(row: &Row<'_>) -> rusqlite::Result<WorkerRecord> {
         created_at: row.get(8)?,
         last_seen: row.get(9)?,
         lease_expires_at: row.get(10)?,
+        host: row.get(11)?,
+        load_percent: row.get::<_, i64>(12)? as u32,
+        available_memory_mb: row.get::<_, i64>(13)? as u64,
     })
 }
 
@@ -1296,7 +1425,10 @@ CREATE TABLE IF NOT EXISTS workers (
     lease_expires_at INTEGER,
     cpus INTEGER NOT NULL DEFAULT 1,
     memory_mb INTEGER NOT NULL DEFAULT 1024,
-    sandbox INTEGER NOT NULL DEFAULT 0
+    sandbox INTEGER NOT NULL DEFAULT 0,
+    host TEXT NOT NULL DEFAULT 'unknown',
+    load_percent INTEGER NOT NULL DEFAULT 0,
+    available_memory_mb INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_artifacts_content ON artifacts(content_hash);
@@ -1490,6 +1622,95 @@ mod tests {
             60,
         )
         .unwrap()
+    }
+
+    fn register_test_worker_on_host(
+        db: &mut Database,
+        host: &str,
+        capabilities: &[&str],
+        cpus: u32,
+        memory_mb: u64,
+        sandbox: bool,
+    ) -> WorkerRecord {
+        db.register_worker_with_host(
+            "remote",
+            "http://worker",
+            host,
+            &capabilities
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>(),
+            &WorkerResources::new(cpus, memory_mb, sandbox),
+            &WorkerPressure::new(0, memory_mb),
+            100,
+            60,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn per_host_quota_blocks_additional_running_actions() {
+        let mut db = Database::open_in_memory().unwrap();
+        let first = register_test_worker_on_host(&mut db, "host-a", &[], 4, 4096, false);
+        let second = register_test_worker_on_host(&mut db, "host-a", &[], 4, 4096, false);
+        let other = register_test_worker_on_host(&mut db, "host-b", &[], 4, 4096, false);
+        db.queue_action_with_requirements("one", 101, None, &ActionRequirements::default())
+            .unwrap();
+        db.queue_action_with_requirements("two", 102, None, &ActionRequirements::default())
+            .unwrap();
+
+        let report = db
+            .claim_action_report_limited(&first.id, 103, 60, Some(1), false)
+            .unwrap();
+        assert_eq!(report.action.unwrap().action_key, "one");
+
+        let report = db
+            .claim_action_report_limited(&second.id, 104, 60, Some(1), false)
+            .unwrap();
+        assert!(report.action.is_none());
+        assert!(
+            report.blocked[0].reason.contains("quota 1"),
+            "{:?}",
+            report.blocked
+        );
+
+        let report = db
+            .claim_action_report_limited(&other.id, 105, 60, Some(1), false)
+            .unwrap();
+        assert_eq!(report.action.unwrap().action_key, "two");
+    }
+
+    #[test]
+    fn live_pressure_blocks_admission_until_it_recovers() {
+        let mut db = Database::open_in_memory().unwrap();
+        let worker = register_test_worker_on_host(&mut db, "host-a", &[], 4, 1024, false);
+        db.queue_action_with_requirements(
+            "heavy",
+            101,
+            None,
+            &ActionRequirements::default().with_memory_mb(512),
+        )
+        .unwrap();
+
+        db.heartbeat_worker_pressure(&worker.id, 102, 60, &WorkerPressure::new(450, 256))
+            .unwrap();
+        let report = db
+            .claim_action_report_limited(&worker.id, 103, 60, None, true)
+            .unwrap();
+        assert!(report.action.is_none());
+        assert!(
+            report.blocked[0].reason.contains("450%")
+                || report.blocked[0].reason.contains("only 256 MiB"),
+            "{:?}",
+            report.blocked
+        );
+
+        db.heartbeat_worker_pressure(&worker.id, 104, 60, &WorkerPressure::new(50, 8192))
+            .unwrap();
+        let report = db
+            .claim_action_report_limited(&worker.id, 105, 60, None, true)
+            .unwrap();
+        assert_eq!(report.action.unwrap().action_key, "heavy");
     }
 
     #[test]

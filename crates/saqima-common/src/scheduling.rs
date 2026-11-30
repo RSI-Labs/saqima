@@ -58,6 +58,52 @@ impl Default for WorkerResources {
     }
 }
 
+/// Live pressure reported by a worker heartbeat.
+///
+/// `load_percent` is the host load average scaled by 100 (load 2.5 -> 250).
+/// `available_memory_mb` is the host memory currently available for new work.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerPressure {
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub load_percent: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub available_memory_mb: u64,
+}
+
+impl WorkerPressure {
+    pub fn new(load_percent: u32, available_memory_mb: u64) -> Self {
+        Self {
+            load_percent,
+            available_memory_mb,
+        }
+    }
+
+    /// Whether this worker is currently too loaded to accept a new action.
+    pub fn admission_failure(
+        &self,
+        resources: &WorkerResources,
+        min_memory_mb: u64,
+    ) -> Option<String> {
+        let cpu_budget = resources.cpus.saturating_mul(100);
+        if cpu_budget > 0 && self.load_percent >= cpu_budget {
+            return Some(format!(
+                "host load {}% exceeds the worker's {} CPU budget",
+                self.load_percent, resources.cpus
+            ));
+        }
+        if self.available_memory_mb > 0
+            && min_memory_mb > 0
+            && min_memory_mb > self.available_memory_mb
+        {
+            return Some(format!(
+                "action needs {} MiB but the host has only {} MiB available",
+                min_memory_mb, self.available_memory_mb
+            ));
+        }
+        None
+    }
+}
+
 /// Minimum resources an action requires from the worker that claims it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionRequirements {
