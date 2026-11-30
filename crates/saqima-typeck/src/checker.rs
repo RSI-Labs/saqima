@@ -2556,7 +2556,7 @@ impl TypeChecker {
         let mut body = function
             .body
             .as_ref()
-            .map(|block| self.check_block(block))
+            .map(|block| self.check_block(block, Some(&signature.ret)))
             .unwrap_or(TypedBlock {
                 stmts: Vec::new(),
                 tail: None,
@@ -2639,7 +2639,7 @@ impl TypeChecker {
         Some(typed)
     }
 
-    fn check_block(&mut self, block: &Block) -> TypedBlock {
+    fn check_block(&mut self, block: &Block, expected: Option<&Ty>) -> TypedBlock {
         self.scopes.push(BTreeMap::new());
         let mut stmts = Vec::new();
         let mut tail: Option<Box<TypedExpr>> = None;
@@ -2683,7 +2683,7 @@ impl TypeChecker {
                         _ => {}
                     }
                     if is_last && !semicolon {
-                        tail = Some(Box::new(self.check_expr(expr, None)));
+                        tail = Some(Box::new(self.check_expr(expr, expected)));
                         break;
                     }
                     let expr = self.check_expr(expr, None);
@@ -2823,14 +2823,14 @@ impl TypeChecker {
             );
         }
         self.loop_depth += 1;
-        let body = self.check_block(body);
+        let body = self.check_block(body, None);
         self.loop_depth = self.loop_depth.saturating_sub(1);
         Some(TypedStmt::While { cond, body, span })
     }
 
     fn check_loop(&mut self, body: &Block, span: Span) -> Option<TypedStmt> {
         self.loop_depth += 1;
-        let body = self.check_block(body);
+        let body = self.check_block(body, None);
         self.loop_depth = self.loop_depth.saturating_sub(1);
         Some(TypedStmt::Loop { body, span })
     }
@@ -2871,7 +2871,7 @@ impl TypeChecker {
         self.scopes.push(BTreeMap::new());
         let local = self.add_local(&name, element_ty, false);
         self.loop_depth += 1;
-        let body = self.check_block(body);
+        let body = self.check_block(body, None);
         self.loop_depth = self.loop_depth.saturating_sub(1);
         self.scopes.pop();
         Some(TypedStmt::For {
@@ -2915,7 +2915,7 @@ impl TypeChecker {
                 scrutinee,
                 arms,
                 span,
-            } => self.check_match(scrutinee, arms, *span),
+            } => self.check_match(scrutinee, arms, *span, expected),
             Expr::While { cond, body, span } => {
                 self.check_while(cond, body, *span);
                 TypedExpr::new(TypedExprKind::Unit, Ty::Unit, *span)
@@ -2983,7 +2983,7 @@ impl TypeChecker {
                 self.handled_effects
                     .push(BTreeSet::from([effect_name.clone()]));
                 self.handle_depth += 1;
-                let body = self.check_block(body);
+                let body = self.check_block(body, None);
                 self.handle_depth = self.handle_depth.saturating_sub(1);
                 self.handled_effects.pop();
                 if multi_shot {
@@ -3014,23 +3014,23 @@ impl TypeChecker {
                 )
             }
             Expr::Block(block) => {
-                let block = self.check_block(block);
+                let block = self.check_block(block, expected);
                 let ty = block.ty.clone();
                 let span = block.span;
                 TypedExpr::new(TypedExprKind::Block(block), ty, span)
             }
             Expr::Scope { block, span } => {
-                let block = self.check_block(block);
+                let block = self.check_block(block, expected);
                 let ty = block.ty.clone();
                 TypedExpr::new(TypedExprKind::Scope { block }, ty, *span)
             }
             Expr::Process { block, span } => {
-                let block = self.check_block(block);
+                let block = self.check_block(block, expected);
                 let ty = block.ty.clone();
                 TypedExpr::new(TypedExprKind::Process { block }, ty, *span)
             }
             Expr::AsyncBlock { block, span } => {
-                self.check_block(block);
+                self.check_block(block, None);
                 TypedExpr::new(TypedExprKind::Unit, Ty::Unit, *span)
             }
             Expr::Await { expr, span } => {
@@ -3055,26 +3055,49 @@ impl TypeChecker {
             Expr::Try { expr, span } => {
                 let inner = self.check_expr(expr, None);
                 let ty = match &inner.ty {
-                    Ty::Enum(name) => {
+                    Ty::Enum(name) | Ty::Generic(name, _) => {
                         let info = self.enums.get(name).cloned();
-                        let ok = info
+                        let substitution: BTreeMap<String, Ty> = match &inner.ty {
+                            Ty::Generic(_, args) => info
+                                .as_ref()
+                                .map(|info| {
+                                    info.generic_params
+                                        .iter()
+                                        .cloned()
+                                        .zip(args.iter().cloned())
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                            _ => BTreeMap::new(),
+                        };
+                        let field_of = |variant: &str| {
+                            info.as_ref()
+                                .and_then(|info| info.variant(variant))
+                                .and_then(|variant| variant.fields.first())
+                                .map(|ty| substitute(ty, &substitution))
+                        };
+                        let ok = field_of("Ok");
+                        let err = field_of("Err");
+                        let some = field_of("Some");
+                        let none = info
                             .as_ref()
-                            .and_then(|info| info.variant("Ok"))
-                            .and_then(|variant| variant.fields.first())
-                            .cloned();
-                        let err = info
-                            .as_ref()
-                            .and_then(|info| info.variant("Err"))
-                            .and_then(|variant| variant.fields.first())
-                            .cloned();
-                        match (ok, err) {
-                            (Some(ok), Some(_)) => {
+                            .and_then(|info| info.variant("None"))
+                            .is_some();
+                        let value = if let (Some(ok), Some(_)) = (ok, err) {
+                            Some(ok)
+                        } else if none {
+                            some
+                        } else {
+                            None
+                        };
+                        match value {
+                            Some(ok) => {
                                 let ret = self.current_ret();
                                 if ret != inner.ty {
                                     self.error(
                                         "SAQ1017",
                                         format!(
-                                            "`?` in a function returning `{}` needs a matching `Result` return type",
+                                            "`?` in a function returning `{}` needs a matching return type",
                                             ret.display()
                                         ),
                                         *span,
@@ -3082,10 +3105,10 @@ impl TypeChecker {
                                 }
                                 ok
                             }
-                            _ => {
+                            None => {
                                 self.error(
                                     "SAQ1017",
-                                    "`?` requires an enum with `Ok(..)` and `Err(..)` variants",
+                                    "`?` requires an enum with `Ok`/`Err` or `Some`/`None` variants",
                                     *span,
                                 );
                                 Ty::Error
@@ -5409,7 +5432,7 @@ impl TypeChecker {
                 cond.span,
             );
         }
-        let then_block = self.check_block(then_branch);
+        let then_block = self.check_block(then_branch, None);
         let else_branch = else_branch.map(|expr| Box::new(self.check_expr(expr, None)));
         let ty = match &else_branch {
             None => Ty::Unit,
@@ -5439,7 +5462,13 @@ impl TypeChecker {
         )
     }
 
-    fn check_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], span: Span) -> TypedExpr {
+    fn check_match(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        span: Span,
+        expected: Option<&Ty>,
+    ) -> TypedExpr {
         let scrutinee = self.check_expr(scrutinee, None);
         let mut typed_arms = Vec::new();
         let mut result_ty: Option<Ty> = None;
@@ -5453,7 +5482,7 @@ impl TypeChecker {
                 }
                 guard
             });
-            let body = self.check_expr(&arm.body, None);
+            let body = self.check_expr(&arm.body, expected);
             self.scopes.pop();
             result_ty = Some(match result_ty {
                 None => body.ty.clone(),

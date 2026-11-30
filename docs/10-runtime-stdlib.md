@@ -305,12 +305,14 @@ so they exit 101 in unwind mode and abort in abort mode.
 ## Standard library modules
 
 - `core`: `libs/saqima-std/src/core.sqi` defines `Option<T>` and
-  `Result<T, E>` with `is_some`, `is_none`, `unwrap_or`, `unwrap`, `is_ok`,
-  `is_err`. Methods are declared in `impl<T> Option<T>` and
-  `impl<T, E> Result<T, E>` blocks; enum methods now go through the same
-  checker/codegen path as struct methods. The Rust surface re-exports
-  `Option`/`Result` plus `option_is_some`, `option_unwrap_or`,
-  `result_is_ok` and `result_unwrap_or`.
+  `Result<T, E>` with borrowing predicates (`is_some`, `is_none`, `is_ok`,
+  `is_err`), consuming operations (`unwrap_or`, `unwrap`) and conversions
+  (`ok`, `err`). Methods are declared in `impl<T> Option<T>` and
+  `impl<T, E> Result<T, E>` blocks; enum methods use the same
+  checker/codegen path as struct methods, and matching through `&Enum` loads
+  the enum before dispatching. `?` propagates `Err`/`None` when the enclosing
+  function returns the same `Result`/`Option` type. The Rust surface
+  re-exports `Option`/`Result` plus the matching helper functions.
 - `collections`: `libs/saqima-std/src/collections.sqi` provides growable
   `I32Vec` and `I32Queue` values backed by `alloc`/`realloc`/`dealloc`.
   `I32Vec` doubles its capacity from 4; `I32Queue` compacts or doubles when
@@ -336,9 +338,11 @@ file/TCP line reads keep the four most recent payloads stable; older payloads
 are overwritten. Generic containers beyond the i32 specializations remain
 planned.
 
-Limitations: `Option`/`Result` methods consume `self`, so a value cannot be
-checked and then unwrapped; matching through `&Option<T>`/`&Result<T, E>` is
-not lowered correctly yet. `?` propagation for `Result` is not implemented.
+Limitations: `?` requires the same `Result`/`Option` return type (there is no
+error-type conversion). `unwrap_or`/`unwrap`/`ok`/`err` consume `self`; only
+the predicates borrow. Reference matching copies the scrutinee, so it is only
+appropriate for copy-like payloads. Generic containers and iterators remain
+planned.
 
 ## Structured concurrency scopes
 

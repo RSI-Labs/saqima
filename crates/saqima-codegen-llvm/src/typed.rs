@@ -1112,6 +1112,19 @@ entry:
             }
             queue.push(signature.ret.clone());
         }
+        for function in self
+            .program
+            .external_function_bodies
+            .values()
+            .chain(self.program.external_method_bodies.values())
+            .chain(self.program.external_generic_functions.values())
+            .chain(self.program.external_generic_methods.values())
+        {
+            for param in &function.params {
+                queue.push(param.ty.clone());
+            }
+            queue.push(function.ret.clone());
+        }
 
         while let Some(ty) = queue.pop() {
             self.collect_instance(&ty, &mut queue)?;
@@ -4426,7 +4439,26 @@ entry:
         if arms.is_empty() {
             return Ok(Value::unit());
         }
-        let scrutinee_value = self.gen_expr(scrutinee)?;
+        let mut scrutinee_value = self.gen_expr(scrutinee)?;
+        if let Ty::Ref { inner, .. } = &scrutinee_value.ty {
+            let is_enum = match inner.as_ref() {
+                Ty::Enum(_) => true,
+                Ty::Generic(name, _) => self.program.enums.contains_key(name),
+                _ => false,
+            };
+            if is_enum {
+                let loaded = self.new_temp();
+                let inner_llvm = self.llvm_ty(inner)?;
+                self.out.push_str(&format!(
+                    "  {loaded} = load {inner_llvm}, ptr {}\n",
+                    scrutinee_value.operand
+                ));
+                scrutinee_value = Value {
+                    operand: loaded,
+                    ty: (**inner).clone(),
+                };
+            }
+        }
         let scrutinee_ty = self.llvm_ty(&scrutinee_value.ty)?;
         let is_enum = match &scrutinee_value.ty {
             Ty::Enum(_) => true,
@@ -4541,18 +4573,30 @@ entry:
         } else {
             instantiate_enum_variants(info, &enum_args)?
         };
+        let success = if variants.iter().any(|variant| variant.name == "Ok") {
+            "Ok"
+        } else if variants.iter().any(|variant| variant.name == "Some") {
+            "Some"
+        } else {
+            return Err(CodegenError::Unsupported(
+                "`?` requires an `Ok` or `Some` variant".into(),
+            ));
+        };
         let ok_index = variants
             .iter()
-            .position(|variant| variant.name == "Ok")
-            .ok_or_else(|| CodegenError::Unsupported("`?` requires an `Ok` variant".into()))?;
+            .position(|variant| variant.name == success)
+            .ok_or_else(|| CodegenError::Unsupported("`?` success variant missing".into()))?;
         let ok_ty = variants
             .get(ok_index)
             .and_then(|variant| variant.fields.first())
             .cloned()
             .unwrap_or(Ty::Unit);
-        if variants.iter().all(|variant| variant.name != "Err") {
+        if variants
+            .iter()
+            .all(|variant| variant.name != "Err" && variant.name != "None")
+        {
             return Err(CodegenError::Unsupported(
-                "`?` requires an `Err` variant".into(),
+                "`?` requires an `Err` or `None` variant".into(),
             ));
         }
         let expected_ret = self

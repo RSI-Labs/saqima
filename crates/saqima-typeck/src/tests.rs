@@ -179,6 +179,75 @@ fn checks_expected_type_propagation_into_enum_variants() {
 }
 
 #[test]
+fn checks_try_propagation_conversions_and_reference_enum_methods() {
+    assert_ok(
+        r#"
+        module demo;
+        enum Option<T> { None, Some(T) }
+        impl<T> Option<T> {
+            fn is_some(&self) -> bool {
+                match self {
+                    Option::Some(_) => true,
+                    Option::None => false,
+                }
+            }
+            fn is_none(&self) -> bool {
+                match self {
+                    Option::Some(_) => false,
+                    Option::None => true,
+                }
+            }
+        }
+        enum Result<T, E> { Ok(T), Err(E) }
+        impl<T, E> Result<T, E> {
+            fn ok(self) -> Option<T> {
+                match self {
+                    Result::Ok(inner) => Option::Some(inner),
+                    Result::Err(_) => Option::None,
+                }
+            }
+            fn err(self) -> Option<E> {
+                match self {
+                    Result::Ok(_) => Option::None,
+                    Result::Err(error) => Option::Some(error),
+                }
+            }
+        }
+        fn parse(value: i32) -> Result<i32, i32> {
+            if value < 0 { return Result::Err(1); }
+            Result::Ok(value + 1)
+        }
+        fn double(value: i32) -> Result<i32, i32> {
+            let parsed = parse(value)?;
+            Result::Ok(parsed * 2)
+        }
+        fn maybe(value: i32) -> Option<i32> {
+            if value < 0 { return Option::None; }
+            Option::Some(value)
+        }
+        fn maybe_double(value: i32) -> Option<i32> {
+            let inner = maybe(value)?;
+            Option::Some(inner * 2)
+        }
+        fn convert(value: i32) -> Option<i32> {
+            let good: Result<i32, i32> = Result::Ok(value);
+            good.ok()
+        }
+        fn main() -> i32 {
+            let some: Option<i32> = Option::Some(1);
+            let none: Option<i32> = Option::None;
+            let converted = convert(3);
+            if some.is_some() && none.is_none() && converted.is_some() {
+                0
+            } else {
+                1
+            }
+        }
+        "#,
+    );
+}
+
+#[test]
 fn checks_generic_function_inference() {
     let program = assert_ok(
         r#"

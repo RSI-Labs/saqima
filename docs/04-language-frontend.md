@@ -62,7 +62,8 @@ Design decisions:
 - **Enums are the sum type.** `Option` and `Result` are library types, not
   compiler magic. `libs/saqima-std/src/core.sqi` defines both and implements
   their methods in generic `impl` blocks; methods on enums use the same lookup
-  and monomorphization path as struct methods.
+  and monomorphization path as struct methods. `expr?` propagates `Err`/`None`
+  when the function returns the same `Result`/`Option` type.
 - **Paths carry generic arguments.** `Vec<T>` is `Path { segments, args }`.
 - **Effects are part of the function signature.** They are stored separately
   from the return type so they can enter the interface hash.

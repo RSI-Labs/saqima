@@ -5495,3 +5495,74 @@ Limitations: both collections are i32-specialized; generic `Vec<T>`/`Queue<T>`
 and iterators are still planned. `free` is explicit; there is no `Drop` glue
 for these handles yet.
 
+## 4bn. `?` propagation, `ok`/`err` and reference receivers
+
+`std.core` now exposes borrowing predicates and conversions:
+
+```text
+Option<T>:   is_some(&self), is_none(&self), unwrap_or(self), unwrap(self)
+Result<T,E>: is_ok(&self), is_err(&self), unwrap_or(self), unwrap(self),
+             ok(self) -> Option<T>, err(self) -> Option<E>
+```
+
+`?` propagates `Err`/`None` when the enclosing function returns the same
+`Result`/`Option` type:
+
+```text
+fn double(value: i32) -> Result<i32, i32> {
+    let parsed = parse(value)?;
+    Result::Ok(parsed * 2)
+}
+```
+
+Four compiler fixes were required:
+
+1. `check_expr` now propagates the expected type into match expressions and
+   `check_match` forwards it to each arm; `check_block` accepts an expected
+   type for its tail, so `Result::Err(_) => Option::None` infers `Option<T>`.
+2. `collect_methods` accepts enum `impl` targets (from 4bl) and the codegen
+   `gen_match` now loads a `&Enum` scrutinee before dispatching patterns.
+3. The type checker accepts `Ty::Generic` as well as `Ty::Enum` for `?`, and
+   supports both `Ok`/`Err` and `Some`/`None` result-like enums.
+4. `collect_instantiations` now queues parameter/return types from external
+   function and method bodies, so a module that only declares an imported
+   function returning `Result<i32, i32>` still emits the concrete enum layout.
+
+### Evidence
+
+```text
+$ saq build /tmp/coreprobe --optimization debug ...
+build=0
+$ /tmp/coreprobe/app
+run=42    # by-ref predicates, ok/err conversions, Result `?`, Option `?`,
+          # success and failure paths all verified
+
+$ cargo test -p saqima-driver --test std_modules --quiet
+running 4 tests
+....
+test result: ok. 4 passed
+
+$ cargo test -p saqima-typeck --quiet
+running 150 tests
+...
+test result: ok. 150 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+running 119 tests
+...
+test result: ok. 119 passed
+
+$ cargo test -p saqima-std --quiet
+running 10 tests
+...
+test result: ok. 10 passed
+```
+
+The compiled core test checks both success and failure paths for `Result` and
+`Option`, including `?` propagation from a nested function.
+
+Limitations: `?` requires the same `Result`/`Option` return type (no
+error-type conversion). `unwrap_or`/`unwrap`/`ok`/`err` consume `self`;
+reference matching copies the scrutinee, so it is only appropriate for
+copy-like payloads.
+

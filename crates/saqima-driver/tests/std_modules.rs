@@ -60,32 +60,57 @@ fn builds_and_runs_std_core_module() {
         module app.main;
         import core;
 
+        fn parse(value: i32) -> Result<i32, i32> {
+            if value < 0 {
+                return Result::Err(7);
+            }
+            Result::Ok(value + 1)
+        }
+
+        fn double_parsed(value: i32) -> Result<i32, i32> {
+            let parsed = parse(value)?;
+            Result::Ok(parsed * 2)
+        }
+
+        fn maybe(value: i32) -> Option<i32> {
+            if value < 0 {
+                return Option::None;
+            }
+            Option::Some(value)
+        }
+
+        fn maybe_double(value: i32) -> Option<i32> {
+            let inner = maybe(value)?;
+            Option::Some(inner * 2)
+        }
+
         fn main() -> i32 {
-            let some_a: Option<i32> = Option::Some(42);
-            let none_b: Option<i32> = Option::None;
-            let some_c: Option<i32> = Option::Some(42);
-            let none_d: Option<i32> = Option::None;
-            let some_e: Option<i32> = Option::Some(42);
+            let some: Option<i32> = Option::Some(42);
+            let none: Option<i32> = Option::None;
+            let a = some.is_some();
+            let b = none.is_none();
 
-            let ok_a: Result<i32, i32> = Result::Ok(42);
-            let err_b: Result<i32, i32> = Result::Err(9);
-            let ok_c: Result<i32, i32> = Result::Ok(42);
-            let err_d: Result<i32, i32> = Result::Err(9);
-            let ok_e: Result<i32, i32> = Result::Ok(42);
-            let err_f: Result<i32, i32> = Result::Err(9);
-            let a = some_a.is_some();
-            let b = none_b.is_none();
-            let value = some_c.unwrap_or(0);
-            let fallback = none_d.unwrap_or(7);
-            let unwrapped = some_e.unwrap();
+            let good: Result<i32, i32> = Result::Ok(9);
+            let bad: Result<i32, i32> = Result::Err(5);
+            let good_ok: Option<i32> = good.ok();
+            let bad_err: Option<i32> = bad.err();
+            let c = good_ok.is_some();
+            let d = bad_err.is_some();
+            let good_value = good_ok.unwrap_or(0);
+            let bad_value = bad_err.unwrap_or(0);
 
-            let c = ok_a.is_ok();
-            let d = err_b.is_err();
-            let ok_value = ok_c.unwrap_or(0);
-            let err_value = err_d.unwrap_or(7);
-            let unwrapped_result = ok_e.unwrap();
-            if a && b && value == 42 && fallback == 7 && unwrapped == 42
-                && c && d && ok_value == 42 && err_value == 7 && unwrapped_result == 42
+            let r1: Result<i32, i32> = double_parsed(20);
+            let r2: Result<i32, i32> = double_parsed(-1);
+            let r1v = match r1 { Result::Ok(v) => v, Result::Err(e) => e };
+            let r2v = match r2 { Result::Ok(v) => v, Result::Err(e) => e };
+
+            let o1: Option<i32> = maybe_double(21);
+            let o2: Option<i32> = maybe_double(-1);
+            let o1v = match o1 { Option::Some(v) => v, Option::None => -1 };
+            let o2v = match o2 { Option::Some(v) => v, Option::None => -1 };
+
+            if a && b && c && d && good_value == 9 && bad_value == 5
+                && r1v == 42 && r2v == 7 && o1v == 42 && o2v == -1
             {
                 42
             } else {
@@ -101,6 +126,7 @@ fn builds_and_runs_std_core_module() {
     assert!(checked.is_ok(), "{:?}", checked.diagnostics);
     let result = Command::new(&output).output().unwrap();
     assert_eq!(result.status.code(), Some(42));
+    assert!(result.stderr.is_empty(), "{:?}", result.stderr);
 }
 
 #[test]
