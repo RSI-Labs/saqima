@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 542
+total tests: 550
 ```
 
 Coverage includes:
@@ -558,8 +558,7 @@ a task cannot accidentally depend on a parent thread's handler.
 
 The executor supports global shutdown and task-level async drop, plus
 user-defined async destructors for live parameters, locals and results (section 4ag).
-Structured-concurrency scopes, `Send` checking and path-sensitive async
-destructor move analysis are still pending.
+Structured-concurrency scopes and `Send` checking are still pending.
 
 ## 4k. Stackful multi-shot continuations
 
@@ -2719,10 +2718,23 @@ Drop impl for imported type    -> SAQ1032 (orphan rule)
 ```
 
 Codegen emits the normal async state machine (`create`/`poll`/`destroy`) for
-the destructor. Async state reserves an `i32` initialization mask; bits cover
-live owned parameters, locals and result values. `let`/assignment sets a local
-bit, result storage sets the result bit, and `_result` clears it when ownership
-moves to the caller. A direct-move analysis excludes locals moved out by value.
+the destructor. Async state reserves an `i32` ownership mask; bits cover owned
+parameters, locals and result values. `let`/assignment sets a local bit, result
+storage sets the result bit, and `_result` clears it when ownership moves to the
+caller. Loading a droppable value by value clears its bit at runtime, so a move
+on one branch does not suppress a drop on another branch.
+
+Destruction glue is recursive:
+
+- a custom `Drop` impl is invoked first;
+- struct fields that need glue are dropped after it, including instantiated
+  generic fields (`Holder<Inner>`);
+- generic `Drop` impls (`impl<T> Drop for Wrapper<T>`) are monomorphized for
+  concrete async locals/parameters/results and nested field types;
+- locals drop in reverse declaration order, then a live result value;
+- a field read by value clears the owner's bit, so a partially moved struct is
+  not dropped twice (remaining fields are conservatively skipped).
+
 A task's destroy function runs each live destructor to completion before
 freeing state. The destructor can suspend; destroy polls it synchronously until
 ready.
@@ -2752,8 +2764,29 @@ The same `40/41` output occurs for:
 - `await task` (completed task cleanup);
 - `saq_executor_shutdown()` with an outstanding task;
 - a local `Resource` initialized before an `await` and dropped on completion;
+- a move after the cancellation point does not suppress the earlier drop;
+- a conditional move (spawn in only one branch) still drops the value exactly
+  once;
+- `Outer { inner: Resource }` drops `inner` even though `Outer` has no `Drop`;
+- `Holder<Resource>` generic field glue is instantiated;
+- `impl<T> Drop for Wrapper<T>` runs for `Wrapper<i32>`;
+- two locals drop in reverse declaration order (`2` then `1`);
+- a moved struct field is not dropped again with the remaining owner;
 - result drop glue is generated and `_result` clears the result ownership bit
   (verified in emitted LLVM IR).
+
+CLI evidence for recursive glue:
+
+```text
+$ saq run /tmp/async-drop-glue.sqi --optimization release
+output: /tmp/async-drop-glue
+40
+7
+exit code: 0
+```
+
+`40` is `Outer { inner: Inner }` field glue; `7` is the monomorphized
+`impl<T> Drop for Wrapper<T>` instantiated as `Wrapper<i32>`.
 
 This covers the runtime paths:
 
@@ -2782,10 +2815,41 @@ running 6 tests
 ......
 test result: ok. 6 passed
 
+$ cargo test -p saqima-codegen-llvm --quiet field_drop_glue
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet cancellation_before_a_move
+running 1 test
+.
+test result: ok. 1 passed
+$ cargo test -p saqima-codegen-llvm --quiet conditional_move_is_path_sensitive
+running 1 test
+.
+test result: ok. 1 passed
+$ cargo test -p saqima-codegen-llvm --quiet generic_drop_impl
+running 1 test
+.
+test result: ok. 1 passed
+$ cargo test -p saqima-codegen-llvm --quiet locals_drop_in_reverse
+running 1 test
+.
+test result: ok. 1 passed
+$ cargo test -p saqima-codegen-llvm --quiet moving_a_field
+running 1 test
+.
+test result: ok. 1 passed
+
 $ cargo test -p saqima-driver --quiet async_drop
 running 2 tests
 ..
 test result: ok. 2 passed
+
+$ cargo test -p saqima-driver --quiet cross_module_field_and_generic
+running 1 test
+.
+test result: ok. 1 passed
 ```
 
 Coverage:
@@ -2799,18 +2863,26 @@ Coverage:
 - `executor_shutdown_runs_user_async_drop`
 - `completed_task_runs_local_async_drop`
 - `moved_local_is_not_dropped_twice`
+- `cancellation_before_a_move_still_drops_the_local`
+- `conditional_move_is_path_sensitive`
+- `field_drop_glue_drops_droppable_struct_fields`
+- `generic_struct_field_drop_glue_is_instantiated`
+- `generic_drop_impl_is_monomorphized`
+- `locals_drop_in_reverse_declaration_order`
+- `moving_a_field_clears_the_owner_ownership_flag`
 - `result_async_drop_glue_is_generated`
 - `builds_and_runs_cross_module_async_drop`
 - `builds_and_runs_cross_module_local_async_drop`
+- `builds_and_runs_cross_module_field_and_generic_async_drop`
 
-`scripts/check.sh` adds an async-destructor smoke test that cancels a task and
-asserts the destructor output `40`/`41`.
+`scripts/check.sh` adds two async-destructor smokes: one cancels a task and
+asserts `40`/`41`; the second completes a task containing a generic `Drop` local
+and a struct field with an async destructor, asserting both run.
 
-Limitations: move analysis is path-insensitive and covers direct move positions
-only (a local moved on one branch is conservatively not dropped anywhere);
-generic async-drop impls are skipped; destruction follows local ID order then
-result, not reverse declaration order. The async-drop ABI is internal, not a
-stable boundary.
+Limitations: enum payload fields do not yet have recursive drop glue; a partial
+move clears the whole owner's flag, so other droppable fields are conservatively
+not dropped; overwriting an existing droppable field/local does not run the old
+value's destructor. The async-drop ABI is internal, not a stable boundary.
 
 ## 4ah. Worker sandboxing and resource-aware scheduling
 
@@ -3567,7 +3639,7 @@ running 1 test
 test result: ok. 1 passed
 
 $ cargo test --workspace --quiet
-tests=542
+tests=550
 ```
 
 Coverage:
@@ -3687,7 +3759,7 @@ POST /v1/packages {name:"extra",version:"1.0.0",...} -> 201 Created
 37 markdown files checked
 all relative links resolve
 27 workspace crates
-~54,800 lines of Rust
+~55,100 lines of Rust
 ```
 
 ## 7. What this does not prove

@@ -168,6 +168,38 @@ async_drop_output=$(cargo run --quiet -p saqima-cli -- run /tmp/saqima-check-asy
 printf '%s' "$async_drop_output" | grep -q "40"
 printf '%s' "$async_drop_output" | grep -q "41"
 
+echo "==> path-sensitive, field and generic async-drop smoke test"
+cat > /tmp/saqima-check-async-drop-glue.sqi <<'EOF'
+module demo;
+struct Inner { value: i32 }
+impl Drop for Inner {
+    async fn drop(&mut self) {
+        println_i32(self.value);
+    }
+}
+struct Wrapper<T> { value: T }
+impl<T> Drop for Wrapper<T> {
+    async fn drop(&mut self) {
+        println_i32(7);
+    }
+}
+struct Outer { inner: Inner }
+async fn work() -> i32 {
+    let first = Wrapper<i32> { value: 1 };
+    let outer = Outer { inner: Inner { value: 40 } };
+    await yield_now();
+    first.value + outer.inner.value
+}
+fn main() -> i32 {
+    let task = spawn(work());
+    let _ = await task;
+    0
+}
+EOF
+async_glue_output=$(cargo run --quiet -p saqima-cli -- run   /tmp/saqima-check-async-drop-glue.sqi --optimization release)
+printf '%s' "$async_glue_output" | grep -q "40"
+printf '%s' "$async_glue_output" | grep -q "7"
+
 echo "==> LSP workspace index and cancellation smoke test"
 rm -rf /tmp/saqima-check-lsp-workspace
 mkdir -p /tmp/saqima-check-lsp-workspace

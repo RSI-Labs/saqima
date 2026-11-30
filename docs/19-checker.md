@@ -909,8 +909,14 @@ droppable owned parameter/local and to a droppable result:
 - a `let` or direct local assignment sets the local bit;
 - storing the async return value sets the result bit;
 - `_result` clears the result bit when ownership moves to the caller;
-- a static move analysis marks direct moves (`let x = resource`, call arguments,
-  returns and constructor fields); moved locals get no drop bit.
+- a move clears the owning local's bit at runtime when a droppable value is
+  loaded by value (call argument, assignment RHS, return value, field/index
+  read); this makes destruction path-sensitive instead of excluding a local for
+  the whole function;
+- structs without their own `Drop` still drop fields that need glue, including
+  instantiated generic fields;
+- `impl<T> Drop for Wrapper<T>` is monomorphized for each concrete async
+  local/parameter/result type (and nested field type) that uses it.
 
 A task's generated `destroy` checks the mask and runs each live destructor to
 completion before freeing state:
@@ -924,13 +930,18 @@ The destructor may suspend (`await yield_now()`), because destroy drives its
 poll function synchronously until ready. The drop state machine itself has only
 a borrowed `self` parameter, so its own destroy does not recurse.
 
+Destruction runs locals in reverse declaration order (parameters first in the
+layout, so they drop last), then a live result value.
+
 Limitations:
 
-- move analysis is path-insensitive and covers direct/move positions only; a
-  local moved on one branch is conservatively not dropped anywhere;
-- generic async-drop impls are skipped by codegen;
-- destructor ordering follows local ID (parameters first), then result, not
-  reverse declaration order;
+- enum payload fields do not yet have recursive drop glue; only a custom `Drop`
+  impl on the enum is invoked;
+- a partial move (`let inner = outer.inner`) clears the whole owner's bit, so
+  other droppable fields of the partially moved struct are conservatively not
+  dropped (they are never dropped twice);
+- assignment that overwrites an existing droppable field/local does not yet run
+  the old value's destructor;
 - the async-drop ABI is internal and not part of the stable boundary.
 
 ### Runtime and executor

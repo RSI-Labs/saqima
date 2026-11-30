@@ -466,6 +466,14 @@ struct EnumInstance {
     args: Vec<Ty>,
 }
 
+/// One type's destruction work: an optional custom `Drop` method followed by
+/// recursively droppable struct fields.
+#[derive(Debug, Clone)]
+struct DropPlan {
+    method: Option<(String, bool)>,
+    fields: Vec<(usize, Ty)>,
+}
+
 struct Emitter<'a> {
     program: &'a IrProgram,
     options: &'a CodegenOptions,
@@ -490,6 +498,9 @@ struct Emitter<'a> {
     debug_file: Option<usize>,
     debug_cu: Option<usize>,
     debug_types: BTreeMap<String, usize>,
+    /// Current async task ownership flags while generating a poll body.
+    active_drop_flags: Option<String>,
+    active_drop_bits: BTreeMap<LocalId, u32>,
 }
 
 impl<'a> Emitter<'a> {
@@ -518,6 +529,8 @@ impl<'a> Emitter<'a> {
             debug_file: None,
             debug_cu: None,
             debug_types: BTreeMap::new(),
+            active_drop_flags: None,
+            active_drop_bits: BTreeMap::new(),
         }
     }
 
@@ -1115,11 +1128,13 @@ entry:
         self.out.push_str(&format!(
             "  {flags} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {flags_index}\n  {mask_value} = load i32, ptr {flags}\n"
         ));
-        for (local_id, bit) in &drop_bits {
-            let Some(local) = function.locals.iter().find(|local| local.id == *local_id) else {
-                continue;
-            };
-            let Some((drop_symbol, is_async)) = self.async_drop_target(&local.ty) else {
+        let mut ordered = drop_bits
+            .iter()
+            .map(|(local_id, bit)| (*local_id, *bit))
+            .collect::<Vec<_>>();
+        ordered.sort_by_key(|(local_id, _)| std::cmp::Reverse(local_id.0));
+        for (local_id, bit) in ordered {
+            let Some(local) = function.locals.iter().find(|local| local.id == local_id) else {
                 continue;
             };
             let slot = self.new_temp();
@@ -1127,24 +1142,15 @@ entry:
                 "  {slot} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {}\n",
                 1 + local_id.0
             ));
-            self.async_conditional_drop(&flags, &mask_value, *bit, &slot, &drop_symbol, is_async);
+            self.emit_drop_plan(&slot, &local.ty, &flags, &mask_value, bit)?;
         }
         if let Some(bit) = result_bit {
-            if let Some((drop_symbol, is_async)) = self.async_drop_target(&function.ret) {
-                let slot = self.new_temp();
-                self.out.push_str(&format!(
-                    "  {slot} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {}\n",
-                    1 + function.locals.len()
-                ));
-                self.async_conditional_drop(
-                    &flags,
-                    &mask_value,
-                    bit,
-                    &slot,
-                    &drop_symbol,
-                    is_async,
-                );
-            }
+            let slot = self.new_temp();
+            self.out.push_str(&format!(
+                "  {slot} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {}\n",
+                1 + function.locals.len()
+            ));
+            self.emit_drop_plan(&slot, &function.ret, &flags, &mask_value, bit)?;
         }
         self.out
             .push_str("  call void @free(ptr %task)\n  ret void\n}\n\n");
@@ -1156,18 +1162,17 @@ entry:
     }
 
     fn async_drop_layout(&self, function: &IrFunction) -> (BTreeMap<LocalId, u32>, Option<u32>) {
-        let moved = collect_moved_locals(&function.body);
         let mut bits = BTreeMap::new();
         let mut next = 0u32;
         for local in &function.locals {
-            if moved.contains(&local.id) || self.async_drop_target(&local.ty).is_none() {
+            if self.drop_plan(&local.ty).is_none() {
                 continue;
             }
             bits.insert(local.id, next);
             next += 1;
         }
         let result_bit = if !matches!(function.ret, Ty::Unit | Ty::Never)
-            && self.async_drop_target(&function.ret).is_some()
+            && self.drop_plan(&function.ret).is_some()
         {
             let bit = next;
             next += 1;
@@ -1232,24 +1237,96 @@ entry:
         let _ = flags;
     }
 
-    fn async_drop_target(&self, ty: &Ty) -> Option<(String, bool)> {
-        // References and pointers do not own their pointee; dropping them must
-        // not recursively invoke the pointee's destructor.
+    /// Find the custom `Drop` method for a concrete type.
+    ///
+    /// `program_method_key` returns `Wrapper<T>::drop` for a generic impl; when
+    /// the method still has generic parameters, look for the monomorphized body
+    /// produced by `seed_drop_specializations`.
+    fn custom_drop_method(&self, ty: &Ty) -> Option<(String, bool)> {
         if !matches!(ty, Ty::Struct(_) | Ty::Generic(_, _) | Ty::Enum(_)) {
             return None;
         }
-        let name = concrete_type_name(ty)?;
-        let exact = format!("Drop|{}", ty.display());
-        let head = format!("Drop|{name}");
-        if !self.program.trait_impls.contains(&exact) && !self.program.trait_impls.contains(&head) {
-            return None;
-        }
         let key = program_method_key(self.program, ty, "drop")?;
-        let method = program_method(self.program, &key)?;
-        if !method.generic_params.is_empty() {
+        let pattern = key.strip_suffix("::drop")?;
+        if !self
+            .program
+            .trait_impls
+            .contains(&format!("Drop|{pattern}"))
+        {
             return None;
         }
-        Some((symbol(&method.module, &key), method.is_async))
+        let method = program_method(self.program, &key)?;
+        if method.generic_params.is_empty() {
+            return Some((symbol(&method.module, &key), method.is_async));
+        }
+        let Ty::Generic(_, args) = ty else {
+            return None;
+        };
+        if args.iter().any(contains_type_param) {
+            return None;
+        }
+        let specialized =
+            specialized_function_name(&method.module, &key, args, &self.program.module);
+        let function = self.resolved.get(&specialized)?;
+        if !function.generic_params.is_empty() {
+            return None;
+        }
+        Some((symbol(&function.module, &specialized), function.is_async))
+    }
+
+    /// Recursive destruction plan for a concrete type. A type needs glue when
+    /// it has a custom `Drop` impl or when any struct field needs glue.
+    fn drop_plan(&self, ty: &Ty) -> Option<DropPlan> {
+        let method = self.custom_drop_method(ty);
+        let mut fields = Vec::new();
+        if let Ty::Struct(name) | Ty::Generic(name, _) = ty {
+            if let Some(info) = self.program.structs.get(name) {
+                let args = match ty {
+                    Ty::Generic(_, args) => args.clone(),
+                    _ => Vec::new(),
+                };
+                if let Ok(instantiated) = instantiate_struct_fields(info, &args) {
+                    for field in instantiated {
+                        if self.drop_plan(&field.ty).is_some() {
+                            fields.push((field.index, field.ty));
+                        }
+                    }
+                }
+            }
+        }
+        if method.is_none() && fields.is_empty() {
+            None
+        } else {
+            Some(DropPlan { method, fields })
+        }
+    }
+
+    fn emit_drop_plan(
+        &mut self,
+        slot: &str,
+        ty: &Ty,
+        flags: &str,
+        mask_value: &str,
+        bit: u32,
+    ) -> Result<(), CodegenError> {
+        let Some(plan) = self.drop_plan(ty) else {
+            return Ok(());
+        };
+        if let Some((drop_symbol, is_async)) = plan.method {
+            self.async_conditional_drop(flags, mask_value, bit, slot, &drop_symbol, is_async);
+        }
+        for (index, field_ty) in plan.fields {
+            if self.drop_plan(&field_ty).is_none() {
+                continue;
+            }
+            let llvm_ty = self.llvm_ty(ty)?;
+            let field_slot = self.new_temp();
+            self.out.push_str(&format!(
+                "  {field_slot} = getelementptr inbounds {llvm_ty}, ptr {slot}, i32 0, i32 {index}\n"
+            ));
+            self.emit_drop_plan(&field_slot, &field_ty, flags, mask_value, bit)?;
+        }
+        Ok(())
     }
 
     fn emit_async_result(&mut self, function: &IrFunction, base: &str) -> Result<(), CodegenError> {
@@ -1406,7 +1483,14 @@ entry:
             pending_labels,
             next_site: 0,
         };
-        self.emit_async_body(function, &mut ctx)?;
+        let saved_flags = self.active_drop_flags.take();
+        let saved_bits = std::mem::take(&mut self.active_drop_bits);
+        self.active_drop_flags = Some(ctx.flags.clone());
+        self.active_drop_bits = ctx.drop_bits.clone();
+        let body_result = self.emit_async_body(function, &mut ctx);
+        self.active_drop_flags = saved_flags;
+        self.active_drop_bits = saved_bits;
+        body_result?;
         if !self.terminated {
             self.finish_async_poll(&ctx);
         }
@@ -2515,6 +2599,15 @@ entry:
                 let temp = self.new_temp();
                 self.out
                     .push_str(&format!("  {temp} = load {llvm_ty}, ptr {slot}\n"));
+                // Loading a droppable value by value is a move. Clearing the
+                // ownership flag at runtime makes destruction path-sensitive:
+                // a move on one branch does not suppress a drop on another.
+                let drop_bit = self.active_drop_bits.get(id).copied();
+                if let Some(bit) = drop_bit {
+                    if let Some(flags) = self.active_drop_flags.clone() {
+                        self.async_set_flag(&flags, bit, false);
+                    }
+                }
                 Ok(Value { operand: temp, ty })
             }
             IrExprKind::Function(_) => Err(CodegenError::Unsupported(
@@ -2657,6 +2750,7 @@ entry:
                 let temp = self.new_temp();
                 self.out
                     .push_str(&format!("  {temp} = load {ty}, ptr {place}\n"));
+                self.async_clear_place_root(expr);
                 Ok(Value {
                     operand: temp,
                     ty: expr.ty.clone(),
@@ -4497,6 +4591,36 @@ entry:
         Ok(())
     }
 
+    /// A field/index read of a droppable value is a partial move. Clear the
+    /// owning local's flag so the whole-struct glue cannot drop the moved field
+    /// again. Remaining droppable fields are conservatively not dropped.
+    fn async_clear_place_root(&mut self, expr: &IrExpr) {
+        if self.drop_plan(&expr.ty).is_none() {
+            return;
+        }
+        let mut current = expr;
+        let root = loop {
+            match &current.kind {
+                IrExprKind::Local(id) => break Some(*id),
+                IrExprKind::Field { base, .. } | IrExprKind::Index { base, .. } => current = base,
+                IrExprKind::Unary {
+                    op: UnOp::Deref,
+                    expr: inner,
+                } => current = inner,
+                _ => break None,
+            }
+        };
+        let Some(root) = root else {
+            return;
+        };
+        let drop_bit = self.active_drop_bits.get(&root).copied();
+        if let Some(bit) = drop_bit {
+            if let Some(flags) = self.active_drop_flags.clone() {
+                self.async_set_flag(&flags, bit, false);
+            }
+        }
+    }
+
     fn gen_place(&mut self, expr: &IrExpr) -> Result<String, CodegenError> {
         match &expr.kind {
             IrExprKind::Local(id) => {
@@ -4675,16 +4799,8 @@ impl FunctionResolver {
         name: &str,
         type_args: &[Ty],
     ) -> Result<String, CodegenError> {
-        let specialized_name = if module == self.local_module {
-            specialized_name(name, type_args)
-        } else {
-            format!(
-                "imported_{}_{}__{}",
-                sanitize(module),
-                sanitize(name),
-                type_args.iter().map(ty_tag).collect::<Vec<_>>().join("_")
-            )
-        };
+        let specialized_name =
+            specialized_function_name(module, name, type_args, &self.local_module);
         if self.resolved.contains_key(&specialized_name)
             || self
                 .queue
@@ -4740,6 +4856,90 @@ impl FunctionResolver {
         self.queue.push(specialized);
         Ok(specialized_name)
     }
+}
+
+/// Name used by the function resolver for a monomorphized generic.
+fn specialized_function_name(
+    module: &str,
+    name: &str,
+    type_args: &[Ty],
+    local_module: &str,
+) -> String {
+    if module == local_module {
+        specialized_name(name, type_args)
+    } else {
+        format!(
+            "imported_{}_{}__{}",
+            sanitize(module),
+            sanitize(name),
+            type_args.iter().map(ty_tag).collect::<Vec<_>>().join("_")
+        )
+    }
+}
+
+/// Queue monomorphizations of generic `Drop` impls used by async functions.
+///
+/// Drop glue is emitted outside explicit call resolution, so a generic
+/// `impl<T> Drop for Wrapper<T>` would otherwise have no concrete body to link.
+/// We scan async locals/parameters/results and nested struct fields, then
+/// specialize each matching generic `drop` method for the concrete arguments.
+fn seed_drop_specializations(
+    program: &IrProgram,
+    resolver: &mut FunctionResolver,
+) -> Result<(), CodegenError> {
+    let mut queue: Vec<Ty> = Vec::new();
+    for function in program
+        .functions
+        .values()
+        .chain(program.external_function_bodies.values())
+        .chain(program.external_method_bodies.values())
+    {
+        if !function.is_async {
+            continue;
+        }
+        queue.extend(function.locals.iter().map(|local| local.ty.clone()));
+        queue.extend(function.params.iter().map(|param| param.ty.clone()));
+        queue.push(function.ret.clone());
+    }
+
+    let mut seen = BTreeSet::new();
+    while let Some(ty) = queue.pop() {
+        if !seen.insert(ty.display()) {
+            continue;
+        }
+        let (head, args) = match &ty {
+            Ty::Generic(head, args) => (head.clone(), args.clone()),
+            Ty::Struct(head) | Ty::Enum(head) => (head.clone(), Vec::new()),
+            _ => continue,
+        };
+        if args.iter().any(contains_type_param) {
+            continue;
+        }
+        if let Some(info) = program.structs.get(&head) {
+            for field in instantiate_struct_fields(info, &args)? {
+                queue.push(field.ty);
+            }
+        }
+        let keys: Vec<(String, String)> = resolver
+            .definitions
+            .iter()
+            .filter(|((_, name), function)| {
+                name.ends_with("::drop")
+                    && !function.generic_params.is_empty()
+                    && function.generic_params.len() == args.len()
+                    && name.split('<').next() == Some(head.as_str())
+            })
+            .map(|((module, name), _)| (module.clone(), name.clone()))
+            .collect();
+        for (module, key) in keys {
+            let pattern = key.trim_end_matches("::drop");
+            if !program.trait_impls.contains(&format!("Drop|{pattern}")) {
+                continue;
+            }
+            resolver.specialize(&module, &key, &args)?;
+        }
+    }
+    Ok(())
 }
 
 fn resolve_program(program: &IrProgram) -> Result<BTreeMap<String, IrFunction>, CodegenError> {
@@ -4800,6 +5000,7 @@ fn resolve_program(program: &IrProgram) -> Result<BTreeMap<String, IrFunction>, 
         assoc_impls: program.assoc_impls.clone(),
     };
 
+    seed_drop_specializations(program, &mut resolver)?;
     while let Some(mut function) = resolver.queue.pop() {
         rewrite_block(&mut function.body, &mut resolver)?;
         resolver.resolved.insert(function.name.clone(), function);
@@ -5873,151 +6074,6 @@ fn ty_tag(ty: &Ty) -> String {
         }
         Ty::Task(inner) => format!("task_{}", ty_tag(inner)),
         Ty::Error => "error".to_string(),
-    }
-}
-
-fn collect_moved_locals(block: &IrBlock) -> BTreeSet<LocalId> {
-    let mut moved = BTreeSet::new();
-    collect_moved_block(block, &mut moved);
-    moved
-}
-
-fn collect_moved_block(block: &IrBlock, moved: &mut BTreeSet<LocalId>) {
-    for stmt in &block.stmts {
-        match stmt {
-            IrStmt::Let { init, .. } => {
-                if let Some(init) = init {
-                    if let IrExprKind::Local(id) = &init.kind {
-                        moved.insert(*id);
-                    }
-                    collect_moved_expr(init, moved, false);
-                }
-            }
-            IrStmt::Expr(expr) => collect_moved_expr(expr, moved, false),
-            IrStmt::While { cond, body, .. } => {
-                collect_moved_expr(cond, moved, false);
-                collect_moved_block(body, moved);
-            }
-            IrStmt::Loop { body, .. } => collect_moved_block(body, moved),
-            IrStmt::For { iter, body, .. } => {
-                collect_moved_expr(iter, moved, true);
-                collect_moved_block(body, moved);
-            }
-            IrStmt::Return(value) => {
-                if let Some(value) = value {
-                    collect_moved_expr(value, moved, true);
-                }
-            }
-            IrStmt::Break | IrStmt::Continue => {}
-        }
-    }
-    if let Some(tail) = &block.tail {
-        collect_moved_expr(tail, moved, true);
-    }
-}
-
-fn collect_moved_expr(expr: &IrExpr, moved: &mut BTreeSet<LocalId>, direct: bool) {
-    if direct {
-        if let IrExprKind::Local(id) = &expr.kind {
-            moved.insert(*id);
-        }
-    }
-    match &expr.kind {
-        IrExprKind::Call { args, .. } => {
-            for arg in args {
-                collect_moved_expr(arg, moved, true);
-            }
-        }
-        IrExprKind::DynamicCall { receiver, args, .. } => {
-            collect_moved_expr(receiver, moved, false);
-            for arg in args {
-                collect_moved_expr(arg, moved, true);
-            }
-        }
-        IrExprKind::EffectCall { args, .. } => {
-            for arg in args {
-                collect_moved_expr(arg, moved, true);
-            }
-        }
-        IrExprKind::Builtin { args, .. } => {
-            for arg in args {
-                collect_moved_expr(arg, moved, false);
-            }
-        }
-        IrExprKind::Binary { lhs, rhs, .. } => {
-            collect_moved_expr(lhs, moved, false);
-            collect_moved_expr(rhs, moved, false);
-        }
-        IrExprKind::Unary { expr, .. } => collect_moved_expr(expr, moved, false),
-        IrExprKind::Assign { target, value } => {
-            collect_moved_expr(target, moved, false);
-            collect_moved_expr(value, moved, true);
-        }
-        IrExprKind::Field { base, .. } => collect_moved_expr(base, moved, false),
-        IrExprKind::Index { base, index } => {
-            collect_moved_expr(base, moved, false);
-            collect_moved_expr(index, moved, false);
-        }
-        IrExprKind::StructInit { fields, .. } => {
-            for (_, value) in fields {
-                collect_moved_expr(value, moved, true);
-            }
-        }
-        IrExprKind::EnumInit { fields, .. } => {
-            for value in fields {
-                collect_moved_expr(value, moved, true);
-            }
-        }
-        IrExprKind::If {
-            cond,
-            then_block,
-            else_branch,
-        } => {
-            collect_moved_expr(cond, moved, false);
-            collect_moved_block(then_block, moved);
-            if let Some(else_branch) = else_branch {
-                collect_moved_expr(else_branch, moved, false);
-            }
-        }
-        IrExprKind::Match { scrutinee, arms } => {
-            collect_moved_expr(scrutinee, moved, true);
-            for arm in arms {
-                if let Some(guard) = &arm.guard {
-                    collect_moved_expr(guard, moved, false);
-                }
-                collect_moved_expr(&arm.body, moved, false);
-            }
-        }
-        IrExprKind::Block(block) => collect_moved_block(block, moved),
-        IrExprKind::Cast { expr } | IrExprKind::Await { expr } | IrExprKind::Try { expr } => {
-            collect_moved_expr(expr, moved, true);
-        }
-        IrExprKind::SpawnTask { call, .. } => collect_moved_expr(call, moved, true),
-        IrExprKind::CancelTask { task } => collect_moved_expr(task, moved, true),
-        IrExprKind::Resume { value } => collect_moved_expr(value, moved, true),
-        IrExprKind::Return(value) => {
-            if let Some(value) = value {
-                collect_moved_expr(value, moved, true);
-            }
-        }
-        IrExprKind::Array(items) => {
-            for item in items {
-                collect_moved_expr(item, moved, true);
-            }
-        }
-        IrExprKind::Unit
-        | IrExprKind::Int(_)
-        | IrExprKind::Float(_)
-        | IrExprKind::Bool(_)
-        | IrExprKind::Char(_)
-        | IrExprKind::Str(_)
-        | IrExprKind::Local(_)
-        | IrExprKind::Function(_)
-        | IrExprKind::DynCoerce { .. }
-        | IrExprKind::HandleEffect { .. }
-        | IrExprKind::Break
-        | IrExprKind::Continue
-        | IrExprKind::Error => {}
     }
 }
 
@@ -8049,6 +8105,210 @@ mod tests {
             "#);
         assert_eq!(code, 0);
         assert_eq!(stdout, "40\n41\n");
+    }
+
+    #[test]
+    fn cancellation_before_a_move_still_drops_the_local() {
+        let (code, stdout) = run(r#"
+            module demo;
+            struct Resource { value: i32 }
+            impl Drop for Resource {
+                async fn drop(&mut self) {
+                    println_i32(self.value);
+                    await yield_now();
+                    println_i32(self.value + 1);
+                }
+            }
+            async fn consume(resource: Resource) -> i32 {
+                let _ = resource.value;
+                1
+            }
+            async fn work(resource: Resource) -> i32 {
+                await yield_now();
+                await consume(resource)
+            }
+            fn main() -> i32 {
+                let resource = Resource { value: 40 };
+                let task = spawn(work(resource));
+                cancel(task);
+                0
+            }
+            "#);
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "40\n41\n");
+    }
+
+    #[test]
+    fn field_drop_glue_drops_droppable_struct_fields() {
+        let (code, stdout) = run(r#"
+            module demo;
+            struct Inner { value: i32 }
+            impl Drop for Inner {
+                async fn drop(&mut self) {
+                    println_i32(self.value);
+                    await yield_now();
+                    println_i32(self.value + 1);
+                }
+            }
+            struct Outer { inner: Inner, tag: i32 }
+            async fn work() -> i32 {
+                let outer = Outer { inner: Inner { value: 40 }, tag: 7 };
+                await yield_now();
+                let _ = outer.tag;
+                1
+            }
+            fn main() -> i32 {
+                let task = spawn(work());
+                let _ = await task;
+                0
+            }
+            "#);
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "40\n41\n");
+    }
+
+    #[test]
+    fn generic_struct_field_drop_glue_is_instantiated() {
+        let (code, stdout) = run(r#"
+            module demo;
+            struct Inner { value: i32 }
+            impl Drop for Inner {
+                async fn drop(&mut self) {
+                    println_i32(self.value);
+                }
+            }
+            struct Holder<T> { value: T }
+            async fn work() -> i32 {
+                let holder: Holder<Inner> = Holder { value: Inner { value: 40 } };
+                await yield_now();
+                1
+            }
+            fn main() -> i32 {
+                let task = spawn(work());
+                let _ = await task;
+                0
+            }
+            "#);
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "40\n");
+    }
+
+    #[test]
+    fn generic_drop_impl_is_monomorphized() {
+        let (code, stdout) = run(r#"
+            module demo;
+            struct Wrapper<T> { value: T }
+            impl<T> Drop for Wrapper<T> {
+                async fn drop(&mut self) {
+                    println_i32(41);
+                    await yield_now();
+                    println_i32(42);
+                }
+            }
+            async fn work() -> i32 {
+                let wrapper: Wrapper<i32> = Wrapper { value: 40 };
+                await yield_now();
+                1
+            }
+            fn main() -> i32 {
+                let task = spawn(work());
+                let _ = await task;
+                0
+            }
+            "#);
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "41\n42\n");
+    }
+
+    #[test]
+    fn locals_drop_in_reverse_declaration_order() {
+        let (code, stdout) = run(r#"
+            module demo;
+            struct Resource { value: i32 }
+            impl Drop for Resource {
+                async fn drop(&mut self) {
+                    println_i32(self.value);
+                }
+            }
+            async fn work() -> i32 {
+                let first = Resource { value: 1 };
+                let second = Resource { value: 2 };
+                await yield_now();
+                let _ = first.value;
+                let _ = second.value;
+                1
+            }
+            fn main() -> i32 {
+                let task = spawn(work());
+                let _ = await task;
+                0
+            }
+            "#);
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "2\n1\n");
+    }
+
+    #[test]
+    fn conditional_move_is_path_sensitive() {
+        let (code, stdout) = run(r#"
+            module demo;
+            struct Resource { value: i32 }
+            impl Drop for Resource {
+                async fn drop(&mut self) {
+                    println_i32(self.value);
+                }
+            }
+            async fn consume(resource: Resource) -> i32 {
+                let _ = resource.value;
+                1
+            }
+            async fn idle() -> i32 { 0 }
+            async fn work(flag: bool) -> i32 {
+                let resource = Resource { value: 40 };
+                let task = if flag {
+                    spawn(consume(resource))
+                } else {
+                    spawn(idle())
+                };
+                await task
+            }
+            fn main() -> i32 {
+                let first = spawn(work(true));
+                let _ = await first;
+                let second = spawn(work(false));
+                let _ = await second;
+                0
+            }
+            "#);
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "40\n40\n");
+    }
+
+    #[test]
+    fn moving_a_field_clears_the_owner_ownership_flag() {
+        let (code, stdout) = run(r#"
+            module demo;
+            struct Inner { value: i32 }
+            impl Drop for Inner {
+                async fn drop(&mut self) {
+                    println_i32(self.value);
+                }
+            }
+            struct Outer { inner: Inner, tag: i32 }
+            async fn work() -> i32 {
+                let outer = Outer { inner: Inner { value: 40 }, tag: 7 };
+                let inner = outer.inner;
+                await yield_now();
+                inner.value
+            }
+            fn main() -> i32 {
+                let task = spawn(work());
+                let _ = await task;
+                0
+            }
+            "#);
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "40\n");
     }
 
     #[test]

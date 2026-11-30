@@ -2086,6 +2086,57 @@ mod tests {
     }
 
     #[test]
+    fn builds_and_runs_cross_module_field_and_generic_async_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            r#"
+            module lib;
+            pub struct Inner { pub value: i32 }
+            impl Drop for Inner {
+                async fn drop(&mut self) {
+                    println_i32(self.value);
+                }
+            }
+            pub struct Wrapper<T> { pub value: T }
+            impl<T> Drop for Wrapper<T> {
+                async fn drop(&mut self) {
+                    println_i32(7);
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app;
+            import lib;
+            struct Outer { inner: Inner }
+            async fn work() -> i32 {
+                let wrapper: Wrapper<i32> = Wrapper { value: 1 };
+                let outer = Outer { inner: Inner { value: 40 } };
+                await yield_now();
+                wrapper.value + outer.inner.value
+            }
+            fn main() -> i32 {
+                let task = spawn(work());
+                let _ = await task;
+                0
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app-async-drop-glue");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&result.stdout), "40\n7\n");
+    }
+
+    #[test]
     fn builds_and_runs_method_bearing_disjoint_impls_in_a_project() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
