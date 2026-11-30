@@ -681,7 +681,9 @@ impl<'a> Emitter<'a> {
              declare i32 @setjmp(ptr) returns_twice\n\
              declare void @saq_panic_push_frame(ptr)\n\
              declare void @saq_panic_pop_frame()\n\
-             declare ptr @saq_panic_message()\n",
+             declare ptr @saq_panic_message()\n\
+             declare i64 @saq_timer_after_ns(i64)\n\
+             declare void @saq_timer_free(i64)\n",
         );
         self.out.push('\n');
 
@@ -730,6 +732,11 @@ impl<'a> Emitter<'a> {
             }
         }
         for (name, signature) in &self.program.ffi_functions {
+            // These symbols are declared by the runtime preamble above; a
+            // second textual declaration is an LLVM redefinition error.
+            if matches!(name.as_str(), "saq_timer_after_ns" | "saq_timer_free") {
+                continue;
+            }
             let params = signature
                 .params
                 .iter()
@@ -2623,6 +2630,47 @@ entry:
                 self.out.push_str(&format!(
                     "  store i32 {site}, ptr {}\n  ret i32 0\n{resume}:\n",
                     ctx.state_field
+                ));
+                self.terminated = false;
+                return Ok(None);
+            }
+            if name == "timer_sleep_ms" {
+                let site = ctx.next_site + 1;
+                ctx.next_site += 1;
+                let resume = ctx.resume_labels[site - 1].clone();
+                let parked_label = self.new_label();
+                let millis = args
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing sleep duration".into()))?;
+                let millis = self.gen_expr(millis)?;
+                let nanos = self.new_temp();
+                self.out
+                    .push_str(&format!("  {nanos} = sext i32 {} to i64\n", millis.operand));
+                let delay = self.new_temp();
+                self.out
+                    .push_str(&format!("  {delay} = mul i64 {nanos}, 1000000\n"));
+                let timer = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {timer} = call i64 @saq_timer_after_ns(i64 {delay})\n"
+                ));
+                let child_slot = ctx.child_ptrs[site - 1].clone();
+                let timer_ptr = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {timer_ptr} = inttoptr i64 {timer} to ptr\n  store ptr {timer_ptr}, ptr {child_slot}\n"
+                ));
+                let parked = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {parked} = call i32 @saq_task_park_timer(i64 {timer})\n"
+                ));
+                let did_park = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {did_park} = icmp eq i32 {parked}, 1\n  br i1 {did_park}, label %{parked_label}, label %{resume}\n{parked_label}:\n  store i32 {site}, ptr {}\n  ret i32 2\n{resume}:\n",
+                    ctx.state_field
+                ));
+                let loaded_ptr = self.new_temp();
+                let loaded_timer = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {loaded_ptr} = load ptr, ptr {child_slot}\n  {loaded_timer} = ptrtoint ptr {loaded_ptr} to i64\n  call void @saq_timer_free(i64 {loaded_timer})\n"
                 ));
                 self.terminated = false;
                 return Ok(None);
@@ -10651,7 +10699,7 @@ fn count_scopes_expr(expr: &IrExpr) -> usize {
 }
 
 fn is_yield_inner(expr: &IrExpr) -> bool {
-    matches!(&expr.kind, IrExprKind::Builtin { name, .. } if name == "yield_now" || name == "timer_park" || name == "wait_io")
+    matches!(&expr.kind, IrExprKind::Builtin { name, .. } if name == "yield_now" || name == "timer_park" || name == "timer_sleep_ms" || name == "wait_io")
 }
 
 fn is_yield_await(function: &IrFunction, index: usize) -> bool {
@@ -11809,6 +11857,46 @@ fn main() -> i32 {
         "#;
         let (code, stdout) = run_with_options(source, &options());
         assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn async_timer_sleep_does_not_block_workers() {
+        let source = r#"
+            module demo;
+            async fn sleeper(flag: u64) -> i32 {
+                timer_sleep_ms(200).await;
+                mutex_i32_set(flag, 1);
+                0
+            }
+            async fn ticker(flag: u64) -> i32 {
+                await yield_now();
+                if mutex_i32_get(flag) == 0 { 1 } else { 0 }
+            }
+            async fn main() -> i32 {
+                let flag = mutex_i32_new(0);
+                let s1 = spawn(sleeper(flag));
+                let s2 = spawn(sleeper(flag));
+                let s3 = spawn(sleeper(flag));
+                let s4 = spawn(sleeper(flag));
+                let t = spawn(ticker(flag));
+                let early = await t;
+                let _ = await s1;
+                let _ = await s2;
+                let _ = await s3;
+                let _ = await s4;
+                if early == 1 && mutex_i32_get(flag) == 1 { 42 } else { 1 }
+            }
+        "#;
+        let program = typed(source);
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("timer-workers");
+        compile_to_executable(&program, &options(), &output).unwrap();
+        let result = Command::new(&output)
+            .env("SAQ_WORKERS", "2")
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(42), "{:?}", result.stderr);
+        assert!(result.stderr.is_empty(), "{:?}", result.stderr);
     }
 
     #[test]

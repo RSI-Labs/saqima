@@ -248,6 +248,9 @@ async fn fetch(url: String) -> Result<Data> {
 }
 
 let task = spawn(async { process().await });
+
+// Awaited timer sleep parks the task instead of blocking a worker.
+timer_sleep_ms(50).await;
 let value = task.await;
 ```
 
@@ -255,6 +258,8 @@ let value = task.await;
 - `spawn` returns a task handle.
 - `async { ... }` blocks capture referenced outer locals by value and use their
   tail expression as the result type; they can be passed to `spawn`.
+- `for` loops iterate arrays and numeric i32/i64 ranges (`0..n`, `0..=n`);
+  `await` inside the body is lowered into the async state machine.
 - `process { ... }` is a structured process scope: children spawned by
   `spawn_process`/`process_spawn` inside the block are terminated and reaped
   when the block exits.

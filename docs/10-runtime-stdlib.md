@@ -304,8 +304,11 @@ body and `catch` inside async functions so frames cannot be skipped.
   a poll(2) reactor and are woken by fd readiness or a channel wake pipe. File
   and child stdio line/byte waits use the same reactor; non-I/O combinator loops
   still poll cooperatively.
-- `timer_sleep_ms(millis)` is a clamped blocking millisecond primitive for
-  coarse deadlines and FFI edges, separate from the cooperative queue.
+- `timer_sleep_ms(millis)` in a synchronous context is a clamped blocking
+  primitive for coarse deadlines and FFI edges. In an async context,
+  `timer_sleep_ms(millis).await` inserts a timer-queue entry, parks the current
+  task and returns the worker to the executor; the timer thread wakes the task
+  at the deadline.
 - Wrappers: `TcpStream::wait_readable/wait_writable`,
   `UnixStream::wait_readable/wait_writable`.
 
@@ -377,10 +380,11 @@ suspended inside the scope, the runtime cancels the remaining children and reaps
 them. `Send` checking rejects spawn arguments that would move non-thread-safe
 values across the executor.
 
-`await` is also lowered inside `if`/`match` branches and `for` loops over arrays;
-branch result slots and loop array/index state are persisted in task state.
-Limitations: async iteration over non-array iterators is not supported (there is
-no `Iterator` protocol), and `for` loops remain array-only.
+`await` is also lowered inside `if`/`match` branches and `for` loops over arrays
+and numeric ranges. Branch result slots and loop array/range/index state are
+persisted in task state. Limitations: there is no general `Iterator` protocol,
+so user-defined/streaming async iterables are not supported; built-in iteration
+covers arrays and i32/i64 ranges (`a..b`, `a..=b`).
 `Send` for user-defined negative impls is not implemented. Process scopes are
 thread-local: a child spawned inside a task that migrates to another worker
 thread is not attached to the lexical process scope.

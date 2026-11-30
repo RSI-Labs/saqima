@@ -5207,8 +5207,9 @@ test result: ok. 2 passed
 ```
 
 Limitations: the reactor covers TCP/Unix stream readiness; UDP/files/process
-readiness use their existing polling helpers. `timer_sleep_ms` blocks the
-calling worker, while async `sleep_ns` remains clock-polling. Panic strategy is
+readiness use their existing polling helpers. The synchronous `timer_sleep_ms`
+form blocks the calling worker; the awaited form parks the task on the timer
+queue (see 4bp). Async `sleep_ns` remains clock-polling. Panic strategy is
 covered in 4bi and the allocator interface in 4bj.
 
 ## 4bi. Panic strategy: unwind and abort
@@ -5635,4 +5636,57 @@ optimization.
 
 Limitations: the body stack unwinds; the handler cannot resume at the panic
 site, only continue after the catch expression. Catch is synchronous only.
+
+## 4bp. Non-blocking awaited `timer_sleep_ms`
+
+`timer_sleep_ms(millis).await` is now a first-class async suspension:
+
+```text
+- create a timer with saq_timer_after_ns(millis * 1_000_000)
+- store the timer handle in the await child slot
+- call saq_task_park_timer(timer)
+- return 2 (parked) from poll; the worker picks up another task
+- timer thread wakes the task; poll resumes at the await site, frees the timer
+  and continues after the call
+```
+
+The synchronous form (no `.await`) still calls the blocking primitive for FFI
+and coarse-deadline use.
+
+### Evidence
+
+Deterministic worker test: four 200 ms sleepers are spawned ahead of a ticker
+on a two-worker executor (`SAQ_WORKERS=2`). The ticker yields once and must
+observe the sleepers' flag still clear. With a blocking sleep the ticker
+cannot run until a worker frees and the flag is already set; with parked tasks
+the ticker runs immediately.
+
+```text
+$ cargo test -p saqima-codegen-llvm --quiet async_timer_sleep
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet timer_primitive
+running 1 test
+.
+test result: ok. 1 passed
+```
+
+Manual async program:
+
+```text
+$ saq build /tmp/timerproj --optimization debug ...
+build=0
+$ SAQ_WORKERS=2 /tmp/timerproj/app
+run=42
+```
+
+The timer handle is stored in the state machine's await child slot, so the
+resume branch does not reference a non-dominating SSA value. Cancellation frees
+the parked timer through the timer queue's owner bookkeeping.
+
+Limitations: the awaited form requires `.await`; a bare call in async code
+still uses the blocking primitive. Generic containers and iterators remain
+planned.
 
