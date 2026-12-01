@@ -3297,7 +3297,7 @@ fn checks_variadic_c_ffi() {
         r#"
         module demo;
         #[ffi(C)]
-        unsafe extern "C" fn printf(format: String, ...) -> i32;
+        pub unsafe extern "C" fn printf(format: String, ...) -> i32;
         fn main() -> i32 {
             let written = unsafe { printf("value=%d\n", 42) };
             if written > 0 { 0 } else { 1 }
@@ -3343,15 +3343,6 @@ fn rejects_bad_variadic_c_ffi() {
         #[ffi(C)]
         unsafe extern "C" fn printf(format: String, ...) -> i32;
         fn main() -> i32 { let _ = unsafe { printf("x", true) }; 0 }
-        "#,
-        "SAQ1029",
-    );
-    assert_error(
-        r#"
-        module demo;
-        #[ffi(C)]
-        pub unsafe extern "C" fn bad(count: i32, ...) -> i32;
-        fn main() -> i32 { 0 }
         "#,
         "SAQ1029",
     );

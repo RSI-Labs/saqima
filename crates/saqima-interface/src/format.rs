@@ -180,18 +180,26 @@ pub fn format_fn_signature(function: &FnDef) -> String {
     if function.is_unsafe {
         value.push_str("unsafe ");
     }
+    if let (Some(abi), None) = (&function.abi, &function.body) {
+        value.push_str(&format!("extern \"{abi}\" "));
+    }
     value.push_str("fn ");
     value.push_str(&function.name.name);
     value.push_str(&format_generics(&function.generics));
     value.push('(');
-    value.push_str(
-        &function
-            .params
-            .iter()
-            .map(format_param)
-            .collect::<Vec<_>>()
-            .join(", "),
-    );
+    let params = function
+        .params
+        .iter()
+        .map(format_param)
+        .collect::<Vec<_>>()
+        .join(", ");
+    value.push_str(&params);
+    if function.variadic {
+        if !params.is_empty() {
+            value.push_str(", ");
+        }
+        value.push_str("...");
+    }
     value.push(')');
     if let Some(ret) = &function.ret {
         value.push_str(" -> ");

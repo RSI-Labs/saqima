@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 888
+total tests: 891
 ```
 
 Coverage includes:
@@ -9151,3 +9151,94 @@ enums, generics and non-FFI items are omitted/rejected. It generates prototypes
 but does not parse/import existing C headers, and public variadic declarations
 remain blocked by the `.smi` schema. C keywords are not remapped, and
 ownership/provenance/panic semantics are not encoded in the header.
+
+## 4db. Public variadic C declarations in `.smi`
+
+A public `#[ffi(C)]` variadic declaration now crosses the module interface:
+
+```sqi
+// lib.sqi
+#[ffi(C)]
+pub unsafe extern "C" fn printf(format: String, ...) -> i32;
+```
+
+```sqi
+// app.main
+import lib;
+
+fn main() -> i32 {
+    let written = unsafe { printf("value=%d\n", 42) };
+    if written == 9 { 42 } else { 1 }
+}
+```
+
+Frontend/interface:
+
+- Public variadic C declarations are no longer rejected.
+- `format_fn_signature` emits `extern "C"` for body-less declarations and
+  appends `...` after the fixed parameters, for example:
+  ```text
+  unsafe extern "C" fn printf(format: String, ...) -> i32
+  ```
+  This uses the existing signature string, so the binary `.smi` layout/schema is
+  unchanged.
+- The driver recognizes the `extern "C"` declaration marker, sets the imported
+  `FnSig.module` to `"__c"` (raw C symbol), and reconstructs `variadic: true`
+  from the parameter list. Unsafe detection continues to work with the
+  `unsafe ` prefix.
+- `exports_from_program` now includes public `ffi_functions`, so project
+  dependency export tables do not lose C declarations after a successful check.
+
+Codegen:
+
+- Imported variadic signatures emit `declare <ret> @name(fixed..., ...)`; the
+  preamble `printf`/`exit`/`malloc`/`free` declarations are not duplicated.
+- Calls to imported variadic functions use the explicit
+  `(fixed..., ...)` function type and the same default argument promotions as
+  local declarations.
+- Extra argument safety is checked by the importing module as well, because the
+  reconstructed `FnSig` carries the fixed params and `variadic` flag.
+
+### Evidence
+
+```text
+$ saq build /tmp/variadic-import ...
+build=0
+$ /tmp/variadic-import/app
+value=42
+run=42
+```
+
+`lib.sqi` only declares `printf`; `app.main` imports it and performs the real
+libc call with an `i32` vararg.
+
+```text
+$ saq interface /tmp/variadic-import/lib.sqi | grep signature
+"signature": "unsafe extern \"C\" fn printf(format: String, ...) -> i32",
+```
+
+Cross-module negative:
+
+```text
+$ cargo test -p saqima-driver --test c_variadic_interface --quiet
+running 3 tests
+...
+test result: ok. 3 passed
+```
+
+The tests cover the positive build/run, the exact `.smi` signature, and a
+`printf("x", true)` call from the importer rejected as `SAQ1029` with
+`non-C-ABI-safe` text.
+
+```text
+$ cargo test -p saqima-typeck --quiet variadic_c_ffi
+running 2 tests
+..
+test result: ok. 2 passed
+```
+
+Limitations: `extern "C"`/variadic/unsafe metadata is carried in the signature
+string rather than a dedicated interface field, so the binary schema remains
+unchanged but consumers must parse the signature prefix/suffix. Public variadic
+C declarations still require a body-less `unsafe` declaration with at least one
+fixed parameter. Header import, plugin ABI and full conformance remain pending.

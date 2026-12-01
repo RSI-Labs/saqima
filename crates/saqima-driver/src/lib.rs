@@ -1064,7 +1064,11 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                     None => Ty::Unit,
                 };
                 let signature = FnSig {
-                    module: interface.module.clone(),
+                    module: if interface_signature_is_c_declaration(function_signature) {
+                        "__c".to_string()
+                    } else {
+                        interface.module.clone()
+                    },
                     name: name.clone(),
                     params,
                     ret,
@@ -1074,7 +1078,7 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                     generic_bounds,
                     generic_params,
                     is_async: *is_async,
-                    variadic: false,
+                    variadic: interface_signature_is_variadic(function_signature),
                     is_public: true,
                 };
                 if externals
@@ -1320,6 +1324,31 @@ pub fn externals_from_interfaces(interfaces: &[ModuleInterface]) -> Result<Exter
 }
 
 type InterfaceGenerics = (Vec<String>, Vec<String>, BTreeMap<String, Vec<String>>);
+
+fn interface_signature_is_c_declaration(signature: &str) -> bool {
+    signature.starts_with("extern \"C\" ") || signature.starts_with("unsafe extern \"C\" ")
+}
+
+fn interface_signature_is_variadic(signature: &str) -> bool {
+    let Some(open) = signature.find('(') else {
+        return false;
+    };
+    let mut depth = 0i32;
+    for (offset, ch) in signature[open..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    let params = &signature[open + 1..open + offset];
+                    return params.trim_end().ends_with("...");
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
 
 fn interface_generics(generics: &[String]) -> Result<InterfaceGenerics, String> {
     let mut names = Vec::new();

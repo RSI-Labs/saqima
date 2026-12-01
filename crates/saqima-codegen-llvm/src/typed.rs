@@ -763,12 +763,23 @@ impl<'a> Emitter<'a> {
             if !signature.generic_params.is_empty() {
                 continue;
             }
+            if matches!(
+                signature.name.as_str(),
+                "printf" | "exit" | "malloc" | "free"
+            ) {
+                continue;
+            }
             let params = signature
                 .params
                 .iter()
                 .map(|ty| self.llvm_ty(ty))
                 .collect::<Result<Vec<_>, _>>()?
                 .join(", ");
+            let params = if signature.variadic {
+                format!("{params}, ...")
+            } else {
+                params
+            };
             let symbol = symbol(&signature.module, &signature.name);
             if signature.is_async {
                 self.out.push_str(&format!(
@@ -5412,6 +5423,7 @@ done:
                     .program
                     .ffi_functions
                     .get(function)
+                    .or_else(|| self.program.externals.get(function))
                     .filter(|signature| signature.variadic)
                     .cloned();
                 if let Some(signature) = &variadic_signature {

@@ -423,11 +423,14 @@ unsafe extern "C" fn printf(format: String, ...) -> i32;
 ```
 
 They must be `unsafe` (`SAQ1029`) and must be declarations without a body.
-Public variadic declarations are not exported through `.smi` yet. Extra
-arguments may use the same C-safe types; codegen promotes `i8`/`i16` to `i32`,
-`u8`/`u16` to `i32`, and `f32` to `f64` before the call, and emits an LLVM call
-with the explicit varargs function type (for example `call i32 (ptr, ...)
-@printf(...)`). Other varargs are passed according to their Saqima type.
+Public variadic declarations round-trip through `.smi`: the signature string
+contains `extern "C"`, `unsafe` and `...`, the imported `FnSig` is bound to the
+raw C symbol (`module = "__c"`), and the importing module enforces the same
+extra-argument safety checks. Extra arguments may use the same C-safe types;
+codegen promotes `i8`/`i16` to `i32`, `u8`/`u16` to `i32`, and `f32` to `f64`
+before the call, and emits an LLVM call with the explicit varargs function type
+(for example `call i32 (ptr, ...) @printf(...)`). Other varargs are passed
+according to their Saqima type.
 
 ## C headers
 
@@ -451,8 +454,7 @@ directly. The header is implementation-facing: callback provenance, ownership
 and panic behavior still follow the limitations described above.
 
 Not implemented yet: C header parsing/import, custom `--link` libraries,
-ownership/safety contracts for exported definitions, public variadic `.smi`
-declarations and a stable plugin ABI.
+ownership/safety contracts for exported definitions and a stable plugin ABI.
 
 ## Compatibility and versioning
 

@@ -147,6 +147,11 @@ pub fn exports_from_program(program: &TypedProgram) -> Externals {
             },
         );
     }
+    for (name, signature) in &program.ffi_functions {
+        if signature.is_public {
+            functions.insert(name.clone(), signature.clone());
+        }
+    }
     let mut methods = BTreeMap::new();
     let mut generic_methods = BTreeMap::new();
     for function in program.methods.values() {
@@ -1149,13 +1154,6 @@ impl TypeChecker {
                         self.error(
                             "SAQ1029",
                             "C ABI variadic functions require at least one fixed parameter",
-                            function.span,
-                        );
-                    }
-                    if function.vis == Visibility::Public {
-                        self.error(
-                            "SAQ1029",
-                            "public variadic C declarations are not supported yet",
                             function.span,
                         );
                     }
