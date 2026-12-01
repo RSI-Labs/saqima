@@ -81,7 +81,8 @@ saq run examples/features.sqi
 - Or-patterns (`A(value) | B(value)`) test alternatives in order; all
   alternatives must bind the same names with the same types.
 - Recursive payloads use `Box<T>` (`box_new`, `box_get`, `box_take`,
-  `box_free`); unboxed cycles are rejected with a diagnostic.
+  `box_free`); unboxed cycles are rejected with a diagnostic. Un-moved boxes
+  are auto-deallocated at scope exit/return; `box_get` copies are aliases.
 
 ### Generics
 

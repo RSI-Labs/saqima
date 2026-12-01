@@ -560,6 +560,8 @@ struct DropPlan {
     fields: Vec<(usize, Ty)>,
     /// Active-variant payload fields as `(byte offset into payload, type)`.
     enum_variants: Vec<Vec<(usize, Ty)>>,
+    /// `Box<T>` payload: drop `T`, then deallocate the allocation.
+    boxed: Option<Ty>,
 }
 
 #[derive(Clone)]
@@ -601,6 +603,7 @@ struct Emitter<'a> {
     sync_drop_locals: Option<Vec<(LocalId, Ty)>>,
     sync_initialized: Option<BTreeSet<LocalId>>,
     sync_moved: Option<BTreeSet<LocalId>>,
+    sync_aliased: Option<BTreeSet<LocalId>>,
     debug_subprogram: Option<usize>,
     debug_statement_lines: Vec<u32>,
     debug_await_lines: Vec<u32>,
@@ -650,6 +653,7 @@ impl<'a> Emitter<'a> {
             sync_drop_locals: None,
             sync_initialized: None,
             sync_moved: None,
+            sync_aliased: None,
             debug_subprogram: None,
             debug_statement_lines: Vec::new(),
             debug_await_lines: Vec::new(),
@@ -1607,8 +1611,9 @@ entry:
     fn async_drop_layout(&self, function: &IrFunction) -> (BTreeMap<LocalId, u32>, Option<u32>) {
         let mut bits = BTreeMap::new();
         let mut next = 0u32;
+        let aliased = box_get_aliased_locals(&function.body);
         for local in &function.locals {
-            if self.drop_plan(&local.ty).is_none() {
+            if aliased.contains(&local.id) || self.drop_plan(&local.ty).is_none() {
                 continue;
             }
             bits.insert(local.id, next);
@@ -1720,6 +1725,16 @@ entry:
     /// Recursive destruction plan for a concrete type. A type needs glue when
     /// it has a custom `Drop` impl or when any struct field needs glue.
     fn drop_plan(&self, ty: &Ty) -> Option<DropPlan> {
+        if let Ty::Generic(name, args) = ty {
+            if name == "Box" && args.len() == 1 {
+                return Some(DropPlan {
+                    method: None,
+                    fields: Vec::new(),
+                    enum_variants: Vec::new(),
+                    boxed: Some(args[0].clone()),
+                });
+            }
+        }
         let method = self.custom_drop_method(ty);
         let mut fields = Vec::new();
         let mut enum_variants = Vec::new();
@@ -1755,6 +1770,7 @@ entry:
                 method,
                 fields,
                 enum_variants,
+                boxed: None,
             })
         }
     }
@@ -1850,6 +1866,34 @@ entry:
         let Some(plan) = self.drop_plan(ty) else {
             return Ok(());
         };
+        if let Some(pointee) = plan.boxed {
+            let pointer = self.new_temp();
+            self.out
+                .push_str(&format!("  {pointer} = load ptr, ptr {slot}\n"));
+            let mask = 1i32 << (bit % 31);
+            let selected = self.new_temp();
+            let present = self.new_temp();
+            let drop_label = self.new_label();
+            let free_label = self.new_label();
+            let done_label = self.new_label();
+            self.out.push_str(&format!(
+                "  {selected} = and i32 {mask_value}, {mask}\n  {present} = icmp ne i32 {selected}, 0\n  br i1 {present}, label %{drop_label}, label %{done_label}\n{drop_label}:\n"
+            ));
+            let is_null = self.new_temp();
+            self.out.push_str(&format!(
+                "  {is_null} = icmp eq ptr {pointer}, null\n  br i1 {is_null}, label %{done_label}, label %{free_label}\n{free_label}:\n"
+            ));
+            if self.drop_plan(&pointee).is_some() {
+                if let Some(callback) = self.drop_callback(&pointee)? {
+                    self.out
+                        .push_str(&format!("  call void @{callback}(ptr {pointer})\n"));
+                }
+            }
+            self.out.push_str(&format!(
+                "  call void @saq_dealloc(ptr {pointer})\n  br label %{done_label}\n{done_label}:\n"
+            ));
+            return Ok(());
+        }
         if let Some((drop_symbol, is_async)) = plan.method {
             self.async_conditional_drop(flags, mask_value, bit, slot, &drop_symbol, is_async);
         }
@@ -3971,6 +4015,28 @@ entry:
         ))
     }
 
+    fn emit_sync_scope_drops(&mut self, locals: &[LocalId]) -> Result<(), CodegenError> {
+        let moved = self.sync_moved.clone().unwrap_or_default();
+        let initialized = self.sync_initialized.clone().unwrap_or_default();
+        let aliased = self.sync_aliased.clone().unwrap_or_default();
+        for id in locals.iter().rev() {
+            if aliased.contains(id) || moved.contains(id) || !initialized.contains(id) {
+                continue;
+            }
+            let Some((slot, ty)) = self.locals.get(id).cloned() else {
+                continue;
+            };
+            if self.drop_plan(&ty).is_none() {
+                continue;
+            }
+            self.emit_drop_plan(&slot, &ty, "null", "-1", 0)?;
+            if let Some(moved) = &mut self.sync_moved {
+                moved.insert(*id);
+            }
+        }
+        Ok(())
+    }
+
     fn emit_sync_drops(&mut self) -> Result<(), CodegenError> {
         let Some(locals) = self.sync_drop_locals.clone() else {
             return Ok(());
@@ -4022,6 +4088,8 @@ entry:
         self.break_targets.clear();
         self.current_ret = Some(function.ret.clone());
         self.terminated = false;
+        let aliased = box_get_aliased_locals(&function.body);
+        self.sync_aliased = Some(aliased.clone());
         self.sync_drop_locals = if function.is_async {
             None
         } else {
@@ -4029,6 +4097,7 @@ entry:
                 function
                     .locals
                     .iter()
+                    .filter(|local| !aliased.contains(&local.id))
                     .map(|local| (local.id, local.ty.clone()))
                     .collect(),
             )
@@ -4533,6 +4602,12 @@ entry:
     }
 
     fn emit_block_value(&mut self, block: &IrBlock) -> Result<Option<Value>, CodegenError> {
+        let mut declared = Vec::new();
+        for stmt in &block.stmts {
+            if let IrStmt::Let { local, .. } = stmt {
+                declared.push(*local);
+            }
+        }
         for stmt in &block.stmts {
             if self.terminated {
                 break;
@@ -4546,10 +4621,15 @@ entry:
         if self.terminated {
             return Ok(None);
         }
-        if let Some(tail) = &block.tail {
-            return self.gen_expr(tail).map(Some);
+        let tail = if let Some(tail) = &block.tail {
+            Some(self.gen_expr(tail)?)
+        } else {
+            None
+        };
+        if !self.terminated {
+            self.emit_sync_scope_drops(&declared)?;
         }
-        Ok(None)
+        Ok(tail)
     }
 
     fn emit_while(&mut self, cond: &IrExpr, body: &IrBlock) -> Result<(), CodegenError> {
@@ -11810,6 +11890,134 @@ fn ir_declared_expr(expr: &IrExpr, out: &mut BTreeSet<LocalId>) {
     }
 }
 
+fn box_get_aliased_locals(block: &IrBlock) -> BTreeSet<LocalId> {
+    let mut out = BTreeSet::new();
+    box_get_aliases_block(block, &mut out);
+    out
+}
+
+fn box_get_aliases_block(block: &IrBlock, out: &mut BTreeSet<LocalId>) {
+    for stmt in &block.stmts {
+        match stmt {
+            IrStmt::Let {
+                local,
+                init: Some(expr),
+                ..
+            } => {
+                if is_box_get(expr) {
+                    out.insert(*local);
+                }
+                box_get_aliases_expr(expr, out);
+            }
+            IrStmt::Expr(expr) => box_get_aliases_expr(expr, out),
+            IrStmt::Return(Some(expr)) => box_get_aliases_expr(expr, out),
+            IrStmt::While { cond, body, .. } => {
+                box_get_aliases_expr(cond, out);
+                box_get_aliases_block(body, out);
+            }
+            IrStmt::Loop { body } => box_get_aliases_block(body, out),
+            IrStmt::For { iter, body, .. } => {
+                box_get_aliases_expr(iter, out);
+                box_get_aliases_block(body, out);
+            }
+            _ => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        box_get_aliases_expr(tail, out);
+    }
+}
+
+fn box_get_aliases_expr(expr: &IrExpr, out: &mut BTreeSet<LocalId>) {
+    match &expr.kind {
+        IrExprKind::Block(block) | IrExprKind::Scope { block } => box_get_aliases_block(block, out),
+        IrExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            box_get_aliases_expr(cond, out);
+            box_get_aliases_block(then_block, out);
+            if let Some(else_branch) = else_branch {
+                box_get_aliases_expr(else_branch, out);
+            }
+        }
+        IrExprKind::Match { scrutinee, arms } => {
+            box_get_aliases_expr(scrutinee, out);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    box_get_aliases_expr(guard, out);
+                }
+                box_get_aliases_expr(&arm.body, out);
+            }
+        }
+        IrExprKind::Catch { body, handler, .. } => {
+            box_get_aliases_block(body, out);
+            box_get_aliases_block(handler, out);
+        }
+        IrExprKind::Assign { target, value } => {
+            if let IrExprKind::Local(id) = &target.kind {
+                if is_box_get(value) {
+                    out.insert(*id);
+                }
+            }
+            box_get_aliases_expr(value, out);
+        }
+        IrExprKind::Call { args, .. }
+        | IrExprKind::Builtin { args, .. }
+        | IrExprKind::EffectCall { args, .. } => {
+            for arg in args {
+                box_get_aliases_expr(arg, out);
+            }
+        }
+        IrExprKind::IndirectCall { callee, args } => {
+            box_get_aliases_expr(callee, out);
+            for arg in args {
+                box_get_aliases_expr(arg, out);
+            }
+        }
+        IrExprKind::DynamicCall { receiver, args, .. } => {
+            box_get_aliases_expr(receiver, out);
+            for arg in args {
+                box_get_aliases_expr(arg, out);
+            }
+        }
+        IrExprKind::Binary { lhs, rhs, .. } => {
+            box_get_aliases_expr(lhs, out);
+            box_get_aliases_expr(rhs, out);
+        }
+        IrExprKind::Unary { expr, .. }
+        | IrExprKind::Cast { expr }
+        | IrExprKind::Try { expr, .. }
+        | IrExprKind::Await { expr }
+        | IrExprKind::Field { base: expr, .. } => box_get_aliases_expr(expr, out),
+        IrExprKind::Index { base, index, .. } => {
+            box_get_aliases_expr(base, out);
+            box_get_aliases_expr(index, out);
+        }
+        IrExprKind::Array(items) => {
+            for item in items {
+                box_get_aliases_expr(item, out);
+            }
+        }
+        IrExprKind::StructInit { fields, .. } => {
+            for (_, value) in fields {
+                box_get_aliases_expr(value, out);
+            }
+        }
+        IrExprKind::EnumInit { fields, .. } => {
+            for value in fields {
+                box_get_aliases_expr(value, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_box_get(expr: &IrExpr) -> bool {
+    matches!(&expr.kind, IrExprKind::Builtin { name, .. } if name == "box_get")
+}
+
 fn ir_declared_pattern(pattern: &IrPattern, out: &mut BTreeSet<LocalId>) {
     match pattern {
         IrPattern::Binding(id) => {
@@ -13610,6 +13818,86 @@ fn main() -> i32 {
                 } else {
                     1
                 }
+            }
+        "#;
+        let mut options = options();
+        options.allocator.mode = AllocatorMode::Tracking;
+        let (code, stdout) = run_with_options(source, &options);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn drops_boxes_on_scope_exit_and_return() {
+        let source = r#"
+            module demo;
+            struct Holder { boxed: Box<i32> }
+            enum List { Cons(i32, Box<List>), Nil }
+            fn build(n: i32) -> List {
+                if n == 0 { return List::Nil; }
+                List::Cons(n, box_new(build(n - 1)))
+            }
+            fn make_holder() {
+                let holder = Holder { boxed: box_new(1) };
+                let _ = box_get(&holder.boxed);
+            }
+            fn make_inner() {
+                {
+                    let boxed = box_new(2);
+                    let _ = box_get(&boxed);
+                }
+            }
+            fn make_box() -> Box<i32> {
+                box_new(42)
+            }
+            fn main() -> i32 {
+                make_holder();
+                make_inner();
+                let after_scope = allocator_live_count();
+
+                {
+                    let list = build(4);
+                    let _ = list;
+                }
+                let after_list = allocator_live_count();
+
+                let boxed = make_box();
+                let value = box_get(&boxed);
+                let before_take = allocator_live_count();
+                let _ = box_take(boxed);
+                let after_take = allocator_live_count();
+
+                if after_scope == 0
+                    && after_list == 0
+                    && value == 42
+                    && before_take == 1
+                    && after_take == 0
+                {
+                    42
+                } else {
+                    1
+                }
+            }
+        "#;
+        let mut options = options();
+        options.allocator.mode = AllocatorMode::Tracking;
+        let (code, stdout) = run_with_options(source, &options);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn drops_boxes_when_async_tasks_complete() {
+        let source = r#"
+            module demo;
+            async fn work() -> i32 {
+                let boxed = box_new(7);
+                await yield_now();
+                box_get(&boxed)
+            }
+            async fn main() -> i32 {
+                let task = spawn(work());
+                let value = await task;
+                let live = allocator_live_count();
+                if value == 7 && live == 0 { 42 } else { 1 }
             }
         "#;
         let mut options = options();

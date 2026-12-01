@@ -772,6 +772,33 @@ fn rejects_bad_nested_payload_patterns() {
 }
 
 #[test]
+fn rejects_using_a_box_after_it_is_consumed() {
+    assert_error(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            let boxed = box_new(1);
+            let taken = box_take(boxed);
+            let read = box_get(&boxed);
+            taken + read
+        }
+        "#,
+        "SAQ1013",
+    );
+    assert_error(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            let boxed = box_new(1);
+            box_free(boxed);
+            box_get(&boxed)
+        }
+        "#,
+        "SAQ1013",
+    );
+}
+
+#[test]
 fn checks_boxed_recursive_enums() {
     assert_ok(
         r#"

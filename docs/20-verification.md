@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 819
+total tests: 822
 ```
 
 Coverage includes:
@@ -6445,7 +6445,7 @@ box_free(Box<T>)               free the allocation
 - `box_new` uses `saq_alloc`; allocation failure calls `saq_panic` or
   `saq_panic_abort` according to the panic strategy.
 - `box_get` expects `&Box<T>` (so the box can be read repeatedly); `box_take`
-  consumes and frees it. There is no automatic drop glue.
+  consumes and frees it. Automatic box drop glue is covered in 4ck.
 - `struct_layout`/`enum_payload_layout` keep an active-key stack. An unboxed
   cycle now fails with
   `direct recursive enum 'Bad'; wrap the field in Box<Bad>` instead of
@@ -6500,9 +6500,9 @@ test result: ok. 19 passed
 The Rust surface re-exports `std::boxed::Box` and tests a recursive
 `List { Cons(i32, Box<List>), Nil }` plus nested `Box<Box<i32>>`.
 
-Limitations: `Box<T>` has no automatic `Drop`; `box_get` returns a copy whose
-owned fields may alias the original; recursion through raw pointers rather than
-`Box<T>` is not supported.
+Limitations: `box_get` returns a copy whose owned fields may alias the original
+(those copies are excluded from automatic drop); recursion through raw pointers
+rather than `Box<T>` is not supported. Automatic box drop is covered in 4ck.
 
 ## 4cc. Recursive nested payload patterns
 
@@ -6953,7 +6953,8 @@ test result: ok. 145 passed
 Limitations: there is still no explicit lifetime syntax, so generic signatures
 cannot express arbitrary inter-parameter lifetime relationships; the analysis
 is flow-sensitive within one function and conservative at complex CFG joins;
-drop glue for owning aggregates is still absent.
+Box drop glue was added later in 4ck, while general synchronous aggregate drop
+glue remains partial.
 
 ## 4ch. Synchronous catch `resume()` at statement granularity
 
@@ -7278,3 +7279,119 @@ Limitations: integer type suffixes are still consumed but ignored by the
 frontend (the expected type comes from context); unannotated negative literals
 default to `i32` and need an annotation for wider values; literal typing does
 not perform arbitrary-precision arithmetic or constant folding.
+
+## 4ck. Automatic drop glue for `Box<T>`
+
+Un-moved boxes are now deallocated automatically:
+
+```sqi
+fn make() {
+    let boxed = box_new(1);
+    let _ = box_get(&boxed);
+}   // saq_dealloc(boxed)
+
+fn main() -> i32 {
+    {
+        let list = build_list(4);   // recursive List with Box tails
+    }
+    let live = allocator_live_count();   // 0
+    if live == 0 { 42 } else { 1 }
+}
+```
+
+Implementation:
+
+- `DropPlan` gains a `boxed: Option<Ty>` case. `drop_plan(Box<T>)` is always
+  droppable; `emit_drop_plan` loads the pointer, checks the ownership bit when
+  one is supplied, drops the pointee through a generated
+  `__saq_drop_<T>(ptr)` callback when `T` itself needs drop glue, then calls
+  `saq_dealloc`.
+- `drop_callback` inserts the callback name before emitting its body, so
+  recursive types such as `List::Cons(i32, Box<List>)` generate a recursive
+  runtime call instead of recursing at compile time.
+- Sync scope exit collects the `let` locals declared directly in each
+  `IrBlock`, drops them in reverse declaration order, and marks them moved so
+  the function-end drop does not run twice. Function return still drops all
+  active locals/params through `emit_sync_drops`.
+- Async drop bits already cover every type with a `DropPlan`; `Box` locals and
+  results now receive bits and are deallocated when a task finishes, returns or
+  is destroyed. `box_take`/`box_free` clear the bit when they consume a box.
+- A local initialized from `box_get` is treated as an alias: `box_get` returns
+  a copy of `T`, which may alias owning box fields. `box_get_aliased_locals`
+  scans the body and excludes those locals from sync/async drop glue, avoiding
+  double frees for patterns such as `box_get(&tail)` over a boxed list.
+
+### Evidence
+
+```text
+$ saq build /tmp/boxdrop1 --allocator tracking ...
+build=0
+$ /tmp/boxdrop1/app
+run=42          # function-end drop, no explicit free
+
+$ saq build /tmp/boxdrop2 --allocator tracking ...
+build=0
+$ /tmp/boxdrop2/app
+run=42          # inner block scope exit
+
+$ saq build /tmp/boxdrop3 --allocator tracking ...
+build=0
+$ /tmp/boxdrop3/app
+run=42          # recursive boxed List dropped from an inner block
+
+$ saq build /tmp/boxdrop4 --allocator tracking ...
+build=0
+$ /tmp/boxdrop4/app
+run=42          # Box<Box<i32>>, box_take results and aliased box_get
+
+$ saq build /tmp/boxdrop5 --allocator tracking ...
+build=0
+$ /tmp/boxdrop5/app
+run=42          # Box stored in a struct field
+
+$ saq build /tmp/boxdrop6 --allocator tracking ...
+build=0
+$ /tmp/boxdrop6/app
+run=42          # Box returned from a function and dropped at scope exit
+
+$ saq build /tmp/boxdrop7 --allocator tracking ...
+build=0
+$ /tmp/boxdrop7/app
+run=42          # explicit box_free/box_take do not get dropped twice
+
+$ saq build /tmp/boxdrop-async --allocator tracking ...
+build=0
+$ /tmp/boxdrop-async/app
+run=42          # async task completion drops its Box local
+```
+
+```text
+$ cargo test -p saqima-codegen-llvm --quiet drops_boxes
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-typeck --quiet using_a_box_after
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-typeck --quiet
+running 182 tests
+...
+test result: ok. 182 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+running 150 tests
+...
+test result: ok. 150 passed
+```
+
+Negative tests cover `box_get` after `box_take`/`box_free` (`SAQ1013`).
+
+Limitations: `box_get` copies that contain owning boxes are aliases, not new
+owners; moving such an alias into another owner can still double-free. Sync
+drop tracking is codegen-order based at branch merges (a move on one path can
+suppress a drop on another, leaking rather than double-freeing), and
+`break`/`continue` do not yet run all inner-scope drop glue. General user-defined
+drop glue for non-Box synchronous aggregates remains partial.

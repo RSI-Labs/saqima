@@ -86,7 +86,9 @@ EffectContext
   builtins route through these hooks.
 - `Box<T>` is a built-in owning pointer with `box_new`, `box_get(&Box<T>)`,
   `box_take` (load and free), `box_free`; it allocates through the configured
-  language allocator and enables recursive enums. `Rc`, `Arc`, `Weak`, `Cell`,
+  language allocator and enables recursive enums. Un-moved box locals and
+  fields get automatic drop glue at scope exit/return (sync and task
+  completion); `box_get` copies are treated as aliases and are not dropped. `Rc`, `Arc`, `Weak`, `Cell`,
   `Mutex`, `RwLock` are library types.
 - Stack allocation, heap allocation, arena allocation and explicit
   deallocation are all available.

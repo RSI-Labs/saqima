@@ -118,8 +118,11 @@ leak into `.smi`.
 - `Box<T>` is a built-in owning indirection (an 8-byte pointer). Builtins:
   `box_new(value) -> Box<T>`, `box_get(&Box<T>) -> T`,
   `box_take(Box<T>) -> T` (load and free) and `box_free(Box<T>)`. It is the
-  supported way to build recursive enums/structs; automatic `Drop` is not
-  implemented, so non-`box_take` ownership must be freed explicitly.
+  supported way to build recursive enums/structs. Un-moved `Box<T>` locals and
+  fields are deallocated automatically at scope exit and function return;
+  `box_take`/`box_free` remain available for early consumption. A value
+  returned by `box_get` is a borrowed copy: if it contains owning boxes it
+  aliases the box's contents and is not auto-dropped.
 - Type inference for local expressions and generic arguments.
 - No implicit numeric coercions except explicitly defined literals.
 

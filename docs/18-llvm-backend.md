@@ -309,7 +309,10 @@ supported v0 surface.
 - `Box<T>` lowers to `ptr`. `box_new` allocates `sizeof(T)`, stores the value
   and panics through the configured strategy on allocation failure;
   `box_get` loads through a `&Box<T>` slot, `box_take` loads then frees the
-  allocation, and `box_free` frees it. There is no automatic drop glue.
+  allocation, and `box_free` frees it. Un-moved `Box` locals/fields use the
+  drop-plan machinery: at scope exit/return codegen loads the pointer, drops
+  the pointee when needed, then calls `saq_dealloc`. `box_get` results are
+  tracked as aliases and excluded from automatic drop.
 - Struct and enum layout use an active-key stack; an unboxed cycle fails with
   `direct recursive <kind> ...; wrap the field in Box<T>` instead of recursing
   until the compiler stack overflows.
