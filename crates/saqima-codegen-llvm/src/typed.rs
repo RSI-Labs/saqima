@@ -11637,6 +11637,7 @@ fn signature_from_typed(function: &IrFunction) -> saqima_typeck::FnSig {
         generic_params: function.generic_params.clone(),
         generic_bounds: function.generic_bounds.clone(),
         is_async: function.is_async,
+        is_unsafe: function.is_unsafe,
         is_public: function.is_public,
     }
 }
@@ -13386,6 +13387,7 @@ fn main() -> i32 {
                     generic_params: Vec::new(),
                     generic_bounds: BTreeMap::new(),
                     is_async: false,
+                    is_unsafe: false,
                     is_public: true,
                 },
             );
@@ -14813,6 +14815,28 @@ fn main() -> i32 {
     }
 
     #[test]
+    fn compiles_unsafe_blocks_and_functions() {
+        let source = r#"
+            module demo;
+            unsafe fn danger(value: i32) -> i32 { value }
+            unsafe fn outer(value: i32) -> i32 { danger(value) }
+            unsafe fn read(ptr: *const i32) -> i32 { *ptr }
+            async fn async_unsafe(value: i32) -> i32 {
+                await yield_now();
+                unsafe { danger(value) }
+            }
+            fn main() -> i32 {
+                let a = unsafe { danger(40) };
+                let b = unsafe { outer(2) };
+                let c = unsafe { async_unsafe(0) };
+                if a == 40 && b == 2 && c == 0 { 42 } else { 1 }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
     fn compiles_explicit_lifetimes() {
         let source = r#"
             module demo;
@@ -15565,7 +15589,7 @@ fn main() -> i32 {
             module demo;
             #[ffi(C)]
             extern "C" fn abs(value: i32) -> i32;
-            fn main() -> i32 { abs(-42) }
+            fn main() -> i32 { unsafe { abs(-42) } }
             "#);
         assert_eq!(code, 42);
     }

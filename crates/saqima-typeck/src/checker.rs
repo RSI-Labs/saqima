@@ -141,6 +141,7 @@ pub fn exports_from_program(program: &TypedProgram) -> Externals {
                 generic_params: Vec::new(),
                 generic_bounds: function.generic_bounds.clone(),
                 is_async: function.is_async,
+                is_unsafe: function.is_unsafe,
                 is_public: true,
             },
         );
@@ -170,6 +171,7 @@ pub fn exports_from_program(program: &TypedProgram) -> Externals {
                 generic_params: function.generic_params.clone(),
                 generic_bounds: function.generic_bounds.clone(),
                 is_async: function.is_async,
+                is_unsafe: function.is_unsafe,
                 is_public: true,
             },
         );
@@ -261,6 +263,7 @@ pub struct TypeChecker {
     closure_types: BTreeMap<String, ClosureInfo>,
     catch_handler_depth: usize,
     saw_panic_resume: bool,
+    unsafe_depth: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -299,6 +302,7 @@ impl TypeChecker {
                     generic_params: function.generic_params.clone(),
                     generic_bounds: function.generic_bounds.clone(),
                     is_async: function.is_async,
+                    is_unsafe: function.is_unsafe,
                     is_public: true,
                 },
             );
@@ -362,6 +366,7 @@ impl TypeChecker {
             closure_types: BTreeMap::new(),
             catch_handler_depth: 0,
             saw_panic_resume: false,
+            unsafe_depth: 0,
         }
     }
 
@@ -664,6 +669,7 @@ impl TypeChecker {
                         generic_params: generics.clone(),
                         generic_bounds: generic_bounds(&definition.generics),
                         is_async: method.is_async,
+                        is_unsafe: method.is_unsafe,
                         is_public: true,
                     },
                 );
@@ -711,6 +717,7 @@ impl TypeChecker {
                         generic_params: generics,
                         generic_bounds: BTreeMap::new(),
                         is_async: method.is_async,
+                        is_unsafe: method.is_unsafe,
                         is_public: true,
                     },
                 );
@@ -1007,6 +1014,7 @@ impl TypeChecker {
                 generic_bounds: generic_bounds(&function.generics),
                 generic_params: generics,
                 is_async: function.is_async,
+                is_unsafe: function.is_unsafe,
                 is_public: function.vis == Visibility::Public,
             };
 
@@ -1386,6 +1394,7 @@ impl TypeChecker {
                     generic_bounds: bounds,
                     generic_params: generics,
                     is_async: function.is_async,
+                    is_unsafe: function.is_unsafe,
                     is_public: function.vis == Visibility::Public,
                 };
                 if self
@@ -2609,6 +2618,7 @@ impl TypeChecker {
         let signature = signature.clone();
         let generics = signature.generic_params.clone();
         self.process_effect_reported = false;
+        self.unsafe_depth = usize::from(signature.is_unsafe);
         self.current = Some(CurrentFn {
             ret: signature.ret.clone(),
             declared_effects: signature.effects.clone(),
@@ -2739,6 +2749,7 @@ impl TypeChecker {
             generic_bounds: signature.generic_bounds.clone(),
             generic_params: generics,
             is_async: signature.is_async,
+            is_unsafe: signature.is_unsafe,
             is_public: signature.is_public,
             locals: self.locals.clone(),
             body,
@@ -3723,6 +3734,14 @@ impl TypeChecker {
                     *span,
                 )
             }
+            Expr::UnsafeBlock { block, .. } => {
+                self.unsafe_depth += 1;
+                let block = self.check_block(block, expected);
+                self.unsafe_depth -= 1;
+                let ty = block.ty.clone();
+                let span = block.span;
+                TypedExpr::new(TypedExprKind::Block(block), ty, span)
+            }
             Expr::Block(block) => {
                 let block = self.check_block(block, expected);
                 let ty = block.ty.clone();
@@ -4165,6 +4184,7 @@ impl TypeChecker {
             }
             if let Some(signature) = self.functions.get(name).cloned() {
                 if signature.generic_params.is_empty() {
+                    self.require_unsafe(signature.is_unsafe, path.span);
                     let ty = Ty::Fn {
                         params: signature.params.clone(),
                         ret: Box::new(signature.ret.clone()),
@@ -4913,6 +4933,16 @@ impl TypeChecker {
         TypedExpr::error(span)
     }
 
+    fn require_unsafe(&mut self, is_unsafe: bool, span: Span) {
+        if is_unsafe && self.unsafe_depth == 0 {
+            self.error(
+                "SAQ1036",
+                "this operation requires an `unsafe` block".to_string(),
+                span,
+            );
+        }
+    }
+
     fn check_generic_function_value(
         &mut self,
         path: &Path,
@@ -4921,6 +4951,7 @@ impl TypeChecker {
         expected: Option<&Ty>,
     ) -> TypedExpr {
         let span = path.span;
+        self.require_unsafe(signature.is_unsafe, span);
         if signature.module != self.module_name
             && !self.externals.generic_functions.contains_key(name)
         {
@@ -5051,6 +5082,7 @@ impl TypeChecker {
         args: &[Expr],
         span: Span,
     ) -> TypedExpr {
+        self.require_unsafe(signature.is_unsafe, span);
         if args.len() != signature.params.len() {
             self.error(
                 "SAQ1005",
@@ -5624,6 +5656,7 @@ impl TypeChecker {
             generic_params: Vec::new(),
             generic_bounds: BTreeMap::new(),
             is_async: true,
+            is_unsafe: false,
             is_public: false,
             locals,
             body,
@@ -5867,6 +5900,7 @@ impl TypeChecker {
             generic_params: Vec::new(),
             generic_bounds: BTreeMap::new(),
             is_async: false,
+            is_unsafe: false,
             is_public: false,
             locals,
             body: body_block,
@@ -6939,7 +6973,11 @@ impl TypeChecker {
             }
             UnOp::Deref => {
                 let ty = match inner.ty.clone() {
-                    Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => *inner,
+                    Ty::Ptr { inner, .. } => {
+                        self.require_unsafe(true, span);
+                        *inner
+                    }
+                    Ty::Ref { inner, .. } => *inner,
                     other => {
                         self.error(
                             "SAQ1004",
@@ -9133,6 +9171,7 @@ fn expr_uses_resume(expr: &Expr) -> bool {
         Expr::Handle { body, handler, .. } => block_uses_resume(body) || expr_uses_resume(handler),
         Expr::Catch { body, handler, .. } => block_uses_resume(body) || block_uses_resume(handler),
         Expr::Block(block)
+        | Expr::UnsafeBlock { block, .. }
         | Expr::AsyncBlock { block, .. }
         | Expr::Scope { block, .. }
         | Expr::Process { block, .. } => block_uses_resume(block),
@@ -9219,9 +9258,10 @@ fn expr_has_async_block(expr: &Expr) -> bool {
         Expr::Catch { body, handler, .. } => {
             block_has_async_block(body) || block_has_async_block(handler)
         }
-        Expr::Block(block) | Expr::Scope { block, .. } | Expr::Process { block, .. } => {
-            block_has_async_block(block)
-        }
+        Expr::Block(block)
+        | Expr::UnsafeBlock { block, .. }
+        | Expr::Scope { block, .. }
+        | Expr::Process { block, .. } => block_has_async_block(block),
         Expr::Return(value, _) => value.as_ref().is_some_and(|v| expr_has_async_block(v)),
         Expr::Break(value, _) => value.as_ref().is_some_and(|v| expr_has_async_block(v)),
         Expr::Tuple(items, _) | Expr::Array { items, .. } => items.iter().any(expr_has_async_block),
@@ -10123,6 +10163,7 @@ fn builtin_signature(name: &str) -> Option<FnSig> {
         generic_params: Vec::new(),
         generic_bounds: BTreeMap::new(),
         is_async: false,
+        is_unsafe: false,
         is_public: true,
     })
 }

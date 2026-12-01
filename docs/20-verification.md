@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 836
+total tests: 841
 ```
 
 Coverage includes:
@@ -7857,3 +7857,107 @@ arguments on named types (`Pair<'a>`) are not supported. Struct/enum lifetime
 parameters are validated at declaration but not tracked as part of the value
 type at construction; NLL still governs those references. The explicit outlives
 rule covers returned references, not arbitrary variance/field projections.
+
+## 4cp. Unsafe blocks, unsafe functions and FFI
+
+Unsafe is now enforced rather than just recorded in metadata. Calls to
+`unsafe fn` (including `unsafe extern "C"` FFI declarations) require an
+enclosing unsafe context; ordinary C-runtime intrinsic calls remain safe:
+
+```sqi
+unsafe fn danger(value: i32) -> i32 { value }
+unsafe fn read(ptr: *const i32) -> i32 { *ptr }  // raw deref allowed in unsafe fn
+fn safe_read(ptr: *const i32) -> i32 { *ptr }    // SAQ1036: needs unsafe
+
+fn main() -> i32 {
+    unsafe { danger(40) }
+}
+```
+
+Frontend:
+
+- `Expr::UnsafeBlock { block, span }` parses `unsafe { ... }`; formatter, lint
+  and LSP traverse it.
+- Type checking tracks `unsafe_depth`. An `unsafe fn` body starts at depth 1;
+  each `unsafe` block increments/decrements it.
+- `FnSig.is_unsafe` and `TypedFunction`/`IrFunction.is_unsafe` carry the flag.
+  Local functions, methods and trait/effect methods populate it; interface
+  formatting already emits `unsafe ` and the importing driver parses it.
+- Checks (`SAQ1036: this operation requires an unsafe block`):
+  - direct calls to `unsafe fn`;
+  - method calls to unsafe methods;
+  - calls to `unsafe extern "C"` / `#[ffi(C)]` declarations;
+  - raw-pointer dereferences (`*ptr` where `ptr: *const/*mut T`);
+  - creating a function value from an unsafe function outside an unsafe context.
+- Calling an unsafe function inside an `unsafe fn` body is allowed; nested
+  `unsafe` blocks are accepted.
+- `examples/ffi.sqi` now wraps its `abs` call in `unsafe { ... }`.
+
+### Evidence
+
+```text
+$ saq build /tmp/unsafegood ...
+build=0
+$ /tmp/unsafegood/app
+run=42          # unsafe { danger() }
+
+$ saq build /tmp/unsafebad ...
+Error[SAQ1036]: this operation requires an `unsafe` block
+
+$ saq build /tmp/unsaferaw ...
+build=0         # unsafe fn body dereferences a raw pointer
+run=0
+
+$ saq build /tmp/unsaferawbad ...
+Error[SAQ1036]: this operation requires an `unsafe` block
+
+$ saq build /tmp/unsafeouter ...
+build=0
+$ /tmp/unsafeouter/app
+run=42          # unsafe fn body calls another unsafe fn
+
+$ saq build /tmp/ffiunsafe ...
+build=0
+run=42          # ordinary extern "C" abs inside an unsafe block
+
+$ saq build /tmp/ffiunsafebad2 ...
+Error[SAQ1036]: this operation requires an `unsafe` block
+# unsafe extern "C" abs called without unsafe
+```
+
+```text
+$ cargo test -p saqima-codegen-llvm --quiet unsafe_blocks
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-typeck --quiet unsafe_contexts
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-typeck --quiet unsafe_operations
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-driver --test unsafe_functions --quiet
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-typeck --quiet
+running 190 tests
+...
+test result: ok. 190 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+running 156 tests
+...
+test result: ok. 156 passed
+```
+
+Limitations: raw pointer values cannot yet be created from references or
+integers beyond the existing numeric-cast rules, so most raw-pointer programs
+are FFI-shaped; unsafe blocks do not carry extra ABI/runtime state, and C
+exports/contracts remain pending.

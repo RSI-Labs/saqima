@@ -59,6 +59,8 @@ pub struct IrFunction {
     pub generic_params: Vec<String>,
     pub generic_bounds: BTreeMap<String, Vec<String>>,
     pub is_async: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_unsafe: bool,
     pub is_public: bool,
     pub locals: Vec<LocalInfo>,
     pub body: IrBlock,
@@ -344,6 +346,7 @@ impl From<&TypedFunction> for IrFunction {
             generic_params: function.generic_params.clone(),
             generic_bounds: function.generic_bounds.clone(),
             is_async: function.is_async,
+            is_unsafe: function.is_unsafe,
             is_public: function.is_public,
             locals: function.locals.clone(),
             body: IrBlock::from(&function.body),

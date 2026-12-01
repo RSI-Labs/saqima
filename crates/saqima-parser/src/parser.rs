@@ -1777,6 +1777,12 @@ impl Parser {
             TokenKind::For => self.parse_for(),
             TokenKind::Handle => self.parse_handle(),
             TokenKind::Catch => self.parse_catch(),
+            TokenKind::Unsafe if self.token_at(1).kind == TokenKind::LBrace => {
+                let start = self.bump().span.start;
+                let block = self.parse_block()?;
+                let span = Span::new(start, block.span.end);
+                Ok(Expr::UnsafeBlock { block, span })
+            }
             TokenKind::Pipe | TokenKind::PipePipe => self.parse_closure(),
             TokenKind::Await => {
                 let start = self.bump().span.start;

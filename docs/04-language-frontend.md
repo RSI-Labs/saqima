@@ -437,8 +437,11 @@ and FFI trade-offs; this is an open decision.
 - `requires` / `ensures` are parsed in the draft; the v0 parser does not yet
   implement them.
 - `assert` / `debug_assert` are library macros/functions.
-- `unsafe` blocks are explicit; the interface records whether a public function
-  is unsafe.
+- `unsafe` blocks are explicit (`unsafe { ... }`); the checker requires them
+  for calls to `unsafe fn`, FFI/`extern "C"` calls and raw-pointer dereferences.
+  An `unsafe fn` body is itself an unsafe context. Unsafe state is part of the
+  interface signature and follows imported functions; unsafe function values
+  require an unsafe context at the point the value is created.
 - Capability security: a module cannot silently acquire a capability because
   another module has it.
 

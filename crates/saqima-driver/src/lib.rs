@@ -1038,6 +1038,7 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
             }
             InterfaceItem::Function {
                 name,
+                signature: function_signature,
                 is_async,
                 generics,
                 params,
@@ -1062,6 +1063,7 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                     ret,
                     effects: effects.iter().cloned().collect(),
                     lifetime_params,
+                    is_unsafe: function_signature.starts_with("unsafe "),
                     generic_bounds,
                     generic_params,
                     is_async: *is_async,
@@ -1156,11 +1158,13 @@ fn parse_interface_signature(
 ) -> Result<(String, FnSig), String> {
     let mut rest = text.trim();
     let mut is_async = false;
+    let mut is_unsafe = false;
     if let Some(stripped) = rest.strip_prefix("async ") {
         is_async = true;
         rest = stripped;
     }
     if let Some(stripped) = rest.strip_prefix("unsafe ") {
+        is_unsafe = true;
         rest = stripped;
     }
     let mut rest = rest
@@ -1270,6 +1274,7 @@ fn parse_interface_signature(
             generic_params: generics,
             generic_bounds,
             is_async,
+            is_unsafe,
             is_public: true,
         },
     ))

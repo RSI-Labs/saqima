@@ -508,6 +508,10 @@ pub enum Expr {
         span: Span,
     },
     Block(Block),
+    UnsafeBlock {
+        block: Block,
+        span: Span,
+    },
     AsyncBlock {
         block: Block,
         span: Span,
@@ -579,6 +583,7 @@ impl Expr {
             | Expr::Scope { span, .. }
             | Expr::Process { span, .. }
             | Expr::Closure { span, .. }
+            | Expr::UnsafeBlock { span, .. }
             | Expr::Await { span, .. }
             | Expr::Try { span, .. }
             | Expr::Cast { span, .. }

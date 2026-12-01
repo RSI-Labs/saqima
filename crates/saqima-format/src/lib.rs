@@ -675,6 +675,9 @@ impl Formatter {
 
     fn format_expr_prec(&mut self, expr: &Expr, level: usize, parent: u8) -> String {
         match expr {
+            Expr::UnsafeBlock { block, .. } => {
+                format!("unsafe {}", self.format_block(block, level))
+            }
             Expr::Literal(literal) => match &literal.kind {
                 LiteralKind::Int(raw) | LiteralKind::Float(raw) => raw.clone(),
                 LiteralKind::String(value) => format!("\"{}\"", escape_string(value)),

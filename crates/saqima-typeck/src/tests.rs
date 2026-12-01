@@ -1078,6 +1078,56 @@ fn rejects_bad_struct_variant_fields() {
 }
 
 #[test]
+fn checks_unsafe_contexts() {
+    assert_ok(
+        r#"
+        module demo;
+        unsafe fn danger(value: i32) -> i32 { value }
+        unsafe fn outer(value: i32) -> i32 { danger(value) }
+        unsafe fn read(ptr: *const i32) -> i32 { *ptr }
+        async fn async_unsafe(value: i32) -> i32 {
+            await yield_now();
+            unsafe { danger(value) }
+        }
+        fn main() -> i32 {
+            let a = unsafe { danger(40) };
+            let b = unsafe { outer(2) };
+            a + b - 42
+        }
+        "#,
+    );
+}
+
+#[test]
+fn rejects_unsafe_operations_outside_unsafe() {
+    assert_error(
+        r#"
+        module demo;
+        unsafe fn danger() -> i32 { 42 }
+        fn main() -> i32 { danger() }
+        "#,
+        "SAQ1036",
+    );
+    assert_error(
+        r#"
+        module demo;
+        fn read(ptr: *const i32) -> i32 { *ptr }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1036",
+    );
+    assert_error(
+        r#"
+        module demo;
+        #[ffi(C)]
+        unsafe extern "C" fn abs(value: i32) -> i32;
+        fn main() -> i32 { abs(-42) }
+        "#,
+        "SAQ1036",
+    );
+}
+
+#[test]
 fn checks_explicit_lifetimes() {
     assert_ok(
         r#"
@@ -2875,7 +2925,7 @@ fn checks_c_ffi_declaration_and_call() {
         module demo;
         #[ffi(C)]
         extern "C" fn abs(value: i32) -> i32;
-        fn main() -> i32 { abs(-42) }
+        fn main() -> i32 { unsafe { abs(-42) } }
         "#,
     );
     assert!(program.ffi_functions.contains_key("abs"));

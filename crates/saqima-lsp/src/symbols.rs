@@ -266,7 +266,9 @@ impl SymbolIndex {
 
     fn collect_expr(&mut self, expr: &Expr, scope: Span) {
         match expr {
-            Expr::Block(block) => self.collect_block(block, scope),
+            Expr::Block(block) | Expr::UnsafeBlock { block, .. } => {
+                self.collect_block(block, scope)
+            }
             Expr::If {
                 then_branch,
                 else_branch,

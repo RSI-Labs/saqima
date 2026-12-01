@@ -304,9 +304,10 @@ impl Linter<'_> {
 
     fn lint_expr_unreachable(&mut self, expr: &Expr) {
         match expr {
-            Expr::Block(block) | Expr::Scope { block, .. } | Expr::Process { block, .. } => {
-                self.lint_block_unreachable(block)
-            }
+            Expr::Block(block)
+            | Expr::UnsafeBlock { block, .. }
+            | Expr::Scope { block, .. }
+            | Expr::Process { block, .. } => self.lint_block_unreachable(block),
             Expr::If {
                 then_branch,
                 else_branch,
@@ -421,7 +422,7 @@ fn collect_lets(block: &Block, out: &mut Vec<(String, Span)>) {
 
 fn collect_expr_lets(expr: &Expr, out: &mut Vec<(String, Span)>) {
     match expr {
-        Expr::Block(block) => collect_lets(block, out),
+        Expr::Block(block) | Expr::UnsafeBlock { block, .. } => collect_lets(block, out),
         Expr::If {
             then_branch,
             else_branch,
@@ -606,7 +607,7 @@ fn collect_expr_uses(expr: &Expr, used: &mut BTreeSet<String>) {
             collect_expr_uses(handler, used);
             collect_block_uses(body, used);
         }
-        Expr::Block(block) => collect_block_uses(block, used),
+        Expr::Block(block) | Expr::UnsafeBlock { block, .. } => collect_block_uses(block, used),
         Expr::AsyncBlock { block, .. }
         | Expr::Scope { block, .. }
         | Expr::Process { block, .. } => collect_block_uses(block, used),
