@@ -255,6 +255,8 @@ pub struct TypeChecker {
     world: BTreeMap<String, ContentHash>,
     reused_bodies: BTreeSet<String>,
     rechecked_bodies: BTreeSet<String>,
+    pending_async_fns: Vec<TypedFunction>,
+    async_block_effects: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl TypeChecker {
@@ -342,6 +344,8 @@ impl TypeChecker {
             world: BTreeMap::new(),
             reused_bodies: BTreeSet::new(),
             rechecked_bodies: BTreeSet::new(),
+            pending_async_fns: Vec::new(),
+            async_block_effects: BTreeMap::new(),
         }
     }
 
@@ -430,6 +434,11 @@ impl TypeChecker {
             if let Some(typed) = self.check_or_reuse_body(&function, &key, &signature) {
                 typed_methods.insert(key, typed);
             }
+        }
+
+        for function in std::mem::take(&mut self.pending_async_fns) {
+            function_order.push(function.name.clone());
+            typed_functions.insert(function.name.clone(), function);
         }
 
         let local_impl_records: Vec<TraitImplRecord> = self
@@ -2442,7 +2451,12 @@ impl TypeChecker {
             return None;
         }
         function.body.as_ref()?;
-        let cache_key = self.body_cache_key(function, key);
+        let cacheable = !function.body.as_ref().is_some_and(block_has_async_block);
+        let cache_key = if cacheable {
+            self.body_cache_key(function, key)
+        } else {
+            None
+        };
         if let Some(cache_key) = &cache_key {
             let cached = self
                 .body_cache
@@ -2843,16 +2857,37 @@ impl TypeChecker {
         body: &Block,
         span: Span,
     ) -> Option<TypedStmt> {
+        if let Expr::Range {
+            start,
+            end,
+            inclusive,
+            span: range_span,
+        } = iter
+        {
+            return self.check_for_range(
+                pattern,
+                start.as_deref(),
+                end.as_deref(),
+                *inclusive,
+                body,
+                span,
+                *range_span,
+            );
+        }
         let iterable = self.check_expr(iter, None);
-        let element_ty = match &iterable.ty {
+        let iterable_ty = iterable.ty.clone();
+        let element_ty = match &iterable_ty {
             Ty::Array(element, _) => *element.clone(),
             Ty::Generic(name, args) if name == "Vec" && args.len() == 1 => args[0].clone(),
             Ty::Ref { inner, .. } => match inner.as_ref() {
                 Ty::Generic(name, args) if name == "Vec" && args.len() == 1 => args[0].clone(),
                 _ => {
+                    if self.type_implements_iterator(&iterable_ty) {
+                        return self.check_for_iterator(iterable, pattern, body, span);
+                    }
                     self.error(
                         "SAQ1004",
-                        format!("cannot iterate over `{}`", iterable.ty.display()),
+                        format!("cannot iterate over `{}`", iterable_ty.display()),
                         span,
                     );
                     Ty::Error
@@ -2860,6 +2895,9 @@ impl TypeChecker {
             },
             Ty::Error => Ty::Error,
             other => {
+                if self.type_implements_iterator(other) {
+                    return self.check_for_iterator(iterable, pattern, body, span);
+                }
                 self.error(
                     "SAQ1004",
                     format!("cannot iterate over `{}`", other.display()),
@@ -2893,6 +2931,483 @@ impl TypeChecker {
             body,
             span,
         })
+    }
+
+    fn type_implements_future(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => self.type_implements_future(inner),
+            Ty::Struct(_) | Ty::Generic(_, _) => self.type_implements_dyn("Future", ty),
+            _ => false,
+        }
+    }
+
+    fn check_await_future(&mut self, future: TypedExpr, span: Span) -> TypedExpr {
+        if !self.current_is_async() {
+            self.error("SAQ1016", "`await` outside of an async function", span);
+        }
+        let future_name = "__saq_future";
+        let value_name = "__saq_future_value";
+        let context_name = "__saq_context";
+        self.scopes.push(BTreeMap::new());
+        let context_let = LetStmt {
+            mutable: true,
+            name: Ident::new(context_name, span),
+            ty: None,
+            init: Some(Expr::Call {
+                callee: Box::new(Expr::Path(Path {
+                    segments: vec![Ident::new("context_current", span)],
+                    args: Vec::new(),
+                    span,
+                })),
+                args: Vec::new(),
+                span,
+            }),
+            span,
+        };
+        let context_stmt = self.check_let(&context_let);
+        let future_local = self.add_local(future_name, future.ty.clone(), true);
+        let poll_call = Expr::Call {
+            callee: Box::new(Expr::Field {
+                base: Box::new(Expr::Path(Path {
+                    segments: vec![Ident::new(future_name, span)],
+                    args: Vec::new(),
+                    span,
+                })),
+                field: Ident::new("poll", span),
+                span,
+            }),
+            args: vec![Expr::Unary {
+                op: UnOp::RefMut,
+                expr: Box::new(Expr::Path(Path {
+                    segments: vec![Ident::new(context_name, span)],
+                    args: Vec::new(),
+                    span,
+                })),
+                span,
+            }],
+            span,
+        };
+        let poll = self.check_expr(&poll_call, None);
+        let (poll_name, output_ty) = match &poll.ty {
+            Ty::Generic(name, args)
+                if (name == "Poll" || name.ends_with("::Poll")) && args.len() == 1 =>
+            {
+                (name.clone(), args[0].clone())
+            }
+            Ty::Enum(name) if name == "Poll" || name.ends_with("::Poll") => {
+                (name.clone(), Ty::Unit)
+            }
+            other => {
+                self.error(
+                    "SAQ1004",
+                    format!(
+                        "`Future::poll` must return `Poll<T>`, found `{}`",
+                        other.display()
+                    ),
+                    span,
+                );
+                self.scopes.pop();
+                return TypedExpr::error(span);
+            }
+        };
+        let value_local = self.add_local(value_name, output_ty.clone(), true);
+        let ready_local = self.add_local("__saq_future_ready", output_ty.clone(), false);
+        let task_park = TypedExpr::new(
+            TypedExprKind::Builtin {
+                name: "task_park".to_string(),
+                args: Vec::new(),
+            },
+            Ty::Unit,
+            span,
+        );
+        let pending_wait = TypedExpr::new(
+            TypedExprKind::Await {
+                expr: Box::new(task_park),
+            },
+            Ty::Unit,
+            span,
+        );
+        let ready_arm = TypedArm {
+            pattern: TypedPattern::EnumVariant {
+                enum_name: poll_name.clone(),
+                variant: "Ready".to_string(),
+                fields: vec![TypedPattern::Binding(ready_local)],
+            },
+            guard: None,
+            body: TypedExpr::new(
+                TypedExprKind::Block(TypedBlock {
+                    stmts: vec![
+                        TypedStmt::Expr(TypedExpr::new(
+                            TypedExprKind::Assign {
+                                target: Box::new(TypedExpr::new(
+                                    TypedExprKind::Local(value_local),
+                                    output_ty.clone(),
+                                    span,
+                                )),
+                                value: Box::new(TypedExpr::new(
+                                    TypedExprKind::Local(ready_local),
+                                    output_ty.clone(),
+                                    span,
+                                )),
+                            },
+                            Ty::Unit,
+                            span,
+                        )),
+                        TypedStmt::Expr(TypedExpr::new(TypedExprKind::Break, Ty::Never, span)),
+                    ],
+                    tail: None,
+                    ty: Ty::Unit,
+                    span,
+                }),
+                Ty::Unit,
+                span,
+            ),
+            span,
+        };
+        let pending_arm = TypedArm {
+            pattern: TypedPattern::EnumVariant {
+                enum_name: poll_name,
+                variant: "Pending".to_string(),
+                fields: Vec::new(),
+            },
+            guard: None,
+            body: TypedExpr::new(
+                TypedExprKind::Block(TypedBlock {
+                    stmts: vec![TypedStmt::Expr(pending_wait)],
+                    tail: None,
+                    ty: Ty::Unit,
+                    span,
+                }),
+                Ty::Unit,
+                span,
+            ),
+            span,
+        };
+        let poll_match = TypedExpr::new(
+            TypedExprKind::Match {
+                scrutinee: Box::new(poll),
+                arms: vec![ready_arm, pending_arm],
+            },
+            Ty::Unit,
+            span,
+        );
+        let loop_body = TypedBlock {
+            stmts: vec![TypedStmt::Expr(poll_match)],
+            tail: None,
+            ty: Ty::Unit,
+            span,
+        };
+        let mut block_stmts = Vec::new();
+        if let Some(context_stmt) = context_stmt {
+            block_stmts.push(context_stmt);
+        }
+        block_stmts.push(TypedStmt::Let {
+            local: future_local,
+            init: Some(future),
+            span,
+        });
+        block_stmts.push(TypedStmt::Let {
+            local: value_local,
+            init: None,
+            span,
+        });
+        block_stmts.push(TypedStmt::Loop {
+            body: loop_body,
+            span,
+        });
+        let block = TypedBlock {
+            stmts: block_stmts,
+            tail: Some(Box::new(TypedExpr::new(
+                TypedExprKind::Local(value_local),
+                output_ty.clone(),
+                span,
+            ))),
+            ty: output_ty.clone(),
+            span,
+        };
+        self.scopes.pop();
+        TypedExpr::new(TypedExprKind::Block(block), output_ty, span)
+    }
+
+    fn type_implements_iterator(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => self.type_implements_iterator(inner),
+            Ty::Struct(_) | Ty::Generic(_, _) => self.type_implements_dyn("Iterator", ty),
+            _ => false,
+        }
+    }
+
+    fn check_for_iterator(
+        &mut self,
+        iterable: TypedExpr,
+        pattern: &Pattern,
+        body: &Block,
+        span: Span,
+    ) -> Option<TypedStmt> {
+        let iterator_name = "__saq_iterator";
+        self.scopes.push(BTreeMap::new());
+        let iterator_local = self.add_local(iterator_name, iterable.ty.clone(), true);
+        let next_call = Expr::Call {
+            callee: Box::new(Expr::Field {
+                base: Box::new(Expr::Path(Path {
+                    segments: vec![Ident::new(iterator_name, span)],
+                    args: Vec::new(),
+                    span,
+                })),
+                field: Ident::new("next", span),
+                span,
+            }),
+            args: Vec::new(),
+            span,
+        };
+        let next = self.check_expr(&next_call, None);
+        let (option_name, item_ty) = match &next.ty {
+            Ty::Generic(name, args)
+                if (name == "Option" || name.ends_with("::Option")) && args.len() == 1 =>
+            {
+                (name.clone(), args[0].clone())
+            }
+            Ty::Enum(name) if name == "Option" || name.ends_with("::Option") => {
+                (name.clone(), Ty::Unit)
+            }
+            other => {
+                self.error(
+                    "SAQ1004",
+                    format!(
+                        "`Iterator::next` must return `Option<T>`, found `{}`",
+                        other.display()
+                    ),
+                    span,
+                );
+                self.scopes.pop();
+                return None;
+            }
+        };
+        let binding_name = match pattern {
+            Pattern::Path(path) if path.segments.len() == 1 => path.segments[0].name.clone(),
+            Pattern::Binding { name, .. } => name.name.clone(),
+            Pattern::Wildcard(_) => "_".to_string(),
+            other => {
+                self.error(
+                    "SAQ1014",
+                    "`for` patterns must be a binding or `_`",
+                    other.span(),
+                );
+                "_".to_string()
+            }
+        };
+        self.scopes.push(BTreeMap::new());
+        let pattern = if binding_name == "_" {
+            TypedPattern::Wildcard
+        } else {
+            let local = self.add_local(&binding_name, item_ty, false);
+            TypedPattern::Binding(local)
+        };
+        self.loop_depth += 1;
+        let mut body_block = self.check_block(body, None);
+        self.loop_depth = self.loop_depth.saturating_sub(1);
+        self.scopes.pop();
+        if let Some(tail) = body_block.tail.take() {
+            body_block.stmts.push(TypedStmt::Expr(*tail));
+        }
+        body_block.ty = Ty::Unit;
+        let some_pattern = TypedPattern::EnumVariant {
+            enum_name: option_name.clone(),
+            variant: "Some".to_string(),
+            fields: vec![pattern],
+        };
+        let none_pattern = TypedPattern::EnumVariant {
+            enum_name: option_name,
+            variant: "None".to_string(),
+            fields: Vec::new(),
+        };
+        let some_arm = TypedArm {
+            pattern: some_pattern,
+            guard: None,
+            body: TypedExpr::new(TypedExprKind::Block(body_block), Ty::Unit, body.span),
+            span,
+        };
+        let none_arm = TypedArm {
+            pattern: none_pattern,
+            guard: None,
+            body: TypedExpr::new(TypedExprKind::Break, Ty::Never, span),
+            span,
+        };
+        let match_expr = TypedExpr::new(
+            TypedExprKind::Match {
+                scrutinee: Box::new(next),
+                arms: vec![some_arm, none_arm],
+            },
+            Ty::Unit,
+            span,
+        );
+        let loop_body = TypedBlock {
+            stmts: vec![TypedStmt::Expr(match_expr)],
+            tail: None,
+            ty: Ty::Unit,
+            span,
+        };
+        let block = TypedBlock {
+            stmts: vec![
+                TypedStmt::Let {
+                    local: iterator_local,
+                    init: Some(iterable),
+                    span,
+                },
+                TypedStmt::Loop {
+                    body: loop_body,
+                    span,
+                },
+            ],
+            tail: None,
+            ty: Ty::Unit,
+            span,
+        };
+        self.scopes.pop();
+        Some(TypedStmt::Expr(TypedExpr::new(
+            TypedExprKind::Block(block),
+            Ty::Unit,
+            span,
+        )))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_for_range(
+        &mut self,
+        pattern: &Pattern,
+        start: Option<&Expr>,
+        end: Option<&Expr>,
+        inclusive: bool,
+        body: &Block,
+        span: Span,
+        range_span: Span,
+    ) -> Option<TypedStmt> {
+        let (Some(start), Some(end)) = (start, end) else {
+            self.error(
+                "SAQ1014",
+                "open-ended range `for` loops are not supported".to_string(),
+                range_span,
+            );
+            return None;
+        };
+        let start = self.check_expr(start, None);
+        let end = self.check_expr(end, None);
+        let index_ty = match (&start.ty, &end.ty) {
+            (Ty::I32, Ty::I32) => Ty::I32,
+            (Ty::I32, Ty::I64) | (Ty::I64, Ty::I32) | (Ty::I64, Ty::I64) => Ty::I64,
+            _ => {
+                self.error(
+                    "SAQ1004",
+                    format!(
+                        "`for` range bounds must be i32 or i64, found `{}` and `{}`",
+                        start.ty.display(),
+                        end.ty.display()
+                    ),
+                    range_span,
+                );
+                return None;
+            }
+        };
+        let start = self.coerce_to(start, &index_ty);
+        let end = self.coerce_to(end, &index_ty);
+        let name = match pattern {
+            Pattern::Path(path) if path.segments.len() == 1 => path.segments[0].name.clone(),
+            Pattern::Binding { name, .. } => name.name.clone(),
+            Pattern::Wildcard(_) => "_".to_string(),
+            other => {
+                self.error(
+                    "SAQ1014",
+                    "`for` patterns must be a binding or `_`",
+                    other.span(),
+                );
+                "_".to_string()
+            }
+        };
+        self.scopes.push(BTreeMap::new());
+        let end_local = self.add_local("__saq_range_end", index_ty.clone(), false);
+        let index_local = self.add_local("__saq_range_index", index_ty.clone(), true);
+        self.scopes.push(BTreeMap::new());
+        let local = self.add_local(&name, index_ty.clone(), false);
+        self.loop_depth += 1;
+        let body_block = self.check_block(body, None);
+        self.loop_depth = self.loop_depth.saturating_sub(1);
+        self.scopes.pop();
+        self.scopes.pop();
+
+        let index_value =
+            || TypedExpr::new(TypedExprKind::Local(index_local), index_ty.clone(), span);
+        let end_value = || TypedExpr::new(TypedExprKind::Local(end_local), index_ty.clone(), span);
+        let mut loop_stmts = Vec::new();
+        loop_stmts.push(TypedStmt::Let {
+            local,
+            init: Some(index_value()),
+            span,
+        });
+        let increment = TypedExpr::new(
+            TypedExprKind::Binary {
+                op: BinOp::Add,
+                lhs: Box::new(index_value()),
+                rhs: Box::new(TypedExpr::new(
+                    TypedExprKind::Int(1),
+                    index_ty.clone(),
+                    span,
+                )),
+            },
+            index_ty.clone(),
+            span,
+        );
+        loop_stmts.push(TypedStmt::Expr(TypedExpr::new(
+            TypedExprKind::Assign {
+                target: Box::new(index_value()),
+                value: Box::new(increment),
+            },
+            Ty::Unit,
+            span,
+        )));
+        loop_stmts.extend(body_block.stmts);
+        let loop_body = TypedBlock {
+            stmts: loop_stmts,
+            tail: body_block.tail,
+            ty: body_block.ty,
+            span: body.span,
+        };
+        let cond = TypedExpr::new(
+            TypedExprKind::Binary {
+                op: if inclusive { BinOp::Le } else { BinOp::Lt },
+                lhs: Box::new(index_value()),
+                rhs: Box::new(end_value()),
+            },
+            Ty::Bool,
+            span,
+        );
+        let stmts = vec![
+            TypedStmt::Let {
+                local: end_local,
+                init: Some(end),
+                span,
+            },
+            TypedStmt::Let {
+                local: index_local,
+                init: Some(start),
+                span,
+            },
+            TypedStmt::While {
+                cond,
+                body: loop_body,
+                span,
+            },
+        ];
+        let block = TypedBlock {
+            stmts,
+            tail: None,
+            ty: Ty::Unit,
+            span: range_span,
+        };
+        Some(TypedStmt::Expr(TypedExpr::new(
+            TypedExprKind::Block(block),
+            Ty::Unit,
+            span,
+        )))
     }
 
     // -----------------------------------------------------------------
@@ -3091,21 +3606,32 @@ impl TypeChecker {
                 let ty = block.ty.clone();
                 TypedExpr::new(TypedExprKind::Process { block }, ty, *span)
             }
-            Expr::AsyncBlock { block, span } => {
-                self.check_block(block, None);
-                TypedExpr::new(TypedExprKind::Unit, Ty::Unit, *span)
-            }
+            Expr::AsyncBlock { block, span } => self.check_async_block(block, *span),
             Expr::Await { expr, span } => {
                 let inner = self.check_expr(expr, None);
-                let ty = match &inner.ty {
-                    Ty::Task(result) => result.as_ref().clone(),
-                    _ => {
-                        if !self.current_is_async() {
-                            self.error("SAQ1016", "`await` outside of an async function", *span);
-                        }
-                        inner.ty.clone()
-                    }
-                };
+                if let Ty::Task(result) = &inner.ty {
+                    let result_ty = result.as_ref().clone();
+                    return TypedExpr::new(
+                        TypedExprKind::Await {
+                            expr: Box::new(inner),
+                        },
+                        result_ty,
+                        *span,
+                    );
+                }
+                let async_call = self.typed_call_is_async(&inner)
+                    || matches!(
+                        &inner.kind,
+                        TypedExprKind::Call { function, .. }
+                            if function.starts_with("__saq_async_block_")
+                    );
+                if !async_call && self.type_implements_future(&inner.ty) {
+                    return self.check_await_future(inner, *span);
+                }
+                if !self.current_is_async() {
+                    self.error("SAQ1016", "`await` outside of an async function", *span);
+                }
+                let ty = inner.ty.clone();
                 TypedExpr::new(
                     TypedExprKind::Await {
                         expr: Box::new(inner),
@@ -3579,6 +4105,9 @@ impl TypeChecker {
                 if name == "joinset_i32_try_select_into" {
                     return self.check_generic_recv_into("joinset_i32_try_select_into", args, span);
                 }
+                if name == "joinset_generic_select_index_done" {
+                    return self.check_generic_select_index_done(args, span);
+                }
                 if name == "process_try_wait_into" {
                     self.require_process_effect(span);
                     return self.check_generic_recv_into("process_try_wait_into", args, span);
@@ -3660,6 +4189,13 @@ impl TypeChecker {
                 }
                 if let Some(expr) = self.check_vec_builtin(&name, args, span, expected) {
                     return expr;
+                }
+                if name == "timer_sleep_ms" && !self.current_is_async() {
+                    self.error(
+                        "SAQ1033",
+                        "`timer_sleep_ms` is only allowed in async functions; it suspends the current task",
+                        span,
+                    );
                 }
                 if let Some(signature) = builtin_signature(&name) {
                     return self.check_builtin_call(name, signature, args, span);
@@ -4562,6 +5098,130 @@ impl TypeChecker {
         )
     }
 
+    fn check_async_block(&mut self, block: &Block, span: Span) -> TypedExpr {
+        let generic_params = self
+            .current
+            .as_ref()
+            .map(|current| current.generic_params.clone())
+            .unwrap_or_default();
+        if !generic_params.is_empty() {
+            self.error(
+                "SAQ1027",
+                "async blocks inside generic functions are not supported yet".to_string(),
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        let name = format!("__saq_async_block_{}", span.start);
+        let snapshot_len = self.locals.len();
+        let saved_current = self.current.clone();
+        let saved_handled = std::mem::take(&mut self.handled_effects);
+        let saved_process_reported = self.process_effect_reported;
+        let ambient_process = saved_current
+            .as_ref()
+            .is_some_and(|current| current.declared_effects.contains("Process"));
+        let mut declared_effects = BTreeSet::new();
+        if ambient_process {
+            declared_effects.insert("Process".to_string());
+        }
+        self.current = Some(CurrentFn {
+            ret: Ty::Unit,
+            declared_effects,
+            inferred_effects: BTreeSet::new(),
+            is_public: false,
+            is_async: true,
+            generic_params: Vec::new(),
+            generic_bounds: BTreeMap::new(),
+            saw_return: false,
+        });
+        self.process_effect_reported = false;
+        let checked = self.check_block(block, None);
+        let synthetic_effects = self
+            .current
+            .as_ref()
+            .map(|current| current.inferred_effects.clone())
+            .unwrap_or_default();
+        self.current = saved_current;
+        self.handled_effects = saved_handled;
+        self.process_effect_reported = saved_process_reported;
+
+        let mut used = BTreeSet::new();
+        collect_typed_block_locals(&checked, &mut used);
+        let capture_ids: Vec<LocalId> = used
+            .into_iter()
+            .filter(|id| (id.0 as usize) < snapshot_len)
+            .collect();
+        let capture_locals: Vec<LocalInfo> = capture_ids
+            .iter()
+            .map(|id| self.locals[id.0 as usize].clone())
+            .collect();
+        let capture_count = capture_locals.len();
+        let mut mapping = BTreeMap::new();
+        let mut locals = Vec::with_capacity(capture_count + self.locals.len() - snapshot_len);
+        for (index, local) in capture_locals.iter().enumerate() {
+            let new_id = LocalId(index as u32);
+            mapping.insert(local.id, new_id);
+            locals.push(LocalInfo {
+                id: new_id,
+                name: local.name.clone(),
+                ty: local.ty.clone(),
+                mutable: local.mutable,
+            });
+        }
+        for (offset, local) in self.locals.iter().skip(snapshot_len).enumerate() {
+            let new_id = LocalId((capture_count + offset) as u32);
+            mapping.insert(local.id, new_id);
+            locals.push(LocalInfo {
+                id: new_id,
+                name: local.name.clone(),
+                ty: local.ty.clone(),
+                mutable: local.mutable,
+            });
+        }
+        let mut body = checked;
+        remap_typed_block(&mut body, &mapping);
+        let ret = body.ty.clone();
+        let args: Vec<TypedExpr> = capture_locals
+            .iter()
+            .map(|local| TypedExpr::new(TypedExprKind::Local(local.id), local.ty.clone(), span))
+            .collect();
+        let params: Vec<TypedParam> = capture_locals
+            .iter()
+            .map(|local| TypedParam {
+                name: local.name.clone(),
+                ty: local.ty.clone(),
+            })
+            .collect();
+        let function = TypedFunction {
+            module: self.module_name.clone(),
+            name: name.clone(),
+            params,
+            ret: ret.clone(),
+            effects: synthetic_effects.clone(),
+            generic_params: Vec::new(),
+            generic_bounds: BTreeMap::new(),
+            is_async: true,
+            is_public: false,
+            locals,
+            body,
+            span,
+        };
+        self.pending_async_fns.push(function);
+        self.async_block_effects
+            .insert(name.clone(), synthetic_effects.clone());
+        self.record_effects(&synthetic_effects, span);
+        TypedExpr::new(
+            TypedExprKind::Call {
+                module: self.module_name.clone(),
+                function: name,
+                args,
+                type_args: Vec::new(),
+            },
+            ret,
+            span,
+        )
+    }
+
     fn typed_call_is_async(&self, call: &TypedExpr) -> bool {
         let TypedExprKind::Call { function, .. } = &call.kind else {
             return false;
@@ -4599,37 +5259,58 @@ impl TypeChecker {
             );
             return TypedExpr::error(span);
         }
-        let Expr::Call {
-            callee,
-            args: call_args,
-            span: call_span,
-        } = &args[0]
-        else {
-            self.error(
-                "SAQ1027",
-                "`spawn` requires a direct async function call",
-                args[0].span(),
-            );
-            return TypedExpr::error(span);
+        let (call, effects, is_async) = match &args[0] {
+            Expr::AsyncBlock { block, span } => {
+                let call = self.check_async_block(block, *span);
+                let effects = self
+                    .async_block_effects
+                    .get(&format!("__saq_async_block_{}", span.start))
+                    .cloned()
+                    .unwrap_or_default();
+                (call, Some(effects), true)
+            }
+            Expr::Call { .. } => {
+                let call = self.check_expr(&args[0], None);
+                let is_async = self.typed_call_is_async(&call);
+                let effects = match &args[0] {
+                    Expr::Call {
+                        callee: boxed_callee,
+                        ..
+                    } => match boxed_callee.as_ref() {
+                        Expr::Path(path) => self
+                            .functions
+                            .get(&path.segments[0].name)
+                            .map(|signature| signature.effects.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                (call, effects, is_async)
+            }
+            _ => {
+                self.error(
+                    "SAQ1027",
+                    "`spawn` requires a direct async function call",
+                    args[0].span(),
+                );
+                return TypedExpr::error(span);
+            }
         };
-        let call = self.check_call(callee, call_args, *call_span, None);
-        if !self.typed_call_is_async(&call) {
+        if !is_async {
             self.error(
                 "SAQ1027",
                 "`spawn` requires a direct call to an async function",
                 args[0].span(),
             );
-        } else if let Expr::Path(path) = callee.as_ref() {
-            if let Some(signature) = self.functions.get(&path.segments[0].name) {
-                // `Process` is an ambient capability inherited by the task's
-                // captured process scope; other effects must be handled inside.
-                if signature.effects.iter().any(|effect| effect != "Process") {
-                    self.error(
-                        "SAQ1027",
-                        "spawned tasks must handle their effects inside the task",
-                        args[0].span(),
-                    );
-                }
+        } else if let Some(effects) = effects {
+            // `Process` is an ambient capability inherited by the task's
+            // captured process scope; other effects must be handled inside.
+            if effects.iter().any(|effect| effect != "Process") {
+                self.error(
+                    "SAQ1027",
+                    "spawned tasks must handle their effects inside the task",
+                    args[0].span(),
+                );
             }
         }
         if let TypedExprKind::Call { args, .. } = &call.kind {
@@ -5150,6 +5831,38 @@ impl TypeChecker {
                 args: vec![channel, value],
             },
             ret,
+            span,
+        )
+    }
+
+    fn check_generic_select_index_done(&mut self, args: &[Expr], span: Span) -> TypedExpr {
+        if args.len() != 2 {
+            self.error(
+                "SAQ1005",
+                format!(
+                    "`joinset_generic_select_index_done` expects 2 arguments, found {}",
+                    args.len()
+                ),
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        let set = self.check_expr(&args[0], Some(&Ty::U64));
+        let out = self.check_expr(&args[1], None);
+        if !matches!(&out.ty, Ty::Ref { mutable: true, .. }) {
+            self.error(
+                "SAQ1028",
+                "`joinset_generic_select_index_done` requires a mutable index reference"
+                    .to_string(),
+                args[1].span(),
+            );
+        }
+        TypedExpr::new(
+            TypedExprKind::Builtin {
+                name: "joinset_generic_select_index_done".to_string(),
+                args: vec![set, out],
+            },
+            Ty::U64,
             span,
         )
     }
@@ -7014,6 +7727,429 @@ fn expr_uses_resume(expr: &Expr) -> bool {
     }
 }
 
+fn block_has_async_block(block: &Block) -> bool {
+    block.stmts.iter().any(stmt_has_async_block)
+}
+
+fn stmt_has_async_block(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Let(stmt) => stmt.init.as_ref().is_some_and(expr_has_async_block),
+        Stmt::Expr { expr, .. } => expr_has_async_block(expr),
+        Stmt::Return(value, _) => value.as_ref().is_some_and(expr_has_async_block),
+        Stmt::Break(_) | Stmt::Continue(_) => false,
+        Stmt::Item(Item::Fn(function)) => {
+            let _ = function;
+            false
+        }
+        Stmt::Item(_) => false,
+    }
+}
+
+fn expr_has_async_block(expr: &Expr) -> bool {
+    match expr {
+        Expr::AsyncBlock { .. } => true,
+        Expr::Literal(_) | Expr::Path(_) => false,
+        Expr::Call { callee, args, .. } => {
+            expr_has_async_block(callee) || args.iter().any(expr_has_async_block)
+        }
+        Expr::Binary { lhs, rhs, .. } => expr_has_async_block(lhs) || expr_has_async_block(rhs),
+        Expr::Unary { expr, .. }
+        | Expr::Await { expr, .. }
+        | Expr::Try { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Paren(expr, _) => expr_has_async_block(expr),
+        Expr::Assign { target, value, .. } => {
+            expr_has_async_block(target) || expr_has_async_block(value)
+        }
+        Expr::Field { base, .. } => expr_has_async_block(base),
+        Expr::Index { base, index, .. } => {
+            expr_has_async_block(base) || expr_has_async_block(index)
+        }
+        Expr::StructInit { fields, .. } => fields
+            .iter()
+            .any(|field| expr_has_async_block(&field.value)),
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            expr_has_async_block(cond)
+                || block_has_async_block(then_branch)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|branch| expr_has_async_block(branch))
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_has_async_block(scrutinee)
+                || arms.iter().any(|arm| {
+                    arm.guard.as_ref().is_some_and(expr_has_async_block)
+                        || expr_has_async_block(&arm.body)
+                })
+        }
+        Expr::While { cond, body, .. } => expr_has_async_block(cond) || block_has_async_block(body),
+        Expr::Loop { body, .. } => block_has_async_block(body),
+        Expr::For { iter, body, .. } => expr_has_async_block(iter) || block_has_async_block(body),
+        Expr::Handle { body, handler, .. } => {
+            block_has_async_block(body) || expr_has_async_block(handler)
+        }
+        Expr::Catch { body, handler, .. } => {
+            block_has_async_block(body) || block_has_async_block(handler)
+        }
+        Expr::Block(block) | Expr::Scope { block, .. } | Expr::Process { block, .. } => {
+            block_has_async_block(block)
+        }
+        Expr::Return(value, _) => value.as_ref().is_some_and(|v| expr_has_async_block(v)),
+        Expr::Break(value, _) => value.as_ref().is_some_and(|v| expr_has_async_block(v)),
+        Expr::Tuple(items, _) | Expr::Array { items, .. } => items.iter().any(expr_has_async_block),
+        Expr::Range { start, end, .. } => {
+            start.as_ref().is_some_and(|v| expr_has_async_block(v))
+                || end.as_ref().is_some_and(|v| expr_has_async_block(v))
+        }
+        Expr::Continue(_) => false,
+    }
+}
+
+fn collect_typed_block_locals(block: &TypedBlock, out: &mut BTreeSet<LocalId>) {
+    for stmt in &block.stmts {
+        collect_typed_stmt_locals(stmt, out);
+    }
+    if let Some(tail) = &block.tail {
+        collect_typed_expr_locals(tail, out);
+    }
+}
+
+fn collect_typed_stmt_locals(stmt: &TypedStmt, out: &mut BTreeSet<LocalId>) {
+    match stmt {
+        TypedStmt::Let { local, init, .. } => {
+            out.insert(*local);
+            if let Some(init) = init {
+                collect_typed_expr_locals(init, out);
+            }
+        }
+        TypedStmt::Expr(expr) => collect_typed_expr_locals(expr, out),
+        TypedStmt::While { cond, body, .. } => {
+            collect_typed_expr_locals(cond, out);
+            collect_typed_block_locals(body, out);
+        }
+        TypedStmt::Loop { body, .. } => collect_typed_block_locals(body, out),
+        TypedStmt::For {
+            local, iter, body, ..
+        } => {
+            out.insert(*local);
+            collect_typed_expr_locals(iter, out);
+            collect_typed_block_locals(body, out);
+        }
+        TypedStmt::Return(value, _) => {
+            if let Some(value) = value {
+                collect_typed_expr_locals(value, out);
+            }
+        }
+        TypedStmt::Break(_) | TypedStmt::Continue(_) => {}
+    }
+}
+
+fn collect_typed_pattern_locals(pattern: &TypedPattern, out: &mut BTreeSet<LocalId>) {
+    match pattern {
+        TypedPattern::Binding(id) => {
+            out.insert(*id);
+        }
+        TypedPattern::EnumVariant { fields, .. } => {
+            for field in fields {
+                collect_typed_pattern_locals(field, out);
+            }
+        }
+        TypedPattern::Struct { fields, .. } => {
+            for (_, field) in fields {
+                collect_typed_pattern_locals(field, out);
+            }
+        }
+        TypedPattern::Wildcard | TypedPattern::Int(_) | TypedPattern::Bool(_) => {}
+    }
+}
+
+fn collect_typed_expr_locals(expr: &TypedExpr, out: &mut BTreeSet<LocalId>) {
+    match &expr.kind {
+        TypedExprKind::Local(id) => {
+            out.insert(*id);
+        }
+        TypedExprKind::Call { args, .. }
+        | TypedExprKind::Builtin { args, .. }
+        | TypedExprKind::EffectCall { args, .. } => {
+            for arg in args {
+                collect_typed_expr_locals(arg, out);
+            }
+        }
+        TypedExprKind::DynamicCall { receiver, args, .. } => {
+            collect_typed_expr_locals(receiver, out);
+            for arg in args {
+                collect_typed_expr_locals(arg, out);
+            }
+        }
+        TypedExprKind::DynCoerce { expr, .. }
+        | TypedExprKind::Cast { expr }
+        | TypedExprKind::Await { expr }
+        | TypedExprKind::CancelTask { task: expr }
+        | TypedExprKind::Resume { value: expr }
+        | TypedExprKind::Try { expr, .. }
+        | TypedExprKind::Unary { expr, .. }
+        | TypedExprKind::Field { base: expr, .. } => collect_typed_expr_locals(expr, out),
+        TypedExprKind::Catch {
+            body,
+            param,
+            handler,
+            ..
+        } => {
+            out.insert(*param);
+            collect_typed_block_locals(body, out);
+            collect_typed_block_locals(handler, out);
+        }
+        TypedExprKind::HandleEffect { handler, body, .. } => {
+            collect_typed_expr_locals(handler, out);
+            collect_typed_block_locals(body, out);
+        }
+        TypedExprKind::Binary { lhs, rhs, .. } => {
+            collect_typed_expr_locals(lhs, out);
+            collect_typed_expr_locals(rhs, out);
+        }
+        TypedExprKind::Assign { target, value } => {
+            collect_typed_expr_locals(target, out);
+            collect_typed_expr_locals(value, out);
+        }
+        TypedExprKind::Index { base, index } => {
+            collect_typed_expr_locals(base, out);
+            collect_typed_expr_locals(index, out);
+        }
+        TypedExprKind::Array(items) => {
+            for item in items {
+                collect_typed_expr_locals(item, out);
+            }
+        }
+        TypedExprKind::StructInit { fields, .. } => {
+            for (_, value) in fields {
+                collect_typed_expr_locals(value, out);
+            }
+        }
+        TypedExprKind::EnumInit { fields, .. } => {
+            for value in fields {
+                collect_typed_expr_locals(value, out);
+            }
+        }
+        TypedExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            collect_typed_expr_locals(cond, out);
+            collect_typed_block_locals(then_block, out);
+            if let Some(else_branch) = else_branch {
+                collect_typed_expr_locals(else_branch, out);
+            }
+        }
+        TypedExprKind::Match { scrutinee, arms } => {
+            collect_typed_expr_locals(scrutinee, out);
+            for arm in arms {
+                collect_typed_pattern_locals(&arm.pattern, out);
+                if let Some(guard) = &arm.guard {
+                    collect_typed_expr_locals(guard, out);
+                }
+                collect_typed_expr_locals(&arm.body, out);
+            }
+        }
+        TypedExprKind::SpawnTask { call, .. } => collect_typed_expr_locals(call, out),
+        TypedExprKind::Block(block)
+        | TypedExprKind::Scope { block }
+        | TypedExprKind::Process { block } => collect_typed_block_locals(block, out),
+        TypedExprKind::Return(value) => {
+            if let Some(value) = value {
+                collect_typed_expr_locals(value, out);
+            }
+        }
+        TypedExprKind::Unit
+        | TypedExprKind::Int(_)
+        | TypedExprKind::Float(_)
+        | TypedExprKind::Bool(_)
+        | TypedExprKind::Char(_)
+        | TypedExprKind::Str(_)
+        | TypedExprKind::Function(_)
+        | TypedExprKind::Break
+        | TypedExprKind::Continue
+        | TypedExprKind::Error => {}
+    }
+}
+
+fn remap_typed_block(block: &mut TypedBlock, mapping: &BTreeMap<LocalId, LocalId>) {
+    for stmt in &mut block.stmts {
+        remap_typed_stmt(stmt, mapping);
+    }
+    if let Some(tail) = &mut block.tail {
+        remap_typed_expr(tail, mapping);
+    }
+}
+
+fn remap_local(id: &mut LocalId, mapping: &BTreeMap<LocalId, LocalId>) {
+    if let Some(new_id) = mapping.get(id) {
+        *id = *new_id;
+    }
+}
+
+fn remap_typed_stmt(stmt: &mut TypedStmt, mapping: &BTreeMap<LocalId, LocalId>) {
+    match stmt {
+        TypedStmt::Let { local, init, .. } => {
+            remap_local(local, mapping);
+            if let Some(init) = init {
+                remap_typed_expr(init, mapping);
+            }
+        }
+        TypedStmt::Expr(expr) => remap_typed_expr(expr, mapping),
+        TypedStmt::While { cond, body, .. } => {
+            remap_typed_expr(cond, mapping);
+            remap_typed_block(body, mapping);
+        }
+        TypedStmt::Loop { body, .. } => remap_typed_block(body, mapping),
+        TypedStmt::For {
+            local, iter, body, ..
+        } => {
+            remap_local(local, mapping);
+            remap_typed_expr(iter, mapping);
+            remap_typed_block(body, mapping);
+        }
+        TypedStmt::Return(value, _) => {
+            if let Some(value) = value {
+                remap_typed_expr(value, mapping);
+            }
+        }
+        TypedStmt::Break(_) | TypedStmt::Continue(_) => {}
+    }
+}
+
+fn remap_typed_pattern(pattern: &mut TypedPattern, mapping: &BTreeMap<LocalId, LocalId>) {
+    match pattern {
+        TypedPattern::Binding(id) => remap_local(id, mapping),
+        TypedPattern::EnumVariant { fields, .. } => {
+            for field in fields {
+                remap_typed_pattern(field, mapping);
+            }
+        }
+        TypedPattern::Struct { fields, .. } => {
+            for (_, field) in fields {
+                remap_typed_pattern(field, mapping);
+            }
+        }
+        TypedPattern::Wildcard | TypedPattern::Int(_) | TypedPattern::Bool(_) => {}
+    }
+}
+
+fn remap_typed_expr(expr: &mut TypedExpr, mapping: &BTreeMap<LocalId, LocalId>) {
+    match &mut expr.kind {
+        TypedExprKind::Local(id) => remap_local(id, mapping),
+        TypedExprKind::Call { args, .. }
+        | TypedExprKind::Builtin { args, .. }
+        | TypedExprKind::EffectCall { args, .. } => {
+            for arg in args {
+                remap_typed_expr(arg, mapping);
+            }
+        }
+        TypedExprKind::DynamicCall { receiver, args, .. } => {
+            remap_typed_expr(receiver, mapping);
+            for arg in args {
+                remap_typed_expr(arg, mapping);
+            }
+        }
+        TypedExprKind::DynCoerce { expr, .. }
+        | TypedExprKind::Cast { expr }
+        | TypedExprKind::Await { expr }
+        | TypedExprKind::CancelTask { task: expr }
+        | TypedExprKind::Resume { value: expr }
+        | TypedExprKind::Try { expr, .. }
+        | TypedExprKind::Unary { expr, .. }
+        | TypedExprKind::Field { base: expr, .. } => remap_typed_expr(expr, mapping),
+        TypedExprKind::Catch {
+            body,
+            param,
+            handler,
+            ..
+        } => {
+            remap_local(param, mapping);
+            remap_typed_block(body, mapping);
+            remap_typed_block(handler, mapping);
+        }
+        TypedExprKind::HandleEffect { handler, body, .. } => {
+            remap_typed_expr(handler, mapping);
+            remap_typed_block(body, mapping);
+        }
+        TypedExprKind::Binary { lhs, rhs, .. } => {
+            remap_typed_expr(lhs, mapping);
+            remap_typed_expr(rhs, mapping);
+        }
+        TypedExprKind::Assign { target, value } => {
+            remap_typed_expr(target, mapping);
+            remap_typed_expr(value, mapping);
+        }
+        TypedExprKind::Index { base, index } => {
+            remap_typed_expr(base, mapping);
+            remap_typed_expr(index, mapping);
+        }
+        TypedExprKind::Array(items) => {
+            for item in items {
+                remap_typed_expr(item, mapping);
+            }
+        }
+        TypedExprKind::StructInit { fields, .. } => {
+            for (_, value) in fields {
+                remap_typed_expr(value, mapping);
+            }
+        }
+        TypedExprKind::EnumInit { fields, .. } => {
+            for value in fields {
+                remap_typed_expr(value, mapping);
+            }
+        }
+        TypedExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            remap_typed_expr(cond, mapping);
+            remap_typed_block(then_block, mapping);
+            if let Some(else_branch) = else_branch {
+                remap_typed_expr(else_branch, mapping);
+            }
+        }
+        TypedExprKind::Match { scrutinee, arms } => {
+            remap_typed_expr(scrutinee, mapping);
+            for arm in arms {
+                remap_typed_pattern(&mut arm.pattern, mapping);
+                if let Some(guard) = &mut arm.guard {
+                    remap_typed_expr(guard, mapping);
+                }
+                remap_typed_expr(&mut arm.body, mapping);
+            }
+        }
+        TypedExprKind::SpawnTask { call, .. } => remap_typed_expr(call, mapping),
+        TypedExprKind::Block(block)
+        | TypedExprKind::Scope { block }
+        | TypedExprKind::Process { block } => remap_typed_block(block, mapping),
+        TypedExprKind::Return(value) => {
+            if let Some(value) = value {
+                remap_typed_expr(value, mapping);
+            }
+        }
+        TypedExprKind::Unit
+        | TypedExprKind::Int(_)
+        | TypedExprKind::Float(_)
+        | TypedExprKind::Bool(_)
+        | TypedExprKind::Char(_)
+        | TypedExprKind::Str(_)
+        | TypedExprKind::Function(_)
+        | TypedExprKind::Break
+        | TypedExprKind::Continue
+        | TypedExprKind::Error => {}
+    }
+}
+
 fn typed_block_has_return(block: &TypedBlock) -> bool {
     block.stmts.iter().any(typed_stmt_has_return)
         || block
@@ -7317,6 +8453,13 @@ fn builtin_signature(name: &str) -> Option<FnSig> {
         "print_str" | "println_str" => (vec![Ty::String], Ty::Unit),
         "assert" => (vec![Ty::Bool], Ty::Unit),
         "yield_now" => (Vec::new(), Ty::Unit),
+        "task_park" => (Vec::new(), Ty::Unit),
+        "waker_current_handle" => (Vec::new(), Ty::U64),
+        "waker_retain_handle" => (vec![Ty::U64], Ty::U64),
+        "waker_wake_handle" => (vec![Ty::U64], Ty::Unit),
+        "waker_release_handle" => (vec![Ty::U64], Ty::Unit),
+        "waker_park_count" => (Vec::new(), Ty::I64),
+        "waker_wake_count" => (Vec::new(), Ty::I64),
         "timer_park" => (vec![Ty::U64], Ty::Unit),
         "wait_io" => (vec![Ty::I32, Ty::U64, Ty::I64], Ty::Unit),
         "timer_cancel_task" => (vec![Ty::U64, Ty::U64], Ty::Unit),
@@ -7388,6 +8531,11 @@ fn builtin_signature(name: &str) -> Option<FnSig> {
         }
         "rwlock_generic_unlock" | "rwlock_generic_free" => (vec![Ty::U64], Ty::Unit),
         "process_spawn" => (vec![Ty::String, Ty::String], Ty::U64),
+        "process_spawn_pty" => (vec![Ty::String, Ty::String], Ty::U64),
+        "process_spawn_pty_argv" => (
+            vec![Ty::String, Ty::String, Ty::String, Ty::String],
+            Ty::U64,
+        ),
         "process_spawn_argv" => (
             vec![Ty::String, Ty::String, Ty::String, Ty::String],
             Ty::U64,
@@ -7410,6 +8558,12 @@ fn builtin_signature(name: &str) -> Option<FnSig> {
         "process_exit_code" => (vec![Ty::U64], Ty::I32),
         "process_termination_signal" => (vec![Ty::U64], Ty::I32),
         "process_is_running" => (vec![Ty::U64], Ty::Bool),
+        "process_signal" => (vec![Ty::U64, Ty::I32], Ty::I32),
+        "process_signal_group" => (vec![Ty::U64, Ty::I32], Ty::I32),
+        "process_is_pty" => (vec![Ty::U64], Ty::Bool),
+        "process_set_pty_size" => (vec![Ty::U64, Ty::I32, Ty::I32], Ty::I32),
+        "process_pty_rows" => (vec![Ty::U64], Ty::I32),
+        "process_pty_cols" => (vec![Ty::U64], Ty::I32),
         "unix_listener_new" => (vec![Ty::String], Ty::U64),
         "unix_listener_try_accept" => (vec![Ty::U64], Ty::U64),
         "unix_listener_free" => (vec![Ty::U64], Ty::Unit),

@@ -5207,9 +5207,9 @@ test result: ok. 2 passed
 ```
 
 Limitations: the reactor covers TCP/Unix stream readiness; UDP/files/process
-readiness use their existing polling helpers. The synchronous `timer_sleep_ms`
-form blocks the calling worker; the awaited form parks the task on the timer
-queue (see 4bp). Async `sleep_ns` remains clock-polling. Panic strategy is
+readiness use their existing polling helpers. `timer_sleep_ms` is async-only
+and always parks the task on the timer queue (see 4bp/4bu); synchronous calls
+are rejected. Async `sleep_ns` remains clock-polling. Panic strategy is
 covered in 4bi and the allocator interface in 4bj.
 
 ## 4bi. Panic strategy: unwind and abort
@@ -5650,8 +5650,9 @@ site, only continue after the catch expression. Catch is synchronous only.
   and continues after the call
 ```
 
-The synchronous form (no `.await`) still calls the blocking primitive for FFI
-and coarse-deadline use.
+A bare call is an implicit await; `.await` is accepted but not required.
+Synchronous calls are rejected, and the backend no longer has a blocking
+`timer_sleep_ms` lower path.
 
 ### Evidence
 
@@ -5957,4 +5958,54 @@ test result: ok. 126 passed
 Limitations: the catch body stack still unwinds; the handler resumes execution
 after the catch expression, not at the panic site. Catch bodies cannot use
 `return`/`break`/`continue`/`?`. The panic frame stack holds up to 64 frames.
+
+## 4bu. Async-only `timer_sleep_ms` (implicit await)
+
+`timer_sleep_ms` is now async-only:
+
+- a bare call in an async function counts as an await site and performs the
+  same timer-queue park as `timer_sleep_ms(ms).await`;
+- synchronous functions are rejected with `SAQ1033`;
+- the backend's synchronous `gen_builtin` arm returns an error instead of
+  calling the old blocking primitive.
+
+### Evidence
+
+```text
+$ saq build /tmp/timerbare --optimization debug ...
+build=0
+$ SAQ_WORKERS=1 /tmp/timerbare/app
+run=42
+```
+
+The program spawns a 200 ms bare-timer sleeper and a ticker on a **single
+worker**. The ticker yields once and must see the sleeper's flag clear; if the
+sleep blocked the worker, the ticker could not run until the flag was set and
+the program would return 1.
+
+```text
+$ cargo test -p saqima-codegen-llvm --quiet timer
+running 3 tests
+...
+test result: ok. 3 passed   # awaited, single-worker bare, duration
+
+$ cargo test -p saqima-typeck --quiet rejects_timer_sleep
+running 1 test
+.
+test result: ok. 1 passed   # SAQ1033 in sync fn
+
+$ cargo test -p saqima-typeck --quiet
+running 159 tests
+...
+test result: ok. 159 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+running 127 tests
+...
+test result: ok. 127 passed
+```
+
+Limitations: `timer_sleep_ms` still cannot be used inside a synchronous helper
+called from async code; that helper must be made async or use an explicit
+scheduling boundary.
 

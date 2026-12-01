@@ -247,10 +247,12 @@ supported v0 surface.
   runs. `resume` calls `saq_resume`. Snapshots are stack + `ucontext` (and the
   macOS `mcontext`) copies and are never mutated, so they can be resumed many
   times.
-- `timer_sleep_ms(ms).await` creates a timer with `saq_timer_after_ns`, stores
-  its handle in the await child slot, calls `saq_task_park_timer` and returns
-  `2` (parked). The timer thread wakes the task; the resume branch frees the
-  timer and continues. The non-awaited form remains the blocking primitive.
+- `timer_sleep_ms(ms)` is an implicit async suspension; `.await` is accepted
+  but not required. Codegen counts bare calls as await sites, creates a timer
+  with `saq_timer_after_ns`, stores its handle in the await child slot, calls
+  `saq_task_park_timer` and returns `2` (parked). The timer thread wakes the
+  task; the resume branch frees the timer and continues. Synchronous calls are
+  rejected by the checker, and the backend has no blocking lower path.
 - The runtime C file is compiled by clang and linked with the emitted IR once
   per executable. It is internal, not a stable ABI.
 

@@ -2167,6 +2167,10 @@ entry:
             IrExprKind::Await { expr: inner } => Ok(self
                 .emit_async_await(inner, ctx)?
                 .unwrap_or_else(Value::unit)),
+            IrExprKind::Builtin { name, args } if name == "timer_sleep_ms" => {
+                self.emit_async_timer_sleep_ms(args, ctx)?;
+                Ok(Value::unit())
+            }
             IrExprKind::Scope { block } => self.emit_async_scope(block, ctx),
             IrExprKind::Block(block) => Ok(self
                 .emit_async_block_value(block, ctx)?
@@ -2192,6 +2196,53 @@ entry:
 
     fn async_catch_pop_code(&self) -> String {
         "  call void @saq_panic_pop_frame()\n".repeat(self.async_catch_depth)
+    }
+
+    fn emit_async_timer_sleep_ms(
+        &mut self,
+        args: &[IrExpr],
+        ctx: &mut AsyncCtx,
+    ) -> Result<(), CodegenError> {
+        let site = ctx.next_site + 1;
+        ctx.next_site += 1;
+        let resume = ctx.resume_labels[site - 1].clone();
+        let parked_label = self.new_label();
+        let millis = args
+            .first()
+            .ok_or_else(|| CodegenError::Unsupported("missing sleep duration".into()))?;
+        let millis = self.gen_expr(millis)?;
+        let nanos = self.new_temp();
+        self.out
+            .push_str(&format!("  {nanos} = sext i32 {} to i64\n", millis.operand));
+        let delay = self.new_temp();
+        self.out
+            .push_str(&format!("  {delay} = mul i64 {nanos}, 1000000\n"));
+        let timer = self.new_temp();
+        self.out.push_str(&format!(
+            "  {timer} = call i64 @saq_timer_after_ns(i64 {delay})\n"
+        ));
+        let child_slot = ctx.child_ptrs[site - 1].clone();
+        let timer_ptr = self.new_temp();
+        self.out.push_str(&format!(
+                "  {timer_ptr} = inttoptr i64 {timer} to ptr\n  store ptr {timer_ptr}, ptr {child_slot}\n"
+            ));
+        let parked = self.new_temp();
+        self.out.push_str(&format!(
+            "  {parked} = call i32 @saq_task_park_timer(i64 {timer})\n"
+        ));
+        let did_park = self.new_temp();
+        self.out.push_str(&format!(
+                "  {did_park} = icmp eq i32 {parked}, 1\n  br i1 {did_park}, label %{parked_label}, label %{resume}\n{parked_label}:\n  store i32 {site}, ptr {}\n{}  ret i32 2\n{resume}:\n",
+                ctx.state_field,
+                self.async_catch_pop_code()
+            ));
+        let loaded_ptr = self.new_temp();
+        let loaded_timer = self.new_temp();
+        self.out.push_str(&format!(
+                "  {loaded_ptr} = load ptr, ptr {child_slot}\n  {loaded_timer} = ptrtoint ptr {loaded_ptr} to i64\n  call void @saq_timer_free(i64 {loaded_timer})\n"
+            ));
+        self.terminated = false;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2814,45 +2865,7 @@ entry:
                 return Ok(None);
             }
             if name == "timer_sleep_ms" {
-                let site = ctx.next_site + 1;
-                ctx.next_site += 1;
-                let resume = ctx.resume_labels[site - 1].clone();
-                let parked_label = self.new_label();
-                let millis = args
-                    .first()
-                    .ok_or_else(|| CodegenError::Unsupported("missing sleep duration".into()))?;
-                let millis = self.gen_expr(millis)?;
-                let nanos = self.new_temp();
-                self.out
-                    .push_str(&format!("  {nanos} = sext i32 {} to i64\n", millis.operand));
-                let delay = self.new_temp();
-                self.out
-                    .push_str(&format!("  {delay} = mul i64 {nanos}, 1000000\n"));
-                let timer = self.new_temp();
-                self.out.push_str(&format!(
-                    "  {timer} = call i64 @saq_timer_after_ns(i64 {delay})\n"
-                ));
-                let child_slot = ctx.child_ptrs[site - 1].clone();
-                let timer_ptr = self.new_temp();
-                self.out.push_str(&format!(
-                    "  {timer_ptr} = inttoptr i64 {timer} to ptr\n  store ptr {timer_ptr}, ptr {child_slot}\n"
-                ));
-                let parked = self.new_temp();
-                self.out.push_str(&format!(
-                    "  {parked} = call i32 @saq_task_park_timer(i64 {timer})\n"
-                ));
-                let did_park = self.new_temp();
-                self.out.push_str(&format!(
-                    "  {did_park} = icmp eq i32 {parked}, 1\n  br i1 {did_park}, label %{parked_label}, label %{resume}\n{parked_label}:\n  store i32 {site}, ptr {}\n{}  ret i32 2\n{resume}:\n",
-                    ctx.state_field,
-                    self.async_catch_pop_code()
-                ));
-                let loaded_ptr = self.new_temp();
-                let loaded_timer = self.new_temp();
-                self.out.push_str(&format!(
-                    "  {loaded_ptr} = load ptr, ptr {child_slot}\n  {loaded_timer} = ptrtoint ptr {loaded_ptr} to i64\n  call void @saq_timer_free(i64 {loaded_timer})\n"
-                ));
-                self.terminated = false;
+                self.emit_async_timer_sleep_ms(args, ctx)?;
                 return Ok(None);
             }
             if name == "timer_park" {
@@ -6447,16 +6460,9 @@ entry:
                 ));
                 Ok(Value::unit())
             }
-            "timer_sleep_ms" => {
-                let millis = values
-                    .first()
-                    .ok_or_else(|| CodegenError::Unsupported("missing millis".into()))?;
-                self.out.push_str(&format!(
-                    "  call void @saq_timer_sleep_ms(i32 {})\n",
-                    millis.operand
-                ));
-                Ok(Value::unit())
-            }
+            "timer_sleep_ms" => Err(CodegenError::Unsupported(
+                "`timer_sleep_ms` must be used as a statement in an async function; synchronous calls are rejected".into(),
+            )),
             "tcp_stream_wait_readable" | "tcp_stream_wait_writable" => {
                 let handle = values
                     .first()
@@ -11154,6 +11160,9 @@ fn async_await_expr(expr: &IrExpr, kinds: &mut Vec<bool>) {
         IrExprKind::Await { expr } if !matches!(expr.ty, Ty::Task(_)) => {
             kinds.push(is_yield_inner(expr));
         }
+        IrExprKind::Builtin { name, .. } if name == "timer_sleep_ms" => {
+            kinds.push(true);
+        }
         IrExprKind::Scope { block } | IrExprKind::Block(block) => {
             kinds.extend(async_await_kinds(block));
         }
@@ -11466,8 +11475,42 @@ mod tests {
     }
 
     #[test]
+    fn bare_timer_sleep_does_not_block_a_single_worker() {
+        let source = r#"
+            module demo;
+            async fn sleeper(flag: u64) -> i32 {
+                timer_sleep_ms(200);
+                mutex_i32_set(flag, 1);
+                0
+            }
+            async fn ticker(flag: u64) -> i32 {
+                await yield_now();
+                if mutex_i32_get(flag) == 0 { 1 } else { 0 }
+            }
+            async fn main() -> i32 {
+                let flag = mutex_i32_new(0);
+                let s = spawn(sleeper(flag));
+                let t = spawn(ticker(flag));
+                let early = await t;
+                let _ = await s;
+                if early == 1 && mutex_i32_get(flag) == 1 { 42 } else { 1 }
+            }
+        "#;
+        let program = typed(source);
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("timer-single-worker");
+        compile_to_executable(&program, &options(), &output).unwrap();
+        let result = Command::new(&output)
+            .env("SAQ_WORKERS", "1")
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(42), "{:?}", result.stderr);
+        assert!(result.stderr.is_empty(), "{:?}", result.stderr);
+    }
+
+    #[test]
     fn timer_primitive_waits_for_the_requested_duration() {
-        let program = typed("module demo; fn main() -> i32 { timer_sleep_ms(120); 42 }");
+        let program = typed("module demo; async fn main() -> i32 { timer_sleep_ms(120); 42 }");
         let directory = tempfile::tempdir().unwrap();
         let output = directory.path().join("timer");
         compile_to_executable(&program, &options(), &output).unwrap();

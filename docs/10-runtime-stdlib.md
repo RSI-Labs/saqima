@@ -320,11 +320,12 @@ catch body so frames cannot be skipped.
   a poll(2) reactor and are woken by fd readiness or a channel wake pipe. File
   and child stdio line/byte waits use the same reactor; non-I/O combinator loops
   still poll cooperatively.
-- `timer_sleep_ms(millis)` in a synchronous context is a clamped blocking
-  primitive for coarse deadlines and FFI edges. In an async context,
-  `timer_sleep_ms(millis).await` inserts a timer-queue entry, parks the current
-  task and returns the worker to the executor; the timer thread wakes the task
-  at the deadline.
+- `timer_sleep_ms(millis)` is async-only. A bare call in an async function is
+  an implicit await: it inserts a timer-queue entry, parks the current task and
+  returns the worker to the executor; the timer thread wakes the task at the
+  deadline. `timer_sleep_ms(millis).await` is also accepted. Calls in
+  synchronous functions are rejected with `SAQ1033`; there is no blocking
+  worker path.
 - Wrappers: `TcpStream::wait_readable/wait_writable`,
   `UnixStream::wait_readable/wait_writable`.
 
@@ -411,14 +412,17 @@ suspended inside the scope, the runtime cancels the remaining children and reaps
 them. `Send` checking rejects spawn arguments that would move non-thread-safe
 values across the executor.
 
-User-defined futures use a simplified poll trait: `Poll<T>` is `Ready(T)` or
-`Pending`, and `Future` provides `type Output` plus
-`fn poll(&mut self) -> Poll<Output>`. `value.await` lowers to a cooperative loop
-that polls, yields with `yield_now` while `Pending`, and persists the future and
-result slot across suspension points. `timeout_any_future(future, ms, &mut out)`
-polls an arbitrary user future inline and races it against the timer queue,
-copying the output on completion or returning false on expiry. There is no waker
-or `Pin`, and non-Copy output drop tracking is limited.
+User-defined futures use a poll trait: `Poll<T>` is `Ready(T)` or `Pending`, and
+`Future` provides `type Output` plus
+`fn poll(&mut self, cx: &mut Context) -> Poll<Output>`. `value.await` creates a
+`Context` with a task-retaining `Waker`, polls the future, and parks the task
+with `task_park` while `Pending`; a waker call or timeout wake re-enqueues the
+task with the future/context/result state persisted. The direct async-main
+bridge falls back to yielding when no worker task owns the poll. `Waker` is
+cloneable and releases its task reference on drop. `timeout_any_future(future,
+ms, &mut out)` uses a waker context plus a timer registration, copying the
+output on completion or returning false on expiry. True `Pin` immovability and
+non-Copy output drop tracking are not implemented.
 `await` is also lowered inside `if`/`match` branches and `for` loops over arrays,
 `Vec<T>`, numeric ranges and any type implementing `collections::Iterator`.
 `Iterator` loops lower to repeated `next()` calls and an `Option` match; the

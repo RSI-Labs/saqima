@@ -773,8 +773,8 @@ static void ensure_started(void) {
     const char *override = getenv("SAQ_WORKERS");
     if (override && atoi(override) > 0) {
         hw = atoi(override);
-        if (hw < 2) {
-            hw = 2;
+        if (hw < 1) {
+            hw = 1;
         }
         if (hw > SAQ_MAX_WORKERS) {
             hw = SAQ_MAX_WORKERS;

@@ -275,8 +275,8 @@ async fn fetch(url: String) -> Result<Data> {
 
 let task = spawn(async { process().await });
 
-// Awaited timer sleep parks the task instead of blocking a worker.
-timer_sleep_ms(50).await;
+// Implicit-await timer sleep parks the task instead of blocking a worker.
+timer_sleep_ms(50);
 let value = task.await;
 ```
 
@@ -288,9 +288,10 @@ let value = task.await;
   type implementing `collections::Iterator` (via `next()`/`Option`); `await`
   inside the body is lowered into the async state machine.
 - User-defined futures implement `Future` with
-  `fn poll(&mut self) -> Poll<Output>`; awaiting one polls it and yields while
-  `Pending`. `timeout_any_future(future, ms, &mut out)` races such a future
-  against a timer. The API is cooperative and has no waker or `Pin`.
+  `fn poll(&mut self, cx: &mut Context) -> Poll<Output>`; awaiting one creates a
+  task `Context`/`Waker` and parks until woken. `timeout_any_future(future, ms,
+  &mut out)` races such a future against a timer. True `Pin` immovability is
+  not implemented.
 - `process { ... }` is a structured process scope: children spawned by
   `spawn_process`/`process_spawn` inside the block are terminated and reaped
   when the block exits.

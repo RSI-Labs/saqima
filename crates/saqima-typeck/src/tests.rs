@@ -287,6 +287,20 @@ fn rejects_catch_early_exit_and_async_context() {
 }
 
 #[test]
+fn rejects_timer_sleep_ms_in_sync_functions() {
+    assert_error(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            timer_sleep_ms(1);
+            0
+        }
+        "#,
+        "SAQ1033",
+    );
+}
+
+#[test]
 fn checks_async_catch_with_await() {
     assert_ok(
         r#"
