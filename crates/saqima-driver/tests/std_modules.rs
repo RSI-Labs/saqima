@@ -198,6 +198,65 @@ fn builds_and_runs_std_collections_module() {
 }
 
 #[test]
+fn builds_and_runs_std_generic_vec_module() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../libs/saqima-std/src/collections.sqi");
+    std::fs::copy(library, dir.path().join("collections.sqi")).unwrap();
+    std::fs::write(
+        dir.path().join("main.sqi"),
+        r#"
+        module app.main;
+        import collections;
+
+        fn main() -> i32 {
+            let mut values: Vec<i32> = vec_new();
+            var i = 0;
+            while i < 20 {
+                if !values.push(i * 2) { return 1; }
+                i = i + 1;
+            }
+            let len_ok = values.len() == 20;
+            let get_ok = values.get(0) == 0 && values.get(19) == 38;
+            let set_ok = values.set(5, 99);
+            let set_read = values.get(5) == 99;
+            let popped = values.pop();
+            let pop_ok = popped == 38 && values.len() == 19;
+
+            var sum = 0;
+            for value in &values {
+                sum = sum + value;
+            }
+            let iter_ok = sum == 431;
+
+            values.clear();
+            let clear_ok = values.is_empty();
+            values.free();
+            let live_free = allocator_live_count() == 0;
+
+            if len_ok && get_ok && set_ok && set_read && pop_ok
+                && iter_ok && clear_ok && live_free
+            {
+                42
+            } else {
+                1
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let project = Project::load(dir.path()).unwrap();
+    let output = dir.path().join("app");
+    let mut options = options();
+    options.allocator.mode = AllocatorMode::Tracking;
+    let checked = project.build(&output, &options).unwrap();
+    assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+    let result = Command::new(&output).output().unwrap();
+    assert_eq!(result.status.code(), Some(42));
+    assert!(result.stderr.is_empty(), "{:?}", result.stderr);
+}
+
+#[test]
 fn builds_and_runs_std_io_module() {
     let dir = tempfile::tempdir().unwrap();
     let library =

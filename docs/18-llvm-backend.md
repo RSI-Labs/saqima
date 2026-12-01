@@ -312,6 +312,21 @@ Allocation builtins lower to `saq_alloc`/`saq_dealloc`/`saq_realloc`, with raw
 handles passed as `i64`; arena builtins call the `saq_arena_*` runtime table.
 `ptr_store_i32`/`ptr_load_i32` lower through `inttoptr` to the runtime helpers.
 
+### Generic vectors
+
+`std.collections::Vec<T>` is a `{ u64 }` handle wrapper around the runtime's
+`saq_vec` (element size, length, capacity, byte buffer). Builtins lower as:
+
+- `vec_new()` allocates with the LLVM size of `T` and builds the wrapper struct;
+- `vec_push`/`vec_set` copy the value through a stack slot;
+- `vec_get`/`vec_pop` write into a zero-initialized `T` slot and load it;
+- `for value in &vec` extracts the handle, reads `saq_vec_len`, and loads each
+  element through `saq_vec_get_ptr`.
+
+The runtime uses `saq_alloc`/`saq_realloc`/`saq_dealloc`, so tracking mode
+accounts for the wrapper and backing buffer. Iteration is synchronous; async
+`for` over `Vec<T>` is not lowered yet.
+
 ### Catch lowering
 
 `catch { body } with message { handler }` is lowered inline in the current

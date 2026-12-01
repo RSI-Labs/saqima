@@ -2846,6 +2846,18 @@ impl TypeChecker {
         let iterable = self.check_expr(iter, None);
         let element_ty = match &iterable.ty {
             Ty::Array(element, _) => *element.clone(),
+            Ty::Generic(name, args) if name == "Vec" && args.len() == 1 => args[0].clone(),
+            Ty::Ref { inner, .. } => match inner.as_ref() {
+                Ty::Generic(name, args) if name == "Vec" && args.len() == 1 => args[0].clone(),
+                _ => {
+                    self.error(
+                        "SAQ1004",
+                        format!("cannot iterate over `{}`", iterable.ty.display()),
+                        span,
+                    );
+                    Ty::Error
+                }
+            },
             Ty::Error => Ty::Error,
             other => {
                 self.error(
@@ -3561,6 +3573,9 @@ impl TypeChecker {
                 }
                 if name == "resume" {
                     return self.check_resume(args, span);
+                }
+                if let Some(expr) = self.check_vec_builtin(&name, args, span, expected) {
+                    return expr;
                 }
                 if let Some(signature) = builtin_signature(&name) {
                     return self.check_builtin_call(name, signature, args, span);
@@ -4298,6 +4313,111 @@ impl TypeChecker {
             signature.ret,
             span,
         )
+    }
+
+    fn check_vec_builtin(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+        expected: Option<&Ty>,
+    ) -> Option<TypedExpr> {
+        let arity = match name {
+            "vec_new" => 0,
+            "vec_len" | "vec_capacity" | "vec_pop" | "vec_clear" | "vec_free" => 1,
+            "vec_get" | "vec_push" => 2,
+            "vec_set" => 3,
+            _ => return None,
+        };
+        if args.len() != arity {
+            self.error(
+                "SAQ1005",
+                format!("`{name}` expects {arity} argument(s), found {}", args.len()),
+                span,
+            );
+            return Some(TypedExpr::error(span));
+        }
+        if name == "vec_new" {
+            let ty = match expected {
+                Some(Ty::Generic(type_name, type_args))
+                    if type_name == "Vec" && type_args.len() == 1 =>
+                {
+                    expected.cloned().unwrap_or(Ty::Error)
+                }
+                _ => {
+                    self.error(
+                        "SAQ1032",
+                        "`vec_new` requires a `Vec<T>` type annotation",
+                        span,
+                    );
+                    Ty::Error
+                }
+            };
+            return Some(TypedExpr::new(
+                TypedExprKind::Builtin {
+                    name: name.to_string(),
+                    args: Vec::new(),
+                },
+                ty,
+                span,
+            ));
+        }
+        let handle = self.check_expr(&args[0], Some(&Ty::U64));
+        if !compatible(&Ty::U64, &handle.ty) {
+            self.error(
+                "SAQ1004",
+                format!(
+                    "`{name}` expects a `u64` handle, found `{}`",
+                    handle.ty.display()
+                ),
+                handle.span,
+            );
+        }
+        let mut typed_args = vec![handle];
+        if matches!(name, "vec_get" | "vec_set") {
+            let index = self.check_expr(&args[1], Some(&Ty::I32));
+            if !compatible(&Ty::I32, &index.ty) {
+                self.error(
+                    "SAQ1004",
+                    format!(
+                        "`{name}` expects an i32 index, found `{}`",
+                        index.ty.display()
+                    ),
+                    index.span,
+                );
+            }
+            typed_args.push(index);
+        }
+        if name == "vec_push" {
+            typed_args.push(self.check_expr(&args[1], None));
+        }
+        if name == "vec_set" {
+            typed_args.push(self.check_expr(&args[2], None));
+        }
+        let ty = match name {
+            "vec_len" | "vec_capacity" => Ty::I64,
+            "vec_push" | "vec_set" => Ty::Bool,
+            "vec_get" | "vec_pop" => match expected {
+                Some(ty) => ty.clone(),
+                None => {
+                    self.error(
+                        "SAQ1032",
+                        format!("`{name}` requires a type annotation"),
+                        span,
+                    );
+                    Ty::Error
+                }
+            },
+            _ => Ty::Unit,
+        };
+        Some(TypedExpr::new(
+            TypedExprKind::Builtin {
+                name: name.to_string(),
+                args: typed_args,
+            },
+            ty,
+            span,
+        ))
     }
 
     fn check_resume(&mut self, args: &[Expr], span: Span) -> TypedExpr {

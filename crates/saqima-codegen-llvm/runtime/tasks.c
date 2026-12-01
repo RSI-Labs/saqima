@@ -153,6 +153,122 @@ void *saq_realloc(void *pointer, int64_t size) {
     return replacement;
 }
 
+/* Generic byte-addressed vector used by std.collections::Vec<T>. */
+typedef struct {
+    size_t elem_size;
+    int64_t len;
+    int64_t cap;
+    unsigned char *data;
+} saq_vec;
+
+static int saq_vec_reserve(saq_vec *vector, int64_t needed) {
+    if (needed <= vector->cap) {
+        return 1;
+    }
+    int64_t next = vector->cap == 0 ? 4 : vector->cap * 2;
+    while (next < needed) {
+        next *= 2;
+    }
+    unsigned char *data =
+        (unsigned char *)saq_realloc(vector->data, next * (int64_t)vector->elem_size);
+    if (!data) {
+        return 0;
+    }
+    vector->data = data;
+    vector->cap = next;
+    return 1;
+}
+
+uint64_t saq_vec_new(int64_t elem_size) {
+    if (elem_size <= 0) {
+        return 0;
+    }
+    saq_vec *vector = (saq_vec *)saq_alloc((int64_t)sizeof(saq_vec));
+    if (!vector) {
+        return 0;
+    }
+    vector->elem_size = (size_t)elem_size;
+    return (uint64_t)(uintptr_t)vector;
+}
+
+int32_t saq_vec_push(uint64_t handle, const void *value) {
+    saq_vec *vector = (saq_vec *)(uintptr_t)handle;
+    if (!vector || !value || !saq_vec_reserve(vector, vector->len + 1)) {
+        return 0;
+    }
+    memcpy(vector->data + vector->len * (int64_t)vector->elem_size, value,
+           vector->elem_size);
+    vector->len += 1;
+    return 1;
+}
+
+int32_t saq_vec_get_into(uint64_t handle, int64_t index, void *out) {
+    saq_vec *vector = (saq_vec *)(uintptr_t)handle;
+    if (!vector || !out || index < 0 || index >= vector->len) {
+        return 0;
+    }
+    memcpy(out, vector->data + index * (int64_t)vector->elem_size,
+           vector->elem_size);
+    return 1;
+}
+
+int32_t saq_vec_set(uint64_t handle, int64_t index, const void *value) {
+    saq_vec *vector = (saq_vec *)(uintptr_t)handle;
+    if (!vector || !value || index < 0 || index >= vector->len) {
+        return 0;
+    }
+    memcpy(vector->data + index * (int64_t)vector->elem_size, value,
+           vector->elem_size);
+    return 1;
+}
+
+int32_t saq_vec_pop_into(uint64_t handle, void *out) {
+    saq_vec *vector = (saq_vec *)(uintptr_t)handle;
+    if (!vector || !out || vector->len == 0) {
+        return 0;
+    }
+    vector->len -= 1;
+    memcpy(out, vector->data + vector->len * (int64_t)vector->elem_size,
+           vector->elem_size);
+    return 1;
+}
+
+int64_t saq_vec_len(uint64_t handle) {
+    saq_vec *vector = (saq_vec *)(uintptr_t)handle;
+    return vector ? vector->len : 0;
+}
+
+int64_t saq_vec_capacity(uint64_t handle) {
+    saq_vec *vector = (saq_vec *)(uintptr_t)handle;
+    return vector ? vector->cap : 0;
+}
+
+void saq_vec_clear(uint64_t handle) {
+    saq_vec *vector = (saq_vec *)(uintptr_t)handle;
+    if (vector) {
+        vector->len = 0;
+    }
+}
+
+void *saq_vec_get_ptr(uint64_t handle, int64_t index) {
+    saq_vec *vector = (saq_vec *)(uintptr_t)handle;
+    if (!vector || index < 0 || index >= vector->len) {
+        return NULL;
+    }
+    return vector->data + index * (int64_t)vector->elem_size;
+}
+
+void saq_vec_free(uint64_t handle) {
+    saq_vec *vector = (saq_vec *)(uintptr_t)handle;
+    if (!vector) {
+        return;
+    }
+    if (vector->data) {
+        saq_dealloc(vector->data);
+    }
+    saq_dealloc(vector);
+}
+
 int64_t saq_allocator_live_bytes(void) {
     return (int64_t)atomic_load(&g_alloc_live_bytes);
 }

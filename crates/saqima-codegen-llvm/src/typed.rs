@@ -683,7 +683,17 @@ impl<'a> Emitter<'a> {
              declare void @saq_panic_pop_frame()\n\
              declare ptr @saq_panic_message()\n\
              declare i64 @saq_timer_after_ns(i64)\n\
-             declare void @saq_timer_free(i64)\n",
+             declare void @saq_timer_free(i64)\n\
+             declare i64 @saq_vec_new(i64)\n\
+             declare i32 @saq_vec_push(i64, ptr)\n\
+             declare i32 @saq_vec_get_into(i64, i64, ptr)\n\
+             declare i32 @saq_vec_set(i64, i64, ptr)\n\
+             declare i32 @saq_vec_pop_into(i64, ptr)\n\
+             declare i64 @saq_vec_len(i64)\n\
+             declare i64 @saq_vec_capacity(i64)\n\
+             declare void @saq_vec_clear(i64)\n\
+             declare void @saq_vec_free(i64)\n\
+             declare ptr @saq_vec_get_ptr(i64, i64)\n",
         );
         self.out.push('\n');
 
@@ -3878,9 +3888,21 @@ entry:
         body: &IrBlock,
     ) -> Result<(), CodegenError> {
         let value = self.gen_expr(iter)?;
+        if let Ty::Generic(name, args) = &value.ty {
+            if name == "Vec" && args.len() == 1 {
+                return self.emit_for_vec(&value, &args[0], local, body);
+            }
+        }
+        if let Ty::Ref { inner, .. } = &value.ty {
+            if let Ty::Generic(name, args) = inner.as_ref() {
+                if name == "Vec" && args.len() == 1 {
+                    return self.emit_for_vec(&value, &args[0], local, body);
+                }
+            }
+        }
         let Ty::Array(element, len) = &value.ty else {
             return Err(CodegenError::Unsupported(
-                "`for` over a non-array value".into(),
+                "`for` over a non-array or Vec value".into(),
             ));
         };
         let array_ty = self.llvm_ty(&value.ty)?;
@@ -3946,6 +3968,92 @@ entry:
             .push_str(&format!("  store i64 {next}, ptr {index_slot}\n"));
         self.out.push_str(&format!("  br label %{cond_label}\n"));
 
+        self.out.push_str(&format!("{exit_label}:\n"));
+        self.terminated = false;
+        Ok(())
+    }
+
+    fn emit_for_vec(
+        &mut self,
+        value: &Value,
+        element: &Ty,
+        local: LocalId,
+        body: &IrBlock,
+    ) -> Result<(), CodegenError> {
+        let (struct_ty, struct_slot) = match &value.ty {
+            Ty::Ref { inner, .. } => (self.llvm_ty(inner)?, value.operand.clone()),
+            _ => {
+                let struct_ty = self.llvm_ty(&value.ty)?;
+                let slot = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {slot} = alloca {struct_ty}\n  store {struct_ty} {}, ptr {slot}\n",
+                    value.operand
+                ));
+                (struct_ty, slot)
+            }
+        };
+        let field = self.new_temp();
+        self.out.push_str(&format!(
+            "  {field} = getelementptr inbounds {struct_ty}, ptr {struct_slot}, i32 0, i32 0\n"
+        ));
+        let handle = self.new_temp();
+        self.out
+            .push_str(&format!("  {handle} = load i64, ptr {field}\n"));
+        let len = self.new_temp();
+        self.out
+            .push_str(&format!("  {len} = call i64 @saq_vec_len(i64 {handle})\n"));
+        let index_slot = self.new_temp();
+        self.out.push_str(&format!(
+            "  {index_slot} = alloca i64\n  store i64 0, ptr {index_slot}\n"
+        ));
+        let cond_label = self.new_label();
+        let body_label = self.new_label();
+        let increment_label = self.new_label();
+        let exit_label = self.new_label();
+        self.out.push_str(&format!("  br label %{cond_label}\n"));
+        self.out.push_str(&format!("{cond_label}:\n"));
+        let index = self.new_temp();
+        self.out
+            .push_str(&format!("  {index} = load i64, ptr {index_slot}\n"));
+        let condition = self.new_temp();
+        self.out
+            .push_str(&format!("  {condition} = icmp slt i64 {index}, {len}\n"));
+        self.out.push_str(&format!(
+            "  br i1 {condition}, label %{body_label}, label %{exit_label}\n"
+        ));
+        self.out.push_str(&format!("{body_label}:\n"));
+        let item_ptr = self.new_temp();
+        self.out.push_str(&format!(
+            "  {item_ptr} = call ptr @saq_vec_get_ptr(i64 {handle}, i64 {index})\n"
+        ));
+        let element_ty = self.llvm_ty(element)?;
+        let item = self.new_temp();
+        self.out
+            .push_str(&format!("  {item} = load {element_ty}, ptr {item_ptr}\n"));
+        if let Some((slot, _)) = self.locals.get(&local).cloned() {
+            self.out
+                .push_str(&format!("  store {element_ty} {item}, ptr {slot}\n"));
+        }
+        self.break_targets
+            .push((exit_label.clone(), increment_label.clone()));
+        self.terminated = false;
+        self.emit_block_value(body)?;
+        self.break_targets.pop();
+        if !self.terminated {
+            self.out
+                .push_str(&format!("  br label %{increment_label}\n"));
+        }
+        self.out.push_str(&format!("{increment_label}:\n"));
+        self.terminated = false;
+        let current = self.new_temp();
+        self.out
+            .push_str(&format!("  {current} = load i64, ptr {index_slot}\n"));
+        let next = self.new_temp();
+        self.out
+            .push_str(&format!("  {next} = add i64 {current}, 1\n"));
+        self.out
+            .push_str(&format!("  store i64 {next}, ptr {index_slot}\n"));
+        self.out.push_str(&format!("  br label %{cond_label}\n"));
         self.out.push_str(&format!("{exit_label}:\n"));
         self.terminated = false;
         Ok(())
@@ -4101,7 +4209,7 @@ entry:
                 handler,
                 body,
             } => self.gen_handle(effect, handler, body, &expr.ty),
-            IrExprKind::Builtin { name, args } => self.gen_builtin(name, args),
+            IrExprKind::Builtin { name, args } => self.gen_builtin(name, args, &expr.ty),
             IrExprKind::Binary { op, lhs, rhs } => {
                 let lhs = self.gen_expr(lhs)?;
                 let rhs = self.gen_expr(rhs)?;
@@ -5264,12 +5372,198 @@ entry:
         }
     }
 
-    fn gen_builtin(&mut self, name: &str, args: &[IrExpr]) -> Result<Value, CodegenError> {
+    fn gen_builtin(
+        &mut self,
+        name: &str,
+        args: &[IrExpr],
+        result_ty: &Ty,
+    ) -> Result<Value, CodegenError> {
         let values = args
             .iter()
             .map(|arg| self.gen_expr(arg))
             .collect::<Result<Vec<_>, _>>()?;
         match name {
+            "vec_new" => {
+                let Ty::Generic(type_name, type_args) = result_ty else {
+                    return Err(CodegenError::Unsupported(
+                        "`vec_new` requires a Vec<T> result".into(),
+                    ));
+                };
+                if type_name != "Vec" || type_args.len() != 1 {
+                    return Err(CodegenError::Unsupported(
+                        "`vec_new` requires a Vec<T> result".into(),
+                    ));
+                }
+                let element = &type_args[0];
+                let element_ty = self.llvm_ty(element)?;
+                let size_ptr = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {size_ptr} = getelementptr {element_ty}, ptr null, i32 1\n"
+                ));
+                let size = self.new_temp();
+                self.out
+                    .push_str(&format!("  {size} = ptrtoint ptr {size_ptr} to i64\n"));
+                let handle = self.new_temp();
+                self.out
+                    .push_str(&format!("  {handle} = call i64 @saq_vec_new(i64 {size})\n"));
+                let struct_ty = self.llvm_ty(result_ty)?;
+                let slot = self.new_temp();
+                self.out
+                    .push_str(&format!("  {slot} = alloca {struct_ty}\n"));
+                let field = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {field} = getelementptr inbounds {struct_ty}, ptr {slot}, i32 0, i32 0\n  store i64 {handle}, ptr {field}\n"
+                ));
+                let value = self.new_temp();
+                self.out
+                    .push_str(&format!("  {value} = load {struct_ty}, ptr {slot}\n"));
+                Ok(Value {
+                    operand: value,
+                    ty: result_ty.clone(),
+                })
+            }
+            "vec_push" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing vec handle".into()))?;
+                let value = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing vec value".into()))?;
+                let value_ty = self.llvm_ty(&value.ty)?;
+                let slot = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {slot} = alloca {value_ty}\n  store {value_ty} {}, ptr {slot}\n",
+                    value.operand
+                ));
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_vec_push(i64 {}, ptr {slot})\n",
+                    handle.operand
+                ));
+                let ok = self.new_temp();
+                self.out
+                    .push_str(&format!("  {ok} = icmp ne i32 {status}, 0\n"));
+                Ok(Value {
+                    operand: ok,
+                    ty: Ty::Bool,
+                })
+            }
+            "vec_set" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing vec handle".into()))?;
+                let index = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing vec index".into()))?;
+                let value = values
+                    .get(2)
+                    .ok_or_else(|| CodegenError::Unsupported("missing vec value".into()))?;
+                let index64 = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {index64} = sext i32 {} to i64\n",
+                    index.operand
+                ));
+                let value_ty = self.llvm_ty(&value.ty)?;
+                let slot = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {slot} = alloca {value_ty}\n  store {value_ty} {}, ptr {slot}\n",
+                    value.operand
+                ));
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_vec_set(i64 {}, i64 {index64}, ptr {slot})\n",
+                    handle.operand
+                ));
+                let ok = self.new_temp();
+                self.out
+                    .push_str(&format!("  {ok} = icmp ne i32 {status}, 0\n"));
+                Ok(Value {
+                    operand: ok,
+                    ty: Ty::Bool,
+                })
+            }
+            "vec_get" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing vec handle".into()))?;
+                let index = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing vec index".into()))?;
+                let index64 = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {index64} = sext i32 {} to i64\n",
+                    index.operand
+                ));
+                let llvm_ty = self.llvm_ty(result_ty)?;
+                let slot = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {slot} = alloca {llvm_ty}\n  store {llvm_ty} zeroinitializer, ptr {slot}\n"
+                ));
+                self.out.push_str(&format!(
+                    "  call i32 @saq_vec_get_into(i64 {}, i64 {index64}, ptr {slot})\n",
+                    handle.operand
+                ));
+                let value = self.new_temp();
+                self.out
+                    .push_str(&format!("  {value} = load {llvm_ty}, ptr {slot}\n"));
+                Ok(Value {
+                    operand: value,
+                    ty: result_ty.clone(),
+                })
+            }
+            "vec_pop" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing vec handle".into()))?;
+                let llvm_ty = self.llvm_ty(result_ty)?;
+                let slot = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {slot} = alloca {llvm_ty}\n  store {llvm_ty} zeroinitializer, ptr {slot}\n"
+                ));
+                self.out.push_str(&format!(
+                    "  call i32 @saq_vec_pop_into(i64 {}, ptr {slot})\n",
+                    handle.operand
+                ));
+                let value = self.new_temp();
+                self.out
+                    .push_str(&format!("  {value} = load {llvm_ty}, ptr {slot}\n"));
+                Ok(Value {
+                    operand: value,
+                    ty: result_ty.clone(),
+                })
+            }
+            "vec_len" | "vec_capacity" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing vec handle".into()))?;
+                let symbol = if name == "vec_len" {
+                    "saq_vec_len"
+                } else {
+                    "saq_vec_capacity"
+                };
+                let value = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {value} = call i64 @{symbol}(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::I64,
+                })
+            }
+            "vec_clear" | "vec_free" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing vec handle".into()))?;
+                let symbol = if name == "vec_clear" {
+                    "saq_vec_clear"
+                } else {
+                    "saq_vec_free"
+                };
+                self.out
+                    .push_str(&format!("  call void @{symbol}(i64 {})\n", handle.operand));
+                Ok(Value::unit())
+            }
             "print_i32" | "println_i32" => {
                 let value = values
                     .first()

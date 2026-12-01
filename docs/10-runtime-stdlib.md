@@ -327,9 +327,14 @@ body and `catch` inside async functions so frames cannot be skipped.
   `I32Vec` and `I32Queue` values backed by `alloc`/`realloc`/`dealloc`.
   `I32Vec` doubles its capacity from 4; `I32Queue` compacts or doubles when
   the tail reaches the end. Both expose `len`, `capacity`, `is_empty`,
-  `push`, `pop`, `clear` and an explicit `free`. The Rust surface wraps
-  `Vec<i32>`/`VecDeque<i32>` with the same names. These are i32-specialized;
-  generic `Vec<T>` is still planned.
+  `push`, `pop`, `clear` and an explicit `free`.
+- `collections::Vec<T>` is a generic growable vector backed by the runtime's
+  byte-addressed `saq_vec` (element size stored at creation). It exposes
+  `len`, `capacity`, `is_empty`, `push`, `get`, `set`, `pop`, `clear` and
+  `free`. `for value in &vec` iterates in index order without consuming the
+  vector. The Rust surface provides `Vec<T>` with `IntoIterator` for owned,
+  shared and mutable references. Storage is byte-copy; element destructors and
+  async iteration are not implemented yet.
 - `math`: `crates/saqima-std/src/math.rs` and
   `libs/saqima-std/src/math.sqi` provide `gcd`, `lcm`, `is_prime`, `clamp`
   and `abs`.

@@ -172,3 +172,51 @@ impl I32Queue {
         }
     }
 }
+
+/// A growable vector of arbitrary `T` values (byte-copy storage).
+pub struct Vec<T> {
+    ptr: u64,
+}
+
+impl<T> Vec<T> {
+    pub fn len(&self) -> i32 {
+        vec_len(self.ptr) as i32
+    }
+
+    pub fn capacity(&self) -> i32 {
+        vec_capacity(self.ptr) as i32
+    }
+
+    pub fn is_empty(&self) -> bool {
+        vec_len(self.ptr) == 0
+    }
+
+    /// Append a value. Elements are copied into the backing buffer.
+    pub fn push(&mut self, value: T) -> bool {
+        vec_push(self.ptr, value)
+    }
+
+    /// Read an element. The index must satisfy `0 <= index < len`.
+    pub fn get(&self, index: i32) -> T {
+        vec_get(self.ptr, index)
+    }
+
+    /// Overwrite an element. Returns false for an out-of-range index.
+    pub fn set(&mut self, index: i32, value: T) -> bool {
+        vec_set(self.ptr, index, value)
+    }
+
+    /// Remove and return the last value, or a zeroed value when empty.
+    pub fn pop(&mut self) -> T {
+        vec_pop(self.ptr)
+    }
+
+    pub fn clear(&mut self) {
+        vec_clear(self.ptr);
+    }
+
+    /// Release the backing buffer. The value is consumed.
+    pub fn free(self) {
+        vec_free(self.ptr);
+    }
+}

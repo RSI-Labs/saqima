@@ -5690,3 +5690,72 @@ Limitations: the awaited form requires `.await`; a bare call in async code
 still uses the blocking primitive. Generic containers and iterators remain
 planned.
 
+## 4bq. Generic `Vec<T>` and iteration in `std.collections`
+
+`libs/saqima-std/src/collections.sqi` now includes a monomorphized
+`Vec<T>`:
+
+```text
+Vec<T>:
+  len, capacity, is_empty
+  push(value), get(index), set(index, value), pop()
+  clear, free
+  for value in &vec { ... }   // index-order iteration
+```
+
+The struct is a `{ u64 }` handle wrapper. The runtime `saq_vec` stores
+`elem_size`, `len`, `cap` and a byte buffer; codegen monomorphizes each method
+for the concrete `T`. Runtime functions:
+
+```text
+saq_vec_new(elem_size)
+saq_vec_push / saq_vec_get_into / saq_vec_set / saq_vec_pop_into
+saq_vec_len / saq_vec_capacity / saq_vec_clear / saq_vec_free
+saq_vec_get_ptr
+```
+
+`for` lowering supports arrays and both `Vec<T>` and `&Vec<T>`; vector
+iteration extracts the handle, reads the length and loads elements through
+`saq_vec_get_ptr`. The Rust surface adds `collections::Vec<T>` with
+`IntoIterator` for owned, shared and mutable references.
+
+### Evidence
+
+```text
+$ saq build /tmp/vecproj3 --allocator tracking ...
+build=0
+$ /tmp/vecproj3/app
+run=42
+```
+
+The compiled test pushes 20 `i32`s (growth 4 -> 32), checks `get`/`set`/`pop`,
+iterates `&values` for a sum of 431, clears, frees, and verifies
+`allocator_live_count() == 0`.
+
+```text
+$ cargo test -p saqima-driver --test std_modules --quiet
+running 5 tests
+.....
+test result: ok. 5 passed
+
+$ cargo test -p saqima-std --quiet
+running 12 tests
+............
+test result: ok. 12 passed
+
+$ cargo test -p saqima-typeck --quiet
+running 152 tests
+...
+test result: ok. 152 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+running 123 tests
+...
+test result: ok. 123 passed
+```
+
+Limitations: storage is a byte copy, so element `Drop` glue is not run on
+`clear`/`free`; `get` returns a zeroed `T` for an invalid index; `for` over
+`Vec<T>` is synchronous only; the handle wrapper has no `Drop` impl (call
+`free`).
+
