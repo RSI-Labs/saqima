@@ -217,6 +217,8 @@ pub struct FnDef {
     pub generics: Vec<GenericParam>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub params: Vec<Param>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub variadic: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ret: Option<Type>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

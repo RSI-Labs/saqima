@@ -502,6 +502,9 @@ and FFI trade-offs; this is an open decision.
   or return type must be declared `unsafe`. Saqima function values of the
   matching type can be passed to C; C-returned function pointers can be called
   through the ordinary indirect-call path.
+- Variadic C declarations use `extern "C" fn name(fixed..., ...)`, must be
+  declared `unsafe`, and must not have a body. Extra arguments must be C safe;
+  integer/float default promotions are applied at the call.
 - Capability security: a module cannot silently acquire a capability because
   another module has it.
 

@@ -1113,6 +1113,9 @@ executor_shutdown()  explicit shutdown, returns dropped states
 - FFI callback signatures: `fn(...)` types are C-ABI-safe when all their
   parameter/return types are; any C ABI declaration/definition whose signature
   contains a callback must be `unsafe` (`SAQ1029`).
+- Variadic C declarations must be `unsafe`, body-less and have at least one
+  fixed parameter (`SAQ1029`); calls allow extra C-safe arguments and report
+  non-C-safe varargs with `SAQ1029`. Variadic function values are rejected.
 - Unsafe checking: calls to `unsafe fn`, FFI calls and raw-pointer dereferences
   require an enclosing `unsafe` block (`SAQ1036`); unsafe function bodies are
   implicitly unsafe, and `is_unsafe` is carried through interfaces and

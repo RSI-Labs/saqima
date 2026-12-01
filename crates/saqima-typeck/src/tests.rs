@@ -3292,6 +3292,72 @@ fn checks_c_ffi_export_definition() {
 }
 
 #[test]
+fn checks_variadic_c_ffi() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        #[ffi(C)]
+        unsafe extern "C" fn printf(format: String, ...) -> i32;
+        fn main() -> i32 {
+            let written = unsafe { printf("value=%d\n", 42) };
+            if written > 0 { 0 } else { 1 }
+        }
+        "#,
+    );
+    let signature = &program.ffi_functions["printf"];
+    assert!(signature.variadic);
+    assert_eq!(signature.params.len(), 1);
+}
+
+#[test]
+fn rejects_bad_variadic_c_ffi() {
+    assert_error(
+        r#"
+        module demo;
+        #[ffi(C)]
+        extern "C" fn bad(count: i32, ...) -> i32;
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1029",
+    );
+    assert_error(
+        r#"
+        module demo;
+        #[ffi(C)]
+        pub unsafe extern "C" fn bad(count: i32, ...) -> i32 { count }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1029",
+    );
+    assert_error(
+        r#"
+        module demo;
+        fn bad(count: i32, ...) -> i32 { count }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1014",
+    );
+    assert_error(
+        r#"
+        module demo;
+        #[ffi(C)]
+        unsafe extern "C" fn printf(format: String, ...) -> i32;
+        fn main() -> i32 { let _ = unsafe { printf("x", true) }; 0 }
+        "#,
+        "SAQ1029",
+    );
+    assert_error(
+        r#"
+        module demo;
+        #[ffi(C)]
+        pub unsafe extern "C" fn bad(count: i32, ...) -> i32;
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1029",
+    );
+}
+
+#[test]
 fn checks_c_ffi_callback_signatures() {
     let program = assert_ok(
         r#"

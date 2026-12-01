@@ -142,6 +142,7 @@ pub fn exports_from_program(program: &TypedProgram) -> Externals {
                 generic_bounds: function.generic_bounds.clone(),
                 is_async: function.is_async,
                 is_unsafe: function.is_unsafe,
+                variadic: false,
                 is_public: true,
             },
         );
@@ -172,6 +173,7 @@ pub fn exports_from_program(program: &TypedProgram) -> Externals {
                 generic_bounds: function.generic_bounds.clone(),
                 is_async: function.is_async,
                 is_unsafe: function.is_unsafe,
+                variadic: false,
                 is_public: true,
             },
         );
@@ -304,6 +306,7 @@ impl TypeChecker {
                     generic_bounds: function.generic_bounds.clone(),
                     is_async: function.is_async,
                     is_unsafe: function.is_unsafe,
+                    variadic: false,
                     is_public: true,
                 },
             );
@@ -675,6 +678,7 @@ impl TypeChecker {
                         generic_bounds: generic_bounds(&definition.generics),
                         is_async: method.is_async,
                         is_unsafe: method.is_unsafe,
+                        variadic: false,
                         is_public: true,
                     },
                 );
@@ -723,6 +727,7 @@ impl TypeChecker {
                         generic_bounds: BTreeMap::new(),
                         is_async: method.is_async,
                         is_unsafe: method.is_unsafe,
+                        variadic: false,
                         is_public: true,
                     },
                 );
@@ -1046,6 +1051,7 @@ impl TypeChecker {
                 generic_params: generics,
                 is_async: function.is_async,
                 is_unsafe: function.is_unsafe,
+                variadic: function.variadic,
                 is_public: function.vis == Visibility::Public,
             };
             for (name, bounds) in where_clause_bounds(&function.where_clause) {
@@ -1124,6 +1130,36 @@ impl TypeChecker {
                         function.span,
                     );
                 }
+                if function.variadic {
+                    if function.body.is_some() {
+                        self.error(
+                            "SAQ1029",
+                            "C ABI variadic functions must be declarations without a body",
+                            function.span,
+                        );
+                    }
+                    if !function.is_unsafe {
+                        self.error(
+                            "SAQ1029",
+                            "C ABI variadic functions must be declared `unsafe`",
+                            function.span,
+                        );
+                    }
+                    if function.params.is_empty() {
+                        self.error(
+                            "SAQ1029",
+                            "C ABI variadic functions require at least one fixed parameter",
+                            function.span,
+                        );
+                    }
+                    if function.vis == Visibility::Public {
+                        self.error(
+                            "SAQ1029",
+                            "public variadic C declarations are not supported yet",
+                            function.span,
+                        );
+                    }
+                }
                 if function.body.is_none() {
                     signature.module = "__c".to_string();
                     self.ffi_functions
@@ -1157,6 +1193,13 @@ impl TypeChecker {
                 }
             }
 
+            if function.variadic {
+                self.error(
+                    "SAQ1014",
+                    "variadic parameters require a C ABI declaration".to_string(),
+                    function.span,
+                );
+            }
             if self
                 .functions
                 .insert(function.name.name.clone(), signature)
@@ -1454,6 +1497,7 @@ impl TypeChecker {
                     generic_params: generics,
                     is_async: function.is_async,
                     is_unsafe: function.is_unsafe,
+                    variadic: false,
                     is_public: function.vis == Visibility::Public,
                 };
                 if self
@@ -4309,6 +4353,14 @@ impl TypeChecker {
                 return TypedExpr::new(TypedExprKind::Local(local), ty, path.span);
             }
             if let Some(signature) = self.functions.get(name).cloned() {
+                if signature.variadic {
+                    self.error(
+                        "SAQ1014",
+                        "variadic C functions cannot be used as values".to_string(),
+                        path.span,
+                    );
+                    return TypedExpr::error(path.span);
+                }
                 if signature.generic_params.is_empty() {
                     self.require_unsafe(signature.is_unsafe, path.span);
                     let ty = Ty::Fn {
@@ -5243,7 +5295,19 @@ impl TypeChecker {
         span: Span,
     ) -> TypedExpr {
         self.require_unsafe(signature.is_unsafe, span);
-        if args.len() != signature.params.len() {
+        if signature.variadic {
+            if args.len() < signature.params.len() {
+                self.error(
+                    "SAQ1005",
+                    format!(
+                        "variadic function `{name}` expects at least {} argument(s), found {}",
+                        signature.params.len(),
+                        args.len()
+                    ),
+                    span,
+                );
+            }
+        } else if args.len() != signature.params.len() {
             self.error(
                 "SAQ1005",
                 format!(
@@ -5349,6 +5413,22 @@ impl TypeChecker {
                 }
             }
             final_args.push(arg);
+        }
+
+        if signature.variadic && signature.module == "__c" {
+            for (index, arg) in final_args.iter().enumerate().skip(signature.params.len()) {
+                if !ffi_type_ok(&arg.ty) {
+                    self.error(
+                        "SAQ1029",
+                        format!(
+                            "variadic argument {} has non-C-ABI-safe type `{}`",
+                            index + 1,
+                            arg.ty.display()
+                        ),
+                        arg.span,
+                    );
+                }
+            }
         }
 
         for (param, bounds) in &signature.generic_bounds {
@@ -10387,6 +10467,8 @@ fn ffi_type_ok(ty: &Ty) -> bool {
         | Ty::Isize
         | Ty::F32
         | Ty::F64
+        | Ty::String
+        | Ty::Str
         | Ty::Ptr { .. }
         | Ty::Ref { .. } => true,
         Ty::Fn { params, ret } => params.iter().all(ffi_type_ok) && ffi_return_ok(ret),
@@ -10599,6 +10681,7 @@ fn builtin_signature(name: &str) -> Option<FnSig> {
         generic_bounds: BTreeMap::new(),
         is_async: false,
         is_unsafe: false,
+        variadic: false,
         is_public: true,
     })
 }

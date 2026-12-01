@@ -879,8 +879,21 @@ impl Parser {
 
         self.expect(&TokenKind::LParen)?;
         let mut params = Vec::new();
+        let mut variadic = false;
         if !self.at(&TokenKind::RParen) {
             loop {
+                if (self.at(&TokenKind::DotDot) && self.token_at(1).kind == TokenKind::Dot)
+                    || (self.at(&TokenKind::Dot)
+                        && self.token_at(1).kind == TokenKind::Dot
+                        && self.token_at(2).kind == TokenKind::Dot)
+                {
+                    let dots = if self.at(&TokenKind::DotDot) { 2 } else { 3 };
+                    for _ in 0..dots {
+                        self.bump();
+                    }
+                    variadic = true;
+                    break;
+                }
                 params.push(self.parse_param()?);
                 if !self.eat(&TokenKind::Comma) {
                     break;
@@ -948,6 +961,7 @@ impl Parser {
             is_unsafe,
             generics,
             params,
+            variadic,
             ret,
             effects,
             where_clause,

@@ -715,6 +715,8 @@ pub struct FnSig {
     pub is_async: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_unsafe: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub variadic: bool,
     pub is_public: bool,
 }
 

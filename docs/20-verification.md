@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 880
+total tests: 885
 ```
 
 Coverage includes:
@@ -8956,3 +8956,109 @@ cannot be variadic, carry userdata/context, or use non-C-safe aggregate types;
 C header generation and callback lifetime/storage annotations remain pending.
 A C ABI function with a callback in its signature is conservatively required to
 be `unsafe`, even if it only stores the pointer without calling it.
+
+## 4cz. Variadic C FFI
+
+C ABI declarations can now be variadic:
+
+```sqi
+#[ffi(C)]
+unsafe extern "C" fn printf(format: String, ...) -> i32;
+
+#[ffi(C)]
+unsafe extern "C" fn sum_ints(count: i32, ...) -> i32;
+```
+
+Frontend/type checking:
+
+- `FnDef.variadic` and `FnSig.variadic` carry the `...` marker. The parser
+  recognizes both `...` tokenizations and requires it after the fixed
+  parameters.
+- Variadic declarations must be `unsafe`, body-less and have at least one fixed
+  parameter (`SAQ1029`). Public variadic declarations are rejected pending
+  `.smi` schema support. Variadic parameters on non-C-ABI functions report
+  `SAQ1014`.
+- Calls allow extra arguments beyond the fixed list. Each extra argument must
+  be C ABI safe; non-safe types report
+  `SAQ1029: variadic argument N has non-C-ABI-safe type ...`.
+- Variadic function values are rejected (`SAQ1014`); only direct calls are
+  supported.
+- `String`/`str` are now accepted as C ABI pointer types (`char*`), which makes
+  libc `printf`-style declarations usable; ownership remains with Saqima.
+
+Codegen:
+
+- Declarations are emitted as `declare <ret> @name(fixed..., ...)`.
+- Calls use the explicit varargs function type, e.g.
+  `call i32 (ptr, ...) @printf(ptr @.str.0, i32 42)`, which is required for the
+  platform varargs ABI.
+- Before a variadic call, arguments after the fixed list are promoted:
+  `i8`/`i16` -> `i32` (sign extend), `u8`/`u16` -> `i32` (zero extend),
+  `f32` -> `f64` (fp extend).
+- Runtime-preamble declarations (`printf`, `exit`, `malloc`, `free`) are not
+  redeclared when user FFI declarations refer to them.
+
+### Evidence
+
+```text
+$ saq build /tmp/variadic1 ...
+build=0
+$ /tmp/variadic1/app
+value=42
+run=42
+```
+
+This is a real libc `printf` call with a `String` format and an `i32` vararg;
+the return value is checked by the program.
+
+Custom C variadic functions are exercised by the codegen test:
+
+```c
+int sum_ints(int count, ...);          /* va_arg(ap, int) */
+double sum_doubles(int count, ...);    /* va_arg(ap, double) */
+```
+
+The Saqima side calls `sum_ints` with plain `i32`s and with `u8`/`i8`
+arguments, and `sum_doubles` with `f64` and `f32` arguments; all four paths
+produce 42. The generated IR contains
+`declare i32 @sum_ints(i32, ...)` and the call uses the corresponding
+`call i32 (i32, ...)` type.
+
+Negative diagnostics:
+
+```text
+$ saq check /tmp/variadic-unsafe
+Error[SAQ1029]: C ABI variadic functions must be declared `unsafe`
+
+$ saq check /tmp/variadic-body
+Error[SAQ1029]: C ABI variadic functions must be declarations without a body
+
+$ saq check /tmp/variadic-public
+Error[SAQ1029]: public variadic C declarations are not supported yet
+
+$ saq check /tmp/variadic-extra
+Error[SAQ1029]: variadic argument 2 has non-C-ABI-safe type `bool`
+```
+
+```text
+$ cargo test -p saqima-typeck --quiet variadic_c_ffi
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet variadic
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-format --quiet variadic
+running 1 test
+.
+test result: ok. 1 passed
+```
+
+Limitations: variadic declarations cannot be exported through `.smi` yet
+(public declarations are rejected), cannot have bodies, and require at least one
+fixed parameter. Extra arguments are only checked for C ABI safety, not against
+a format string or other callee-specific schema. Aggregate varargs, `bool`/`char`
+varargs, variadic callback signatures and C header parsing remain unsupported.

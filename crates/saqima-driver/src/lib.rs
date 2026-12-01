@@ -1074,6 +1074,7 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                     generic_bounds,
                     generic_params,
                     is_async: *is_async,
+                    variadic: false,
                     is_public: true,
                 };
                 if externals
@@ -1282,6 +1283,7 @@ fn parse_interface_signature(
             generic_bounds,
             is_async,
             is_unsafe,
+            variadic: false,
             is_public: true,
         },
     ))

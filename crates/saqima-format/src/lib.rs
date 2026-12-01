@@ -463,14 +463,18 @@ impl Formatter {
             function.name.name,
             format_generics(&function.generics)
         );
-        out.push_str(
-            &function
-                .params
-                .iter()
-                .map(|param| self.format_param(param))
-                .collect::<Vec<_>>()
-                .join(", "),
-        );
+        let params = function
+            .params
+            .iter()
+            .map(|param| self.format_param(param))
+            .collect::<Vec<_>>();
+        out.push_str(&params.join(", "));
+        if function.variadic {
+            if !params.is_empty() {
+                out.push_str(", ");
+            }
+            out.push_str("...");
+        }
         out.push(')');
         if let Some(ret) = &function.ret {
             let _ = write!(out, " -> {}", self.format_type(ret));
@@ -1346,6 +1350,14 @@ mod tests {
             canonical(source),
             "module demo;\n\nstruct Point {\n pub x: i32,\n pub y: i32,\n}\n\nfn main() -> i32 {\n let p = Point { x: 40, y: 2 };\n p.x + p.y\n}\n"
         );
+    }
+
+    #[test]
+    fn formats_variadic_functions() {
+        let source = "module demo;\n#[ffi(C)]\nunsafe extern \"C\" fn printf(format: String, ...) -> i32;\nfn main() -> i32 { 0 }\n";
+        let expected = "module demo;\n\n#[ffi(C)]\nunsafe extern \"C\" fn printf(format: String, ...) -> i32;\n\nfn main() -> i32 {\n 0\n}\n";
+        assert_eq!(canonical(source), expected);
+        assert_eq!(canonical(expected), expected);
     }
 
     #[test]

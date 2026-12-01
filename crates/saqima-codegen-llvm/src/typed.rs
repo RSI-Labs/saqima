@@ -788,7 +788,10 @@ impl<'a> Emitter<'a> {
         for (name, signature) in &self.program.ffi_functions {
             // These symbols are declared by the runtime preamble above; a
             // second textual declaration is an LLVM redefinition error.
-            if matches!(name.as_str(), "saq_timer_after_ns" | "saq_timer_free") {
+            if matches!(
+                name.as_str(),
+                "printf" | "exit" | "malloc" | "free" | "saq_timer_after_ns" | "saq_timer_free"
+            ) {
                 continue;
             }
             let params = signature
@@ -797,6 +800,11 @@ impl<'a> Emitter<'a> {
                 .map(ffi_llvm_ty)
                 .collect::<Result<Vec<_>, _>>()?
                 .join(", ");
+            let params = if signature.variadic {
+                format!("{params}, ...")
+            } else {
+                params
+            };
             let ret = if signature.ret == Ty::Unit {
                 "void".to_string()
             } else {
@@ -5396,27 +5404,48 @@ done:
                 {
                     return self.gen_block_on_async(&base_module, &base_name, args, &ret_ty);
                 }
-                let values = args
+                let mut values = args
                     .iter()
                     .map(|arg| self.gen_expr(arg))
                     .collect::<Result<Vec<_>, _>>()?;
+                let variadic_signature = self
+                    .program
+                    .ffi_functions
+                    .get(function)
+                    .filter(|signature| signature.variadic)
+                    .cloned();
+                if let Some(signature) = &variadic_signature {
+                    for value in values.iter_mut().skip(signature.params.len()) {
+                        *value = self.promote_vararg(value)?;
+                    }
+                }
                 let operands = values
                     .iter()
                     .map(|value| self.typed_operand(value))
                     .collect::<Result<Vec<_>, _>>()?
                     .join(", ");
-                let ret = self.llvm_ret_ty(&expr.ty)?;
+                let call_ret = self.llvm_ret_ty(&expr.ty)?;
+                let call_ty = if let Some(signature) = &variadic_signature {
+                    let fixed = signature
+                        .params
+                        .iter()
+                        .map(ffi_llvm_ty)
+                        .collect::<Result<Vec<_>, _>>()?
+                        .join(", ");
+                    format!("{call_ret} ({fixed}, ...)")
+                } else {
+                    call_ret
+                };
                 let symbol = symbol(module, function);
                 if expr.ty == Ty::Unit {
                     self.out
-                        .push_str(&format!("  call void @{symbol}({operands})\n"));
+                        .push_str(&format!("  call {call_ty} @{symbol}({operands})\n"));
                     Ok(Value::unit())
                 } else {
                     let temp = self.new_temp();
-                    let ret_ty = self.llvm_ty(&expr.ty)?;
-                    self.out
-                        .push_str(&format!("  {temp} = call {ret_ty} @{symbol}({operands})\n"));
-                    let _ = ret;
+                    self.out.push_str(&format!(
+                        "  {temp} = call {call_ty} @{symbol}({operands})\n"
+                    ));
                     Ok(Value {
                         operand: temp,
                         ty: expr.ty.clone(),
@@ -10830,6 +10859,23 @@ done:
         }
     }
 
+    fn promote_vararg(&mut self, value: &Value) -> Result<Value, CodegenError> {
+        let (instruction, ty) = match value.ty {
+            Ty::I8 | Ty::I16 => ("sext", Ty::I32),
+            Ty::U8 | Ty::U16 => ("zext", Ty::I32),
+            Ty::F32 => ("fpext", Ty::F64),
+            _ => return Ok(value.clone()),
+        };
+        let source = self.llvm_ty(&value.ty)?;
+        let target = self.llvm_ty(&ty)?;
+        let temp = self.new_temp();
+        self.out.push_str(&format!(
+            "  {temp} = {instruction} {source} {} to {target}\n",
+            value.operand
+        ));
+        Ok(Value { operand: temp, ty })
+    }
+
     fn typed_operand(&self, value: &Value) -> Result<String, CodegenError> {
         Ok(format!("{} {}", self.llvm_ty(&value.ty)?, value.operand))
     }
@@ -11910,6 +11956,7 @@ fn signature_from_typed(function: &IrFunction) -> saqima_typeck::FnSig {
         generic_bounds: function.generic_bounds.clone(),
         is_async: function.is_async,
         is_unsafe: function.is_unsafe,
+        variadic: false,
         is_public: function.is_public,
     }
 }
@@ -12982,7 +13029,9 @@ fn ffi_llvm_ty(ty: &Ty) -> Result<String, CodegenError> {
         Ty::I64 | Ty::U64 | Ty::Usize | Ty::Isize => Ok("i64".to_string()),
         Ty::F32 => Ok("float".to_string()),
         Ty::F64 => Ok("double".to_string()),
-        Ty::Ptr { .. } | Ty::Ref { .. } | Ty::Fn { .. } => Ok("ptr".to_string()),
+        Ty::String | Ty::Str | Ty::Ptr { .. } | Ty::Ref { .. } | Ty::Fn { .. } => {
+            Ok("ptr".to_string())
+        }
         other => Err(CodegenError::Unsupported(format!(
             "type `{}` is not C ABI safe",
             other.display()
@@ -13687,6 +13736,7 @@ fn main() -> i32 {
                     generic_bounds: BTreeMap::new(),
                     is_async: false,
                     is_unsafe: false,
+                    variadic: false,
                     is_public: true,
                 },
             );
@@ -16228,6 +16278,89 @@ fn main() -> i32 {
         let result = Command::new(&output).output().expect("run");
         assert_eq!(result.status.code(), Some(42));
         assert_eq!(String::from_utf8_lossy(&result.stdout), "42\n");
+    }
+
+    #[test]
+    fn compiles_variadic_printf_ffi() {
+        let source = r#"
+            module demo;
+            #[ffi(C)]
+            unsafe extern "C" fn printf(format: String, ...) -> i32;
+            fn main() -> i32 {
+                let written = unsafe { printf("value=%d\n", 42) };
+                if written == 9 { 42 } else { 1 }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
+        assert_eq!(stdout, "value=42\n");
+    }
+
+    #[test]
+    fn compiles_variadic_c_ffi_with_promotions() {
+        let source = r#"
+            module demo;
+            #[ffi(C)]
+            unsafe extern "C" fn sum_ints(count: i32, ...) -> i32;
+            #[ffi(C)]
+            unsafe extern "C" fn sum_doubles(count: i32, ...) -> f64;
+            fn main() -> i32 {
+                let a = unsafe { sum_ints(3, 10, 20, 12) };
+                let b = unsafe { sum_ints(2, 40 as u8, 2 as i8) };
+                let c = unsafe { sum_doubles(2, 40.0, 2.0) };
+                let d = unsafe { sum_doubles(2, 40.0 as f32, 2.0) };
+                if a == 42 && b == 42 && c == 42.0 && d == 42.0 { 42 } else { 1 }
+            }
+        "#;
+        let program = typed(source);
+        let ir = crate::emit_llvm_ir(&program, &options()).expect("emit ir");
+        assert!(ir.contains("declare i32 @sum_ints(i32, ...)"));
+        assert!(ir.contains("declare double @sum_doubles(i32, ...)"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let ir_object = dir.path().join("module.o");
+        compile_ir_text_to_object(&ir, &options(), &ir_object).expect("compile module");
+        let c_path = dir.path().join("variadic.c");
+        std::fs::write(
+            &c_path,
+            r#"
+            #include <stdarg.h>
+            int sum_ints(int count, ...) {
+                va_list args;
+                va_start(args, count);
+                int total = 0;
+                for (int i = 0; i < count; i++) { total += va_arg(args, int); }
+                va_end(args);
+                return total;
+            }
+            double sum_doubles(int count, ...) {
+                va_list args;
+                va_start(args, count);
+                double total = 0;
+                for (int i = 0; i < count; i++) { total += va_arg(args, double); }
+                va_end(args);
+                return total;
+            }
+            "#,
+        )
+        .unwrap();
+        let c_object = dir.path().join("variadic.o");
+        let compiled = Command::new(clang_binary())
+            .arg("-c")
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&c_object)
+            .output()
+            .expect("compile c variadics");
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let output = dir.path().join("program");
+        link_object_files(&[ir_object, c_object], &output, &options()).expect("link");
+        let result = Command::new(&output).output().expect("run");
+        assert_eq!(result.status.code(), Some(42));
     }
 
     #[test]

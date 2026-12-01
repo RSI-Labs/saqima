@@ -377,9 +377,11 @@ ABI and type surface before codegen:
 - only `C` is accepted (`SAQ1029` for other ABIs);
 - no generics, async, effects, `self` or mutable parameters;
 - parameters and return values must be C ABI safe: 8/16/32/64-bit integers,
-  `usize`/`isize`, `f32`/`f64`, raw pointers and references;
-- `bool`, `char`, `String`, arrays, structs, enums and 128-bit integers are
-  rejected (`SAQ1029`).
+  `usize`/`isize`, `f32`/`f64`, raw pointers, references, `String`/`str`
+  (passed as C `char*`, ownership remains with Saqima), `fn(...)` callbacks and
+  `()`;
+- `bool`, `char`, arrays, structs, enums and 128-bit integers are rejected
+  (`SAQ1029`).
 
 For declarations, codegen emits `declare <ret> @name(<params>)` and calls the
 raw unmangled C symbol. The system linker (through clang) resolves libc and
@@ -413,9 +415,23 @@ C-returned function pointer can be called through an indirect call. The type
 system does not track callback provenance, so invoking a C-returned pointer is
 not automatically an unsafe operation.
 
-Not implemented yet: C header generation/parsing, variadics, custom `--link`
-libraries, ownership/safety contracts for exported definitions and a stable
-plugin ABI.
+Variadic C declarations use `...` after at least one fixed parameter:
+
+```rust
+#[ffi(C)]
+unsafe extern "C" fn printf(format: String, ...) -> i32;
+```
+
+They must be `unsafe` (`SAQ1029`) and must be declarations without a body.
+Public variadic declarations are not exported through `.smi` yet. Extra
+arguments may use the same C-safe types; codegen promotes `i8`/`i16` to `i32`,
+`u8`/`u16` to `i32`, and `f32` to `f64` before the call, and emits an LLVM call
+with the explicit varargs function type (for example `call i32 (ptr, ...)
+@printf(...)`). Other varargs are passed according to their Saqima type.
+
+Not implemented yet: C header generation/parsing, custom `--link` libraries,
+ownership/safety contracts for exported definitions, public variadic `.smi`
+declarations and a stable plugin ABI.
 
 ## Compatibility and versioning
 

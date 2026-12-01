@@ -333,6 +333,10 @@ supported v0 surface.
   function value passed to C is the address of its internal function (or an
   async/value wrapper); C-returned pointers flow through the ordinary
   `IndirectCall` lowering.
+- Variadic C declarations emit `declare <ret> @name(fixed..., ...)`; calls use
+  the explicit `(fixed..., ...)` function type. `i8`/`i16` are sign-extended to
+  `i32`, `u8`/`u16` zero-extended to `i32`, and `f32` extended to `f64` for the
+  variable arguments.
 - Unsafe blocks and `unsafe fn` have no runtime representation; they are
   enforced entirely by the type checker and lowered as ordinary blocks.
 - `Box<T>` lowers to `ptr`. `box_new` allocates `sizeof(T)`, stores the value
