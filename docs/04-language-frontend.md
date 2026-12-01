@@ -369,7 +369,11 @@ object and resumes. `await` on another async call creates and polls the child;
 
 A synchronous call to an async function uses an inline blocking bridge
 (create → poll loop → result → destroy). This is the v0 executor; task queues
-and multi-threaded schedulers are later work.
+and multi-threaded schedulers are later work. Async function values use the
+same bridge: a `fn(params) -> R` value points at a generated wrapper that runs
+the concrete async state machine to completion and returns `R`. Generic async
+functions are monomorphized before the wrapper is emitted; calling such a value
+blocks rather than returning `Task<R>`.
 
 ### Cancellation
 

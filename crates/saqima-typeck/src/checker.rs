@@ -4857,13 +4857,6 @@ impl TypeChecker {
         expected: Option<&Ty>,
     ) -> TypedExpr {
         let span = path.span;
-        if signature.is_async {
-            self.error(
-                "SAQ1014",
-                "async function values are not supported yet".to_string(),
-                span,
-            );
-        }
         if signature.module != self.module_name
             && !self.externals.generic_functions.contains_key(name)
         {

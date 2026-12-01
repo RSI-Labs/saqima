@@ -588,6 +588,7 @@ struct Emitter<'a> {
     current_ret: Option<Ty>,
     terminated: bool,
     deferred_functions: Vec<String>,
+    async_value_wrappers: BTreeMap<String, String>,
     next_continuation: usize,
     debug_metadata: Vec<String>,
     next_metadata: usize,
@@ -641,6 +642,7 @@ impl<'a> Emitter<'a> {
             current_ret: None,
             terminated: false,
             deferred_functions: Vec::new(),
+            async_value_wrappers: BTreeMap::new(),
             next_continuation: 0,
             debug_metadata: Vec::new(),
             next_metadata: 0,
@@ -3564,6 +3566,86 @@ entry:
         Ok(result.unwrap_or_else(Value::unit))
     }
 
+    fn async_value_wrapper(
+        &mut self,
+        module: &str,
+        name: &str,
+        ty: &Ty,
+    ) -> Result<String, CodegenError> {
+        let key = format!("{module}::{name}");
+        if let Some(wrapper) = self.async_value_wrappers.get(&key) {
+            return Ok(wrapper.clone());
+        }
+        let (params, ret) = match ty {
+            Ty::Fn { params, ret } => (params.clone(), (**ret).clone()),
+            other => {
+                return Err(CodegenError::Unsupported(format!(
+                    "async function value has non-function type `{}`",
+                    other.display()
+                )))
+            }
+        };
+        let wrapper = format!("__saq_async_value_{}", sanitize(&key));
+        self.async_value_wrappers
+            .insert(key.clone(), wrapper.clone());
+        let base = symbol(module, name);
+        let param_sig = params
+            .iter()
+            .enumerate()
+            .map(|(index, param)| Ok(format!("{} %arg{index}", self.llvm_ty(param)?)))
+            .collect::<Result<Vec<_>, CodegenError>>()?
+            .join(", ");
+        let args = params
+            .iter()
+            .enumerate()
+            .map(|(index, param)| Ok(format!("{} %arg{index}", self.llvm_ty(param)?)))
+            .collect::<Result<Vec<_>, CodegenError>>()?
+            .join(", ");
+        let ret_llvm = self.llvm_ret_ty(&ret)?;
+        let ret_ty = self.llvm_ty(&ret)?;
+        let mut body = String::new();
+        body.push_str(&format!(
+            "define {ret_llvm} @{wrapper}({param_sig}) {{
+entry:
+  %task = call ptr @{base}_create({args})
+  br label %poll
+poll:
+  %status = call i32 @{base}_poll(ptr %task)
+  %ready = icmp eq i32 %status, 1
+  br i1 %ready, label %done, label %poll
+done:
+"
+        ));
+        let returns_value = !matches!(ret, Ty::Unit | Ty::Never);
+        if returns_value {
+            body.push_str(&format!(
+                "  %value = call {ret_ty} @{base}_result(ptr %task)
+"
+            ));
+        }
+        body.push_str(&format!(
+            "  call void @{base}_destroy(ptr %task)
+"
+        ));
+        if returns_value {
+            body.push_str(&format!(
+                "  ret {ret_ty} %value
+}}
+
+"
+            ));
+        } else {
+            body.push_str(
+                "  ret void
+}
+
+",
+            );
+        }
+        self.deferred_functions.push(body);
+        Ok(wrapper)
+    }
+
     fn gen_block_on_async(
         &mut self,
         module: &str,
@@ -5001,25 +5083,40 @@ entry:
                 "generic function value was not monomorphized".into(),
             )),
             IrExprKind::Function(name) => {
-                let (module, ty) = if let Some(definition) = self.resolved.get(name) {
+                let (module, ty, is_async) = if let Some(definition) = self.resolved.get(name) {
                     if !definition.generic_params.is_empty() {
                         return Err(CodegenError::Unsupported(
                             "generic function values are not supported".into(),
                         ));
                     }
-                    (definition.module.clone(), expr.ty.clone())
+                    (
+                        definition.module.clone(),
+                        expr.ty.clone(),
+                        definition.is_async,
+                    )
                 } else if let Some(signature) = self.program.externals.get(name) {
-                    if signature.is_async || !signature.generic_params.is_empty() {
+                    if !signature.generic_params.is_empty() {
                         return Err(CodegenError::Unsupported(
-                            "async or generic function values are not supported".into(),
+                            "generic function values are not supported".into(),
                         ));
                     }
-                    (signature.module.clone(), expr.ty.clone())
+                    (
+                        signature.module.clone(),
+                        expr.ty.clone(),
+                        signature.is_async,
+                    )
                 } else {
                     return Err(CodegenError::Unsupported(format!(
                         "unknown function value `{name}`"
                     )));
                 };
+                if is_async {
+                    let wrapper = self.async_value_wrapper(&module, name, &ty)?;
+                    return Ok(Value {
+                        operand: format!("@{wrapper}"),
+                        ty,
+                    });
+                }
                 Ok(Value {
                     operand: format!("@{}", symbol(&module, name)),
                     ty,
@@ -14669,6 +14766,38 @@ fn main() -> i32 {
                 let value = unwrap(Wrapper::Value { inner: 40, tag: 2 });
                 let none = unwrap(Wrapper::Empty);
                 if circle == 12 && rect == 42 && empty == 0 && value == 40 && none == -1 {
+                    42
+                } else {
+                    1
+                }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn compiles_async_generic_function_values() {
+        let source = r#"
+            module demo;
+            async fn id<T>(value: T) -> T {
+                await yield_now();
+                value
+            }
+            async fn plain(value: i32) -> i32 {
+                await yield_now();
+                value * 2
+            }
+            fn main() -> i32 {
+                let f: fn(i32) -> i32 = id;
+                let g: fn(i64) -> i64 = id;
+                let h = id::<u8>;
+                let p: fn(i32) -> i32 = plain;
+                let a = f(40);
+                let b = g(42 as i64);
+                let c = h(7 as u8);
+                let d = p(21);
+                if a == 40 && b == 42 as i64 && c == 7 as u8 && d == 42 {
                     42
                 } else {
                     1

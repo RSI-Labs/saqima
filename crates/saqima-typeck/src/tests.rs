@@ -1111,6 +1111,28 @@ fn checks_generic_function_values() {
 }
 
 #[test]
+fn checks_async_generic_function_values() {
+    assert_ok(
+        r#"
+        module demo;
+        async fn id<T>(value: T) -> T {
+            await yield_now();
+            value
+        }
+        async fn main() -> i32 {
+            let f: fn(i32) -> i32 = id;
+            let g: fn(i64) -> i64 = id;
+            let h = id::<u8>;
+            let a = f(41);
+            let b = g(42 as i64);
+            let c = h(7 as u8);
+            if a == 41 && b == 42 as i64 && c == 7 as u8 { 0 } else { 1 }
+        }
+        "#,
+    );
+}
+
+#[test]
 fn rejects_bad_generic_function_values() {
     assert_error(
         r#"
@@ -1127,14 +1149,6 @@ fn rejects_bad_generic_function_values() {
         fn main() -> i32 { let f: fn(i32) -> i64 = id; 0 }
         "#,
         "SAQ1004",
-    );
-    assert_error(
-        r#"
-        module demo;
-        async fn id<T>(value: T) -> T { value }
-        fn main() -> i32 { let f: fn(i32) -> i32 = id; 0 }
-        "#,
-        "SAQ1014",
     );
     assert_error(
         r#"

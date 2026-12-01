@@ -128,7 +128,9 @@ Plain function pointers are supported end to end:
 Generic function values are monomorphized at their use site: the expected
 `fn(...)` type fixes the type arguments, the resolver queues a concrete body,
 and the value is the address of that local specialization. Async function
-values are still rejected because they need a state-machine wrapper.
+values point at a generated `__saq_async_value_*` wrapper around the concrete
+`_create/_poll/_result/_destroy` pair; the wrapper uses the existing blocking
+bridge, so an indirect call returns the declared result type.
 
 Closures lower to a private record plus a private function. For
 `|x: i32| -> i32 { x + base }` capturing `base: i32`:

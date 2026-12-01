@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 829
+total tests: 832
 ```
 
 Coverage includes:
@@ -7419,7 +7419,7 @@ Frontend:
   - resolves explicit turbofish arguments (`id::<i64>`); the parser now accepts
     `::<...>` in paths.
 - Missing expectations, arity/type mismatches and still-generic type arguments
-  are `SAQ1004`; async generic function values are `SAQ1014`.
+  are `SAQ1004`. Async generic values are covered in 4cn.
 - Generic bounds are checked for the inferred concrete arguments and effects
   are recorded at value creation.
 
@@ -7477,8 +7477,8 @@ $ saq check /tmp/genfn-mismatch
 Error[SAQ1004]: generic function `id` has type `fn(i32) -> i32`, not
                 `fn(i32) -> i64`
 
-$ saq check /tmp/genfn-asynclocal
-Error[SAQ1014]: async function values are not supported yet
+Async generic values were later implemented in 4cn; the earlier rejection was
+removed.
 
 $ saq check /tmp/genfn-genericouter
 Error[SAQ1004]: generic function `id` needs concrete type arguments; generic
@@ -7513,10 +7513,9 @@ test result: ok. 151 passed
 ```
 
 Limitations: explicit type arguments must use the `::<...>` turbofish form;
-`id<T>` is still parsed as a comparison. Async generic function values still
-need a state-machine wrapper, and generic function values that still contain
-type parameters are rejected. Effects are recorded where the value is created,
-not where the indirect call happens.
+`id<T>` is still parsed as a comparison. Generic function values that still
+contain type parameters are rejected. Effects are recorded where the value is
+created, not where the indirect call happens. Async values are covered in 4cn.
 
 ## 4cm. Path-sensitive, scope-complete synchronous drop glue
 
@@ -7628,3 +7627,124 @@ tracked per function (the async drop mask has the same limit); `box_get`
 aliases are still excluded from ownership; and dropping a field moved out of a
 still-owned aggregate is not modeled separately. Async functions retain their
 existing task-state drop-bit machinery.
+
+## 4cn. Async generic function values
+
+An async function value has a different ABI from a plain function: the concrete
+body is a `_create`/`_poll`/`_result`/`_destroy` state machine. The value is now
+exposed through a generated wrapper:
+
+```sqi
+async fn id<T>(value: T) -> T {
+    await yield_now();
+    value
+}
+
+fn main() -> i32 {
+    let f: fn(i32) -> i32 = id;   // generic async value
+    f(42)                          // blocking bridge -> 42
+}
+```
+
+Type checking:
+
+- `check_generic_function_value` no longer rejects `signature.is_async`.
+- The value type stays `fn(params) -> R` (where `R` is the async function's
+  result type), inferred from the expected `fn(...)` type or `id::<T>`.
+- Existing generic-value errors still apply: missing expectation, arity/type
+  mismatch, unresolved type parameters, and generic values with still-generic
+  type arguments.
+
+Codegen:
+
+- The generic body is monomorphized first via `FunctionResolver::specialize`,
+  so the concrete async function has its own task state machine.
+- `gen_expr Function` detects an async definition (local, imported or a
+  specialization) and emits/caches a wrapper
+  `__saq_async_value_<module>__<fn>`:
+  ```text
+  define R @wrapper(params) {
+    %task = call ptr @f_create(params)
+    poll until @f_poll(%task) == 1
+    %value = call R @f_result(%task)   ; omitted for ()
+    call void @f_destroy(%task)
+    ret R %value
+  }
+  ```
+- The wrapper is emitted after the state-machine functions and is a normal
+  function pointer for struct fields, call arguments, return values and
+  indirect calls. Imported async generic functions specialize their body into
+  the importer and get the same wrapper.
+
+### Evidence
+
+```text
+$ saq build /tmp/agenfn1 ...
+build=0
+$ /tmp/agenfn1/app
+run=42
+```
+
+`i32`, `i64` and `id::<u8>` instantiations of one async generic function.
+
+```text
+$ saq build /tmp/agenfn2 ...
+build=0
+$ /tmp/agenfn2/app
+run=42          # async main calling an async generic value
+
+$ saq build /tmp/agenfn3 ...
+build=0
+$ /tmp/agenfn3/app
+run=42          # async generic value returned from a function
+
+$ saq build /tmp/agenfn-import ...
+build=0
+$ /tmp/agenfn-import/app
+run=42          # imported async generic value
+
+$ saq build /tmp/agenfn-plain ...
+build=0
+$ /tmp/agenfn-plain/app
+run=42          # non-generic async value uses the same wrapper
+
+$ saq build /tmp/agenfn-unit ...
+build=0
+$ /tmp/agenfn-unit/app
+done
+run=42          # unit-returning async value
+```
+
+```text
+$ cargo test -p saqima-codegen-llvm --quiet async_generic_function
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-typeck --quiet async_generic_function
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-driver --test generic_function_values --quiet
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-typeck --quiet
+running 186 tests
+...
+test result: ok. 186 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+running 154 tests
+...
+test result: ok. 154 passed
+```
+
+Limitations: an indirect async function-value call runs the blocking
+`create → poll → result → destroy` bridge and returns `R`; it does not return
+`Task<R>` and does not yield to the caller's executor. The wrapper follows the
+v0 sync-call bridge, so it is useful for adapting async functions to
+callbacks/adapters but cannot be awaited as a task value. Async generic values
+inside generic functions still require concrete type arguments.

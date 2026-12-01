@@ -58,3 +58,39 @@ fn builds_and_runs_imported_generic_function_values() {
     let second = Command::new(&output).output().unwrap();
     assert_eq!(second.status.code(), Some(42));
 }
+
+#[test]
+fn builds_and_runs_imported_async_generic_function_values() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("lib.sqi"),
+        r#"
+        module lib;
+        pub async fn id<T>(value: T) -> T {
+            await yield_now();
+            value
+        }
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("main.sqi"),
+        r#"
+        module app.main;
+        import lib;
+
+        fn main() -> i32 {
+            let f: fn(i32) -> i32 = id;
+            f(42)
+        }
+        "#,
+    )
+    .unwrap();
+    let project = Project::load(dir.path()).unwrap();
+    let output = dir.path().join("app");
+    let checked = project.build(&output, &options()).unwrap();
+    assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+    let result = Command::new(&output).output().unwrap();
+    assert_eq!(result.status.code(), Some(42));
+    assert!(result.stderr.is_empty(), "{:?}", result.stderr);
+}
