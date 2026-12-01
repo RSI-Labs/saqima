@@ -262,6 +262,78 @@ fn rejects_catch_handler_type_mismatch() {
 }
 
 #[test]
+fn checks_resumable_catch() {
+    assert_ok(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            var total = 0;
+            let _ = catch {
+                total = total + 1;
+                panic("boom");
+                total = total + 2;
+            } with message {
+                total = total + 10;
+                resume();
+            };
+            total
+        }
+        "#,
+    );
+}
+
+#[test]
+fn rejects_bad_resumable_catch() {
+    assert_error(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            var total = 0;
+            let _ = catch {
+                let local = 1;
+                total = total + local;
+                panic("boom");
+            } with message {
+                resume();
+            };
+            total
+        }
+        "#,
+        "SAQ1028",
+    );
+    assert_error(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            let _ = catch {
+                panic("boom");
+            } with message {
+                resume(1);
+            };
+            0
+        }
+        "#,
+        "SAQ1005",
+    );
+    assert_error(
+        r#"
+        module demo;
+        async fn main() -> i32 {
+            var total = 0;
+            let _ = catch {
+                total = total + 1;
+                panic("boom");
+            } with message {
+                resume();
+            };
+            total
+        }
+        "#,
+        "SAQ1028",
+    );
+}
+
+#[test]
 fn checks_catch_early_exits() {
     assert_ok(
         r#"

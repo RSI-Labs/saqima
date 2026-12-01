@@ -181,8 +181,9 @@ is no blanket `From`/`Into`; the success types must match exactly.
 
 ### Error recovery: `catch`
 
-`catch` installs a local panic boundary and resumes after the expression when
-the body unwinds:
+`catch` installs a local panic boundary. By default the handler's value is the
+catch result and execution continues after the expression; a handler may also
+call `resume()` to continue inside the catch body:
 
 ```sqi
 let value = catch {
@@ -198,6 +199,13 @@ let value = catch {
   handler runs with the panic message as a `String`; its value becomes the
   catch result and execution continues after the expression.
 - Body and handler must produce the same type.
+- `resume()` in a synchronous handler abandons the top-level statement that
+  panicked and continues at the next top-level statement of the body. The
+  handler's own value is unused on that path. This is statement-granularity
+  resumption, not a continuation of the interrupted expression.
+- A resumable catch body must have type `()` and cannot declare locals
+  (`SAQ1028`); assign to an outer `var` instead. Panic resumption is currently
+  synchronous only; `resume()` in an async catch handler is `SAQ1028`.
 - `catch` is not intercepted in `--panic abort` mode; SIGABRT still terminates.
 - `catch` works in `async fn`: the body and handler may `await`. The state
   machine re-establishes a panic frame at the start of every poll and pops it

@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 811
+total tests: 814
 ```
 
 Coverage includes:
@@ -5955,10 +5955,11 @@ running 126 tests
 test result: ok. 126 passed
 ```
 
-Limitations: the catch body stack still unwinds; the handler resumes execution
-after the catch expression, not at the panic site. Async `?` inside a catch is
-still blocked by the separate async-`Result` return limitation. The panic frame
-stack holds up to 64 frames.
+Limitations: the catch body stack still unwinds; by default the handler resumes
+execution after the catch expression. Synchronous handlers can opt into
+statement-granularity resume with `resume()` (see 4ch). Async `?` inside a catch
+is still blocked by the separate async-`Result` return limitation. The panic
+frame stack holds up to 64 frames.
 
 ## 4bu. Async-only `timer_sleep_ms` (implicit await)
 
@@ -6070,7 +6071,8 @@ test result: ok. 129 passed
 
 Async functions can now return `Result`; `?` inside an async catch stores the
 function result in task state, finishes the poll and pops all catch frames.
-Catch still resumes after the expression, not at the panic point.
+Catch still resumes after the expression by default; synchronous statement-level
+`resume()` is covered in 4ch.
 
 ## 4bw. Async `Result` returns, async catch `?` and nested enum payloads
 
@@ -6950,3 +6952,117 @@ Limitations: there is still no explicit lifetime syntax, so generic signatures
 cannot express arbitrary inter-parameter lifetime relationships; the analysis
 is flow-sensitive within one function and conservative at complex CFG joins;
 drop glue for owning aggregates is still absent.
+
+## 4ch. Synchronous catch `resume()` at statement granularity
+
+`catch` handlers may now call `resume()` to continue inside the catch body
+instead of returning the handler's value and leaving the catch:
+
+```sqi
+var total = 0;
+let _ = catch {
+    total = total + 1;
+    panic("boom");
+    total = total + 2;
+} with message {
+    total = total + 10;
+    resume();
+};
+// total == 13
+```
+
+Semantics and lowering:
+
+- `resume()` in a catch handler is type-checked as `!` (it does not return) and
+  is distinct from algebraic-effect `resume` because it takes no argument.
+- A resumable catch body must have type `()` and must not declare locals
+  (`SAQ1028`); only outer `var`s may be updated. This keeps the resumed frame
+  well-defined: all locals are allocated in the function entry block and any
+  statement containing a declaration is rejected up front.
+- `panic` resume is synchronous only; an async catch handler with `resume()`
+  reports `SAQ1028`.
+- Codegen lowers a resumable catch body to a small state machine inside the
+  existing `setjmp` frame:
+  - `state` starts at 0 and is set to `i + 1` before top-level statement `i`;
+  - `dispatch` switches to the current statement, the tail, or `done`;
+  - a panic longjmps to the handler; `resume()` branches to a re-entry label
+    that re-pushes the panic frame and dispatches to `i + 1`;
+  - a top-level statement that panics is abandoned, so resumption is
+    statement-granularity, not a continuation of the interrupted expression;
+  - a handler that returns without `resume()` keeps the previous behavior: its
+    value is the catch result and the rest of the body is skipped.
+- The handler is emitted with a `catch_resume_target`; the existing
+  `IrExprKind::Resume` lowering branches there instead of calling the effect
+  runtime. Nested effect handlers are unaffected because effect `resume` is
+  only valid in an effect-handler method.
+
+### Evidence
+
+```text
+$ saq build /tmp/catchresume ...
+build=0
+$ /tmp/catchresume/app
+13
+run=42
+```
+
+The body increments `total`, panics, and would add 2; the handler adds 10 and
+resumes, then the remaining statement adds 2.
+
+```text
+$ saq build /tmp/catchresume-if ...
+build=0
+$ /tmp/catchresume-if/app
+16
+run=42
+```
+
+The panic is inside a top-level `if`; resume continues after the `if`.
+
+```text
+$ saq build /tmp/catchresume-neg1 ...
+Error[SAQ1028]: a resumable catch body cannot declare locals; ...
+
+$ saq build /tmp/catchresume-neg2 ...
+Error[SAQ1005]: panic `resume` takes no arguments, found 1
+
+$ saq build /tmp/catchresume-async ...
+Error[SAQ1028]: panic `resume` is not supported in async catches yet
+```
+
+The old non-resumable behavior is unchanged:
+
+```text
+$ saq build /tmp/catchold ...
+build=0
+$ /tmp/catchold/app
+11
+run=42        # handler value 7 is the catch result; body stops at the panic
+```
+
+```text
+$ cargo test -p saqima-codegen-llvm --quiet resumable_catch
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-typeck --quiet resumable_catch
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-typeck --quiet
+running 178 tests
+...
+test result: ok. 178 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+running 146 tests
+...
+test result: ok. 146 passed
+```
+
+Limitations: resumption is synchronous and statement-granularity; a panicking
+top-level statement is not re-entered, its result is unavailable, and a body
+that declares locals cannot be resumed. Async resumption needs a task-state
+state machine and remains pending.

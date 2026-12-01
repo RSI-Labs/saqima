@@ -257,6 +257,8 @@ pub struct TypeChecker {
     pending_async_fns: Vec<TypedFunction>,
     async_block_effects: BTreeMap<String, BTreeSet<String>>,
     closure_types: BTreeMap<String, ClosureInfo>,
+    catch_handler_depth: usize,
+    saw_panic_resume: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -355,6 +357,8 @@ impl TypeChecker {
             pending_async_fns: Vec::new(),
             async_block_effects: BTreeMap::new(),
             closure_types: BTreeMap::new(),
+            catch_handler_depth: 0,
+            saw_panic_resume: false,
         }
     }
 
@@ -3580,12 +3584,47 @@ impl TypeChecker {
                 handler,
                 span,
             } => {
+                let body_locals_before = self.locals.len();
                 let body = self.check_block(body, expected);
+                let body_local_count = self.locals.len() - body_locals_before;
                 self.scopes.push(BTreeMap::new());
                 let local = self.add_local(&param.name, Ty::String, false);
+                let saved_depth = self.catch_handler_depth;
+                let saved_resume = self.saw_panic_resume;
+                self.catch_handler_depth += 1;
+                self.saw_panic_resume = false;
                 let handler = self.check_block(handler, expected);
+                let resumable = self.saw_panic_resume;
+                self.catch_handler_depth = saved_depth;
+                self.saw_panic_resume = saved_resume;
                 self.scopes.pop();
-                let ty = if compatible(&body.ty, &handler.ty) {
+                let ty = if resumable {
+                    if self.current_is_async() {
+                        self.error(
+                            "SAQ1028",
+                            "panic `resume` is not supported in async catches yet",
+                            *span,
+                        );
+                    }
+                    if body_local_count > 0 {
+                        self.error(
+                            "SAQ1028",
+                            "a resumable catch body cannot declare locals; assign to an outer `var` instead",
+                            *span,
+                        );
+                    }
+                    if body.ty != Ty::Unit {
+                        self.error(
+                            "SAQ1028",
+                            format!(
+                                "a resumable catch body must have type `()`, found `{}`",
+                                body.ty.display()
+                            ),
+                            *span,
+                        );
+                    }
+                    Ty::Unit
+                } else if compatible(&body.ty, &handler.ty) {
                     body.ty.clone()
                 } else if compatible(&handler.ty, &body.ty) {
                     handler.ty.clone()
@@ -3611,6 +3650,7 @@ impl TypeChecker {
                         state,
                         result,
                         handler,
+                        resumable,
                     },
                     ty,
                     *span,
@@ -5174,6 +5214,23 @@ impl TypeChecker {
     }
 
     fn check_resume(&mut self, args: &[Expr], span: Span) -> TypedExpr {
+        if self.catch_handler_depth > 0 {
+            if !args.is_empty() {
+                self.error(
+                    "SAQ1005",
+                    format!("panic `resume` takes no arguments, found {}", args.len()),
+                    span,
+                );
+            }
+            self.saw_panic_resume = true;
+            return TypedExpr::new(
+                TypedExprKind::Resume {
+                    value: Box::new(TypedExpr::new(TypedExprKind::Unit, Ty::Unit, span)),
+                },
+                Ty::Never,
+                span,
+            );
+        }
         let Some(trait_name) = self.current_trait.clone() else {
             self.error(
                 "SAQ1028",

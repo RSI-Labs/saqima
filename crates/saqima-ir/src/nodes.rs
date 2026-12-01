@@ -154,6 +154,8 @@ pub enum IrExprKind {
         state: LocalId,
         result: LocalId,
         handler: IrBlock,
+        #[serde(default, skip_serializing_if = "is_false")]
+        resumable: bool,
     },
     Builtin {
         name: String,
@@ -460,12 +462,14 @@ impl From<&TypedExprKind> for IrExprKind {
                 state,
                 result,
                 handler,
+                resumable,
             } => IrExprKind::Catch {
                 body: IrBlock::from(body),
                 param: *param,
                 state: *state,
                 result: *result,
                 handler: IrBlock::from(handler),
+                resumable: *resumable,
             },
             TypedExprKind::Builtin { name, args } => IrExprKind::Builtin {
                 name: name.clone(),
@@ -611,4 +615,8 @@ impl From<&TypedPattern> for IrPattern {
             }
         }
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }

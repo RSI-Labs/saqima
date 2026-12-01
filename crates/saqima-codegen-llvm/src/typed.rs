@@ -605,6 +605,8 @@ struct Emitter<'a> {
     sync_catch_depth: usize,
     loop_catch_depths: Vec<usize>,
     process_scope_stack: Vec<String>,
+    /// Set while emitting a resumable catch handler; `resume` branches here.
+    catch_resume_target: Option<String>,
 }
 
 impl<'a> Emitter<'a> {
@@ -652,6 +654,7 @@ impl<'a> Emitter<'a> {
             sync_catch_depth: 0,
             loop_catch_depths: Vec::new(),
             process_scope_stack: Vec::new(),
+            catch_resume_target: None,
         }
     }
 
@@ -2195,7 +2198,15 @@ entry:
                 state,
                 result,
                 handler,
-            } => self.emit_async_catch(body, *param, *state, *result, handler, &expr.ty, ctx),
+                resumable,
+            } => {
+                if *resumable {
+                    return Err(CodegenError::Unsupported(
+                        "resumable catches in async functions".into(),
+                    ));
+                }
+                self.emit_async_catch(body, *param, *state, *result, handler, &expr.ty, ctx)
+            }
             _ => self.gen_expr(expr),
         }
     }
@@ -4208,6 +4219,173 @@ entry:
         }
     }
 
+    fn gen_resumable_catch(
+        &mut self,
+        body: &IrBlock,
+        param: LocalId,
+        handler: &IrBlock,
+    ) -> Result<Value, CodegenError> {
+        let buffer = self.new_temp();
+        self.out
+            .push_str(&format!("  {buffer} = alloca [512 x i8], align 16\n"));
+        let state_slot = self.new_temp();
+        self.out.push_str(&format!(
+            "  {state_slot} = alloca i32\n  store i32 0, ptr {state_slot}\n"
+        ));
+        let status = self.new_temp();
+        self.out
+            .push_str(&format!("  {status} = call i32 @setjmp(ptr {buffer})\n"));
+        let panicked = self.new_temp();
+        self.out
+            .push_str(&format!("  {panicked} = icmp ne i32 {status}, 0\n"));
+        let body_entry = self.new_label();
+        let dispatch = self.new_label();
+        let handler_label = self.new_label();
+        let merge = self.new_label();
+        let resume_reentry = self.new_label();
+        let done = self.new_label();
+        let stmt_labels: Vec<String> = body.stmts.iter().map(|_| self.new_label()).collect();
+        let tail_label = body.tail.as_ref().map(|_| self.new_label());
+        let count = body.stmts.len();
+        let done_state = count + usize::from(tail_label.is_some());
+        self.out.push_str(&format!(
+            "  br i1 {panicked}, label %{handler_label}, label %{body_entry}\n"
+        ));
+        self.out.push_str(&format!(
+            "{body_entry}:\n  call void @saq_panic_push_frame(ptr {buffer})\n  br label %{dispatch}\n"
+        ));
+        let state = self.new_temp();
+        self.out.push_str(&format!(
+            "{dispatch}:\n  {state} = load i32, ptr {state_slot}\n  switch i32 {state}, label %{done} [\n"
+        ));
+        for (index, label) in stmt_labels.iter().enumerate() {
+            self.out
+                .push_str(&format!("    i32 {index}, label %{label}\n"));
+        }
+        if let Some(tail_label) = &tail_label {
+            self.out
+                .push_str(&format!("    i32 {count}, label %{tail_label}\n"));
+        }
+        self.out.push_str("  ]\n");
+
+        let outer_depth = self.sync_catch_depth;
+        self.sync_catch_depth += 1;
+        for (index, stmt) in body.stmts.iter().enumerate() {
+            self.out.push_str(&format!(
+                "{}:\n  store i32 {}, ptr {state_slot}\n",
+                stmt_labels[index],
+                index + 1
+            ));
+            self.terminated = false;
+            self.emit_stmt(stmt)?;
+            if !self.terminated {
+                self.out.push_str(&format!("  br label %{dispatch}\n"));
+            }
+        }
+        if let (Some(tail), Some(tail_label)) = (&body.tail, &tail_label) {
+            self.out.push_str(&format!(
+                "{tail_label}:\n  store i32 {done_state}, ptr {state_slot}\n"
+            ));
+            self.terminated = false;
+            let _ = self.gen_expr(tail)?;
+            if !self.terminated {
+                self.out.push_str(&format!("  br label %{done}\n"));
+            }
+        }
+        self.sync_catch_depth = outer_depth;
+
+        self.out.push_str(&format!(
+            "{done}:\n  call void @saq_panic_pop_frame()\n  br label %{merge}\n"
+        ));
+        self.out.push_str(&format!(
+            "{handler_label}:\n  call void @saq_panic_pop_frame()\n"
+        ));
+        if let Some((slot, _)) = self.locals.get(&param).cloned() {
+            let message = self.new_temp();
+            self.out.push_str(&format!(
+                "  {message} = call ptr @saq_panic_message()\n  store ptr {message}, ptr {slot}\n"
+            ));
+        }
+        self.terminated = false;
+        let saved_target = self.catch_resume_target.clone();
+        self.catch_resume_target = Some(resume_reentry.clone());
+        let _ = self.emit_block_value(handler)?;
+        self.catch_resume_target = saved_target;
+        if !self.terminated {
+            self.out.push_str(&format!("  br label %{merge}\n"));
+        }
+        self.out.push_str(&format!(
+            "{resume_reentry}:\n  call void @saq_panic_push_frame(ptr {buffer})\n  br label %{dispatch}\n"
+        ));
+        self.out.push_str(&format!("{merge}:\n"));
+        self.terminated = false;
+        Ok(Value::unit())
+    }
+
+    fn emit_stmt(&mut self, stmt: &IrStmt) -> Result<(), CodegenError> {
+        match stmt {
+            IrStmt::Let { local, init, .. } => {
+                if let Some(init) = init {
+                    let value = self.gen_expr(init)?;
+                    if value.ty != Ty::Unit {
+                        if let Some((slot, ty)) = self.locals.get(local).cloned() {
+                            let llvm_ty = self.llvm_ty(&ty)?;
+                            self.out.push_str(&format!(
+                                "  store {llvm_ty} {}, ptr {slot}\n",
+                                value.operand
+                            ));
+                        }
+                        if let Some(initialized) = &mut self.sync_initialized {
+                            initialized.insert(*local);
+                        }
+                    }
+                }
+            }
+            IrStmt::Expr(expr) => {
+                self.gen_expr(expr)?;
+            }
+            IrStmt::While { cond, body, .. } => self.emit_while(cond, body)?,
+            IrStmt::Loop { body, .. } => self.emit_loop(body)?,
+            IrStmt::For {
+                local, iter, body, ..
+            } => self.emit_for(*local, iter, body)?,
+            IrStmt::Return(value) => {
+                let result = match value {
+                    Some(value) => {
+                        let value = self.gen_expr(value)?;
+                        Some(value)
+                    }
+                    None => None,
+                };
+                self.close_process_scopes();
+                self.emit_scope_cleanup(true)?;
+                self.emit_sync_drops()?;
+                match result {
+                    Some(value) => {
+                        let ty = self.llvm_ty(&value.ty)?;
+                        self.out
+                            .push_str(&format!("  ret {ty} {}\n", value.operand));
+                    }
+                    None => self.out.push_str("  ret void\n"),
+                }
+                self.terminated = true;
+            }
+            IrStmt::Break => {
+                if let Some((target, _)) = self.break_targets.last() {
+                    self.out.push_str(&format!("  br label %{target}\n"));
+                }
+                self.terminated = true;
+            }
+            IrStmt::Continue => {
+                if let Some((_, target)) = self.break_targets.last() {
+                    self.out.push_str(&format!("  br label %{target}\n"));
+                }
+                self.terminated = true;
+            }
+        }
+        Ok(())
+    }
+
     fn emit_block_value(&mut self, block: &IrBlock) -> Result<Option<Value>, CodegenError> {
         for stmt in &block.stmts {
             if self.terminated {
@@ -4215,66 +4393,7 @@ entry:
             }
             let debug_start = self.out.len();
             let debug_line = self.next_statement_line();
-            match stmt {
-                IrStmt::Let { local, init, .. } => {
-                    if let Some(init) = init {
-                        let value = self.gen_expr(init)?;
-                        if value.ty != Ty::Unit {
-                            if let Some((slot, ty)) = self.locals.get(local).cloned() {
-                                let llvm_ty = self.llvm_ty(&ty)?;
-                                self.out.push_str(&format!(
-                                    "  store {llvm_ty} {}, ptr {slot}\n",
-                                    value.operand
-                                ));
-                            }
-                            if let Some(initialized) = &mut self.sync_initialized {
-                                initialized.insert(*local);
-                            }
-                        }
-                    }
-                }
-                IrStmt::Expr(expr) => {
-                    self.gen_expr(expr)?;
-                }
-                IrStmt::While { cond, body, .. } => self.emit_while(cond, body)?,
-                IrStmt::Loop { body, .. } => self.emit_loop(body)?,
-                IrStmt::For {
-                    local, iter, body, ..
-                } => self.emit_for(*local, iter, body)?,
-                IrStmt::Return(value) => {
-                    let result = match value {
-                        Some(value) => {
-                            let value = self.gen_expr(value)?;
-                            Some(value)
-                        }
-                        None => None,
-                    };
-                    self.close_process_scopes();
-                    self.emit_scope_cleanup(true)?;
-                    self.emit_sync_drops()?;
-                    match result {
-                        Some(value) => {
-                            let ty = self.llvm_ty(&value.ty)?;
-                            self.out
-                                .push_str(&format!("  ret {ty} {}\n", value.operand));
-                        }
-                        None => self.out.push_str("  ret void\n"),
-                    }
-                    self.terminated = true;
-                }
-                IrStmt::Break => {
-                    if let Some((target, _)) = self.break_targets.last() {
-                        self.out.push_str(&format!("  br label %{target}\n"));
-                    }
-                    self.terminated = true;
-                }
-                IrStmt::Continue => {
-                    if let Some((_, target)) = self.break_targets.last() {
-                        self.out.push_str(&format!("  br label %{target}\n"));
-                    }
-                    self.terminated = true;
-                }
-            }
+            self.emit_stmt(stmt)?;
             self.attach_statement_debug(debug_start, debug_line);
         }
 
@@ -4916,8 +5035,12 @@ entry:
                 body,
                 param,
                 handler,
+                resumable,
                 ..
             } => {
+                if *resumable {
+                    return self.gen_resumable_catch(body, *param, handler);
+                }
                 let result_ty = expr.ty.clone();
                 let buffer = self.new_temp();
                 self.out
@@ -5050,6 +5173,11 @@ entry:
                 Ok(Value::unit())
             }
             IrExprKind::Resume { value } => {
+                if let Some(target) = self.catch_resume_target.clone() {
+                    self.out.push_str(&format!("  br label %{target}\n"));
+                    self.terminated = true;
+                    return Ok(Value::unit());
+                }
                 let value = self.gen_expr(value)?;
                 let bits = if value.ty == Ty::Unit {
                     "0".to_string()
@@ -13897,6 +14025,44 @@ fn main() -> i32 {
         let (code, stdout) = run(source);
         assert_eq!(code, 42);
         assert!(stdout.contains("caught-boom"), "{stdout}");
+    }
+
+    #[test]
+    fn resumable_catch_continues_after_the_panicking_statement() {
+        let source = r#"
+            module demo;
+            fn main() -> i32 {
+                var total = 0;
+                let _ = catch {
+                    total = total + 1;
+                    panic("resume-boom");
+                    total = total + 2;
+                } with message {
+                    total = total + 10;
+                    resume();
+                };
+
+                var branch = 0;
+                let _ = catch {
+                    branch = branch + 1;
+                    if branch == 1 {
+                        panic("branch-boom");
+                    }
+                    branch = branch + 5;
+                } with message {
+                    branch = branch + 10;
+                    resume();
+                };
+
+                if total == 13 && branch == 16 {
+                    42
+                } else {
+                    1
+                }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
     }
 
     #[test]

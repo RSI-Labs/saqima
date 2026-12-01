@@ -557,6 +557,8 @@ pub enum TypedExprKind {
         state: LocalId,
         result: LocalId,
         handler: TypedBlock,
+        #[serde(default, skip_serializing_if = "is_false")]
+        resumable: bool,
     },
     Builtin {
         name: String,
@@ -855,4 +857,8 @@ fn shift_expr(expr: &mut TypedExpr, delta: isize) {
         | TypedExprKind::Continue
         | TypedExprKind::Error => {}
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }

@@ -28,6 +28,7 @@ and compile to a native executable. It is the contract behind
 | casts | yes | numeric | yes | int/float conversions |
 | print/exit builtins | yes | yes | yes | `print_i32`, `println_i32`, `print_str`, `println_str`, `print_bool`, `print_f64`, `exit` |
 | assertion builtins | yes | yes | yes | `assert`, `assert_eq_i32`, `panic` |
+| `catch` / `panic` | yes | unwind catches, `resume()` statement recovery | yes | sync statement-granularity resume; async resume pending |
 | `async fn` / `await` | yes | yes | state machine + work-stealing pool | `spawn`/`await`/`cancel`, join, shutdown, async task drop |
 | references/pointers | yes | NLL liveness | partial | inferred regions; no explicit lifetime syntax yet |
 | closures/lambdas | `|x: T| -> U { ... }` | capture-by-value analysis, expected-type inference | record struct + indirect call; non-capturing decays to `fn` | no async/capturing-to-`fn` |
