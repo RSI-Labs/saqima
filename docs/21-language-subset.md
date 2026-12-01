@@ -36,7 +36,7 @@ and compile to a native executable. It is the contract behind
 | generic function values | `fn id<T>(...)` as a value | expected `fn(...)` unification + `id::<T>` | local monomorphization address | async values use a blocking task-state wrapper |
 | slices/tuples | parsed | pending | pending | |
 | `dyn Trait` | yes | object safety, multi-trait + supertrait closure upcast, associated-type bindings | yes | `&dyn A + B`, `&dyn Derived -> &dyn Base`, `&dyn Container<Item = i32>`, header vtables |
-| contracts/FFI/unsafe | `requires` / `ensures`, `unsafe fn` / `unsafe { }` | runtime contract checks, unsafe call/FFI/raw-deref enforcement, interface propagation | `extern "C"`/`#[ffi(C)]`, raw symbol calls | sync functions only; C exports, struct invariants and formal verification pending |
+| contracts/FFI/unsafe | `requires` / `ensures`, `unsafe fn` / `unsafe { }`, `#[ffi(C)] pub extern "C" fn` | runtime contract checks, unsafe call/FFI/raw-deref enforcement, C-export wrappers | `extern "C"`/`#[ffi(C)]`, raw symbol calls | sync contracts only; C headers/callbacks/variadics, struct invariants and formal verification pending |
 
 ## Example
 

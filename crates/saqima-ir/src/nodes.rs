@@ -61,6 +61,8 @@ pub struct IrFunction {
     pub is_async: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_unsafe: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_ffi_export: bool,
     pub is_public: bool,
     pub locals: Vec<LocalInfo>,
     pub body: IrBlock,
@@ -353,6 +355,7 @@ impl From<&TypedFunction> for IrFunction {
             generic_bounds: function.generic_bounds.clone(),
             is_async: function.is_async,
             is_unsafe: function.is_unsafe,
+            is_ffi_export: function.is_ffi_export,
             is_public: function.is_public,
             locals: function.locals.clone(),
             body: IrBlock::from(&function.body),

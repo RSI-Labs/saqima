@@ -1041,13 +1041,6 @@ impl TypeChecker {
                         function.name.span,
                     );
                 }
-                if function.body.is_some() {
-                    self.error(
-                        "SAQ1029",
-                        "C ABI function definitions are not supported; declare the function with `extern \"C\" fn ...;`",
-                        function.span,
-                    );
-                }
                 if function.is_async {
                     self.error("SAQ1029", "C ABI functions cannot be async", function.span);
                 }
@@ -1099,21 +1092,37 @@ impl TypeChecker {
                         function.span,
                     );
                 }
-                signature.module = "__c".to_string();
-                self.ffi_functions
-                    .insert(function.name.name.clone(), signature.clone());
-                if self
-                    .functions
-                    .insert(function.name.name.clone(), signature)
-                    .is_some()
-                {
+                if function.body.is_none() {
+                    signature.module = "__c".to_string();
+                    self.ffi_functions
+                        .insert(function.name.name.clone(), signature.clone());
+                    if self
+                        .functions
+                        .insert(function.name.name.clone(), signature)
+                        .is_some()
+                    {
+                        self.error(
+                            "SAQ1002",
+                            format!("duplicate function `{}`", function.name.name),
+                            function.name.span,
+                        );
+                    }
+                    continue;
+                }
+                if function.vis != Visibility::Public {
                     self.error(
-                        "SAQ1002",
-                        format!("duplicate function `{}`", function.name.name),
-                        function.name.span,
+                        "SAQ1029",
+                        "C ABI exported functions must be public",
+                        function.span,
                     );
                 }
-                continue;
+                if function.name.name == "main" {
+                    self.error(
+                        "SAQ1029",
+                        "the `main` function cannot be a C export",
+                        function.span,
+                    );
+                }
             }
 
             if self
@@ -2822,6 +2831,7 @@ impl TypeChecker {
             generic_params: generics,
             is_async: signature.is_async,
             is_unsafe: signature.is_unsafe,
+            is_ffi_export: function.abi.as_deref() == Some("C") && function.body.is_some(),
             is_public: signature.is_public,
             locals: self.locals.clone(),
             body,
@@ -5736,6 +5746,7 @@ impl TypeChecker {
             generic_bounds: BTreeMap::new(),
             is_async: true,
             is_unsafe: false,
+            is_ffi_export: false,
             is_public: false,
             locals,
             body,
@@ -5983,6 +5994,7 @@ impl TypeChecker {
             generic_bounds: BTreeMap::new(),
             is_async: false,
             is_unsafe: false,
+            is_ffi_export: false,
             is_public: false,
             locals,
             body: body_block,

@@ -98,6 +98,8 @@ pub struct TypedFunction {
     pub is_async: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_unsafe: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_ffi_export: bool,
     pub is_public: bool,
     pub locals: Vec<LocalInfo>,
     pub body: TypedBlock,

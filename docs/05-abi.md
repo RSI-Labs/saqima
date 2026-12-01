@@ -360,17 +360,19 @@ EffectContext
 
 ## FFI
 
-v0 supports C ABI **declarations** and calls:
+v0 supports C ABI **declarations**, calls and **exported definitions**:
 
 ```rust
 #[ffi(C)]
-extern "C" fn abs(value: i32) -> i32;
+extern "C" fn abs(value: i32) -> i32;       // imported from C
 
-fn main() -> i32 { abs(-42) }
+#[ffi(C)]
+pub extern "C" fn add(a: i32, b: i32) -> i32 { a + b }  // exported to C
 ```
 
-The parser accepts `extern "C" fn name(...) -> T;` and `#[ffi(C)]`. The
-checker validates the ABI and type surface before codegen:
+The parser accepts `extern "C" fn name(...) -> T;`, `#[ffi(C)]` and
+`#[ffi(C)] pub extern "C" fn name(...) -> T { ... }`. The checker validates the
+ABI and type surface before codegen:
 
 - only `C` is accepted (`SAQ1029` for other ABIs);
 - no generics, async, effects, `self` or mutable parameters;
@@ -379,14 +381,31 @@ checker validates the ABI and type surface before codegen:
 - `bool`, `char`, `String`, arrays, structs, enums and 128-bit integers are
   rejected (`SAQ1029`).
 
-Codegen emits `declare <ret> @name(<params>)` and calls the raw unmangled C
-symbol. The system linker (through clang) resolves libc and other linked
-libraries; the `abs` test exercises this path. C ABI definitions with a Saqima
-body are rejected for now: declare the function and provide it from C.
+For declarations, codegen emits `declare <ret> @name(<params>)` and calls the
+raw unmangled C symbol. The system linker (through clang) resolves libc and
+other linked libraries; the `abs` test exercises this path.
 
-Not implemented yet: C header parsing, variadics, callbacks/function pointers,
-custom `--link` libraries, C-exported Saqima definitions, ownership/safety
-contracts and the `unsafe` boundary.
+For definitions with a body, the Saqima body keeps its internal mangled symbol
+(`saq_<module>_<name>`) and codegen emits an unmangled C wrapper named after the
+function:
+
+```text
+define i32 @add(i32 %arg0, i32 %arg1) {
+  %result = call i32 @saq_demo_add(i32 %arg0, i32 %arg1)
+  ret i32 %result
+}
+```
+
+Exported definitions must be `pub` and use the same C-safe type surface as
+declarations; generics, async, effects, `self`/`mut` parameters and `main` are
+rejected (`SAQ1029`). C symbol names are the Saqima function names, so exported
+names must be unique across the final link. C callers link the module object and
+the runtime directly; the compiler's own Saqima callers continue to use the
+mangled symbol.
+
+Not implemented yet: C header generation/parsing, variadics,
+callbacks/function-pointers, custom `--link` libraries, ownership/safety
+contracts for exported definitions and a stable plugin ABI.
 
 ## Compatibility and versioning
 

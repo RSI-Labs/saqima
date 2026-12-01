@@ -3063,12 +3063,28 @@ fn rejects_c_ffi_struct_return_type() {
 }
 
 #[test]
-fn rejects_c_ffi_definition_body() {
-    assert_error(
+fn checks_c_ffi_export_definition() {
+    let program = assert_ok(
         r#"
         module demo;
         #[ffi(C)]
         pub extern "C" fn add(a: i32, b: i32) -> i32 { a + b }
+        fn main() -> i32 { add(40, 2) }
+        "#,
+    );
+    assert!(program.ffi_functions.is_empty());
+    let add = &program.functions["add"];
+    assert!(add.is_ffi_export);
+    assert_eq!(add.module, "demo");
+}
+
+#[test]
+fn rejects_non_public_c_ffi_export() {
+    assert_error(
+        r#"
+        module demo;
+        #[ffi(C)]
+        extern "C" fn add(a: i32, b: i32) -> i32 { a + b }
         fn main() -> i32 { 0 }
         "#,
         "SAQ1029",

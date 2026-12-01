@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 849
+total tests: 851
 ```
 
 Coverage includes:
@@ -8189,3 +8189,130 @@ runs on error/`?` returns, so it must account for every return value. Contract
 expressions are type-checked but not run through the borrow/drop CFG, and they
 are not part of `.smi` or canonical ABI. Struct invariants and compile-time
 verification remain pending.
+
+## 4cs. C-exported Saqima definitions
+
+The draft's `#[ffi(C)] pub extern "C" fn` form now works end to end:
+
+```sqi
+#[ffi(C)]
+pub extern "C" fn add(a: i32, b: i32) -> i32 { a + b }
+
+#[ffi(C)]
+pub extern "C" fn peek(ptr: *const i32) -> i32 { unsafe { *ptr } }
+
+#[ffi(C)]
+pub extern "C" fn notify(value: i32) { println_i32(value); }
+```
+
+Frontend:
+
+- A C ABI function with a body is no longer rejected. It is checked as a
+  normal Saqima function (so internal calls, contracts and `unsafe` all work)
+  and marked `is_ffi_export` on `TypedFunction`/`IrFunction` (serde default,
+  omitted when false).
+- Declarations without a body keep the previous behaviour: module is set to
+  `__c`, the symbol is declared unmangled and calls require `unsafe` when the
+  declaration is `unsafe`.
+- Export validation reuses the declaration rules: only `C`, no generics,
+  async, effects, `self` or `mut` parameters, and only C-safe 8/16/32/64-bit
+  integers, `usize`/`isize`, floats, raw pointers and references (`SAQ1029`).
+  Exported definitions must additionally be `pub`, and `main` cannot be
+  exported (`SAQ1029`).
+- A public C-exported function is still a normal item in `.smi`; importers see
+  the ordinary signature and call its mangled symbol.
+
+Codegen:
+
+- The Saqima body keeps its internal symbol (`saq_<module>_<name>`). After all
+  functions are emitted, an unmangled C wrapper named after the function is
+  emitted:
+
+  ```text
+  define i32 @add(i32 %arg0, i32 %arg1) {
+  entry:
+    %result = call i32 @saq_demo_add(i32 %arg0, i32 %arg1)
+    ret i32 %result
+  }
+  ```
+
+- Unit results call the internal function and `ret void`; pointer/reference
+  parameters become `ptr`. Duplicate exports within a module and `main` are
+  rejected defensively in codegen too.
+- Exported names live in the final link's C namespace, so they must be unique
+  across modules; that global collision is reported by the linker.
+
+### Evidence
+
+```text
+$ saq build /tmp/cexport-proj ...
+build=0
+$ /tmp/cexport-proj/app
+run=42
+```
+
+`lib.sqi` exports `add`/`peek`/`notify`; `app.main` calls `add` normally.
+
+```text
+$ nm -g cache/project-modules/obj/<lib>.o
+0000000000000068 T _add
+0000000000000078 T _notify
+0000000000000088 T _peek
+```
+
+A C caller linking the module object and runtime:
+
+```c
+extern int add(int, int);
+extern int peek(const int *);
+extern void notify(int);
+
+int main(void) {
+    int value = 40;
+    notify(value + 2);
+    if (add(value, 2) != 42) { return 1; }
+    if (peek(&value) != 40) { return 2; }
+    return 42;
+}
+```
+
+```text
+$ clang module.o c_main.o runtime/multishot.c runtime/tasks.c -o c_app -pthread
+$ ./c_app
+42
+c_run=42
+```
+
+The C caller exercises value parameters, a raw-pointer parameter, a unit
+return, the unmangled wrapper symbols and the exported body's `println_i32`.
+
+Negative diagnostics:
+
+```text
+$ saq check /tmp/cexport-nonpub
+Error[SAQ1029]: C ABI exported functions must be public
+
+$ saq check /tmp/cexport-main
+Error[SAQ1029]: the `main` function cannot be a C export
+```
+
+```text
+$ cargo test -p saqima-typeck --quiet c_ffi
+running 6 tests
+......
+test result: ok. 6 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet exports_c_abi
+running 1 test
+.
+test result: ok. 1 passed
+```
+
+The codegen test generates the wrapper IR, compiles the module object, compiles
+and links a C `main`, runs it, and asserts exit code 42 and stdout `42\n`.
+
+Limitations: exported wrappers only cover the scalar/pointer C-safe surface;
+there is no header generation, variadic/callback support, ownership transfer
+metadata or stable plugin ABI. Panics/contract failures inside an exported
+body unwind into the C caller, which is not a stable cross-language contract.
+C symbol names are the function names, so global uniqueness is required.

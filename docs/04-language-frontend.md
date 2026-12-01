@@ -459,6 +459,11 @@ and FFI trade-offs; this is an open decision.
   An `unsafe fn` body is itself an unsafe context. Unsafe state is part of the
   interface signature and follows imported functions; unsafe function values
   require an unsafe context at the point the value is created.
+- C ABI exports use `#[ffi(C)] pub extern "C" fn ... { ... }` (or
+  `pub extern "C" fn`). The body remains a normal Saqima function; codegen adds
+  an unmangled C wrapper with the function's name. Parameters/results must be
+  C-safe scalars or pointers, and exported names must be unique in the final
+  link.
 - Capability security: a module cannot silently acquire a capability because
   another module has it.
 
@@ -472,7 +477,7 @@ and FFI trade-offs; this is an open decision.
 - pattern exhaustiveness diagnostics;
 - const evaluation;
 - macros / metaprogramming;
-- FFI declarations and C header import;
+- C header import, callback/variadic FFI and a stable plugin ABI;
 - canonical IR serialization.
 
 These are P1/P2 items. The parser, AST and typed HIR were built to accommodate

@@ -821,11 +821,62 @@ impl<'a> Emitter<'a> {
         for function in std::mem::take(&mut self.deferred_functions) {
             self.out.push_str(&function);
         }
+        self.emit_ffi_exports(&functions)?;
         self.emit_main_wrapper()?;
         self.emit_globals();
         self.emit_debug_tail();
 
         Ok(self.out.clone())
+    }
+
+    fn emit_ffi_exports(&mut self, functions: &[IrFunction]) -> Result<(), CodegenError> {
+        let mut exported = BTreeSet::new();
+        for function in functions {
+            if !function.is_ffi_export {
+                continue;
+            }
+            if !exported.insert(function.name.clone()) {
+                return Err(CodegenError::Unsupported(format!(
+                    "duplicate C export `{}`",
+                    function.name
+                )));
+            }
+            if function.name == "main" {
+                return Err(CodegenError::Unsupported(
+                    "the `main` function cannot be a C export".into(),
+                ));
+            }
+            let ret = if function.ret == Ty::Unit {
+                "void".to_string()
+            } else {
+                ffi_llvm_ty(&function.ret)?
+            };
+            let mut declarations = Vec::new();
+            let mut arguments = Vec::new();
+            for (index, param) in function.params.iter().enumerate() {
+                let ty = ffi_llvm_ty(&param.ty)?;
+                declarations.push(format!("{ty} %arg{index}"));
+                arguments.push(format!("{ty} %arg{index}"));
+            }
+            let internal = symbol(&function.module, &function.name);
+            self.out.push_str(&format!(
+                "define {ret} @{}({}) {{\nentry:\n",
+                function.name,
+                declarations.join(", ")
+            ));
+            if function.ret == Ty::Unit {
+                self.out.push_str(&format!(
+                    "  call void @{internal}({})\n  ret void\n}}\n\n",
+                    arguments.join(", ")
+                ));
+            } else {
+                self.out.push_str(&format!(
+                    "  %result = call {ret} @{internal}({})\n  ret {ret} %result\n}}\n\n",
+                    arguments.join(", ")
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn emit_effect_runtime(&mut self) {
@@ -15763,6 +15814,64 @@ fn main() -> i32 {
             }
             "#);
         assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn exports_c_abi_functions() {
+        let source = r#"
+            module demo;
+            #[ffi(C)]
+            pub extern "C" fn add(a: i32, b: i32) -> i32 { a + b }
+            #[ffi(C)]
+            pub extern "C" fn peek(ptr: *const i32) -> i32 { unsafe { *ptr } }
+            #[ffi(C)]
+            pub extern "C" fn notify(value: i32) { println_i32(value); }
+        "#;
+        let program = typed(source);
+        let ir = crate::emit_llvm_ir(&program, &options()).expect("emit ir");
+        assert!(ir.contains("define i32 @add(i32 %arg0, i32 %arg1)"));
+        assert!(ir.contains("define i32 @peek(ptr %arg0)"));
+        assert!(ir.contains("define void @notify(i32 %arg0)"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let ir_object = dir.path().join("module.o");
+        compile_ir_text_to_object(&ir, &options(), &ir_object).expect("compile module");
+        let c_path = dir.path().join("main.c");
+        std::fs::write(
+            &c_path,
+            r#"
+            extern int add(int, int);
+            extern int peek(const int *);
+            extern void notify(int);
+
+            int main(void) {
+                int value = 40;
+                notify(value + 2);
+                if (add(value, 2) != 42) { return 1; }
+                if (peek(&value) != 40) { return 2; }
+                return 42;
+            }
+            "#,
+        )
+        .unwrap();
+        let c_object = dir.path().join("main.o");
+        let compiled = Command::new(clang_binary())
+            .arg("-c")
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&c_object)
+            .output()
+            .expect("compile c caller");
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let output = dir.path().join("program");
+        link_object_files(&[ir_object, c_object], &output, &options()).expect("link");
+        let result = Command::new(&output).output().expect("run");
+        assert_eq!(result.status.code(), Some(42));
+        assert_eq!(String::from_utf8_lossy(&result.stdout), "42\n");
     }
 
     #[test]

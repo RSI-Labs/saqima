@@ -310,6 +310,10 @@ supported v0 surface.
 - Iterator views (`VecIter<T>`, `QueueIter<T>`, `Pipeline<T>`) carry an owner
   reference field in their struct layout; the borrow lifetime is compile-time
   only and disappears in LLVM IR.
+- `#[ffi(C)] pub extern "C" fn` definitions emit an unmangled C wrapper
+  `define <ret> @<name>(...)` that calls the internal mangled symbol; exported
+  definitions use only C-safe scalar/pointer types and `main` cannot be
+  exported.
 - Unsafe blocks and `unsafe fn` have no runtime representation; they are
   enforced entirely by the type checker and lowered as ordinary blocks.
 - `Box<T>` lowers to `ptr`. `box_new` allocates `sizeof(T)`, stores the value
