@@ -108,6 +108,11 @@ leak into `.smi`.
 - Static, strong, nominal.
 - Primitive integers with explicit widths, floats, `bool`, `char`, `String`,
   `str`, `byte`, `()`, `!`.
+- Integer literals accept decimal, `0x`/`0X` hex, `0b` binary and `0o` octal
+  digits plus `_` separators. Their value is range-checked against the expected
+  integer type (`SAQ1004` on overflow); unannotated literals default to `i32`
+  when they fit, otherwise `i64`, `i128` or `u128`. `i128::MIN` is accepted as
+  a negative literal.
 - Structs, enums, tuples, arrays, slices, references, raw pointers, function
   types, trait objects.
 - `Box<T>` is a built-in owning indirection (an 8-byte pointer). Builtins:

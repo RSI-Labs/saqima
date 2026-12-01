@@ -1964,7 +1964,9 @@ impl TypeChecker {
                     Expr::Literal(Literal {
                         kind: LiteralKind::Int(raw),
                         ..
-                    }) => parse_int_literal(raw).unwrap_or(0).max(0) as usize,
+                    }) => parse_int_literal_u128(raw)
+                        .and_then(|value| usize::try_from(value).ok())
+                        .unwrap_or(0),
                     _ => {
                         self.error(
                             "SAQ1014",
@@ -3460,7 +3462,7 @@ impl TypeChecker {
             } => self.check_closure(params, ret.as_ref(), body, *span, expected),
             Expr::Call { callee, args, span } => self.check_call(callee, args, *span, expected),
             Expr::Binary { op, lhs, rhs, span } => self.check_binary(*op, lhs, rhs, *span),
-            Expr::Unary { op, expr, span } => self.check_unary(*op, expr, *span),
+            Expr::Unary { op, expr, span } => self.check_unary(*op, expr, *span, expected),
             Expr::Assign {
                 target,
                 value,
@@ -4029,12 +4031,42 @@ impl TypeChecker {
     fn check_literal(&mut self, literal: &Literal, expected: Option<&Ty>) -> TypedExpr {
         match &literal.kind {
             LiteralKind::Int(raw) => {
-                let value = parse_int_literal(raw).unwrap_or(0);
-                let ty = match expected {
-                    Some(ty) if ty.is_integer() => ty.clone(),
-                    _ => Ty::I32,
+                let Some(magnitude) = parse_int_literal_u128(raw) else {
+                    self.error(
+                        "SAQ1004",
+                        format!("integer literal `{raw}` does not fit in 128 bits"),
+                        literal.span,
+                    );
+                    return TypedExpr::new(TypedExprKind::Int(0), Ty::Error, literal.span);
                 };
-                TypedExpr::new(TypedExprKind::Int(value), ty, literal.span)
+                let expected_int = expected.filter(|ty| ty.is_integer());
+                let ty = match expected_int {
+                    Some(ty) => {
+                        if !positive_int_literal_fits(magnitude, ty) {
+                            self.error(
+                                "SAQ1004",
+                                format!(
+                                    "integer literal `{magnitude}` does not fit in `{}`",
+                                    ty.display()
+                                ),
+                                literal.span,
+                            );
+                        }
+                        ty.clone()
+                    }
+                    None => {
+                        if magnitude <= i32::MAX as u128 {
+                            Ty::I32
+                        } else if magnitude <= i64::MAX as u128 {
+                            Ty::I64
+                        } else if magnitude <= i128::MAX as u128 {
+                            Ty::I128
+                        } else {
+                            Ty::U128
+                        }
+                    }
+                };
+                TypedExpr::new(TypedExprKind::Int(magnitude as i128), ty, literal.span)
             }
             LiteralKind::Float(raw) => {
                 let value = raw
@@ -4336,7 +4368,7 @@ impl TypeChecker {
                                 if matches!(value.kind, TypedExprKind::Int(_))
                                     && expected_ty.is_integer()
                                 {
-                                    value.ty = expected_ty.clone();
+                                    self.retype_int_literal(&mut value, &expected_ty);
                                 }
                                 if matches!(value.kind, TypedExprKind::Float(_))
                                     && expected_ty.is_float()
@@ -4590,7 +4622,7 @@ impl TypeChecker {
                         let mut arg = self.check_expr(arg, expected.as_ref());
                         if let Some(expected) = &expected {
                             if matches!(arg.kind, TypedExprKind::Int(_)) && expected.is_integer() {
-                                arg.ty = expected.clone();
+                                self.retype_int_literal(&mut arg, expected);
                             }
                             if matches!(arg.kind, TypedExprKind::Float(_)) && expected.is_float() {
                                 arg.ty = expected.clone();
@@ -4719,7 +4751,7 @@ impl TypeChecker {
                 let expected = pattern_expected.map(|ty| substitute(&ty, &substitution));
                 if let Some(expected) = &expected {
                     if matches!(arg.kind, TypedExprKind::Int(_)) && expected.is_integer() {
-                        arg.ty = expected.clone();
+                        self.retype_int_literal(&mut arg, expected);
                     }
                     if matches!(arg.kind, TypedExprKind::Float(_)) && expected.is_float() {
                         arg.ty = expected.clone();
@@ -4908,7 +4940,7 @@ impl TypeChecker {
             if let Some(expected) = &expected {
                 // Numeric literals get the expected width when possible.
                 if matches!(arg.kind, TypedExprKind::Int(_)) && expected.is_integer() {
-                    arg.ty = expected.clone();
+                    self.retype_int_literal(&mut arg, expected);
                 }
                 if matches!(arg.kind, TypedExprKind::Float(_)) && expected.is_float() {
                     arg.ty = expected.clone();
@@ -4992,7 +5024,7 @@ impl TypeChecker {
             let mut value = self.check_expr(arg, expected.as_ref());
             if let Some(expected) = &expected {
                 if matches!(value.kind, TypedExprKind::Int(_)) && expected.is_integer() {
-                    value.ty = expected.clone();
+                    self.retype_int_literal(&mut value, expected);
                 }
                 value = self.coerce_to(value, expected);
                 if !compatible(expected, &value.ty) {
@@ -5743,7 +5775,7 @@ impl TypeChecker {
             let mut value = self.check_expr(arg, expected);
             if let Some(expected) = expected {
                 if matches!(value.kind, TypedExprKind::Int(_)) && expected.is_integer() {
-                    value.ty = expected.clone();
+                    self.retype_int_literal(&mut value, expected);
                 }
                 if matches!(value.kind, TypedExprKind::Float(_)) && expected.is_float() {
                     value.ty = expected.clone();
@@ -6555,10 +6587,12 @@ impl TypeChecker {
         let mut rhs = self.check_expr(rhs, None);
 
         if matches!(lhs.kind, TypedExprKind::Int(_)) && rhs.ty.is_integer() {
-            lhs.ty = rhs.ty.clone();
+            let ty = rhs.ty.clone();
+            self.retype_int_literal(&mut lhs, &ty);
         }
         if matches!(rhs.kind, TypedExprKind::Int(_)) && lhs.ty.is_integer() {
-            rhs.ty = lhs.ty.clone();
+            let ty = lhs.ty.clone();
+            self.retype_int_literal(&mut rhs, &ty);
         }
         if matches!(lhs.kind, TypedExprKind::Float(_)) && rhs.ty.is_float() {
             lhs.ty = rhs.ty.clone();
@@ -6646,7 +6680,20 @@ impl TypeChecker {
         )
     }
 
-    fn check_unary(&mut self, op: UnOp, expr: &Expr, span: Span) -> TypedExpr {
+    fn check_unary(
+        &mut self,
+        op: UnOp,
+        expr: &Expr,
+        span: Span,
+        expected: Option<&Ty>,
+    ) -> TypedExpr {
+        if op == UnOp::Neg {
+            if let Expr::Literal(literal) = expr {
+                if let LiteralKind::Int(raw) = &literal.kind {
+                    return self.check_negative_int_literal(raw, expected, literal.span);
+                }
+            }
+        }
         let inner = self.check_expr(expr, None);
         match op {
             UnOp::Neg => {
@@ -7120,7 +7167,7 @@ impl TypeChecker {
             };
             let field_ty = substitute(&field_info.ty, &substitution);
             if matches!(value.kind, TypedExprKind::Int(_)) && field_ty.is_integer() {
-                value.ty = field_ty.clone();
+                self.retype_int_literal(value, &field_ty);
             }
             if matches!(value.kind, TypedExprKind::Float(_)) && field_ty.is_float() {
                 value.ty = field_ty.clone();
@@ -7284,7 +7331,27 @@ impl TypeChecker {
         match pattern {
             Pattern::Wildcard(_) => TypedPattern::Wildcard,
             Pattern::Literal(literal) => match &literal.kind {
-                LiteralKind::Int(raw) => TypedPattern::Int(parse_int_literal(raw).unwrap_or(0)),
+                LiteralKind::Int(raw) => {
+                    let Some(magnitude) = parse_int_literal_u128(raw) else {
+                        self.error(
+                            "SAQ1004",
+                            format!("integer pattern `{raw}` does not fit in 128 bits"),
+                            literal.span,
+                        );
+                        return TypedPattern::Int(0);
+                    };
+                    if scrutinee.is_integer() && !positive_int_literal_fits(magnitude, scrutinee) {
+                        self.error(
+                            "SAQ1004",
+                            format!(
+                                "integer pattern `{magnitude}` does not fit in `{}`",
+                                scrutinee.display()
+                            ),
+                            literal.span,
+                        );
+                    }
+                    TypedPattern::Int(magnitude as i128)
+                }
                 LiteralKind::Bool(value) => TypedPattern::Bool(*value),
                 LiteralKind::String(_) => {
                     self.error(
@@ -7722,7 +7789,74 @@ impl TypeChecker {
         }
     }
 
+    fn retype_int_literal(&mut self, value: &mut TypedExpr, expected: &Ty) {
+        if !expected.is_integer() || value.ty == *expected {
+            return;
+        }
+        let TypedExprKind::Int(bits) = value.kind else {
+            return;
+        };
+        let source_unsigned = matches!(value.ty, Ty::U128);
+        if !int_bits_fit(bits, expected, source_unsigned) {
+            let display = if source_unsigned {
+                (bits as u128).to_string()
+            } else {
+                bits.to_string()
+            };
+            self.error(
+                "SAQ1004",
+                format!(
+                    "integer literal `{display}` does not fit in `{}`",
+                    expected.display()
+                ),
+                value.span,
+            );
+        }
+        value.ty = expected.clone();
+    }
+
+    fn check_negative_int_literal(
+        &mut self,
+        raw: &str,
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> TypedExpr {
+        let Some(magnitude) = parse_int_literal_u128(raw) else {
+            self.error(
+                "SAQ1004",
+                format!("integer literal `-{raw}` does not fit in 128 bits"),
+                span,
+            );
+            return TypedExpr::new(TypedExprKind::Int(0), Ty::Error, span);
+        };
+        let ty = match expected {
+            Some(ty) if ty.is_integer() => ty.clone(),
+            _ => Ty::I32,
+        };
+        if !negative_int_literal_fits(magnitude, &ty) {
+            self.error(
+                "SAQ1004",
+                format!(
+                    "integer literal `-{magnitude}` does not fit in `{}`",
+                    ty.display()
+                ),
+                span,
+            );
+            return TypedExpr::new(TypedExprKind::Int(0), ty, span);
+        }
+        let bits = if magnitude == (i128::MAX as u128) + 1 {
+            i128::MIN
+        } else {
+            -(magnitude as i128)
+        };
+        TypedExpr::new(TypedExprKind::Int(bits), ty, span)
+    }
+
     fn coerce_to(&mut self, value: TypedExpr, expected: &Ty) -> TypedExpr {
+        let mut value = value;
+        if matches!(value.kind, TypedExprKind::Int(_)) && expected.is_integer() {
+            self.retype_int_literal(&mut value, expected);
+        }
         if value.ty == *expected {
             return value;
         }
@@ -9672,7 +9806,52 @@ fn builtin_signature(name: &str) -> Option<FnSig> {
     })
 }
 
-fn parse_int_literal(raw: &str) -> Option<i64> {
+fn integer_literal_bounds(ty: &Ty) -> Option<(bool, u128)> {
+    Some(match ty {
+        Ty::I8 => (true, i8::MAX as u128),
+        Ty::I16 => (true, i16::MAX as u128),
+        Ty::I32 => (true, i32::MAX as u128),
+        Ty::I64 | Ty::Isize => (true, i64::MAX as u128),
+        Ty::I128 => (true, i128::MAX as u128),
+        Ty::U8 => (false, u8::MAX as u128),
+        Ty::U16 => (false, u16::MAX as u128),
+        Ty::U32 => (false, u32::MAX as u128),
+        Ty::U64 | Ty::Usize => (false, u64::MAX as u128),
+        Ty::U128 => (false, u128::MAX),
+        _ => return None,
+    })
+}
+
+fn positive_int_literal_fits(value: u128, ty: &Ty) -> bool {
+    match integer_literal_bounds(ty) {
+        Some((_, max)) => value <= max,
+        None => true,
+    }
+}
+
+fn negative_int_literal_fits(magnitude: u128, ty: &Ty) -> bool {
+    match integer_literal_bounds(ty) {
+        Some((true, max)) => magnitude <= max + 1,
+        _ => false,
+    }
+}
+
+fn int_bits_fit(bits: i128, ty: &Ty, source_unsigned: bool) -> bool {
+    match ty {
+        Ty::I128 => !(source_unsigned && bits < 0),
+        Ty::U128 => source_unsigned || bits >= 0,
+        _ => match integer_literal_bounds(ty) {
+            Some((true, max)) => {
+                let min = -(max as i128) - 1;
+                bits >= min && bits <= max as i128
+            }
+            Some((false, max)) => bits >= 0 && (bits as u128) <= max,
+            None => true,
+        },
+    }
+}
+
+fn parse_int_literal_u128(raw: &str) -> Option<u128> {
     let value: String = raw.chars().filter(|ch| *ch != '_').collect();
     let (digits, radix) = if let Some(rest) = value
         .strip_prefix("0x")
@@ -9698,5 +9877,5 @@ fn parse_int_literal(raw: &str) -> Option<i64> {
     if end == 0 {
         return None;
     }
-    i64::from_str_radix(&digits[..end], radix).ok()
+    u128::from_str_radix(&digits[..end], radix).ok()
 }

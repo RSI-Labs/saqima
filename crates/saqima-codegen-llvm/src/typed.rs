@@ -13630,6 +13630,49 @@ fn main() -> i32 {
     }
 
     #[test]
+    fn compiles_128_bit_integer_literals() {
+        let source = r#"
+            module demo;
+            enum Big { V(u128), Empty }
+            fn pick(big: Big) -> i32 {
+                match big {
+                    Big::V(340282366920938463463374607431768211455) => 1,
+                    Big::V(_) => 2,
+                    Big::Empty => 3,
+                }
+            }
+            fn max_i() -> i128 { 170141183460469231731687303715884105727 }
+            fn min_i() -> i128 { -170141183460469231731687303715884105728 }
+            fn main() -> i32 {
+                let max_u: u128 = 340282366920938463463374607431768211455;
+                let hex_u: u128 = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF;
+                let max_s: i128 = 170141183460469231731687303715884105727;
+                let hex_s: i128 = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF;
+                let min_s: i128 = -170141183460469231731687303715884105728;
+                let u64_max: u64 = 18446744073709551615;
+                let inferred = 170141183460469231731687303715884105727;
+                let a = pick(Big::V(max_u));
+                let b = pick(Big::V(0));
+                let c = pick(Big::Empty);
+                if max_u == hex_u
+                    && max_s == hex_s
+                    && min_s == min_i()
+                    && max_s == max_i()
+                    && inferred == max_s
+                    && u64_max > 0 as u64
+                    && a == 1 && b == 2 && c == 3
+                {
+                    42
+                } else {
+                    1
+                }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
     fn compiles_128_bit_enum_payloads() {
         let source = r#"
             module demo;

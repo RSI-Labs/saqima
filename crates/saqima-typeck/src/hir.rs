@@ -513,7 +513,7 @@ impl TypedExpr {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TypedExprKind {
     Unit,
-    Int(i64),
+    Int(i128),
     Float(f64),
     Bool(bool),
     Char(char),
@@ -654,7 +654,7 @@ pub struct TypedArm {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TypedPattern {
     Wildcard,
-    Int(i64),
+    Int(i128),
     Bool(bool),
     Binding(LocalId),
     EnumVariant {

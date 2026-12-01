@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 816
+total tests: 819
 ```
 
 Coverage includes:
@@ -6422,9 +6422,9 @@ running 136 tests
 test result: ok. 136 passed
 ```
 
-Limitations: integer literals are stored as `i64`, so values outside the i64
-range must be produced with casts/shifts; direct recursive enum payloads now get
-a diagnostic and are supported through `Box<T>` (see 4cb).
+Limitations: integer literals were still stored as `i64` at this point; 4cj
+widened them to 128 bits. Direct recursive enum payloads get a diagnostic and
+are supported through `Box<T>` (see 4cb).
 
 ## 4cb. `Box<T>` and boxed recursive enums
 
@@ -7168,3 +7168,113 @@ Limitations: resumption remains statement-granularity (the interrupted
 top-level statement is abandoned and its value is unavailable), resumable bodies
 cannot declare locals, and a panic raised in the handler itself is not
 re-caught by the same catch.
+
+## 4cj. 128-bit integer literals
+
+Integer literals were parsed into `i64`, so anything larger silently became
+`0`. The literal pipeline now carries 128-bit values:
+
+```sqi
+let max_u: u128 = 340282366920938463463374607431768211455;
+let hex_u: u128 = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF;
+let max_i: i128 = 170141183460469231731687303715884105727;
+let min_i: i128 = -170141183460469231731687303715884105728;
+let u64_max: u64 = 18446744073709551615;
+```
+
+Frontend:
+
+- `TypedExprKind::Int`/`IrExprKind::Int` and the pattern variants store
+  `i128` bits instead of `i64`.
+- `parse_int_literal_u128` strips `_`, handles `0x`/`0b`/`0o` prefixes and
+  parses into `u128`; an unparsable value is `SAQ1004` instead of silently
+  becoming zero.
+- `check_literal` range-checks the magnitude against the expected integer type
+  (`SAQ1004`). Without an expectation it keeps `i32` when the value fits, then
+  falls back to `i64`, `i128` and `u128`.
+- Negative literals are folded in `check_unary` before codegen: the magnitude
+  is checked against the signed type's `max + 1`, so `i128::MIN` is accepted
+  while `-1` in a `u128` context is rejected.
+- `retype_int_literal` validates literals that initially default to `i32` but
+  are later given a concrete type by call arguments, struct fields, binary
+  operands, closure arguments or `coerce_to`.
+- Match patterns use the same `u128` parser and range check against the
+  scrutinee type.
+- `u128` values above `i128::MAX` are stored as their two's-complement `i128`
+  bits; the type distinguishes signedness, and LLVM receives the corresponding
+  `i128` constant.
+
+### Evidence
+
+```text
+$ saq build /tmp/i128lit ...
+build=0
+$ /tmp/i128lit/app
+run=42
+```
+
+The program compares `u128::MAX` decimal and hex literals, `i128::MAX` decimal
+and hex, `i128::MIN`, `u64::MAX`, and an unannotated 128-bit literal.
+
+```text
+$ saq build /tmp/i128pat ...
+build=0
+$ /tmp/i128pat/app
+run=42
+```
+
+This covers `u128`/`i128` literals inside enum payloads, match patterns,
+function returns and return-type expectations.
+
+Out-of-range diagnostics:
+
+```text
+$ saq check /tmp/litneg-u128
+Error[SAQ1004]: integer literal `340282366920938463463374607431768211456`
+                does not fit in 128 bits
+
+$ saq check /tmp/litneg-i128
+Error[SAQ1004]: integer literal `170141183460469231731687303715884105728`
+                does not fit in `i128`
+
+$ saq check /tmp/litneg-u64
+Error[SAQ1004]: integer literal `18446744073709551616` does not fit in `u64`
+
+$ saq check /tmp/litneg-u8
+Error[SAQ1004]: integer literal `256` does not fit in `u8`
+
+$ saq check /tmp/litneg-neg
+Error[SAQ1004]: integer literal `-1` does not fit in `u128`
+```
+
+```text
+$ cargo test -p saqima-codegen-llvm --quiet 128_bit_integer
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-typeck --quiet 128_bit_integer
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-typeck --quiet out_of_range
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-typeck --quiet
+running 181 tests
+...
+test result: ok. 181 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+running 148 tests
+...
+test result: ok. 148 passed
+```
+
+Limitations: integer type suffixes are still consumed but ignored by the
+frontend (the expected type comes from context); unannotated negative literals
+default to `i32` and need an annotation for wider values; literal typing does
+not perform arbitrary-precision arithmetic or constant folding.

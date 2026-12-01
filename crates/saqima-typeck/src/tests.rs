@@ -831,6 +831,81 @@ fn rejects_bad_box_usage() {
 }
 
 #[test]
+fn checks_128_bit_integer_literals() {
+    assert_ok(
+        r#"
+        module demo;
+        enum Big { V(u128), Empty }
+        fn pick(big: Big) -> i32 {
+            match big {
+                Big::V(340282366920938463463374607431768211455) => 1,
+                Big::V(_) => 2,
+                Big::Empty => 3,
+            }
+        }
+        fn max_i() -> i128 { 170141183460469231731687303715884105727 }
+        fn min_i() -> i128 { -170141183460469231731687303715884105728 }
+        fn main() -> i32 {
+            let max_u: u128 = 340282366920938463463374607431768211455;
+            let hex_u: u128 = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF;
+            let max_s: i128 = 170141183460469231731687303715884105727;
+            let min_s: i128 = -170141183460469231731687303715884105728;
+            let u64_max: u64 = 18446744073709551615;
+            let inferred = 170141183460469231731687303715884105727;
+            if hex_u == max_u
+                && max_s == max_i()
+                && min_s == min_i()
+                && u64_max > 0 as u64
+                && inferred == max_s
+                && pick(Big::V(max_u)) == 1
+            {
+                0
+            } else {
+                1
+            }
+        }
+        "#,
+    );
+}
+
+#[test]
+fn rejects_integer_literals_out_of_range() {
+    assert_error(
+        "module demo; fn main() -> i32 { let x: u128 = 340282366920938463463374607431768211456; 0 }",
+        "SAQ1004",
+    );
+    assert_error(
+        "module demo; fn main() -> i32 { let x: i128 = 170141183460469231731687303715884105728; 0 }",
+        "SAQ1004",
+    );
+    assert_error(
+        "module demo; fn main() -> i32 { let x: u64 = 18446744073709551616; 0 }",
+        "SAQ1004",
+    );
+    assert_error(
+        "module demo; fn main() -> i32 { let x: u8 = 256; 0 }",
+        "SAQ1004",
+    );
+    assert_error(
+        "module demo; fn main() -> i32 { let x: u128 = -1; 0 }",
+        "SAQ1004",
+    );
+    assert_error(
+        r#"
+        module demo;
+        enum Big { V(u128) }
+        fn main() -> i32 {
+            match Big::V(0) {
+                Big::V(340282366920938463463374607431768211456) => 1,
+                Big::V(_) => 0,
+            }
+        }
+        "#,
+        "SAQ1004",
+    );
+}
+
+#[test]
 fn checks_128_bit_enum_payloads() {
     assert_ok(
         r#"

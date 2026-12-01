@@ -27,6 +27,7 @@ and compile to a native executable. It is the contract behind
 | `?` on `Ok`/`Err` | yes | yes | yes | user-defined Result-like enums |
 | casts | yes | numeric | yes | int/float conversions |
 | print/exit builtins | yes | yes | yes | `print_i32`, `println_i32`, `print_str`, `println_str`, `print_bool`, `print_f64`, `exit` |
+| integer literals | yes | decimal/hex/binary/octal, i128/u128 range checks | yes | inferred i32→i64→i128→u128; `i128::MIN` |
 | assertion builtins | yes | yes | yes | `assert`, `assert_eq_i32`, `panic` |
 | `catch` / `panic` | yes | unwind catches, `resume()` statement recovery | yes | sync/async statement-granularity resume; task-state frame re-establishment |
 | `async fn` / `await` | yes | yes | state machine + work-stealing pool | `spawn`/`await`/`cancel`, join, shutdown, async task drop |
