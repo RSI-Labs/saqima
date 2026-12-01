@@ -1099,8 +1099,9 @@ executor_shutdown()  explicit shutdown, returns dropped states
   Codegen evaluates them after construction and after direct assignments to the
   struct or its fields. For generic structs `self` is typed as
   `Generic(Name, Param...)` and the stored invariants are substituted with the
-  construction's concrete type arguments before evaluation; tuple structs are
-  still rejected.
+  construction's concrete type arguments before evaluation. Tuple structs are
+  supported with generated field names `"0"`, `"1"`, ...; `Name(...)`
+  constructs them and `.0` accesses fields.
 - Contracts: `requires`/`ensures` expressions are checked in the function's
   parameter scope (`ensures` additionally binds `result` to the return type) and
   must be `bool` (`SAQ1038`). The clauses are carried on `TypedFunction`/IR so

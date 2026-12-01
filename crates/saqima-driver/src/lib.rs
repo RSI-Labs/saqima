@@ -977,6 +977,10 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                         })
                     })
                     .collect::<Result<Vec<_>, String>>()?;
+                let is_tuple = !fields.is_empty()
+                    && fields
+                        .iter()
+                        .all(|field| field.name.parse::<usize>().is_ok());
                 externals.structs.insert(
                     name.clone(),
                     StructInfo {
@@ -987,6 +991,7 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                         generic_bounds,
                         invariants: Vec::new(),
                         invariant_self: None,
+                        is_tuple,
                         is_public: true,
                     },
                 );

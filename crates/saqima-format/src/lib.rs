@@ -289,7 +289,25 @@ impl Formatter {
                     .collect::<Vec<_>>()
                     .join(", "),
             );
-            out.push_str(");");
+            out.push(')');
+            if definition.invariants.is_empty() {
+                out.push(';');
+                return out;
+            }
+            out.push('\n');
+            for invariant in &definition.invariants {
+                self.flush_comments(invariant.span.start, level + 1, &mut out);
+                let indent = self.indent(level + 1);
+                let _ = writeln!(
+                    out,
+                    "{indent}invariant {}",
+                    self.format_block(invariant, level + 1)
+                );
+            }
+            while out.ends_with('\n') {
+                out.pop();
+            }
+            out.push(';');
             return out;
         }
         if definition.fields.is_empty() {
@@ -1328,6 +1346,14 @@ mod tests {
             canonical(source),
             "module demo;\n\nstruct Point {\n pub x: i32,\n pub y: i32,\n}\n\nfn main() -> i32 {\n let p = Point { x: 40, y: 2 };\n p.x + p.y\n}\n"
         );
+    }
+
+    #[test]
+    fn formats_tuple_struct_invariants() {
+        let source = "module demo;\nstruct Range(i32, i32) invariant { self.0 <= self.1 };\nfn main() -> i32 { 0 }\n";
+        let expected = "module demo;\n\nstruct Range(i32, i32)\n invariant {\n  self.0 <= self.1\n };\n\nfn main() -> i32 {\n 0\n}\n";
+        assert_eq!(canonical(source), expected);
+        assert_eq!(canonical(expected), expected);
     }
 
     #[test]

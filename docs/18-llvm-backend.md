@@ -318,6 +318,8 @@ supported v0 surface.
   constructed/assigned struct slot and a failed check calls the normal panic
   handler. For generic structs the invariant expression is substituted with the
   concrete `type_args` at each construction/assignment site before lowering.
+  Tuple struct fields are stored/loaded by their numeric index; `self.0`
+  lowers exactly like a named field.
 - Async contracts: `requires` is emitted in the poll's initial-state block
   (before the first body statement), so it runs once per task; `ensures` is
   emitted at the async return path and after the function tail, using the same

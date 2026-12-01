@@ -1135,6 +1135,50 @@ fn checks_struct_invariants() {
 }
 
 #[test]
+fn checks_tuple_struct_invariants() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        struct Range(i32, i32)
+            invariant { self.0 <= self.1 };
+        fn make(start: i32, end: i32) -> Range {
+            Range(start, end)
+        }
+        fn main() -> i32 {
+            let ok = make(1, 2);
+            var range = Range(1, 2);
+            range.0 = 0;
+            ok.1 + range.0 + range.1
+        }
+        "#,
+    );
+    assert!(program.structs["Range"].is_tuple);
+    assert_eq!(program.structs["Range"].invariants.len(), 1);
+}
+
+#[test]
+fn rejects_bad_tuple_struct_invariants() {
+    assert_error(
+        r#"
+        module demo;
+        struct Pair(i32, i32)
+            invariant { self.0 + self.1 };
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1038",
+    );
+    assert_error(
+        r#"
+        module demo;
+        struct Pair(i32, i32)
+            invariant { self.0 <= self.1 };
+        fn main() -> i32 { let pair = Pair(1); pair.0 }
+        "#,
+        "SAQ1005",
+    );
+}
+
+#[test]
 fn checks_generic_struct_invariants() {
     let program = assert_ok(
         r#"

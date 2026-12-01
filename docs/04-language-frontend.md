@@ -476,8 +476,16 @@ and FFI trade-offs; this is an open decision.
   assignment; a failure uses the normal panic path and is catchable with
   `catch`. Invariants are implementation detail and not part of `.smi`.
   Invariants on generic structs are substituted per concrete instantiation
-  before checking; tuple structs and mutations performed through method calls
-  are not supported yet.
+  before checking. Tuple structs use the same mechanism:
+
+  ```sqi
+  struct Range(i32, i32)
+      invariant { self.0 <= self.1 };
+  ```
+
+  Tuple structs are constructed as `Range(1, 2)` and their fields are read as
+  `self.0`/`value.0`. Mutations performed through method calls are not covered
+  yet.
 - `assert` / `debug_assert` are library macros/functions.
 - `unsafe` blocks are explicit (`unsafe { ... }`); the checker requires them
   for calls to `unsafe fn`, FFI/`extern "C"` calls and raw-pointer dereferences.

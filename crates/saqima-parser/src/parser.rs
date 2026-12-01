@@ -592,6 +592,12 @@ impl Parser {
                 }
             }
             self.expect(&TokenKind::RParen)?;
+            while self.at_contract_keyword("invariant")
+                && self.token_at(1).kind == TokenKind::LBrace
+            {
+                self.bump();
+                invariants.push(self.parse_block()?);
+            }
             self.expect(&TokenKind::Semicolon)?;
         } else if self.eat(&TokenKind::LBrace) {
             while !self.at(&TokenKind::RBrace) {
@@ -1487,7 +1493,15 @@ impl Parser {
                         span,
                     };
                 } else {
-                    let field = self.expect_ident()?;
+                    let field = if matches!(self.peek_kind(), TokenKind::Int(_)) {
+                        let token = self.bump();
+                        let TokenKind::Int(raw) = token.kind else {
+                            unreachable!()
+                        };
+                        Ident::new(raw, token.span)
+                    } else {
+                        self.expect_ident()?
+                    };
                     let span = expr.span().merge(field.span);
                     expr = Expr::Field {
                         base: Box::new(expr),

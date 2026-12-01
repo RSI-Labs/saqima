@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 869
+total tests: 875
 ```
 
 Coverage includes:
@@ -8752,3 +8752,108 @@ compile time. Checks remain limited to construction and direct assignments
 (no `&mut` method-call mutation). The substituted invariant is evaluated by
 cloning the typed expression at runtime-codegen time; this is per construction
 site, not a separate monomorphized function.
+
+## 4cx. Tuple struct invariants
+
+Tuple structs can declare invariants between the tuple field list and the
+semicolon:
+
+```sqi
+struct Range(i32, i32)
+    invariant { self.0 <= self.1 };
+```
+
+Frontend:
+
+- The parser accepts `struct Name(T, ...) invariant { ... };` (multiple
+  clauses allowed). The typed invariants are stored on `StructInfo` like named
+  struct invariants.
+- Tuple fields are represented as `FieldInfo` entries named `"0"`, `"1"`, ...,
+  and `StructInfo.is_tuple` distinguishes tuple from named structs.
+- `.0`/`.1` field access parses: after `.` an integer token becomes the field
+  name. `self.0` therefore works in invariants and `value.0` works in ordinary
+  expressions.
+- `Name(expr, ...)` is recognized as tuple-struct construction in call
+  position and lowered to the existing `StructInit` path with synthesized
+  field names. Arity mismatch reports `SAQ1005`.
+- The driver infers `is_tuple` for imported structs from their numeric
+  interface field names, so tuple structs round-trip through `.smi`.
+- The formatter prints tuple invariants before the closing semicolon and is
+  idempotent.
+
+Codegen:
+
+- Tuple construction reuses `StructInit`; field stores and loads use the
+  numeric field indices.
+- Invariants are evaluated after construction, after whole-struct assignment,
+  and after direct tuple-field assignment, using the same substitution and
+  panic paths as named/generic invariants.
+- Generic tuple structs substitute their type arguments at each use site.
+
+### Evidence
+
+```text
+$ saq build /tmp/tinvariant1 ...
+build=0
+$ /tmp/tinvariant1/app
+run=38
+```
+
+Covers construction via a function and `Range(3, 2)` failure (7), whole
+assignment failure (8), `range.0 = 10` failure (9), and a successful read
+`0 + 2`; the result is `2 + 7 + 8 + 9 + 12 = 38`.
+
+```text
+$ saq build /tmp/tinvariant2 ...
+build=0
+$ /tmp/tinvariant2/app
+run=33
+```
+
+Generic tuple struct `Tagged<T>(T, i32)` with `Tagged<i32>` and `Tagged<i64>`
+instantiations; construction/assignment/field failures contribute 7, 9, 11 and
+the good values 2 and 4.
+
+```text
+$ saq build /tmp/tinvariant-import ...
+build=0
+$ /tmp/tinvariant-import/app
+run=17
+```
+
+The tuple struct and its invariant live in `lib.sqi`; both `lib::make` and the
+importing module's `Range(3, 2)` are checked.
+
+Negative diagnostic:
+
+```text
+$ saq check /tmp/tinvariant-bad
+Error[SAQ1005]: tuple struct `Pair` expects 2 value(s), found 1
+```
+
+```text
+$ cargo test -p saqima-typeck --quiet tuple_struct_invariants
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet tuple_struct_invariants
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-format --quiet tuple_struct_invariants
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-driver --test struct_invariants --quiet
+running 3 tests
+...
+test result: ok. 3 passed
+```
+
+Limitations: tuple struct destructuring patterns and named-field syntax for
+tuple fields are still unsupported; invariants are not borrow/effect-analyzed
+or compile-time verified, and mutation through `&mut` method calls remains
+unchecked. The interface marks tuple fields public in `.smi` as before.

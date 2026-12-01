@@ -540,6 +540,7 @@ impl TypeChecker {
                         generic_bounds: generic_bounds(&definition.generics),
                         invariants: Vec::new(),
                         invariant_self: None,
+                        is_tuple: !definition.tuple_fields.is_empty(),
                         is_public: definition.vis == Visibility::Public,
                     };
                     if self
@@ -751,6 +752,16 @@ impl TypeChecker {
                     );
                     let mut fields = Vec::new();
                     let mut seen = HashSet::new();
+                    for (index, ty) in definition.tuple_fields.iter().enumerate() {
+                        self.validate_type_lifetimes(ty, &lifetimes, definition.span);
+                        self.validate_type_lifetime_arguments(ty, &lifetimes, definition.span);
+                        seen.insert(index.to_string());
+                        fields.push(FieldInfo {
+                            name: index.to_string(),
+                            ty: self.resolve_type(ty, &generics),
+                            index,
+                        });
+                    }
                     for (index, field) in definition.fields.iter().enumerate() {
                         if !seen.insert(field.name.name.clone()) {
                             self.error(
@@ -4370,6 +4381,32 @@ impl TypeChecker {
         if let Expr::Path(path) = callee {
             if path.segments.len() == 1 {
                 let name = path.segments[0].name.clone();
+                if let Some(info) = self.structs.get(&name).cloned() {
+                    if info.is_tuple {
+                        if args.len() != info.fields.len() {
+                            self.error(
+                                "SAQ1005",
+                                format!(
+                                    "tuple struct `{name}` expects {} value(s), found {}",
+                                    info.fields.len(),
+                                    args.len()
+                                ),
+                                span,
+                            );
+                            return TypedExpr::error(span);
+                        }
+                        let fields = args
+                            .iter()
+                            .enumerate()
+                            .map(|(index, arg)| FieldInit {
+                                name: Ident::new(index.to_string(), arg.span()),
+                                value: arg.clone(),
+                                span: arg.span(),
+                            })
+                            .collect::<Vec<_>>();
+                        return self.check_struct_init(path, &fields, span, expected);
+                    }
+                }
                 if name == "spawn" {
                     return self.check_spawn(args, span);
                 }
@@ -6092,6 +6129,7 @@ impl TypeChecker {
                 generic_bounds: BTreeMap::new(),
                 invariants: Vec::new(),
                 invariant_self: None,
+                is_tuple: false,
                 is_public: false,
             },
         );
@@ -8165,14 +8203,6 @@ impl TypeChecker {
 
     fn check_struct_invariants(&mut self, definition: &StructDef) {
         if definition.invariants.is_empty() {
-            return;
-        }
-        if !definition.tuple_fields.is_empty() {
-            self.error(
-                "SAQ1028",
-                "struct invariants require named fields".to_string(),
-                definition.span,
-            );
             return;
         }
         let Some(info) = self.structs.get(&definition.name.name).cloned() else {

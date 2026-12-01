@@ -42,6 +42,8 @@ pub struct StructInfo {
     pub invariants: Vec<TypedExpr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invariant_self: Option<LocalId>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_tuple: bool,
     pub is_public: bool,
 }
 

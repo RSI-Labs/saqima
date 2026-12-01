@@ -15114,6 +15114,67 @@ fn main() -> i32 {
     }
 
     #[test]
+    fn compiles_tuple_struct_invariants() {
+        let source = r#"
+            module demo;
+            struct Range(i32, i32)
+                invariant { self.0 <= self.1 };
+            fn make(start: i32, end: i32) -> Range {
+                Range(start, end)
+            }
+            fn main() -> i32 {
+                let ok = make(1, 2);
+                let bad_construct = catch {
+                    let bad = Range(3, 2);
+                    bad.0
+                } with message { 7 };
+                var range = Range(1, 2);
+                let bad_assign = catch {
+                    range = Range(5, 4);
+                    0
+                } with message { 8 };
+                let bad_field = catch {
+                    range.0 = 10;
+                    0
+                } with message { 9 };
+                let read = range.0 + range.1;
+                ok.1 + bad_construct + bad_assign + bad_field + read
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 38, "stdout={stdout}");
+    }
+
+    #[test]
+    fn compiles_generic_tuple_struct_invariants() {
+        let source = r#"
+            module demo;
+            struct Tagged<T>(T, i32)
+                invariant { self.1 >= 0 };
+            fn main() -> i32 {
+                let a = Tagged(1, 2);
+                let b = Tagged(3 as i64, 4);
+                let bad_construct = catch {
+                    let bad = Tagged(5, -1);
+                    bad.1
+                } with message { 7 };
+                var c = Tagged(6, 8);
+                let bad_assign = catch {
+                    c = Tagged(7, -2);
+                    0
+                } with message { 9 };
+                let bad_field = catch {
+                    c.1 = -3;
+                    0
+                } with message { 11 };
+                a.1 + b.1 + bad_construct + bad_assign + bad_field
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 33, "stdout={stdout}");
+    }
+
+    #[test]
     fn compiles_generic_struct_invariants() {
         let source = r#"
             module demo;
