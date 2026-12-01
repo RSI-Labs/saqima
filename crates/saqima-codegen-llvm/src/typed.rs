@@ -555,6 +555,12 @@ struct AsyncCatchInfo {
 /// One type's destruction work: an optional custom `Drop` method followed by
 /// recursively droppable struct fields.
 #[derive(Debug, Clone)]
+struct ActiveContract {
+    function: String,
+    ensures: Vec<IrExpr>,
+    result: Option<LocalId>,
+}
+
 struct DropPlan {
     method: Option<(String, bool)>,
     fields: Vec<(usize, Ty)>,
@@ -620,6 +626,8 @@ struct Emitter<'a> {
     process_scope_stack: Vec<String>,
     /// Set while emitting a resumable catch handler; `resume` branches here.
     catch_resume_target: Option<String>,
+    /// Contract clauses of the function currently being emitted.
+    active_contract: Option<ActiveContract>,
 }
 
 impl<'a> Emitter<'a> {
@@ -672,6 +680,7 @@ impl<'a> Emitter<'a> {
             loop_catch_depths: Vec::new(),
             process_scope_stack: Vec::new(),
             catch_resume_target: None,
+            active_contract: None,
         }
     }
 
@@ -4208,6 +4217,65 @@ done:
         Ok(())
     }
 
+    fn emit_contract_assertions(
+        &mut self,
+        exprs: &[IrExpr],
+        label: &str,
+        function: &str,
+    ) -> Result<(), CodegenError> {
+        for expr in exprs {
+            let value = self.gen_expr(expr)?;
+            if value.ty != Ty::Bool {
+                continue;
+            }
+            let pass = self.new_label();
+            let fail = self.new_label();
+            let message = self.string_literal(&format!("{label} failed in `{function}`"));
+            let panic = if self.options.panic_abort {
+                "saq_panic_abort"
+            } else {
+                "saq_panic"
+            };
+            self.out.push_str(&format!(
+                "  br i1 {}, label %{pass}, label %{fail}\n{fail}:\n  call void @{panic}(ptr {message})\n  unreachable\n{pass}:\n",
+                value.operand
+            ));
+            self.terminated = false;
+        }
+        Ok(())
+    }
+
+    fn emit_contract_result_store(&mut self, value: Option<&Value>) -> Result<(), CodegenError> {
+        let Some(contract) = self.active_contract.clone() else {
+            return Ok(());
+        };
+        let (Some(result), Some(value)) = (contract.result, value) else {
+            return Ok(());
+        };
+        if value.ty == Ty::Unit {
+            return Ok(());
+        }
+        let Some((slot, ty)) = self.locals.get(&result).cloned() else {
+            return Ok(());
+        };
+        let llvm_ty = self.llvm_ty(&ty)?;
+        self.out.push_str(&format!(
+            "  store {llvm_ty} {}, ptr {slot}\n",
+            value.operand
+        ));
+        Ok(())
+    }
+
+    fn emit_active_ensures(&mut self) -> Result<(), CodegenError> {
+        let Some(contract) = self.active_contract.clone() else {
+            return Ok(());
+        };
+        if contract.ensures.is_empty() {
+            return Ok(());
+        }
+        self.emit_contract_assertions(&contract.ensures, "ensures", &contract.function)
+    }
+
     fn emit_function(&mut self, function: &IrFunction) -> Result<(), CodegenError> {
         self.sync_active = true;
         self.locals.clear();
@@ -4222,7 +4290,9 @@ done:
                 function
                     .locals
                     .iter()
-                    .filter(|local| !aliased.contains(&local.id))
+                    .filter(|local| {
+                        !aliased.contains(&local.id) && Some(local.id) != function.contract_result
+                    })
                     .map(|local| (local.id, local.ty.clone()))
                     .collect(),
             )
@@ -4234,7 +4304,10 @@ done:
         if !function.is_async {
             let mut bit = 0u32;
             for local in &function.locals {
-                if aliased.contains(&local.id) || self.drop_plan(&local.ty).is_none() {
+                if aliased.contains(&local.id)
+                    || Some(local.id) == function.contract_result
+                    || self.drop_plan(&local.ty).is_none()
+                {
                     continue;
                 }
                 self.sync_drop_bits.insert(local.id, bit);
@@ -4316,9 +4389,24 @@ done:
             }
         }
 
+        self.active_contract = if function.ensures.is_empty() {
+            None
+        } else {
+            Some(ActiveContract {
+                function: function.name.clone(),
+                ensures: function.ensures.clone(),
+                result: function.contract_result,
+            })
+        };
+        if !function.requires.is_empty() {
+            self.emit_contract_assertions(&function.requires, "requires", &function.name)?;
+        }
+
         let body_start = self.out.len();
         let tail = self.emit_block_value(&function.body)?;
         if !self.terminated {
+            self.emit_contract_result_store(tail.as_ref())?;
+            self.emit_active_ensures()?;
             self.emit_sync_drops()?;
             match (&function.ret, tail) {
                 (Ty::Unit, _) => self.out.push_str("  ret void\n"),
@@ -4333,6 +4421,7 @@ done:
         }
         self.attach_debug_to_calls(function_start, body_start, debug_entry, debug_body);
         self.out.push_str("}\n\n");
+        self.active_contract = None;
         Ok(())
     }
 
@@ -4711,6 +4800,8 @@ done:
                     }
                     None => None,
                 };
+                self.emit_contract_result_store(result.as_ref())?;
+                self.emit_active_ensures()?;
                 self.close_process_scopes();
                 self.emit_scope_cleanup(true)?;
                 self.emit_sync_drops()?;
@@ -10824,6 +10915,13 @@ fn resolve_program(program: &IrProgram) -> Result<BTreeMap<String, IrFunction>, 
 
     seed_drop_specializations(program, &mut resolver)?;
     while let Some(mut function) = resolver.queue.pop() {
+        for expr in function
+            .requires
+            .iter_mut()
+            .chain(function.ensures.iter_mut())
+        {
+            rewrite_expr(expr, &mut resolver)?;
+        }
         rewrite_block(&mut function.body, &mut resolver)?;
         resolver.resolved.insert(function.name.clone(), function);
     }
@@ -11481,6 +11579,9 @@ fn collect_function_types(function: &IrFunction, queue: &mut Vec<Ty>) {
     for local in &function.locals {
         queue.push(local.ty.clone());
     }
+    for expr in function.requires.iter().chain(function.ensures.iter()) {
+        collect_expr_types(expr, queue);
+    }
     collect_block_types(&function.body, queue);
 }
 
@@ -11671,6 +11772,24 @@ fn substitute_function(
         })
         .collect();
     function.body = substitute_block(&definition.body, substitution);
+    function.requires = definition
+        .requires
+        .iter()
+        .map(|expr| {
+            let mut expr = expr.clone();
+            substitute_expr(&mut expr, substitution);
+            expr
+        })
+        .collect();
+    function.ensures = definition
+        .ensures
+        .iter()
+        .map(|expr| {
+            let mut expr = expr.clone();
+            substitute_expr(&mut expr, substitution);
+            expr
+        })
+        .collect();
     function
 }
 
@@ -14804,6 +14923,50 @@ fn main() -> i32 {
                 let c = h(7 as u8);
                 let d = p(21);
                 if a == 40 && b == 42 as i64 && c == 7 as u8 && d == 42 {
+                    42
+                } else {
+                    1
+                }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn compiles_runtime_contracts() {
+        let source = r#"
+            module demo;
+            fn divide(a: i32, b: i32) -> i32
+                requires b != 0
+                ensures result * b == a
+            {
+                a / b
+            }
+            fn wrong(a: i32) -> i32
+                ensures result > a
+            {
+                a
+            }
+            fn early(value: i32) -> i32
+                ensures result >= 0
+            {
+                if value < 0 { return 0; }
+                value
+            }
+            fn unit(flag: bool) requires flag {}
+            fn main() -> i32 {
+                let ok = divide(42, 1);
+                let requires_failed = catch { divide(1, 0) } with message { 7 };
+                let ensures_failed = catch { wrong(3) } with message { 8 };
+                let unit_failed = catch { unit(false); 0 } with message { 9 };
+                let early_ok = early(-5);
+                if ok == 42
+                    && requires_failed == 7
+                    && ensures_failed == 8
+                    && unit_failed == 9
+                    && early_ok == 0
+                {
                     42
                 } else {
                     1

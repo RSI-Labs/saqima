@@ -387,8 +387,28 @@ impl Formatter {
         let indent = self.indent(level);
         out.push_str(&indent);
         out.push_str(&self.format_fn_signature(function, show_visibility));
+        let mut clauses = Vec::new();
+        for expr in &function.contract.requires {
+            clauses.push(format!(
+                "requires {}",
+                self.format_expr_prec(expr, level, 0)
+            ));
+        }
+        for expr in &function.contract.ensures {
+            clauses.push(format!("ensures {}", self.format_expr_prec(expr, level, 0)));
+        }
+        for clause in &clauses {
+            out.push('\n');
+            out.push_str(&indent);
+            out.push_str(clause);
+        }
         if let Some(body) = &function.body {
-            out.push(' ');
+            if clauses.is_empty() {
+                out.push(' ');
+            } else {
+                out.push('\n');
+                out.push_str(&indent);
+            }
             out.push_str(&self.format_block(body, level));
         } else {
             out.push(';');
@@ -1275,6 +1295,14 @@ mod tests {
             canonical(source),
             "module demo;\n\nstruct Point {\n pub x: i32,\n pub y: i32,\n}\n\nfn main() -> i32 {\n let p = Point { x: 40, y: 2 };\n p.x + p.y\n}\n"
         );
+    }
+
+    #[test]
+    fn formats_contracts() {
+        let source = "module demo;\nfn divide(a: i32, b: i32) -> i32 requires b != 0 ensures result * b == a { a / b }\n";
+        let expected = "module demo;\n\nfn divide(a: i32, b: i32) -> i32\nrequires b != 0\nensures result * b == a\n{\n a / b\n}\n";
+        assert_eq!(canonical(source), expected);
+        assert_eq!(canonical(expected), expected);
     }
 
     #[test]

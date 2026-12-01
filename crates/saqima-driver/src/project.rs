@@ -741,6 +741,9 @@ impl Project {
                 let fingerprint = ContentHash::new(hash_str(&format!("{key}:{span_text}")));
                 let mut dependencies = BTreeSet::new();
                 collect_block_dependencies(&function.body, &function.module, &mut dependencies);
+                for expr in function.requires.iter().chain(function.ensures.iter()) {
+                    collect_expr_dependencies(expr, &function.module, &mut dependencies);
+                }
                 graph.functions.insert(
                     key,
                     ProjectFunction {

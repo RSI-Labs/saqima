@@ -434,8 +434,25 @@ and FFI trade-offs; this is an open decision.
 
 ## Contracts and unsafe
 
-- `requires` / `ensures` are parsed in the draft; the v0 parser does not yet
-  implement them.
+- `requires` / `ensures` clauses are implemented for synchronous functions:
+
+  ```sqi
+  fn divide(a: i32, b: i32) -> i32
+      requires b != 0
+      ensures result * b == a
+  {
+      a / b
+  }
+  ```
+
+  A `requires` clause runs on entry and an `ensures` clause runs before every
+  return (explicit `return`, the tail expression and the implicit unit return);
+  `result` names the return value. A failing clause calls the normal panic
+  handler with a `requires failed in ...`/`ensures failed in ...` message, so it
+  is catchable with `catch` and follows `--panic abort`. Clauses must have type
+  `bool` (`SAQ1038`). Contracts are implementation detail: they are not part of
+  `.smi`, and async functions or body-less declarations with clauses are
+  `SAQ1028` for now.
 - `assert` / `debug_assert` are library macros/functions.
 - `unsafe` blocks are explicit (`unsafe { ... }`); the checker requires them
   for calls to `unsafe fn`, FFI/`extern "C"` calls and raw-pointer dereferences.

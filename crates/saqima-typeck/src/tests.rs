@@ -1078,6 +1078,61 @@ fn rejects_bad_struct_variant_fields() {
 }
 
 #[test]
+fn checks_contracts() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        fn divide(a: i32, b: i32) -> i32
+            requires b != 0
+            ensures result * b == a
+        {
+            a / b
+        }
+        fn main() -> i32 { divide(42, 1) }
+        "#,
+    );
+    assert_eq!(program.functions["divide"].requires.len(), 1);
+    assert_eq!(program.functions["divide"].ensures.len(), 1);
+    assert!(program.functions["divide"].contract_result.is_some());
+}
+
+#[test]
+fn rejects_bad_contracts() {
+    assert_error(
+        r#"
+        module demo;
+        fn bad(value: i32) -> i32 requires value { value }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1038",
+    );
+    assert_error(
+        r#"
+        module demo;
+        fn bad(value: i32) -> i32 ensures missing > value { value }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1002",
+    );
+    assert_error(
+        r#"
+        module demo;
+        async fn bad(value: i32) -> i32 requires value > 0 { value }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1028",
+    );
+    assert_error(
+        r#"
+        module demo;
+        extern "C" fn bad(value: i32) -> i32 requires value > 0;
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1028",
+    );
+}
+
+#[test]
 fn checks_unsafe_contexts() {
     assert_ok(
         r#"

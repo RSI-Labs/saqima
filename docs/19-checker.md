@@ -1089,6 +1089,12 @@ executor_shutdown()  explicit shutdown, returns dropped states
 
 - AST, parser and interface extraction: implemented.
 - Name resolution: implemented for module-local names.
+- Contracts: `requires`/`ensures` expressions are checked in the function's
+  parameter scope (`ensures` additionally binds `result` to the return type) and
+  must be `bool` (`SAQ1038`). The clauses are carried on `TypedFunction`/IR so
+  codegen can emit entry/return checks; they are not part of the borrow CFG or
+  the `.smi` interface. Async functions and body-less declarations with clauses
+  are rejected with `SAQ1028` for now.
 - Unsafe checking: calls to `unsafe fn`, FFI calls and raw-pointer dereferences
   require an enclosing `unsafe` block (`SAQ1036`); unsafe function bodies are
   implicitly unsafe, and `is_unsafe` is carried through interfaces and

@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 844
+total tests: 849
 ```
 
 Coverage includes:
@@ -8045,3 +8045,147 @@ Limitations: lifetime arguments are annotations/validation only; they are not
 part of the erased `Ty`, so constructing `Pair<'static>` from non-static
 references is not rejected by this rule (NLL still checks actual borrows).
 Higher-ranked lifetimes remain unsupported.
+
+## 4cr. Synchronous `requires` / `ensures` contracts
+
+Design-by-contract clauses from the draft are now parsed, checked and lowered:
+
+```sqi
+fn divide(a: i32, b: i32) -> i32
+    requires b != 0
+    ensures result * b == a
+{
+    a / b
+}
+```
+
+Frontend:
+
+- `FnDef.contract: Contract { requires: Vec<Expr>, ensures: Vec<Expr> }`
+  (serde default, omitted when empty).
+- The parser accepts repeated `requires <expr>` / `ensures <expr>` clauses
+  between the signature and the body. Contract expressions are parsed with
+  struct-init suppression so the body `{` cannot be swallowed as a struct
+  literal (`ensures result > a { a }`).
+- The formatter emits each clause on its own line and is idempotent.
+- Type checking adds the clauses to `TypedFunction`:
+  - `requires` is checked in parameter scope;
+  - `ensures` binds `result` to the declared return type before checking;
+  - non-`bool` clauses report `SAQ1038`;
+  - async functions and body-less declarations with clauses report `SAQ1028`.
+- Contract expressions participate in body-cache dependency tracking and
+  `shift_function_spans`.
+- Contracts are not part of `.smi`: they are implementation checks in the
+  defining module, while callers only see the ordinary signature.
+
+IR/codegen:
+
+- `IrFunction` carries `requires`, `ensures` and `contract_result` (the local
+  id bound to `result`).
+- Checks are emitted after parameter stores, so `requires` can read parameters:
+  ```text
+  br i1 %cond, label %pass, label %fail
+  fail:
+    call void @saq_panic(ptr @.str.requires)
+    unreachable
+  pass:
+  ```
+  `requires failed in <function>` / `ensures failed in <function>` follow the configured
+  panic strategy, so they are catchable with `catch` and become SIGABRT under
+  `--panic abort`.
+- `ensures` runs on the tail expression, every explicit `return`, and the
+  implicit unit return. The returned operand is first stored into the
+  `contract_result` local, which is excluded from sync/async drop flags so the
+  contract slot does not double-drop a droppable return value.
+- Generic functions substitute contract expressions before emission; imported
+  function bodies keep their checks when linked into the importing module.
+
+### Evidence
+
+```text
+$ saq build /tmp/contracts1 ...
+build=0
+$ /tmp/contracts1/app
+42
+7
+8
+run=42
+```
+
+`divide(42, 1)` satisfies both clauses; `divide(1, 0)` fails `requires`;
+`wrong(3)` fails `ensures`; both failures are caught by `catch`.
+
+```text
+$ saq build /tmp/contracts2 ...
+build=0
+$ /tmp/contracts2/app
+5
+42
+run=42
+```
+
+Covers a struct field in `requires`, `result.field` in `ensures`, a droppable
+return value, and an `ensures` failure on an early `return`.
+
+```text
+$ saq build /tmp/contracts-generic ...
+build=0
+$ /tmp/contracts-generic/app
+run=42
+```
+
+Shows `ensures result.value == value` on a generic wrapper after
+monomorphization.
+
+```text
+$ saq check /tmp/contract-nonbool
+Error[SAQ1038]: `requires` expression must have type `bool`, found `i32`
+
+$ saq check /tmp/contract-async
+Error[SAQ1028]: contracts on async functions are not supported yet
+
+$ saq check /tmp/contract-extern
+Error[SAQ1028]: contracts require a function body
+
+$ saq check /tmp/contract-unknown
+Error[SAQ1002]: unknown name `missing`
+```
+
+```text
+$ cargo test -p saqima-format --quiet contracts
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-typeck --quiet contracts
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet runtime_contracts
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-driver --test contracts --quiet
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-typeck --quiet
+running 194 tests
+...
+test result: ok. 194 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+running 158 tests
+...
+test result: ok. 158 passed
+```
+
+Limitations: contracts are synchronous only; async `requires`/`ensures` and
+contracts on trait methods or foreign declarations are rejected. `ensures` also
+runs on error/`?` returns, so it must account for every return value. Contract
+expressions are type-checked but not run through the borrow/drop CFG, and they
+are not part of `.smi` or canonical ABI. Struct invariants and compile-time
+verification remain pending.

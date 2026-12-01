@@ -194,6 +194,10 @@ impl Parser {
         Err(ParseError::new(message, self.peek().span))
     }
 
+    fn at_contract_keyword(&self, keyword: &str) -> bool {
+        matches!(self.peek_kind(), TokenKind::Ident(value) if value == keyword)
+    }
+
     fn expect_ident(&mut self) -> Result<Ident, ParseError> {
         let token = self.peek().clone();
         match token.kind {
@@ -850,6 +854,25 @@ impl Parser {
 
         let where_clause = self.parse_where_clause()?;
 
+        let mut contract = Contract::default();
+        loop {
+            let target = if self.at_contract_keyword("requires") {
+                self.bump();
+                &mut contract.requires
+            } else if self.at_contract_keyword("ensures") {
+                self.bump();
+                &mut contract.ensures
+            } else {
+                break;
+            };
+            // The function body starts with `{`; never treat it as a struct
+            // literal continuing the contract expression.
+            self.no_struct_init += 1;
+            let expr = self.parse_expr();
+            self.no_struct_init -= 1;
+            target.push(expr?);
+        }
+
         let (body, end) = if self.at(&TokenKind::LBrace) {
             let block = self.parse_block()?;
             let end = block.span.end;
@@ -870,6 +893,7 @@ impl Parser {
             ret,
             effects,
             where_clause,
+            contract,
             body,
             attrs,
             span: Span::new(start, end),

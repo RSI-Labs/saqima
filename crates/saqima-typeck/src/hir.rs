@@ -101,6 +101,12 @@ pub struct TypedFunction {
     pub is_public: bool,
     pub locals: Vec<LocalInfo>,
     pub body: TypedBlock,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<TypedExpr>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ensures: Vec<TypedExpr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_result: Option<LocalId>,
     pub span: Span,
 }
 
@@ -713,6 +719,13 @@ pub fn shift_function_spans(function: &mut TypedFunction, new_span: Span) {
     let delta = new_span.start as isize - function.span.start as isize;
     function.span = new_span;
     shift_block(&mut function.body, delta);
+    for expr in function
+        .requires
+        .iter_mut()
+        .chain(function.ensures.iter_mut())
+    {
+        shift_expr(expr, delta);
+    }
 }
 
 fn shift_offset(value: usize, delta: isize) -> usize {

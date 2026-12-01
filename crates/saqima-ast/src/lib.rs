@@ -32,6 +32,10 @@ pub struct Path {
     pub span: Span,
 }
 
+fn contract_is_empty(contract: &Contract) -> bool {
+    contract.requires.is_empty() && contract.ensures.is_empty()
+}
+
 impl Path {
     pub fn as_string(&self) -> String {
         self.segments
@@ -188,6 +192,14 @@ pub enum VariantFields {
     Struct(Vec<FieldDef>),
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Contract {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<Expr>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ensures: Vec<Expr>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FnDef {
     pub name: Ident,
@@ -209,6 +221,8 @@ pub struct FnDef {
     pub effects: Vec<Path>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub where_clause: Vec<WherePredicate>,
+    #[serde(default, skip_serializing_if = "contract_is_empty")]
+    pub contract: Contract,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<Block>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

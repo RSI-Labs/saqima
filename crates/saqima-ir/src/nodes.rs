@@ -64,6 +64,12 @@ pub struct IrFunction {
     pub is_public: bool,
     pub locals: Vec<LocalInfo>,
     pub body: IrBlock,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<IrExpr>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ensures: Vec<IrExpr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_result: Option<LocalId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -350,6 +356,9 @@ impl From<&TypedFunction> for IrFunction {
             is_public: function.is_public,
             locals: function.locals.clone(),
             body: IrBlock::from(&function.body),
+            requires: function.requires.iter().map(IrExpr::from).collect(),
+            ensures: function.ensures.iter().map(IrExpr::from).collect(),
+            contract_result: function.contract_result,
         }
     }
 }

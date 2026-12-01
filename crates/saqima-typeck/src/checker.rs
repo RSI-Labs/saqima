@@ -989,6 +989,15 @@ impl TypeChecker {
                 );
                 continue;
             }
+            if function.body.is_none()
+                && (!function.contract.requires.is_empty() || !function.contract.ensures.is_empty())
+            {
+                self.error(
+                    "SAQ1028",
+                    "contracts require a function body".to_string(),
+                    function.span,
+                );
+            }
 
             let generics = generic_names(&function.generics);
             self.current_bounds = generic_bounds(&function.generics);
@@ -2605,6 +2614,9 @@ impl TypeChecker {
             keys.add_ty(&local.ty);
         }
         keys.add_block(&typed.body, self);
+        for expr in typed.requires.iter().chain(typed.ensures.iter()) {
+            keys.add_expr(expr, self);
+        }
         keys.expand_impls(&self.trait_impls, &self.effect_impls, &self.assoc_impls);
 
         let mut dependencies = BTreeMap::new();
@@ -2678,6 +2690,58 @@ impl TypeChecker {
                     ));
             let local = self.add_local(&param.name.name, ty, mutable);
             let _ = local;
+        }
+
+        let has_contract =
+            !function.contract.requires.is_empty() || !function.contract.ensures.is_empty();
+        if has_contract && function.body.is_none() {
+            self.error(
+                "SAQ1028",
+                "contracts require a function body".to_string(),
+                function.span,
+            );
+        }
+        if has_contract && signature.is_async {
+            self.error(
+                "SAQ1028",
+                "contracts on async functions are not supported yet".to_string(),
+                function.span,
+            );
+        }
+        let mut requires = Vec::new();
+        for requirement in &function.contract.requires {
+            let expr = self.check_expr(requirement, Some(&Ty::Bool));
+            if !compatible(&expr.ty, &Ty::Bool) {
+                self.error(
+                    "SAQ1038",
+                    format!(
+                        "`requires` expression must have type `bool`, found `{}`",
+                        expr.ty.display()
+                    ),
+                    requirement.span(),
+                );
+            }
+            requires.push(expr);
+        }
+        let mut contract_result = None;
+        let mut ensures = Vec::new();
+        if !function.contract.ensures.is_empty() {
+            let result = self.add_local("result", signature.ret.clone(), false);
+            contract_result = Some(result);
+            for guarantee in &function.contract.ensures {
+                let expr = self.check_expr(guarantee, Some(&Ty::Bool));
+                if !compatible(&expr.ty, &Ty::Bool) {
+                    self.error(
+                        "SAQ1038",
+                        format!(
+                            "`ensures` expression must have type `bool`, found `{}`",
+                            expr.ty.display()
+                        ),
+                        guarantee.span(),
+                    );
+                }
+                ensures.push(expr);
+            }
         }
 
         let mut body = function
@@ -2761,6 +2825,9 @@ impl TypeChecker {
             is_public: signature.is_public,
             locals: self.locals.clone(),
             body,
+            requires,
+            ensures,
+            contract_result,
             span: function.span,
         };
 
@@ -5672,6 +5739,9 @@ impl TypeChecker {
             is_public: false,
             locals,
             body,
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            contract_result: None,
             span,
         };
         self.pending_async_fns.push(function);
@@ -5916,6 +5986,9 @@ impl TypeChecker {
             is_public: false,
             locals,
             body: body_block,
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            contract_result: None,
             span,
         };
         self.pending_async_fns.push(function);
