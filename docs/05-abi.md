@@ -453,8 +453,37 @@ named `arg0`, `arg1`, ... in the generated header; callers use the C ABI
 directly. The header is implementation-facing: callback provenance, ownership
 and panic behavior still follow the limitations described above.
 
-Not implemented yet: C header parsing/import, custom `--link` libraries,
-ownership/safety contracts for exported definitions and a stable plugin ABI.
+## C header import
+
+`saq header-import <header.h> [--output <bindings.sqi>] [--module <name>]
+[--strict]` parses an ABI-safe subset of a C header and emits a Saqima module
+of `pub unsafe extern "C"` declarations. The generated module can be imported
+like any other Saqima module; calls still require `unsafe`.
+
+The importer:
+
+- strips C comments and preprocessor directive lines;
+- recognizes function prototypes with C scalar types, pointers, C strings,
+  inline callback/function-pointer parameters and an optional `...` variadic
+  tail;
+- maps LP64 C types (`int`, `unsigned`, `long`, `size_t`, fixed-width integer
+  typedefs, `float`, `double`) to Saqima integers/floats, and `const char *`
+  to `String`;
+- emits `arg0`, `arg1`, ... parameter names and marks every declaration
+  `unsafe`;
+- skips typedefs, structs/enums/unions by value, static/inline definitions and
+  unsupported types. With `--strict`, any skipped function-like declaration is
+  an error instead.
+
+The generated bindings are ordinary source, so the project resolver and
+`.smi` pipeline treat them as a normal module (including public variadic
+declarations and callback signatures). Header import does not replace a full C
+frontend: include resolution, macro expansion and typedef resolution beyond the
+built-in names are not implemented.
+
+Not implemented yet: full C preprocessor/include/macro expansion, custom
+`--link` libraries, ownership/safety contracts for exported definitions and a
+stable plugin ABI.
 
 ## Compatibility and versioning
 

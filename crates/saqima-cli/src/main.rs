@@ -27,6 +27,7 @@ use saqima_common::{
 use saqima_db::{now_unix, ArtifactVariantRecord, ClientKind};
 use saqima_dbg::{DebugBuildOptions, DebugSession};
 use saqima_doc::generate as generate_docs;
+use saqima_driver::c_header_import::{import_c_header, sanitize_module_name};
 use saqima_driver::{debug_map_from_program, Compiler, CompilerFingerprint, Project, ThinLtoIndex};
 use saqima_format::format_source;
 use saqima_lint::{line_column, lint_source_with, LintOptions};
@@ -335,6 +336,19 @@ enum Command {
         /// Write the header to a file instead of stdout.
         #[arg(long)]
         output: Option<PathBuf>,
+    },
+    /// Import a C header as Saqima `extern "C"` declarations.
+    HeaderImport {
+        header: PathBuf,
+        /// Write the generated Saqima module to a file instead of stdout.
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Module name for the generated bindings.
+        #[arg(long)]
+        module: Option<String>,
+        /// Fail when a declaration is not ABI-safe instead of skipping it.
+        #[arg(long)]
+        strict: bool,
     },
     /// Print the stable ABI descriptor and optionally check compatibility.
     Abi {
@@ -1182,6 +1196,12 @@ async fn main() -> Result<()> {
             require_signature,
         } => run_interface_check(&artifact, &source, json, require_signature),
         Command::Header { path, output } => run_header(&path, output.as_deref()),
+        Command::HeaderImport {
+            header,
+            output,
+            module,
+            strict,
+        } => run_header_import(&header, output.as_deref(), module.as_deref(), strict),
         Command::Abi {
             path,
             check,
@@ -2834,6 +2854,42 @@ fn run_header(path: &std::path::Path, output: Option<&std::path::Path>) -> Resul
             println!("header: {}", output.display());
         }
         None => print!("{header}"),
+    }
+    Ok(())
+}
+
+fn run_header_import(
+    header: &std::path::Path,
+    output: Option<&std::path::Path>,
+    module: Option<&str>,
+    strict: bool,
+) -> Result<()> {
+    let source =
+        std::fs::read_to_string(header).with_context(|| format!("reading {}", header.display()))?;
+    let module = module
+        .map(sanitize_module_name)
+        .or_else(|| {
+            header
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(sanitize_module_name)
+        })
+        .unwrap_or_else(|| "ffi_bindings".to_string());
+    let generated = import_c_header(&source, &header.display().to_string(), &module, strict)
+        .map_err(|error| anyhow::anyhow!(error))?;
+    match output {
+        Some(output) => {
+            if let Some(parent) = output.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)
+                        .with_context(|| format!("creating {}", parent.display()))?;
+                }
+            }
+            std::fs::write(output, &generated)
+                .with_context(|| format!("writing {}", output.display()))?;
+            println!("bindings: {}", output.display());
+        }
+        None => print!("{generated}"),
     }
     Ok(())
 }

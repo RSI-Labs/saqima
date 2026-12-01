@@ -10,6 +10,7 @@
 //! Machine code is emitted by `saqima-codegen-llvm`; this crate also provides
 //! project-level loading, module ordering and cross-module checking.
 
+pub mod c_header_import;
 pub mod project;
 pub mod thin_lto;
 

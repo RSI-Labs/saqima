@@ -766,7 +766,8 @@ impl<'a> Emitter<'a> {
             if matches!(
                 signature.name.as_str(),
                 "printf" | "exit" | "malloc" | "free"
-            ) {
+            ) || self.program.ffi_functions.contains_key(&signature.name)
+            {
                 continue;
             }
             let params = signature
