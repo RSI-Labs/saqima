@@ -454,9 +454,12 @@ and FFI trade-offs; this is an open decision.
   `result` names the return value. A failing clause calls the normal panic
   handler with a `requires failed in ...`/`ensures failed in ...` message, so it
   is catchable with `catch` and follows `--panic abort`. Clauses must have type
-  `bool` (`SAQ1038`). Contracts are implementation detail: they are not part of
-  `.smi`, and async functions or body-less declarations with clauses are
-  `SAQ1028` for now.
+  `bool` (`SAQ1038`). In async functions `requires` runs on the first poll and
+  `ensures` runs when the task reaches a return/tail completion, with `result`
+  bound to the produced value. Contract expressions are evaluated
+  synchronously and cannot use `await` (`SAQ1028`). Contracts are
+  implementation detail: they are not part of `.smi`, and body-less
+  declarations with clauses are `SAQ1028`.
 - Named-field structs may declare boolean invariants:
 
   ```sqi

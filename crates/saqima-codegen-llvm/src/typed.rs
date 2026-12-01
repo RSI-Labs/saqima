@@ -1680,7 +1680,10 @@ entry:
         let mut next = 0u32;
         let aliased = box_get_aliased_locals(&function.body);
         for local in &function.locals {
-            if aliased.contains(&local.id) || self.drop_plan(&local.ty).is_none() {
+            if aliased.contains(&local.id)
+                || Some(local.id) == function.contract_result
+                || self.drop_plan(&local.ty).is_none()
+            {
                 continue;
             }
             bits.insert(local.id, next);
@@ -2214,6 +2217,18 @@ entry:
             ));
         }
 
+        self.active_contract = if function.ensures.is_empty() {
+            None
+        } else {
+            Some(ActiveContract {
+                function: function.name.clone(),
+                ensures: function.ensures.clone(),
+                result: function.contract_result,
+            })
+        };
+        if !function.requires.is_empty() {
+            self.emit_contract_assertions(&function.requires, "requires", &function.name)?;
+        }
         let mut ctx = AsyncCtx {
             state_field,
             flags,
@@ -2244,6 +2259,7 @@ entry:
         if !self.terminated {
             self.finish_async_poll(&ctx);
         }
+        self.active_contract = None;
         self.out.push_str("done:\n  ret i32 1\n}\n\n");
         if let Some((_, entry, body)) = debug {
             self.attach_debug_to_calls(start, body_start, Some(entry), Some(body));
@@ -2268,6 +2284,8 @@ entry:
     ) -> Result<(), CodegenError> {
         let value = self.emit_async_block_value(&function.body, ctx)?;
         if !self.terminated {
+            self.emit_contract_result_store(value.as_ref())?;
+            self.emit_active_ensures()?;
             if let (Some(result_ptr), Some(value)) = (&ctx.result_ptr, value) {
                 let llvm_ty = self.llvm_ty(&value.ty)?;
                 self.out.push_str(&format!(
@@ -2949,6 +2967,8 @@ entry:
                     Some(value) => Some(self.emit_async_expr_value(value, ctx)?),
                     None => None,
                 };
+                self.emit_contract_result_store(value.as_ref())?;
+                self.emit_active_ensures()?;
                 if let (Some(result_ptr), Some(value)) = (&ctx.result_ptr, value) {
                     let llvm_ty = self.llvm_ty(&value.ty)?;
                     self.out.push_str(&format!(
@@ -15068,6 +15088,75 @@ fn main() -> i32 {
         "#;
         let (code, stdout) = run(source);
         assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn compiles_async_contracts() {
+        let source = r#"
+            module demo;
+            async fn divide(a: i32, b: i32) -> i32
+                requires b != 0
+                ensures result * b == a
+            {
+                await yield_now();
+                await yield_now();
+                a / b
+            }
+            async fn wrong(a: i32) -> i32
+                ensures result > a
+            {
+                await yield_now();
+                a
+            }
+            async fn early(value: i32) -> i32
+                ensures result > 100
+            {
+                await yield_now();
+                return value;
+            }
+            async fn recover() -> i32 {
+                let ok = divide(42, 1).await;
+                let bad_requires = catch { divide(1, 0).await } with message { 7 };
+                let bad_ensures = catch { wrong(3).await } with message { 8 };
+                let bad_return = catch { early(1).await } with message { 9 };
+                if ok == 42 && bad_requires == 7 && bad_ensures == 8 && bad_return == 9 {
+                    42
+                } else {
+                    1
+                }
+            }
+            fn main() -> i32 { recover() }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn compiles_async_contracts_with_droppable_results() {
+        let source = r#"
+            module demo;
+            struct Holder { value: i32 }
+            impl Drop for Holder {
+                fn drop(&mut self) { println_i32(self.value); }
+            }
+            async fn make(value: i32) -> Holder
+                ensures result.value == value
+            {
+                await yield_now();
+                await yield_now();
+                Holder { value: value }
+            }
+            async fn run() -> i32 {
+                let holder = make(42).await;
+                holder.value
+            }
+            fn main() -> i32 { run() }
+        "#;
+        let mut options = options();
+        options.allocator.mode = AllocatorMode::Tracking;
+        let (code, stdout) = run_with_options(source, &options);
+        assert_eq!(code, 42, "stdout={stdout}");
+        assert_eq!(stdout, "42\n");
     }
 
     #[test]

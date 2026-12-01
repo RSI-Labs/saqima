@@ -1078,6 +1078,42 @@ fn rejects_bad_struct_variant_fields() {
 }
 
 #[test]
+fn checks_async_contracts() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        async fn divide(a: i32, b: i32) -> i32
+            requires b != 0
+            ensures result * b == a
+        {
+            await yield_now();
+            a / b
+        }
+        fn main() -> i32 { divide(42, 1) }
+        "#,
+    );
+    assert_eq!(program.functions["divide"].requires.len(), 1);
+    assert_eq!(program.functions["divide"].ensures.len(), 1);
+    assert!(program.functions["divide"].contract_result.is_some());
+}
+
+#[test]
+fn rejects_await_in_contracts() {
+    assert_error(
+        r#"
+        module demo;
+        async fn bad(value: i32) -> i32
+            requires { await yield_now(); true }
+        {
+            value
+        }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1028",
+    );
+}
+
+#[test]
 fn checks_struct_invariants() {
     let program = assert_ok(
         r#"
@@ -1244,14 +1280,6 @@ fn rejects_bad_contracts() {
         fn main() -> i32 { 0 }
         "#,
         "SAQ1002",
-    );
-    assert_error(
-        r#"
-        module demo;
-        async fn bad(value: i32) -> i32 requires value > 0 { value }
-        fn main() -> i32 { 0 }
-        "#,
-        "SAQ1028",
     );
     assert_error(
         r#"

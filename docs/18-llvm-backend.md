@@ -317,6 +317,11 @@ supported v0 surface.
   fields are stored and after direct assignments; `self` is mapped to the
   constructed/assigned struct slot and a failed check calls the normal panic
   handler.
+- Async contracts: `requires` is emitted in the poll's initial-state block
+  (before the first body statement), so it runs once per task; `ensures` is
+  emitted at the async return path and after the function tail, using the same
+  `contract_result` slot. The slot is excluded from async drop bits because it
+  aliases the value later transferred to the task result.
 - `#[ffi(C)] pub extern "C" fn` definitions emit an unmangled C wrapper
   `define <ret> @<name>(...)` that calls the internal mangled symbol; exported
   definitions use only C-safe scalar/pointer types and `main` cannot be

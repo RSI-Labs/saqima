@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 861
+total tests: 866
 ```
 
 Coverage includes:
@@ -8551,3 +8551,117 @@ supported by the checker yet). Invariant expressions are type-checked but not
 effect- or borrow-analyzed, are not part of `.smi`, and cannot be verified at
 compile time. Async construction/assignment uses the same codegen path but is
 not separately covered yet.
+
+## 4cv. Async `requires` / `ensures`
+
+Async functions now accept contracts:
+
+```sqi
+async fn divide(a: i32, b: i32) -> i32
+    requires b != 0
+    ensures result * b == a
+{
+    await yield_now();
+    await yield_now();
+    a / b
+}
+```
+
+Frontend:
+
+- The `contracts on async functions are not supported yet` rejection was
+  removed. Async contracts are checked in the async function's parameter scope;
+  `ensures` still binds `result` to the return type.
+- Contract expressions are marked while checking; `await` inside a clause
+  reports `SAQ1028` with `contract expressions cannot use await` because
+  clauses are evaluated synchronously at the poll boundaries.
+- Non-`bool` clauses and body-less declarations still report `SAQ1038` /
+  `SAQ1028`.
+
+Codegen:
+
+- `requires` is emitted at the poll's `start` label, i.e. only for the initial
+  task state. Subsequent resume states jump directly to their await labels, so
+  the clauses are not re-evaluated on every poll.
+- `ensures` is emitted at both async completion paths:
+  - explicit `return`: the value is stored into `contract_result`, the clauses
+    run, then the value is stored into the task result slot;
+  - function tail: the tail value is stored into `contract_result`, the
+    clauses run, then it is stored into the task result slot.
+- The `contract_result` local is excluded from the async drop-bit layout, since
+  it aliases the value transferred to the task result; the task result bit
+  remains responsible for ownership.
+- Contract failures call `saq_panic`/`saq_panic_abort`, so an enclosing
+  async/sync `catch` recovers normally.
+
+### Evidence
+
+```text
+$ saq build /tmp/acontract1 ...
+build=0
+$ /tmp/acontract1/app
+run=42
+```
+
+Covers a two-await async function with both clauses, a failing `requires`
+caught by `catch` (7), a failing tail `ensures` caught (8), a failing
+top-level `return` ensures caught (9), and a successful value (42).
+
+```text
+$ saq build /tmp/acontract2 --allocator tracking ...
+build=0
+$ /tmp/acontract2/app
+42
+run=42
+```
+
+The async function returns a droppable `Holder` and `ensures result.value ==
+value`; the result is dropped exactly once (tracking allocator, one `42`
+printed), confirming the contract result slot does not double-drop.
+
+```text
+$ saq build /tmp/acontract-import ...
+build=0
+$ /tmp/acontract-import/app
+run=42
+```
+
+The async contract lives in imported `lib.sqi`; the importing module catches
+its `requires` failure.
+
+Negative diagnostic:
+
+```text
+$ saq check /tmp/acontract-bad
+Error[SAQ1028]: contract expressions cannot use `await`
+```
+
+```text
+$ cargo test -p saqima-typeck --quiet async_contracts
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-typeck --quiet await_in_contracts
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet async_contracts
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-driver --test contracts --quiet
+running 2 tests
+..
+test result: ok. 2 passed
+```
+
+Limitations: contracts are evaluated synchronously and cannot `await`;
+`requires` on an async function runs when the task is first polled (a task
+created but never polled never checks it). Contract expressions are not
+borrow/effect-analyzed, body-less declarations with contracts are still
+rejected, and there is no compile-time verification. Async contracts on
+function values use the same generated body/state machine and are covered by
+the body path, not a separate test.

@@ -264,6 +264,7 @@ pub struct TypeChecker {
     catch_handler_depth: usize,
     saw_panic_resume: bool,
     unsafe_depth: usize,
+    checking_contract: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -367,6 +368,7 @@ impl TypeChecker {
             catch_handler_depth: 0,
             saw_panic_resume: false,
             unsafe_depth: 0,
+            checking_contract: false,
         }
     }
 
@@ -2725,16 +2727,9 @@ impl TypeChecker {
                 function.span,
             );
         }
-        if has_contract && signature.is_async {
-            self.error(
-                "SAQ1028",
-                "contracts on async functions are not supported yet".to_string(),
-                function.span,
-            );
-        }
         let mut requires = Vec::new();
         for requirement in &function.contract.requires {
-            let expr = self.check_expr(requirement, Some(&Ty::Bool));
+            let expr = self.check_contract_expr(requirement);
             if !compatible(&expr.ty, &Ty::Bool) {
                 self.error(
                     "SAQ1038",
@@ -2753,7 +2748,7 @@ impl TypeChecker {
             let result = self.add_local("result", signature.ret.clone(), false);
             contract_result = Some(result);
             for guarantee in &function.contract.ensures {
-                let expr = self.check_expr(guarantee, Some(&Ty::Bool));
+                let expr = self.check_contract_expr(guarantee);
                 if !compatible(&expr.ty, &Ty::Bool) {
                     self.error(
                         "SAQ1038",
@@ -3864,6 +3859,13 @@ impl TypeChecker {
             }
             Expr::AsyncBlock { block, span } => self.check_async_block(block, *span),
             Expr::Await { expr, span } => {
+                if self.checking_contract {
+                    self.error(
+                        "SAQ1028",
+                        "contract expressions cannot use `await`".to_string(),
+                        *span,
+                    );
+                }
                 let inner = self.check_expr(expr, None);
                 if let Ty::Task(result) = &inner.ty {
                     let result_ty = result.as_ref().clone();
@@ -5035,6 +5037,14 @@ impl TypeChecker {
         }
         self.error("SAQ1006", "expression is not callable", span);
         TypedExpr::error(span)
+    }
+
+    fn check_contract_expr(&mut self, expr: &Expr) -> TypedExpr {
+        let saved = self.checking_contract;
+        self.checking_contract = true;
+        let checked = self.check_expr(expr, Some(&Ty::Bool));
+        self.checking_contract = saved;
+        checked
     }
 
     fn require_unsafe(&mut self, is_unsafe: bool, span: Span) {
