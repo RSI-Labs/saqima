@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 779
+total tests: 784
 ```
 
 Coverage includes:
@@ -6347,6 +6347,73 @@ test result: ok. 133 passed
 Limitations: struct-variant patterns support only binding and wildcard
 subpatterns (nested payload patterns are still rejected); duplicate field
 checks apply to construction, while patterns with missing fields become
-wildcards; direct recursive enum payloads and 128-bit enum payloads remain
+wildcards; direct recursive enum payloads remain unsupported (128-bit payloads
+are covered in 4ca).\n\n## 4ca. 128-bit enum payloads and multi-arm match lowering
+
+`i128`/`u128` are now valid enum payloads:
+
+```text
+enum Big { Value(i128), Small(i32), Empty }
+enum Boxed { Wrap(Big), None }
+struct Holder { tag: i32, big: Big }
+```
+
+Layout:
+
+- `type_size_align` returns `(16, 16)` for `i128`/`u128`.
+- Enum payload fields are emitted as `[N x i8]` (alignment <= 4),
+  `[N x i64]` (alignment 8) or `[N x i128]` (alignment 16). The payload base
+  is byte 8 for <= 4-byte alignment and is aligned to 8 or 16 otherwise, so
+  `type_size_align` and the LLVM struct layout agree for nested enums, structs
+  and async state.
+
+The wider payload exposed a match-lowering bug: the test for arm `i+1` was
+emitted after arm `i`'s terminating `br`, so it was unreachable and every
+non-first tag fell into the second arm. `gen_match`/`emit_async_match` now
+allocate a test label and a body label per arm and branch
+`test(i) -> body(i) | test(i+1)`; catch-all arms still terminate the chain.
+
+### Evidence
+
+```text
+$ saq build /tmp/i128enum --optimization debug ...
+build=0
+$ /tmp/i128enum/app
+run=42
+```
+
+The program stores a `1 << 100` i128 in a tuple variant, a struct variant, a
+nested enum and a struct field, then extracts every value via `match` and
+compares it with the original.
+
+```text
+$ cargo test -p saqima-codegen-llvm --quiet 128_bit
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet match_selects
+running 2 tests
+..
+test result: ok. 2 passed    # sync and async 3-variant matches
+
+$ cargo test -p saqima-typeck --quiet 128_bit
+running 2 tests
+..
+test result: ok. 2 passed    # positive + type mismatch
+
+$ cargo test -p saqima-typeck --quiet
+running 163 tests
+...
+test result: ok. 163 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+running 136 tests
+...
+test result: ok. 136 passed
+```
+
+Limitations: integer literals are stored as `i64`, so values outside the i64
+range must be produced with casts/shifts; direct recursive enum payloads remain
 unsupported.
 

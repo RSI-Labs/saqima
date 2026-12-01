@@ -1235,12 +1235,9 @@ entry:
                 .push_str(&format!("%struct.{key} = type {{ {fields} }}\n"));
         }
         for (key, instance) in &self.enum_instances {
-            let (payload_size, _, _) =
-                enum_payload_layout(self.program, &instance.name, &instance.args)?;
-            self.out.push_str(&format!(
-                "%enum.{key} = type {{ i32, [4 x i8], [{} x i8] }}\n",
-                payload_size.max(1)
-            ));
+            let enum_ty = enum_llvm_type(self.program, &instance.name, &instance.args)?;
+            self.out
+                .push_str(&format!("%enum.{key} = type {enum_ty}\n"));
         }
         self.out.push('\n');
         Ok(())
@@ -1267,12 +1264,9 @@ entry:
             if !info.generic_params.is_empty() {
                 continue;
             }
-            let (payload_size, _, _) = enum_payload_layout(self.program, name, &[])?;
-            self.out.push_str(&format!(
-                "%enum.{} = type {{ i32, [4 x i8], [{} x i8] }}\n",
-                sanitize(name),
-                payload_size.max(1)
-            ));
+            let enum_ty = enum_llvm_type(self.program, name, &[])?;
+            self.out
+                .push_str(&format!("%enum.{} = type {enum_ty}\n", sanitize(name)));
         }
         self.out.push('\n');
         Ok(())
@@ -2915,8 +2909,10 @@ entry:
         };
         let merge_label = self.new_label();
         let mut arm_labels = Vec::new();
+        let mut test_labels = Vec::new();
         for _ in arms {
             arm_labels.push(self.new_label());
+            test_labels.push(self.new_label());
         }
         let mut catch_all = false;
         for (index, arm) in arms.iter().enumerate() {
@@ -2926,10 +2922,14 @@ entry:
             if arm.guard.is_some() {
                 return Err(CodegenError::Unsupported("match guards".into()));
             }
-            let next_label = arm_labels
+            let next_label = test_labels
                 .get(index + 1)
                 .cloned()
                 .unwrap_or_else(|| merge_label.clone());
+            if index > 0 {
+                self.out.push_str(&format!("{}:\n", test_labels[index]));
+                self.terminated = false;
+            }
             self.emit_pattern_branch(
                 &arm.pattern,
                 &scrutinee_value,
@@ -5246,8 +5246,10 @@ entry:
         };
         let merge_label = self.new_label();
         let mut arm_labels = Vec::new();
+        let mut test_labels = Vec::new();
         for _ in arms {
             arm_labels.push(self.new_label());
+            test_labels.push(self.new_label());
         }
 
         let mut catch_all = false;
@@ -5258,10 +5260,14 @@ entry:
             if arm.guard.is_some() {
                 return Err(CodegenError::Unsupported("match guards".into()));
             }
-            let next_label = arm_labels
+            let next_label = test_labels
                 .get(index + 1)
                 .cloned()
                 .unwrap_or_else(|| merge_label.clone());
+            if index > 0 {
+                self.out.push_str(&format!("{}:\n", test_labels[index]));
+                self.terminated = false;
+            }
             self.emit_pattern_branch(
                 &arm.pattern,
                 &scrutinee_value,
@@ -10545,6 +10551,7 @@ fn type_size_align(program: &IrProgram, ty: &Ty) -> Result<(usize, usize), Codeg
         Ty::I16 | Ty::U16 => (2, 2),
         Ty::I32 | Ty::U32 | Ty::F32 | Ty::Char => (4, 4),
         Ty::I64 | Ty::U64 | Ty::Usize | Ty::Isize | Ty::F64 => (8, 8),
+        Ty::I128 | Ty::U128 => (16, 16),
         Ty::Dyn { .. } => (16, 8),
         Ty::Task(_) => (8, 8),
         Ty::String | Ty::Str | Ty::Fn { .. } => (8, 8),
@@ -10569,7 +10576,8 @@ fn type_size_align(program: &IrProgram, ty: &Ty) -> Result<(usize, usize), Codeg
             } else if program.enums.contains_key(name) {
                 let (payload, payload_align, _) = enum_payload_layout(program, name, args)?;
                 let align = payload_align.max(4);
-                (align_up(8 + payload.max(1), align), align)
+                let base = if align <= 4 { 8 } else { align };
+                (align_up(base + payload.max(1), align), align)
             } else {
                 return Err(CodegenError::Unsupported(format!(
                     "unknown generic type `{name}`"
@@ -10579,12 +10587,8 @@ fn type_size_align(program: &IrProgram, ty: &Ty) -> Result<(usize, usize), Codeg
         Ty::Enum(name) => {
             let (payload, payload_align, _) = enum_payload_layout(program, name, &[])?;
             let align = payload_align.max(4);
-            (align_up(8 + payload.max(1), align), align)
-        }
-        Ty::I128 | Ty::U128 => {
-            return Err(CodegenError::Unsupported(
-                "128-bit enum payloads are not supported yet".into(),
-            ));
+            let base = if align <= 4 { 8 } else { align };
+            (align_up(base + payload.max(1), align), align)
         }
         Ty::Param(name) => {
             return Err(CodegenError::Unsupported(format!(
@@ -10661,6 +10665,19 @@ fn enum_payload_layout(
         layouts.push(offsets);
     }
     Ok((max_size, max_align, layouts))
+}
+
+fn enum_llvm_type(program: &IrProgram, name: &str, args: &[Ty]) -> Result<String, CodegenError> {
+    let (payload, payload_align, _) = enum_payload_layout(program, name, args)?;
+    let align = payload_align.max(4);
+    let (padding, chunk, count) = if align <= 4 {
+        (4, "i8", payload.max(1))
+    } else if align == 8 {
+        (4, "i64", payload.max(1).div_ceil(8))
+    } else {
+        (12, "i128", payload.max(1).div_ceil(16))
+    };
+    Ok(format!("{{ i32, [{padding} x i8], [{count} x {chunk}] }}"))
 }
 
 fn contains_type_param(ty: &Ty) -> bool {
@@ -13059,6 +13076,118 @@ fn main() -> i32 {
                     Outer::Wrap(value) => inner_value(value),
                     Outer::Empty => 1,
                 }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn compiles_128_bit_enum_payloads() {
+        let source = r#"
+            module demo;
+            enum Big { Value(i128), Small(i32), Empty }
+            enum Boxed { Wrap(Big), None }
+            enum StructBig { Value { inner: i128, tag: i32 }, Empty }
+            struct Holder { tag: i32, big: Big }
+
+            fn extract(big: Big) -> i128 {
+                match big {
+                    Big::Value(value) => value,
+                    Big::Small(small) => small as i128,
+                    Big::Empty => 0 as i128,
+                }
+            }
+            fn nested(boxed: Boxed) -> i128 {
+                match boxed {
+                    Boxed::Wrap(inner) => extract(inner),
+                    Boxed::None => -1 as i128,
+                }
+            }
+            fn holder_value(holder: Holder) -> i128 {
+                let tag = holder.tag;
+                let value = extract(holder.big);
+                if tag == 7 { value } else { -2 as i128 }
+            }
+            fn struct_value(value: StructBig) -> i128 {
+                match value {
+                    StructBig::Value { inner, .. } => inner,
+                    StructBig::Empty => 0 as i128,
+                }
+            }
+            fn main() -> i32 {
+                let one: i128 = 1 as i128;
+                let shift: i128 = 100 as i128;
+                let huge: i128 = one << shift;
+                let a = extract(Big::Value(huge));
+                let b = extract(Big::Small(41));
+                let c = extract(Big::Empty);
+                let d = nested(Boxed::Wrap(Big::Value(huge)));
+                let e = holder_value(Holder { tag: 7, big: Big::Value(huge) });
+                let f = struct_value(StructBig::Value { inner: huge, tag: 1 });
+                if a == huge
+                    && b == 41 as i128
+                    && c == 0 as i128
+                    && d == huge
+                    && e == huge
+                    && f == huge
+                {
+                    42
+                } else {
+                    1
+                }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn match_selects_the_right_three_variant_arm() {
+        let source = r#"
+            module demo;
+            enum Pick { A(i32), B(i32), C(i32) }
+            fn pick(value: Pick) -> i32 {
+                match value {
+                    Pick::A(number) => number + 100,
+                    Pick::B(number) => number + 200,
+                    Pick::C(number) => number + 300,
+                }
+            }
+            fn main() -> i32 {
+                let a = pick(Pick::A(1));
+                let b = pick(Pick::B(2));
+                let c = pick(Pick::C(3));
+                if a == 101 && b == 202 && c == 303 { 42 } else { 1 }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn async_match_selects_the_right_three_variant_arm() {
+        let source = r#"
+            module demo;
+            enum Pick { A(i32), B(i32), C(i32) }
+            async fn pick(value: Pick) -> i32 {
+                match value {
+                    Pick::A(number) => {
+                        await yield_now();
+                        number + 100
+                    },
+                    Pick::B(number) => number + 200,
+                    Pick::C(number) => {
+                        await yield_now();
+                        number + 300
+                    },
+                }
+            }
+            async fn main() -> i32 {
+                let a = pick(Pick::A(1)).await;
+                let b = pick(Pick::B(2)).await;
+                let c = pick(Pick::C(3)).await;
+                if a == 101 && b == 202 && c == 303 { 42 } else { 1 }
             }
         "#;
         let (code, stdout) = run(source);

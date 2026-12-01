@@ -267,7 +267,13 @@ supported v0 surface.
   slot, sets the result flag, pops catch frames and finishes the poll instead
   of emitting a synchronous `ret`.
 - Enum payload sizing uses `enum_payload_layout` recursively, so enums may be
-  payloads of structs/enums and async state.
+  payloads of structs/enums and async state. `i128`/`u128` are 16-byte aligned;
+  the emitted enum payload field is `[N x i8]`, `[N x i64]` or `[N x i128]`
+  depending on the payload alignment, with the payload base at byte 8 when the
+  alignment is at most 4 and at the alignment boundary otherwise.
+- `match` emits a test block for every arm and a separate body block; the
+  previous arm's mismatch branch targets the next test block. This keeps 3+
+  variant matches correct in both synchronous and async lowering.
 - `timer_sleep_ms(ms)` is an implicit async suspension; `.await` is accepted
   but not required. Codegen counts bare calls as await sites, creates a timer
   with `saq_timer_after_ns`, stores its handle in the await child slot, calls

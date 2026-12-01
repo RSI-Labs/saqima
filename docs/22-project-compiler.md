@@ -123,12 +123,14 @@ An enum is laid out as:
 { i32 tag, [4 x i8] padding, [payload_bytes x i8] }
 ```
 
-The payload base is 8-byte aligned. Each variant has a computed field layout:
-every field is aligned to its natural alignment and the variant size is the
-maximum payload size. Struct payloads, nested generic struct payloads and
-multi-field variants are stored with typed `store`/`load` at the computed
-byte offsets. This replaces the earlier `[N x i64]` restriction; nested enum
-payloads and 128-bit fields are rejected explicitly.
+The payload base is 8-byte aligned for payloads whose alignment is at most 4
+and aligned to 8 or 16 bytes otherwise. Each variant has a computed field
+layout: every field is aligned to its natural alignment and the variant size
+is the maximum payload size. Struct payloads, nested enum payloads, multi-field
+variants and 128-bit fields are stored with typed `store`/`load` at the
+computed byte offsets. The emitted payload field uses an `i8`, `i64` or `i128`
+chunk array to preserve the required alignment. Direct recursive enum payloads
+are still rejected.
 
 ### Code generation and linking
 
@@ -214,8 +216,8 @@ All errors carry the module/path context; the CLI exits non-zero.
 
 1. Imports are flattened by module path, not by an explicit item list.
 2. `std.*` imports are not type-checked against a stdlib.
-3. Enum payloads use a byte buffer: struct payloads and nested generic struct
-   payloads are supported; nested enum payloads and 128-bit fields are rejected.
+3. Enum payloads use a byte buffer: struct, nested enum, generic and 128-bit
+   payloads are supported; direct recursive payloads are rejected.
 4. Generic type arguments must be inferable from annotations, constructor
    arguments or receivers. Trait bounds are checked and propagate through
    generic signatures. Associated types, GAT projection and

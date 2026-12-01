@@ -419,6 +419,45 @@ fn rejects_try_with_a_wrong_error_conversion() {
 }
 
 #[test]
+fn checks_128_bit_enum_payloads() {
+    assert_ok(
+        r#"
+        module demo;
+        enum Big { Value(i128), Empty }
+        fn extract(big: Big) -> i128 {
+            match big {
+                Big::Value(value) => value,
+                Big::Empty => 0 as i128,
+            }
+        }
+        fn main() -> i32 {
+            let one: i128 = 1 as i128;
+            let shift: i128 = 100 as i128;
+            let value: i128 = one << shift;
+            let big = Big::Value(value);
+            let out = extract(big);
+            if out == value { 0 } else { 1 }
+        }
+        "#,
+    );
+}
+
+#[test]
+fn rejects_128_bit_enum_payload_type_mismatch() {
+    assert_error(
+        r#"
+        module demo;
+        enum Big { Value(i128), Empty }
+        fn main() -> i32 {
+            let big = Big::Value("not a number");
+            0
+        }
+        "#,
+        "SAQ1004",
+    );
+}
+
+#[test]
 fn checks_struct_variant_enums() {
     let program = assert_ok(
         r#"
