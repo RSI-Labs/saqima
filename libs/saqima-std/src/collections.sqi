@@ -240,15 +240,18 @@ pub trait Iterator {
 }
 
 /// A non-owning index iterator over `Vec<T>`.
+///
+/// Holds `&Vec<T>` so the borrow checker keeps the vector borrowed until the
+/// iterator's last use.
 pub struct VecIter<T> {
-    ptr: u64,
+    owner: &Vec<T>,
     len: i32,
     index: i32,
 }
 
 impl<T> Vec<T> {
     pub fn iter(&self) -> VecIter<T> {
-        VecIter { ptr: self.ptr, len: vec_len(self.ptr) as i32, index: 0 }
+        VecIter { owner: self, len: vec_len(self.ptr) as i32, index: 0 }
     }
 }
 
@@ -407,7 +410,7 @@ impl<T> Iterator for VecIter<T> {
         if self.index >= self.len {
             return Option::None;
         }
-        let value: T = vec_get(self.ptr, self.index);
+        let value: T = vec_get(self.owner.ptr, self.index);
         self.index = self.index + 1;
         Option::Some(value)
     }
@@ -489,7 +492,7 @@ impl<T> Queue<T> {
     pub fn iter(&self) -> QueueIter<T> {
         QueueIter {
             inner: VecIter {
-                ptr: self.items.ptr,
+                owner: &self.items,
                 index: self.head,
                 len: vec_len(self.items.ptr) as i32,
             },

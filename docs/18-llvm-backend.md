@@ -303,6 +303,9 @@ supported v0 surface.
   with a guard does not terminate the arm chain. In async functions the match
   scrutinee lives in a task-state slot, so guards may `await` and the remaining
   arms still see the scrutinee after a resume.
+- Iterator views (`VecIter<T>`, `QueueIter<T>`, `Pipeline<T>`) carry an owner
+  reference field in their struct layout; the borrow lifetime is compile-time
+  only and disappears in LLVM IR.
 - `Box<T>` lowers to `ptr`. `box_new` allocates `sizeof(T)`, stores the value
   and panics through the configured strategy on allocation failure;
   `box_get` loads through a `&Box<T>` slot, `box_take` loads then frees the

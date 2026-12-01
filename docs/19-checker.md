@@ -141,8 +141,9 @@ carries a source span and a statement id.
 1. **Backward liveness of reference locals.** `LiveIn = (LiveOut - Def) ∪ Use`,
    solved to a fixed point over the CFG. This is the NLL region of a loan: a
    borrow is live where its holder is live, not until the end of the block.
-2. **Alias classes.** `let s = r;` between reference locals unions their liveness,
-   so copying a reference extends the loan through the copy.
+2. **Alias classes.** `let s = r;` between reference-like locals unions their
+   liveness, so copying a reference (or a borrowing aggregate such as an
+   iterator) extends the loan through the copy.
 3. **Forward maybe-moved.** A may-analysis over moves, definitions, assignments
    and storage deaths. A move where the value may already be moved is a
    use-after-move.
@@ -181,7 +182,15 @@ Regions are inferred:
 - returning a reference to a local, or storing a borrow of an inner-block local
   in an outer reference and using it later, is rejected with `SAQ1020`;
 - a borrow in a block tail that points at a block local is rejected through the
-  same storage rule.
+  same storage rule;
+- a type contains a borrow if it is `&T`/`*T`, an array of a borrowing type, or
+  a struct/enum with a borrowing field (generic fields are substituted, `Box<T>`
+  is opaque). Locals of such types behave like references: their loans stay
+  live through the NLL region, loans transfer when the aggregate is moved into
+  a new binding, and a borrowing method receiver marks its root local live.
+  This is what keeps `values.iter()` borrowing `values` until the iterator's
+  last use; project builds re-run the ownership pass after merging all module
+  struct definitions so private iterator fields are visible.
 
 ### Diagnostics
 
@@ -193,8 +202,9 @@ assignment or move site; richer notes and fix-its are planned.
 
 - explicit lifetime syntax, higher-ranked lifetimes and lifetime bounds are not
   part of the 0.1 grammar yet;
-- alias classes cover direct reference copies (`let s = r`), not references
-  projected through aggregates;
+- alias classes cover direct reference-like copies and borrowing aggregates,
+  but the language still has no explicit lifetime parameters, so signatures
+  cannot express arbitrary inter-parameter lifetime relationships;
 - kill points for holder loans are computed in node order; exotic CFG joins may
   keep a loan live slightly longer than necessary (conservative);
 - two-phase borrows and general user-defined drop glue are not modeled yet; async destructors cover owned parameters, locals and results.
@@ -1081,6 +1091,7 @@ executor_shutdown()  explicit shutdown, returns dropped states
   runtime `handle` dispatch and stackful multi-shot continuations; aggregate
   answers, escaping continuations and a stable cross-version protocol are pending.
 - Borrow checking: implemented as NLL liveness, move/maybe-moved and
-  storage-lifetime analysis; explicit lifetime syntax is pending.
+  storage-lifetime analysis, including references and borrows hidden inside
+  aggregates (iterator views); explicit lifetime syntax is pending.
 - Query database: persistent SQLite check memoization, per-function dependency hashing with skipped body checks, function-granular canonical value reuse, IR-keyed codegen caching and LRU/byte quotas; project-wide module/function dependency cache (P3); cross-package graph invalidation implemented; persistent package metadata cache, signing and vendoring implemented in `saqima-package`.
 - Type system: static/dynamic traits, supertrait upcasting, associated types, GAT projection, `dyn Trait<Item = ...>` bindings, bounded GAT trait objects, generic impl dynamic-dispatch targets, and trait/effect coherence plus the orphan rule are implemented.

@@ -425,6 +425,7 @@ impl TypedProgram {
                 .get(name)
                 .map(|info| info.fields.iter().all(|field| self.is_copy(&field.ty)))
                 .unwrap_or(false),
+            Ty::Generic(name, _) if name == "Vec" || name == "Queue" => false,
             Ty::Generic(name, args) => self
                 .structs
                 .get(name)

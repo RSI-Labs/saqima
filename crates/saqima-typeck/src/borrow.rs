@@ -32,6 +32,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use saqima_common::{Diagnostic, Span};
 
+use crate::checker::substitute;
 use crate::hir::{
     LocalId, TypedBlock, TypedExpr, TypedExprKind, TypedFunction, TypedPattern, TypedProgram,
     TypedStmt,
@@ -171,6 +172,9 @@ struct Builder<'a> {
     loops: Vec<(usize, usize)>,
     /// Locals declared directly in the current block.
     block_locals: Vec<Vec<LocalId>>,
+    /// Borrowing aggregates consumed by the current initializer. Their loans
+    /// are transferred to the destination local.
+    pending_sources: Vec<LocalId>,
 }
 
 impl<'a> Builder<'a> {
@@ -184,6 +188,7 @@ impl<'a> Builder<'a> {
             pending: Vec::new(),
             loops: Vec::new(),
             block_locals: Vec::new(),
+            pending_sources: Vec::new(),
         }
     }
 
@@ -220,6 +225,7 @@ impl<'a> Builder<'a> {
     fn new_stmt(&mut self) {
         self.stmt += 1;
         self.pending.clear();
+        self.pending_sources.clear();
     }
 
     fn end_stmt(&mut self) {
@@ -228,6 +234,7 @@ impl<'a> Builder<'a> {
             self.cfg.stmt_ends.insert(self.stmt, id);
         }
         self.pending.clear();
+        self.pending_sources.clear();
     }
 
     fn span_of_current(&self) -> Span {
@@ -254,12 +261,8 @@ impl<'a> Builder<'a> {
         self.program.is_copy(ty)
     }
 
-    fn is_ref_ty(ty: &Ty) -> bool {
-        matches!(ty, Ty::Ref { .. } | Ty::Ptr { .. })
-    }
-
     fn local_is_ref(&self, id: LocalId) -> bool {
-        Self::is_ref_ty(&self.local_ty(id))
+        ty_contains_borrow(self.program, &self.local_ty(id), &mut BTreeSet::new())
     }
 
     // ------------------------------------------------------------------
@@ -337,7 +340,7 @@ impl<'a> Builder<'a> {
         match &expr.kind {
             TypedExprKind::Local(id) => {
                 let ty = self.local_ty(*id);
-                if Self::is_ref_ty(&ty) || self.is_copy(&ty) {
+                if self.local_is_ref(*id) || self.is_copy(&ty) {
                     self.emit(NodeKind::Use { local: *id }, expr.span);
                 } else {
                     self.emit(NodeKind::Move { local: *id }, expr.span);
@@ -406,6 +409,9 @@ impl<'a> Builder<'a> {
             TypedExprKind::Unary { op, expr: inner } => match op {
                 saqima_ast::UnOp::Ref | saqima_ast::UnOp::RefMut => {
                     if let Some(place) = self.emit_place(inner) {
+                        if let Some(root) = root_local(inner) {
+                            self.emit(NodeKind::Use { local: root }, expr.span);
+                        }
                         let mutable = matches!(op, saqima_ast::UnOp::RefMut);
                         let node = self.emit(NodeKind::Nop, expr.span);
                         let id = self.cfg.loans.len();
@@ -496,6 +502,9 @@ impl<'a> Builder<'a> {
                 TypedExprKind::Local(id) if self.local_is_ref(*id) => Some(*id),
                 _ => None,
             };
+            let mut sources = Vec::new();
+            self.collect_borrow_sources(value, &mut sources);
+            self.pending_sources.extend(sources);
             self.define(place.local, copy_from, true, loans, span);
         } else {
             self.pending.clear();
@@ -533,6 +542,17 @@ impl<'a> Builder<'a> {
             }
             // Otherwise keep it as a temporary borrow anchored at the borrow
             // expression itself.
+        }
+        let sources = std::mem::take(&mut self.pending_sources);
+        if hold {
+            for source in sources {
+                for loan in &mut self.cfg.loans {
+                    if loan.holder == Some(source) {
+                        loan.holder = Some(local);
+                        loan.creation = id;
+                    }
+                }
+            }
         }
         id
     }
@@ -636,6 +656,71 @@ impl<'a> Builder<'a> {
         }
     }
 
+    fn collect_borrow_sources(&self, expr: &TypedExpr, out: &mut Vec<LocalId>) {
+        if !ty_contains_borrow(self.program, &expr.ty, &mut BTreeSet::new()) {
+            return;
+        }
+        match &expr.kind {
+            TypedExprKind::Local(id) => {
+                if !out.contains(id) {
+                    out.push(*id);
+                }
+            }
+            TypedExprKind::Field { base, .. } | TypedExprKind::Index { base, .. } => {
+                if let Some(root) = root_local(base) {
+                    if !out.contains(&root) {
+                        out.push(root);
+                    }
+                } else {
+                    self.collect_borrow_sources(base, out);
+                }
+            }
+            TypedExprKind::StructInit { fields, .. } => {
+                for (_, value) in fields {
+                    self.collect_borrow_sources(value, out);
+                }
+            }
+            TypedExprKind::EnumInit { fields, .. } => {
+                for value in fields {
+                    self.collect_borrow_sources(value, out);
+                }
+            }
+            TypedExprKind::Array(items) => {
+                for item in items {
+                    self.collect_borrow_sources(item, out);
+                }
+            }
+            TypedExprKind::Call { args, .. }
+            | TypedExprKind::Builtin { args, .. }
+            | TypedExprKind::EffectCall { args, .. } => {
+                for arg in args {
+                    self.collect_borrow_sources(arg, out);
+                }
+            }
+            TypedExprKind::IndirectCall { callee, args } => {
+                self.collect_borrow_sources(callee, out);
+                for arg in args {
+                    self.collect_borrow_sources(arg, out);
+                }
+            }
+            TypedExprKind::DynamicCall { receiver, args, .. } => {
+                self.collect_borrow_sources(receiver, out);
+                for arg in args {
+                    self.collect_borrow_sources(arg, out);
+                }
+            }
+            TypedExprKind::Cast { expr } | TypedExprKind::Try { expr, .. } => {
+                self.collect_borrow_sources(expr, out);
+            }
+            TypedExprKind::Block(block) | TypedExprKind::Scope { block } => {
+                if let Some(tail) = &block.tail {
+                    self.collect_borrow_sources(tail, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn emit_return(&mut self, value: Option<&TypedExpr>, span: Span) {
         let mut returned = None;
         if let Some(value) = value {
@@ -684,6 +769,11 @@ impl<'a> Builder<'a> {
                     if let Some(init) = init {
                         self.emit_value(init);
                         loans = std::mem::take(&mut self.pending);
+                        if self.local_is_ref(*local) {
+                            let mut sources = Vec::new();
+                            self.collect_borrow_sources(init, &mut sources);
+                            self.pending_sources.extend(sources);
+                        }
                         if let TypedExprKind::Local(id) = &init.kind {
                             if self.local_is_ref(*id) && self.local_is_ref(*local) {
                                 copy_from = Some(*id);
@@ -739,7 +829,8 @@ impl<'a> Builder<'a> {
         if let Some(tail) = &block.tail {
             self.emit_value(tail);
             if function_body && self.current.is_some() {
-                let ret_is_ref = matches!(self.function.ret, Ty::Ref { .. } | Ty::Ptr { .. });
+                let ret_is_ref =
+                    ty_contains_borrow(self.program, &self.function.ret, &mut BTreeSet::new());
                 if ret_is_ref {
                     let mut returned = None;
                     if let TypedExprKind::Local(id) = &tail.kind {
@@ -830,6 +921,65 @@ impl<'a> Builder<'a> {
         }
         self.current = Some(exit);
     }
+}
+
+fn ty_contains_borrow(program: &TypedProgram, ty: &Ty, visiting: &mut BTreeSet<String>) -> bool {
+    match ty {
+        Ty::Ref { .. } | Ty::Ptr { .. } => true,
+        Ty::Array(inner, _) => ty_contains_borrow(program, inner, visiting),
+        Ty::Struct(name) => named_type_borrows(program, name, &[], visiting),
+        Ty::Enum(name) => named_type_borrows(program, name, &[], visiting),
+        Ty::Generic(name, args) => {
+            if name == "Box" {
+                false
+            } else {
+                named_type_borrows(program, name, args, visiting)
+            }
+        }
+        _ => false,
+    }
+}
+
+fn named_type_borrows(
+    program: &TypedProgram,
+    name: &str,
+    args: &[Ty],
+    visiting: &mut BTreeSet<String>,
+) -> bool {
+    let rendered = args.iter().map(Ty::display).collect::<Vec<_>>().join(",");
+    let key = format!("{name}<{rendered}>");
+    if !visiting.insert(key.clone()) {
+        return false;
+    }
+    let result = if let Some(info) = program.structs.get(name) {
+        let substitution: std::collections::BTreeMap<String, Ty> = info
+            .generic_params
+            .iter()
+            .cloned()
+            .zip(args.iter().cloned())
+            .collect();
+        info.fields.iter().any(|field| {
+            let ty = substitute(&field.ty, &substitution);
+            ty_contains_borrow(program, &ty, visiting)
+        })
+    } else if let Some(info) = program.enums.get(name) {
+        let substitution: std::collections::BTreeMap<String, Ty> = info
+            .generic_params
+            .iter()
+            .cloned()
+            .zip(args.iter().cloned())
+            .collect();
+        info.variants.iter().any(|variant| {
+            variant.fields.iter().any(|ty| {
+                let ty = substitute(ty, &substitution);
+                ty_contains_borrow(program, &ty, visiting)
+            })
+        })
+    } else {
+        false
+    };
+    visiting.remove(&key);
+    result
 }
 
 fn root_local(expr: &TypedExpr) -> Option<LocalId> {
@@ -935,7 +1085,7 @@ impl<'a> FunctionAnalysis<'a> {
     }
 
     fn is_ref_local(&self, id: LocalId) -> bool {
-        matches!(self.local_ty(id), Ty::Ref { .. } | Ty::Ptr { .. })
+        ty_contains_borrow(self.program, &self.local_ty(id), &mut BTreeSet::new())
     }
 
     fn is_copy(&self, id: LocalId) -> bool {
@@ -1538,6 +1688,9 @@ impl<'a> FunctionAnalysis<'a> {
                     for loan_id in self.held_loans(*returned) {
                         if let Some(loan) = self.cfg.loans.get(loan_id) {
                             let target = loan.place.local;
+                            if self.is_param(target) {
+                                continue;
+                            }
                             diagnostics.push(Diagnostic::error(
                                 "SAQ1020",
                                 format!(

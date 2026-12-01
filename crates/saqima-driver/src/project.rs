@@ -380,6 +380,8 @@ impl ProjectCheck {
     }
 }
 
+type DiagnosticKey = (String, Option<(usize, usize)>, String);
+
 #[derive(Debug, Clone)]
 pub struct Project {
     pub root: PathBuf,
@@ -684,6 +686,33 @@ impl Project {
         }
 
         fill_codegen_closure(&mut modules);
+        for module in modules.iter_mut() {
+            let Some(program) = &module.program else {
+                continue;
+            };
+            let mut existing: std::collections::BTreeSet<DiagnosticKey> = module
+                .diagnostics
+                .iter()
+                .map(|diagnostic| {
+                    (
+                        diagnostic.code.clone(),
+                        diagnostic.span.map(|span| (span.start, span.end)),
+                        diagnostic.message.clone(),
+                    )
+                })
+                .collect();
+            for diagnostic in saqima_typeck::check_ownership(program) {
+                let key = (
+                    diagnostic.code.clone(),
+                    diagnostic.span.map(|span| (span.start, span.end)),
+                    diagnostic.message.clone(),
+                );
+                if existing.insert(key) {
+                    globals.push(diagnostic.clone());
+                    module.diagnostics.push(diagnostic);
+                }
+            }
+        }
         let graph = self.build_graph(&modules);
         Ok(ProjectCheck {
             modules,

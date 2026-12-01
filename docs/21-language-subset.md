@@ -21,8 +21,8 @@ and compile to a native executable. It is the contract behind
 | `let` / `var` | yes | yes | yes | local inference |
 | `if` / `else` | yes | yes | yes | |
 | `while` / `loop` | yes | yes | yes | `break` / `continue` |
-| `for x in array` | yes | yes | yes | arrays only; range/iterator protocol pending |
-| `match` | yes | yes | yes | ints, bools, unit enum variants, scalar payload bindings |
+| `for x in array` | yes | yes | yes | arrays, ranges, `Vec<T>` and `Iterator`; iterator views carry borrow lifetimes |
+| `match` | yes | yes | yes | ints, bools, enum/struct payloads, nested patterns, guards, or-patterns |
 | arrays `[T; N]` | yes | yes | yes | constant length; indexing |
 | `?` on `Ok`/`Err` | yes | yes | yes | user-defined Result-like enums |
 | casts | yes | numeric | yes | int/float conversions |

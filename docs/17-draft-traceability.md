@@ -16,7 +16,7 @@ Status values:
 
 | Draft | Requirement | Where | Status |
 |---|---|---|---|
-| goal.md L1 | design all compilers, checker, global cache DB, package manager | docs/03, 05, 07, 09, 19, 22 | working subset + full infrastructure |
+| goal.md L1 | design all compilers, checker, global cache DB, package manager | docs/03, 05, 07, 09, 19, 22 | compiler/checker/cache/package infrastructure implemented; remaining language gaps tracked below |
 | goal.md L9–11 | stable module ABI across modules/repos/compatible compilers | docs/05, ADR-0003, ADR-0008 | stable boundary subset; cross-version stable linking, admission, `.smi` decoder/gate, consumer type checking and trait/effect method reconstruction implemented; associated-type/impl records pending |
 | goal.md L14–16 | fine-grained incremental cache at file/function/interface/generic/action | docs/03, 06, 23, 24 | interface hash, ActionKey, canonical IR, persistent check cache, function-granular canonical value reuse, per-function dependency body-check skipping, project-wide module/function dependency cache, cross-package graph invalidation, IR-keyed codegen cache and eviction done; persistent package metadata cache/signing/vendoring done |
 | goal.md L19–21 | global build coordinator deduplicates agents | docs/07, crates/saqima-build, saqima-db | done (queue/dedup) |
@@ -88,7 +88,7 @@ Status values:
 | Part II | lexical/syntax | crates/saqima-lexer/parser | done for 0.1 subset; enums cover unit, tuple and struct variants; nested payload patterns, or-patterns and guards (including async waits) are lowered; `Box<T>` enables recursive payloads |
 | Part III | structs/enums/traits/generics | docs/04, 19, 22 | static/dynamic traits (`dyn A + B`, upcasting), generics, trait bounds, associated-type/GAT projections, `dyn Trait<Item = ...>` bindings, generic-impl dyn targets, bounded GAT trait objects and trait coherence/orphan rules done; specialization pending |
 | Part IV | functions/closures | docs/04 | functions, first-class function pointers and capture-by-value closures implemented; async/cross-ABI closures pending |
-| Part V | ownership/lifetimes/unsafe | docs/04, 19 | NLL borrow/storage lifetimes implemented; explicit lifetime syntax, drop glue and unsafe checking pending |
+| Part V | ownership/lifetimes/unsafe | docs/04, 19 | NLL borrow/storage lifetimes implemented, including iterator and aggregate borrow views; explicit lifetime syntax, drop glue and unsafe checking pending |
 | Part VI | effects/handlers | docs/04, 05, 19, 22 | effect checking, propagation, masking, thread-local handler stack and stackful cross-function/module multi-shot done; aggregate answers, escaping continuations and a stable cross-version protocol pending |
 | Part VII | async/threads/tasks/processes | docs/04, 05, 10, 19 | async state machines, work-stealing pool, global shutdown, path-sensitive task/param/local/result async drop, recursive field/generic destructor glue and effectful tasks with thread-local handlers implemented; structured scopes and Send checking implemented; process spawn/stdio/stderr/wait, argv/env/cwd vectors, task-aware structured process scopes, cancellation, exit/signal status, panic abort/unwind, local `catch` panic recovery (including async bodies/handlers with awaits and early-exit frame cleanup, async `Result` returns and nested enum payloads) and compile-time `Process` effects implemented |
 | Part VIII | control flow/patterns/defer | docs/04, crates/saqima-parser | parser done; typeck planned |
@@ -103,7 +103,7 @@ Status values:
 | Part XVII | diagnostics/LSP/agent interface | docs/03, 11, crates/saqima-lsp | diagnostics, JSON-RPC, formatting, lint quick fixes, definition/completion/rename, hover/signature help, semantic tokens, workspace index/references and cooperative mid-request cancellation done; completion resolve pending |
 | Part XVIII | runtime/platform | docs/10, crates/saqima-runtime | block_on plus generated-runtime executor, poll reactor/timer, panic strategy and allocator interface (system/tracking, fail-after, arena, hooks) done |
 | Part XIX | versioning | docs/05, crates/saqima-common | constants done |
-| Part XX | testing/conformance | docs/13 | 805 workspace tests; full conformance suites planned |
+| Part XX | testing/conformance | docs/13 | 811 workspace tests; conformance matrix and remaining gaps tracked in docs/13 and docs/20 |
 | Part XXI | example program | examples/hello.sqi | subset done |
 | Part XXII | roadmap | docs/14 | done |
 | Part XXIII | decisions/deferred | docs/16 | done |

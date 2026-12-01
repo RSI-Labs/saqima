@@ -1508,6 +1508,68 @@ fn nll_rejects_reference_outliving_inner_block() {
 }
 
 #[test]
+fn borrowing_views_keep_their_owner_live() {
+    assert_ok(
+        r#"
+        module demo;
+        struct Holder { name: String, value: i32 }
+        struct View { value: &i32 }
+        impl Holder {
+            pub fn view(&self) -> View { View { value: &self.value } }
+        }
+        fn main() -> i32 {
+            let holder = Holder { name: "x", value: 41 };
+            let view = holder.view();
+            let read = *view.value;
+            let moved = holder;
+            read + moved.value - 40
+        }
+        "#,
+    );
+}
+
+#[test]
+fn rejects_moving_an_owner_while_a_borrowing_view_is_live() {
+    assert_error(
+        r#"
+        module demo;
+        struct Holder { name: String, value: i32 }
+        struct View { value: &i32 }
+        impl Holder {
+            pub fn view(&self) -> View { View { value: &self.value } }
+        }
+        fn main() -> i32 {
+            let holder = Holder { name: "x", value: 41 };
+            let view = holder.view();
+            let moved = holder;
+            *view.value + moved.value
+        }
+        "#,
+        "SAQ1013",
+    );
+}
+
+#[test]
+fn rejects_returning_a_view_of_a_local() {
+    assert_error(
+        r#"
+        module demo;
+        struct Holder { name: String, value: i32 }
+        struct View { value: &i32 }
+        impl Holder {
+            pub fn view(&self) -> View { View { value: &self.value } }
+        }
+        fn make() -> View {
+            let holder = Holder { name: "x", value: 1 };
+            holder.view()
+        }
+        fn main() -> i32 { *make().value }
+        "#,
+        "SAQ1020",
+    );
+}
+
+#[test]
 fn nll_allows_disjoint_field_borrows() {
     let program = assert_ok(
         r#"

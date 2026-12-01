@@ -359,8 +359,12 @@ inside the loop being exited.
   `Vec<T>` loop body persists the vector handle and index in task state.
 - `collections::Iterator` is a common single-pass trait with an associated
   `Item` type and `next(&mut self) -> Option<Self::Item>`.
-  `VecIter<T>`/`QueueIter<T>` are non-owning index iterators; `Queue<T>` is a
-  growable FIFO built on `Vec<T>` and also implements `Iterator` destructively.
+  `VecIter<T>`/`QueueIter<T>` are non-owning index iterators. They store an
+  owner view (`&Vec<T>`, or a `VecIter` over `&Queue::items`) so the NLL
+  checker keeps the container borrowed until the iterator's last use;
+  `values.free()` while an iterator is still live is `SAQ1013`, and returning
+  an iterator over a local vector is `SAQ1020`. `Queue<T>` is a growable FIFO
+  built on `Vec<T>` and also implements `Iterator` destructively.
   `Queue` exposes `queue_of`, `len`, `backing_len`, `capacity`, `is_empty`,
   `push`, `front`, `try_pop`, `compact`, `iter`, `clear` and `free`.
   `try_pop` advances a head index; when the consumed prefix reaches about half
@@ -370,7 +374,7 @@ inside the loop being exited.
   operation. The Rust surface provides `Queue<T>` with the same
   head/compaction algorithm plus `Iterator` and borrowed `IntoIterator`.
 - `VecIter<T>`/`QueueIter<T>` expose lazy `map`/`filter` adapters returning a
-  `Pipeline<T>`. A pipeline stores up to four stages inline (no heap), applies
+  `Pipeline<T>`, which transitively keeps the same borrow. A pipeline stores up to four stages inline (no heap), applies
   them per element in order, and implements `Iterator`, so
   `for value in values.iter().filter(p).map(f)` works. `map` takes
   `fn(&T) -> T` and preserves the element type; `filter` takes

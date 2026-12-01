@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 805
+total tests: 811
 ```
 
 Coverage includes:
@@ -6835,3 +6835,118 @@ Limitations: closures are synchronous only; captures are by value (no capture
 by reference), closures cannot be passed where `fn(...)` is expected once they
 capture, they are private/not part of stable ABI, and there is no automatic
 `Drop` for captured owned values.
+
+## 4cg. Iterator and aggregate borrow lifetimes
+
+Iterators previously stored a raw handle (`ptr: u64`), so this was accepted and
+read freed memory:
+
+```sqi
+let mut iter = values.iter();
+values.free();
+iter.next();          // use-after-free
+```
+
+`VecIter<T>`/`QueueIter<T>` now contain an owner reference:
+
+```sqi
+pub struct VecIter<T> {
+    owner: &Vec<T>,
+    len: i32,
+    index: i32,
+}
+```
+
+`Queue::iter` builds a `VecIter` over `&self.items`, and `Pipeline<T>` keeps the
+same borrow transitively. The reference is compile-time-only and is a pointer
+in the lowered struct.
+
+Borrow checker:
+
+- `ty_contains_borrow` recursively detects `&T`/`*T`, arrays, and structs/enums
+  with borrowing fields, substituting generic arguments; `Box<T>` is opaque and
+  a visited-key set stops recursive expansion. Locals of such types are
+  reference-like for NLL (`local_is_ref`, alias classes, loan liveness).
+- `collect_borrow_sources`/`pending_sources` transfer loans when a borrowing
+  aggregate is moved into a new binding or consumed by a method returning
+  another borrowing aggregate (for instance `cursor.map(f) -> Pipeline<T>`).
+- A borrow expression (`&place`, `&mut place`) now emits a `Use` of its root
+  local. Without this, `iter.next()` borrowed `iter` without marking it live,
+  so the loan died immediately after its definition.
+- `Vec<T>`/`Queue<T>` are owning handles and are no longer `Copy`, so
+  `free(self)` is a real move and conflicts with live loans.
+- Project checks re-run the ownership pass after `all_structs` are merged, so
+  private fields of imported iterator types are visible; previously the
+  importing module only saw the public `.smi` surface.
+- Return checking rejects a borrowing aggregate that holds a loan on a local,
+  while allowing loans on parameters (`fn iter(&self) -> VecIter<T>`).
+
+### Evidence
+
+```text
+$ saq build /tmp/itlife-ok --optimization debug ...
+build=0
+$ /tmp/itlife-ok/app
+run=42
+```
+
+The positive program iterates a vector, frees it after the iterator's last use,
+iterates a queue, runs a `map` pipeline, frees it afterwards, and returns 42.
+
+```text
+$ saq build /tmp/borrow-free ...
+Error[SAQ1013]: cannot move `values` while it is borrowed
+
+$ saq build /tmp/borrow-move ...
+Error[SAQ1013]: cannot move `values` while it is borrowed
+
+$ saq build /tmp/borrow-queue ...
+Error[SAQ1013]: cannot move `queue` while it is borrowed
+
+$ saq build /tmp/borrow-pipeline ...
+Error[SAQ1013]: cannot move `values` while it is borrowed
+
+$ saq build /tmp/borrow-retiter ...
+Error[SAQ1020]: cannot return a reference to local `values`
+```
+
+The same rules apply to user-defined borrowing views: moving a non-`Copy`
+`Wrapper` while a `View { data: &Wrapper }` is live is `SAQ1013`, while using
+the view first and moving afterwards is accepted.
+
+```text
+$ cargo test -p saqima-typeck --quiet borrowing_views
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-typeck --quiet moving_an_owner
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-typeck --quiet returning_a_view
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-driver --test borrow_lifetimes --quiet
+running 3 tests
+...
+test result: ok. 3 passed
+
+$ cargo test -p saqima-typeck --quiet
+running 176 tests
+...
+test result: ok. 176 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+running 145 tests
+...
+test result: ok. 145 passed
+```
+
+Limitations: there is still no explicit lifetime syntax, so generic signatures
+cannot express arbitrary inter-parameter lifetime relationships; the analysis
+is flow-sensitive within one function and conservative at complex CFG joins;
+drop glue for owning aggregates is still absent.
