@@ -706,6 +706,7 @@ impl<'a> Emitter<'a> {
              declare i64 @saq_vec_len(i64)\n\
              declare i64 @saq_vec_capacity(i64)\n\
              declare void @saq_vec_clear(i64)\n\
+             declare void @saq_vec_truncate(i64, i64)\n\
              declare void @saq_vec_free(i64)\n\
              declare ptr @saq_vec_get_ptr(i64, i64)\n",
         );
@@ -6110,6 +6111,22 @@ entry:
                     operand: value,
                     ty: Ty::I64,
                 })
+            }
+            "vec_truncate" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing vec handle".into()))?;
+                let len = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing vec length".into()))?;
+                let len64 = self.new_temp();
+                self.out
+                    .push_str(&format!("  {len64} = sext i32 {} to i64\n", len.operand));
+                self.out.push_str(&format!(
+                    "  call void @saq_vec_truncate(i64 {}, i64 {len64})\n",
+                    handle.operand
+                ));
+                Ok(Value::unit())
             }
             "vec_clear" | "vec_free" => {
                 let handle = values

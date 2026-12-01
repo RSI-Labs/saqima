@@ -213,6 +213,16 @@ impl<T> Vec<T> {
         vec_pop(self.ptr)
     }
 
+    /// Drop elements past `len`, keeping the backing buffer.
+    pub fn truncate(&mut self, len: i32) {
+        let current = vec_len(self.ptr) as i32;
+        if len < 0 {
+            vec_truncate(self.ptr, 0);
+        } else if len < current {
+            vec_truncate(self.ptr, len);
+        }
+    }
+
     pub fn clear(&mut self) {
         vec_clear(self.ptr);
     }
@@ -289,12 +299,42 @@ impl<T> Queue<T> {
         Option::Some(self.items.get(self.head))
     }
 
+    /// Raw backing length including already-consumed front slots.
+    pub fn backing_len(&self) -> i32 {
+        vec_len(self.items.ptr) as i32
+    }
+
+    pub fn capacity(&self) -> i32 {
+        self.items.capacity()
+    }
+
+    /// Move live elements to the front and reset `head`. Called automatically
+    /// once the consumed prefix reaches about half of the backing buffer.
+    pub fn compact(&mut self) {
+        if self.head == 0 {
+            return;
+        }
+        let live = (vec_len(self.items.ptr) as i32) - self.head;
+        var index = 0;
+        while index < live {
+            let value: T = self.items.get(self.head + index);
+            let _ = self.items.set(index, value);
+            index = index + 1;
+        }
+        self.items.truncate(live);
+        self.head = 0;
+    }
+
     pub fn try_pop(&mut self) -> Option<T> {
-        if self.head >= (vec_len(self.items.ptr) as i32) {
+        let backing = vec_len(self.items.ptr) as i32;
+        if self.head >= backing {
             return Option::None;
         }
         let value: T = self.items.get(self.head);
         self.head = self.head + 1;
+        if self.head >= 2 && self.head * 2 >= backing {
+            self.compact();
+        }
         Option::Some(value)
     }
 

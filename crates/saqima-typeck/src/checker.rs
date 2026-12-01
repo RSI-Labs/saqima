@@ -4939,6 +4939,7 @@ impl TypeChecker {
             "vec_len" | "vec_capacity" | "vec_pop" | "vec_clear" | "vec_free" => 1,
             "vec_get" | "vec_push" => 2,
             "vec_set" => 3,
+            "vec_truncate" => 2,
             _ => return None,
         };
         if args.len() != arity {
@@ -4986,7 +4987,7 @@ impl TypeChecker {
             );
         }
         let mut typed_args = vec![handle];
-        if matches!(name, "vec_get" | "vec_set") {
+        if matches!(name, "vec_get" | "vec_set" | "vec_truncate") {
             let index = self.check_expr(&args[1], Some(&Ty::I32));
             if !compatible(&Ty::I32, &index.ty) {
                 self.error(

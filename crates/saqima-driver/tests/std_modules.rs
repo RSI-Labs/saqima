@@ -339,6 +339,81 @@ fn builds_and_runs_std_queue_iterator_module() {
 }
 
 #[test]
+fn builds_and_runs_std_queue_compaction_module() {
+    let dir = tempfile::tempdir().unwrap();
+    for file in ["collections.sqi", "core.sqi"] {
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-std/src")
+            .join(file);
+        std::fs::copy(library, dir.path().join(file)).unwrap();
+    }
+    std::fs::write(
+        dir.path().join("main.sqi"),
+        r#"
+        module app.main;
+        import core;
+        import collections;
+
+        fn main() -> i32 {
+            let mut queue = queue_of(0);
+            var i = 1;
+            while i < 64 {
+                let _ = queue.push(i);
+                i = i + 1;
+            }
+            let initial_backing = queue.backing_len();
+            let initial_capacity = queue.capacity();
+
+            var order_ok = true;
+            var expected = 0;
+            var popped = 0;
+            while popped < 48 {
+                let value = queue.try_pop();
+                if value.unwrap_or(-1) != expected { order_ok = false; }
+                expected = expected + 1;
+                popped = popped + 1;
+            }
+            let compacted_backing = queue.backing_len();
+            let remaining = queue.len();
+            let bounded = compacted_backing <= 32
+                && compacted_backing < initial_backing
+                && initial_capacity >= initial_backing;
+            let remaining_ok = remaining == 16;
+
+            var tail_ok = true;
+            let mut index = 0;
+            while index < remaining {
+                let value = queue.try_pop();
+                if value.unwrap_or(-1) != expected { tail_ok = false; }
+                expected = expected + 1;
+                index = index + 1;
+            }
+            let empty_ok = queue.is_empty() && queue.backing_len() == 0;
+            queue.free();
+
+            if order_ok && bounded && remaining_ok && tail_ok && empty_ok
+                && allocator_live_count() == 0
+            {
+                42
+            } else {
+                1
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let project = Project::load(dir.path()).unwrap();
+    let output = dir.path().join("app");
+    let mut options = options();
+    options.allocator.mode = AllocatorMode::Tracking;
+    let checked = project.build(&output, &options).unwrap();
+    assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+    let result = Command::new(&output).output().unwrap();
+    assert_eq!(result.status.code(), Some(42));
+    assert!(result.stderr.is_empty(), "{:?}", result.stderr);
+}
+
+#[test]
 fn builds_and_runs_std_io_module() {
     let dir = tempfile::tempdir().unwrap();
     let library =

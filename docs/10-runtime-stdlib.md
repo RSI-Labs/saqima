@@ -358,9 +358,14 @@ inside the loop being exited.
   `Item` type and `next(&mut self) -> Option<Self::Item>`.
   `VecIter<T>`/`QueueIter<T>` are non-owning index iterators; `Queue<T>` is a
   growable FIFO built on `Vec<T>` and also implements `Iterator` destructively.
-  `Queue` exposes `queue_of`, `len`, `is_empty`, `push`, `front`, `try_pop`,
-  `iter`, `clear` and `free`. The Rust surface provides `Queue<T>` with
-  `Iterator` and borrowed `IntoIterator`.
+  `Queue` exposes `queue_of`, `len`, `backing_len`, `capacity`, `is_empty`,
+  `push`, `front`, `try_pop`, `compact`, `iter`, `clear` and `free`.
+  `try_pop` advances a head index; when the consumed prefix reaches about half
+  of the backing length it moves the live elements to the front, truncates the
+  backing vector and resets the head, so a long push/pop workload keeps the
+  backing length bounded. `Vec<T>` exposes `truncate(len)` for the same
+  operation. The Rust surface provides `Queue<T>` with the same
+  head/compaction algorithm plus `Iterator` and borrowed `IntoIterator`.
 - `math`: `crates/saqima-std/src/math.rs` and
   `libs/saqima-std/src/math.sqi` provide `gcd`, `lcm`, `is_prime`, `clamp`
   and `abs`.

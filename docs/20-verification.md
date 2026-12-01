@@ -6138,5 +6138,59 @@ test result: ok. 131 passed
 
 Limitations: direct recursive enums (an enum containing itself without an
 indirection) would recurse during layout and are not supported; 128-bit enum
-payloads are still rejected.
+payloads are still rejected.\n\n## 4bx. `Queue<T>` front compaction and `Vec::truncate`
+
+`std.collections::Queue<T>` now compacts its consumed front instead of letting
+the backing vector grow forever:
+
+```text
+Queue<T>:
+  len, backing_len, capacity, is_empty
+  push, front, try_pop, compact, iter, clear, free
+Vec<T>:
+  truncate(len)
+```
+
+- `try_pop` advances `head`; once `head >= 2` and `head * 2 >= backing_len`,
+  `compact` copies the live elements to the front, calls `vec_truncate(live)`
+  and resets `head = 0`.
+- `Vec::truncate` lowers to a new runtime `saq_vec_truncate(handle, len)` that
+  clamps to the current length without freeing the buffer.
+- `backing_len`/`capacity` expose the raw backing length and allocated
+  capacity so tests can check that a long push/pop workload is bounded.
+
+The Rust mirror uses `Vec<T>` + head with the same threshold and exposes
+`backing_len`, `compact` and `try_pop`.
+
+### Evidence
+
+```text
+$ saq build /tmp/queuecompact --allocator tracking ...
+build=0
+$ /tmp/queuecompact/app
+64          # initial backing length
+64          # initial capacity
+16          # backing length after 48 of 64 pops (compact fired twice)
+run=42
+```
+
+The compiled test pushes 64 values, pops 48 while checking FIFO order, asserts
+the backing length is at most 32 and smaller than the initial length, drains
+the remaining 16, and checks `allocator_live_count() == 0`.
+
+```text
+$ cargo test -p saqima-std --quiet
+running 16 tests
+................
+test result: ok. 16 passed
+
+$ cargo test -p saqima-driver --test std_modules --quiet
+running 7 tests
+.......
+test result: ok. 7 passed   # includes builds_and_runs_std_queue_compaction_module
+```
+
+Limitations: compaction is O(live) and only fires at the half-consumed
+threshold; the backing allocation itself is not shrunk (capacity remains the
+high-water mark) and `Vec<T>` still has no element `Drop` glue.
 

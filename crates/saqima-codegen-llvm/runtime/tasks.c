@@ -243,6 +243,19 @@ int64_t saq_vec_capacity(uint64_t handle) {
     return vector ? vector->cap : 0;
 }
 
+void saq_vec_truncate(uint64_t handle, int64_t len) {
+    saq_vec *vector = (saq_vec *)(uintptr_t)handle;
+    if (!vector) {
+        return;
+    }
+    if (len < 0) {
+        len = 0;
+    }
+    if (len < vector->len) {
+        vector->len = len;
+    }
+}
+
 void saq_vec_clear(uint64_t handle) {
     saq_vec *vector = (saq_vec *)(uintptr_t)handle;
     if (vector) {

@@ -276,15 +276,22 @@ mod generic_vec_tests {
 }
 
 /// A growable FIFO queue of arbitrary `T` values.
+///
+/// Mirrors the compiled `Queue<T>`: a `Vec` backing store plus a head index.
+/// Popping advances the head; once the consumed prefix reaches about half of
+/// the backing length, live elements are moved to the front and the vector is
+/// truncated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Queue<T> {
-    items: VecDeque<T>,
+    items: std::vec::Vec<T>,
+    head: usize,
 }
 
 impl<T> Default for Queue<T> {
     fn default() -> Self {
         Self {
-            items: VecDeque::new(),
+            items: std::vec::Vec::new(),
+            head: 0,
         }
     }
 }
@@ -302,6 +309,11 @@ impl<T> Queue<T> {
     }
 
     pub fn len(&self) -> usize {
+        self.items.len() - self.head
+    }
+
+    /// Raw backing length including consumed front slots.
+    pub fn backing_len(&self) -> usize {
         self.items.len()
     }
 
@@ -310,31 +322,51 @@ impl<T> Queue<T> {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
+        self.head >= self.items.len()
     }
 
     pub fn push(&mut self, value: T) {
-        self.items.push_back(value);
+        self.items.push(value);
     }
 
     pub fn front(&self) -> Option<&T> {
-        self.items.front()
+        self.items.get(self.head)
     }
 
-    pub fn try_pop(&mut self) -> Option<T> {
-        self.items.pop_front()
+    /// Move live elements to the front and reset the head.
+    pub fn compact(&mut self) {
+        if self.head == 0 {
+            return;
+        }
+        self.items.drain(..self.head);
+        self.head = 0;
     }
 
-    pub fn iter(&self) -> std::collections::vec_deque::Iter<'_, T> {
-        self.items.iter()
+    pub fn iter(&self) -> std::slice::Iter<'_, T> {
+        self.items[self.head..].iter()
     }
 
     pub fn clear(&mut self) {
         self.items.clear();
+        self.head = 0;
     }
 }
 
-impl<T> Iterator for Queue<T> {
+impl<T: Clone> Queue<T> {
+    pub fn try_pop(&mut self) -> Option<T> {
+        if self.head >= self.items.len() {
+            return None;
+        }
+        let value = self.items[self.head].clone();
+        self.head += 1;
+        if self.head >= 2 && self.head * 2 >= self.items.len() {
+            self.compact();
+        }
+        Some(value)
+    }
+}
+
+impl<T: Clone> Iterator for Queue<T> {
     type Item = T;
 
     fn next(&mut self) -> Option<T> {
@@ -344,10 +376,10 @@ impl<T> Iterator for Queue<T> {
 
 impl<'a, T> IntoIterator for &'a Queue<T> {
     type Item = &'a T;
-    type IntoIter = std::collections::vec_deque::Iter<'a, T>;
+    type IntoIter = std::slice::Iter<'a, T>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.items.iter()
+        self.iter()
     }
 }
 
@@ -381,6 +413,31 @@ mod queue_tests {
         }
         assert_eq!(sum, 21);
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn queue_compacts_the_consumed_front() {
+        let mut queue = Queue::of(0);
+        for value in 1..64 {
+            queue.push(value);
+        }
+        let initial_backing = queue.backing_len();
+        assert_eq!(initial_backing, 64);
+        let mut expected = 0;
+        for _ in 0..48 {
+            assert_eq!(queue.try_pop(), Some(expected));
+            expected += 1;
+        }
+        let compacted = queue.backing_len();
+        assert_eq!(queue.len(), 16);
+        assert!(compacted <= 32, "backing len {compacted} is not bounded");
+        assert!(compacted < initial_backing);
+        for _ in 0..16 {
+            assert_eq!(queue.try_pop(), Some(expected));
+            expected += 1;
+        }
+        assert!(queue.is_empty());
+        assert_eq!(queue.backing_len(), 0);
     }
 
     #[test]
