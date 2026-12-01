@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 768
+total tests: 770
 ```
 
 Coverage includes:
