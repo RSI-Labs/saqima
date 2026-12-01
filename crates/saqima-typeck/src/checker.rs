@@ -1115,6 +1115,15 @@ impl TypeChecker {
                         function.span,
                     );
                 }
+                let has_callback = signature.params.iter().any(ffi_contains_callback)
+                    || ffi_contains_callback(&signature.ret);
+                if has_callback && !function.is_unsafe {
+                    self.error(
+                        "SAQ1029",
+                        "C ABI functions with callback parameters or returns must be declared `unsafe`",
+                        function.span,
+                    );
+                }
                 if function.body.is_none() {
                     signature.module = "__c".to_string();
                     self.ffi_functions
@@ -10365,23 +10374,32 @@ fn unify_pattern(param: &Ty, arg: &Ty, substitution: &mut BTreeMap<String, Ty>) 
 }
 
 fn ffi_type_ok(ty: &Ty) -> bool {
-    matches!(
-        ty,
+    match ty {
         Ty::I8
-            | Ty::I16
-            | Ty::I32
-            | Ty::I64
-            | Ty::U8
-            | Ty::U16
-            | Ty::U32
-            | Ty::U64
-            | Ty::Usize
-            | Ty::Isize
-            | Ty::F32
-            | Ty::F64
-            | Ty::Ptr { .. }
-            | Ty::Ref { .. }
-    )
+        | Ty::I16
+        | Ty::I32
+        | Ty::I64
+        | Ty::U8
+        | Ty::U16
+        | Ty::U32
+        | Ty::U64
+        | Ty::Usize
+        | Ty::Isize
+        | Ty::F32
+        | Ty::F64
+        | Ty::Ptr { .. }
+        | Ty::Ref { .. } => true,
+        Ty::Fn { params, ret } => params.iter().all(ffi_type_ok) && ffi_return_ok(ret),
+        _ => false,
+    }
+}
+
+fn ffi_contains_callback(ty: &Ty) -> bool {
+    match ty {
+        Ty::Fn { .. } => true,
+        Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => ffi_contains_callback(inner),
+        _ => false,
+    }
 }
 
 fn ffi_return_ok(ty: &Ty) -> bool {

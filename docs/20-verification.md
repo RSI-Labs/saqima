@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 875
+total tests: 880
 ```
 
 Coverage includes:
@@ -8857,3 +8857,102 @@ Limitations: tuple struct destructuring patterns and named-field syntax for
 tuple fields are still unsupported; invariants are not borrow/effect-analyzed
 or compile-time verified, and mutation through `&mut` method calls remains
 unchecked. The interface marks tuple fields public in `.smi` as before.
+
+## 4cy. C callback/function-pointer FFI
+
+C ABI signatures now accept ordinary `fn(...) -> T` callback types:
+
+```sqi
+#[ffi(C)]
+unsafe extern "C" fn apply(callback: fn(i32) -> i32, value: i32) -> i32;
+
+#[ffi(C)]
+unsafe extern "C" fn get_callback() -> fn(i32) -> i32;
+
+#[ffi(C)]
+pub unsafe extern "C" fn call(callback: fn(i32) -> i32, value: i32) -> i32 {
+    callback(value)
+}
+```
+
+Frontend:
+
+- `ffi_type_ok` accepts `Ty::Fn` when all callback parameter and return
+  types are themselves C-safe (8/16/32/64-bit integers, floats, raw
+  pointers, references, `()` return, or nested safe callback types).
+- `ffi_llvm_ty`/`llvm_ty` map callback types to `ptr`.
+- Any C ABI declaration or exported definition whose signature contains a
+  callback parameter or callback return must be declared `unsafe`; otherwise
+  `SAQ1029`.
+- Non-C-safe callback parameters/returns (`fn(bool) -> i32`,
+  `fn(i32) -> bool`, structs, enums, ...) report `SAQ1029`.
+- Existing `.smi` type formatting/parsing already handles `fn(...)` types, so
+  callback signatures round-trip with public functions.
+
+Codegen:
+
+- C callback parameters/returns are `ptr` in both `declare` and exported
+  wrappers.
+- A Saqima function value used as a callback is its internal function address
+  (or an existing async/value wrapper); C invokes it through the normal C
+  function-pointer convention.
+- A callback returned by C is an ordinary function-pointer value and flows
+  through the existing `IndirectCall` lowering.
+- Exported Saqima functions with callback parameters use the unmangled C
+  wrapper; the wrapper passes the `ptr` through to the internal body.
+
+### Evidence
+
+```text
+$ saq build /tmp/ffi-callback ...
+build=0
+$ /tmp/ffi-callback/app
+callback
+run=0
+```
+
+The program registers a Saqima `fn done()` with libc `atexit`; libc invokes the
+Saqima function when the process exits, so this is a real C-to-Saqima callback
+through a C function-pointer parameter.
+
+Negative diagnostics:
+
+```text
+$ saq check /tmp/ffi-callback-bad1
+Error[SAQ1029]: type `fn(bool) -> i32` is not C ABI safe for parameter `callback`
+
+$ saq check /tmp/ffi-callback-bad2
+Error[SAQ1029]: C ABI functions with callback parameters or returns must be declared `unsafe`
+```
+
+```text
+$ cargo test -p saqima-typeck --quiet c_ffi_callback
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet c_callback
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-driver --test ffi_callbacks --quiet
+running 1 test
+.
+test result: ok. 1 passed
+```
+
+The codegen tests link a C object that defines
+`apply(int (*)(int), int)` and `int (*get_callback(void))(int)`:
+`compiles_c_callback_ffi` passes a Saqima `double` to C and calls the
+C-returned `triple`; `exports_c_callback_functions` lets a C `main` pass its
+`increment` callback into an exported Saqima `apply`. Both return 42.
+`builds_and_runs_cross_module_c_callbacks` imports `done` from another module
+and registers it with `atexit`.
+
+Limitations: the type system does not track callback provenance, so calling a
+C-returned function pointer is not automatically unsafe. Callback signatures
+cannot be variadic, carry userdata/context, or use non-C-safe aggregate types;
+C header generation and callback lifetime/storage annotations remain pending.
+A C ABI function with a callback in its signature is conservatively required to
+be `unsafe`, even if it only stores the pointer without calling it.

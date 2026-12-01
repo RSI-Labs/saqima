@@ -329,6 +329,10 @@ supported v0 surface.
   `define <ret> @<name>(...)` that calls the internal mangled symbol; exported
   definitions use only C-safe scalar/pointer types and `main` cannot be
   exported.
+- C callback/function-pointer parameters and returns lower as `ptr`. A Saqima
+  function value passed to C is the address of its internal function (or an
+  async/value wrapper); C-returned pointers flow through the ordinary
+  `IndirectCall` lowering.
 - Unsafe blocks and `unsafe fn` have no runtime representation; they are
   enforced entirely by the type checker and lowered as ordinary blocks.
 - `Box<T>` lowers to `ptr`. `box_new` allocates `sizeof(T)`, stores the value

@@ -1110,6 +1110,9 @@ executor_shutdown()  explicit shutdown, returns dropped states
   into the first poll, `ensures` into async return/tail completion, and `await`
   inside a contract expression is rejected with `SAQ1028`. Body-less
   declarations with clauses are still rejected with `SAQ1028`.
+- FFI callback signatures: `fn(...)` types are C-ABI-safe when all their
+  parameter/return types are; any C ABI declaration/definition whose signature
+  contains a callback must be `unsafe` (`SAQ1029`).
 - Unsafe checking: calls to `unsafe fn`, FFI calls and raw-pointer dereferences
   require an enclosing `unsafe` block (`SAQ1036`); unsafe function bodies are
   implicitly unsafe, and `is_unsafe` is carried through interfaces and

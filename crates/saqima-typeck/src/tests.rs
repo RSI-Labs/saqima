@@ -3292,6 +3292,69 @@ fn checks_c_ffi_export_definition() {
 }
 
 #[test]
+fn checks_c_ffi_callback_signatures() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        #[ffi(C)]
+        unsafe extern "C" fn apply(callback: fn(i32) -> i32, value: i32) -> i32;
+        #[ffi(C)]
+        unsafe extern "C" fn get_callback() -> fn(i32) -> i32;
+        #[ffi(C)]
+        pub unsafe extern "C" fn call(callback: fn(i32) -> i32, value: i32) -> i32 {
+            callback(value)
+        }
+        fn main() -> i32 { 0 }
+        "#,
+    );
+    assert!(program.ffi_functions.contains_key("apply"));
+    assert!(program.ffi_functions.contains_key("get_callback"));
+    assert!(program.functions["call"].is_ffi_export);
+}
+
+#[test]
+fn rejects_bad_c_ffi_callback_signatures() {
+    assert_error(
+        r#"
+        module demo;
+        #[ffi(C)]
+        unsafe extern "C" fn bad(callback: fn(bool) -> i32) -> i32;
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1029",
+    );
+    assert_error(
+        r#"
+        module demo;
+        #[ffi(C)]
+        extern "C" fn bad(callback: fn(i32) -> i32) -> i32;
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1029",
+    );
+    assert_error(
+        r#"
+        module demo;
+        #[ffi(C)]
+        unsafe extern "C" fn bad() -> fn(i32) -> bool;
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1029",
+    );
+    assert_error(
+        r#"
+        module demo;
+        #[ffi(C)]
+        pub extern "C" fn bad(callback: fn(i32) -> i32) -> i32 {
+            callback(1)
+        }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1029",
+    );
+}
+
+#[test]
 fn rejects_non_public_c_ffi_export() {
     assert_error(
         r#"

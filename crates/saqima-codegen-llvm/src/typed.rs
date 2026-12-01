@@ -12982,7 +12982,7 @@ fn ffi_llvm_ty(ty: &Ty) -> Result<String, CodegenError> {
         Ty::I64 | Ty::U64 | Ty::Usize | Ty::Isize => Ok("i64".to_string()),
         Ty::F32 => Ok("float".to_string()),
         Ty::F64 => Ok("double".to_string()),
-        Ty::Ptr { .. } | Ty::Ref { .. } => Ok("ptr".to_string()),
+        Ty::Ptr { .. } | Ty::Ref { .. } | Ty::Fn { .. } => Ok("ptr".to_string()),
         other => Err(CodegenError::Unsupported(format!(
             "type `{}` is not C ABI safe",
             other.display()
@@ -16228,6 +16228,107 @@ fn main() -> i32 {
         let result = Command::new(&output).output().expect("run");
         assert_eq!(result.status.code(), Some(42));
         assert_eq!(String::from_utf8_lossy(&result.stdout), "42\n");
+    }
+
+    #[test]
+    fn compiles_c_callback_ffi() {
+        let source = r#"
+            module demo;
+            #[ffi(C)]
+            unsafe extern "C" fn apply(callback: fn(i32) -> i32, value: i32) -> i32;
+            #[ffi(C)]
+            unsafe extern "C" fn get_callback() -> fn(i32) -> i32;
+            fn double(value: i32) -> i32 { value * 2 }
+            fn main() -> i32 {
+                let applied = unsafe { apply(double, 21) };
+                let callback = unsafe { get_callback() };
+                let returned = callback(14);
+                if applied == 42 && returned == 42 { 42 } else { 1 }
+            }
+        "#;
+        let program = typed(source);
+        let ir = crate::emit_llvm_ir(&program, &options()).expect("emit ir");
+        assert!(ir.contains("declare i32 @apply(ptr, i32)"));
+        assert!(ir.contains("declare ptr @get_callback()"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let ir_object = dir.path().join("module.o");
+        compile_ir_text_to_object(&ir, &options(), &ir_object).expect("compile module");
+        let c_path = dir.path().join("callback.c");
+        std::fs::write(
+            &c_path,
+            r#"
+            static int triple(int value) { return value * 3; }
+            int apply(int (*callback)(int), int value) { return callback(value); }
+            int (*get_callback(void))(int) { return triple; }
+            "#,
+        )
+        .unwrap();
+        let c_object = dir.path().join("callback.o");
+        let compiled = Command::new(clang_binary())
+            .arg("-c")
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&c_object)
+            .output()
+            .expect("compile c callbacks");
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let output = dir.path().join("program");
+        link_object_files(&[ir_object, c_object], &output, &options()).expect("link");
+        let result = Command::new(&output).output().expect("run");
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn exports_c_callback_functions() {
+        let source = r#"
+            module demo;
+            #[ffi(C)]
+            pub unsafe extern "C" fn apply(
+                callback: fn(i32) -> i32,
+                value: i32
+            ) -> i32 {
+                callback(value)
+            }
+        "#;
+        let program = typed(source);
+        let ir = crate::emit_llvm_ir(&program, &options()).expect("emit ir");
+        assert!(ir.contains("define i32 @apply(ptr %arg0, i32 %arg1)"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let ir_object = dir.path().join("module.o");
+        compile_ir_text_to_object(&ir, &options(), &ir_object).expect("compile module");
+        let c_path = dir.path().join("main.c");
+        std::fs::write(
+            &c_path,
+            r#"
+            static int increment(int value) { return value + 1; }
+            extern int apply(int (*callback)(int), int value);
+            int main(void) { return apply(increment, 41); }
+            "#,
+        )
+        .unwrap();
+        let c_object = dir.path().join("main.o");
+        let compiled = Command::new(clang_binary())
+            .arg("-c")
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&c_object)
+            .output()
+            .expect("compile c caller");
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let output = dir.path().join("program");
+        link_object_files(&[ir_object, c_object], &output, &options()).expect("link");
+        let result = Command::new(&output).output().expect("run");
+        assert_eq!(result.status.code(), Some(42));
     }
 
     #[test]

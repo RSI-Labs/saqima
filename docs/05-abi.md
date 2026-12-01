@@ -403,9 +403,19 @@ names must be unique across the final link. C callers link the module object and
 the runtime directly; the compiler's own Saqima callers continue to use the
 mangled symbol.
 
-Not implemented yet: C header generation/parsing, variadics,
-callbacks/function-pointers, custom `--link` libraries, ownership/safety
-contracts for exported definitions and a stable plugin ABI.
+C callbacks use ordinary `fn(...) -> T` types in FFI positions. The callback
+signature must itself use C-safe scalar/pointer types; codegen lowers the
+function pointer as `ptr`. A C ABI function whose parameters or return type
+contain a callback must be declared `unsafe` (`SAQ1029` otherwise), and calls to
+such a declaration still require an `unsafe` block when it is imported. Saqima
+function values with the matching `fn` type can be passed as callbacks, and a
+C-returned function pointer can be called through an indirect call. The type
+system does not track callback provenance, so invoking a C-returned pointer is
+not automatically an unsafe operation.
+
+Not implemented yet: C header generation/parsing, variadics, custom `--link`
+libraries, ownership/safety contracts for exported definitions and a stable
+plugin ABI.
 
 ## Compatibility and versioning
 

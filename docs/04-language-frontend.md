@@ -497,6 +497,11 @@ and FFI trade-offs; this is an open decision.
   an unmangled C wrapper with the function's name. Parameters/results must be
   C-safe scalars or pointers, and exported names must be unique in the final
   link.
+- C callbacks use ordinary `fn(...) -> T` types in C ABI signatures. Callback
+  signatures must be C safe, and any C ABI function with a callback parameter
+  or return type must be declared `unsafe`. Saqima function values of the
+  matching type can be passed to C; C-returned function pointers can be called
+  through the ordinary indirect-call path.
 - Capability security: a module cannot silently acquire a capability because
   another module has it.
 
