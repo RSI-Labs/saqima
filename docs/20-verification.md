@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 754
+total tests: 761
 ```
 
 Coverage includes:
@@ -5897,4 +5897,64 @@ The negative tests cover a missing hook and a hook returning the wrong type
 Limitations: conversion is an explicit inherent `into_error` by value, not a
 blanket `From`/`Into` trait; success types must match exactly; enum-in-enum
 payloads are still unsupported, so the verified example uses struct errors.
+
+## 4bt. Async `catch` with awaitable bodies and handlers
+
+`catch` is now supported inside `async fn`; the body and handler may `await`.
+
+Implementation:
+
+- `TypedExprKind::Catch` carries hidden `state: LocalId` and `result: LocalId`
+  locals, which live in the async task state;
+- `_create` initializes each catch state to 0;
+- the poll prologue checks each catch phase; phase 1 (body active) allocates a
+  fresh `jmp_buf`, calls `@setjmp`, branches to the handler on panic and
+  otherwise pushes the panic frame;
+- every async suspension/return pops the active catch frames before `ret`;
+- catch entry performs the same prologue inline, stores phase 1, runs the body
+  and stores the result/phase 3 on normal completion;
+- the handler label pops the body frame, stores phase 2, binds
+  `saq_panic_message()`, and runs the handler (which may await);
+- nested catches push multiple frames and a panic reaches the innermost
+  handler.
+
+### Evidence
+
+```text
+$ saq build /tmp/asynccatch --optimization debug ...
+build=0
+$ /tmp/asynccatch/app
+async-boom
+run=42
+```
+
+The async program checks a successful awaited body (3), a panic after an await
+caught by the handler (7), and a handler that awaits (9). A second nested
+program checks inner and outer async catches: `run=42`.
+
+```text
+$ cargo test -p saqima-codegen-llvm --quiet async_catch
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-typeck --quiet checks_async_catch
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-typeck --quiet
+running 156 tests
+...
+test result: ok. 156 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+running 126 tests
+...
+test result: ok. 126 passed
+```
+
+Limitations: the catch body stack still unwinds; the handler resumes execution
+after the catch expression, not at the panic site. Catch bodies cannot use
+`return`/`break`/`continue`/`?`. The panic frame stack holds up to 64 frames.
 

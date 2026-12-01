@@ -341,6 +341,18 @@ function:
   handler;
 - both branches store into one result slot and continue after the merge label.
 
+Async catch uses task-state `catch_state`/`catch_result` locals:
+
+- the poll prologue checks each catch phase; if phase `1` (body active), it
+  allocates a fresh `jmp_buf`, calls `@setjmp`, branches to the catch handler on
+  a nonzero return and otherwise pushes the frame;
+- every async suspension/return pops the active catch frames before `ret`;
+- catch entry does the same prologue inline, stores phase `1`, runs the body,
+  and on normal completion pops, stores the result and sets phase `3`;
+- the handler label pops the body frame, stores phase `2`, binds
+  `saq_panic_message()`, and runs the handler (which may await);
+- nested catches push multiple frames; a panic reaches the innermost handler.
+
 The runtime keeps a thread-local stack of up to 64 frames, so nested catches
 and worker-task guards compose. `saq_panic_abort` ignores frames.
 

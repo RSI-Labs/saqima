@@ -115,11 +115,15 @@ EffectContext
 - `spawn_process_pty` / `spawn_process_pty_argv` open a pseudo-terminal master,
   attach its slave as the child's controlling terminal and configure raw termios
   (no echo or canonical processing). Stdout and stderr share the terminal.
-  Window-size and job-control APIs are not exposed yet.
+  `set_pty_size(rows, cols)` updates the size with `TIOCSWINSZ` and sends
+  `SIGWINCH`; `pty_size()` reads it with `TIOCGWINSZ`. Terminal job control
+  (`tcsetpgrp`/foreground groups) is not exposed.
 - `Child::signal(sig)` sends an arbitrary per-child POSIX signal;
-  `wait_timeout(ms)` returns a `ProcessStatus` with the exit code, terminating
-  signal and timeout/normal-exit flags; `signal_and_wait(sig, ms)` combines
-  them. Child exit is polled cooperatively; there is no pidfd reactor yet.
+  `signal_group(sig)` targets the child's process group (every spawned child is
+  placed in its own group). `wait_timeout(ms)` returns a `ProcessStatus` with
+  the exit code, terminating signal and timeout/normal-exit flags;
+  `signal_and_wait(sig, ms)` combines them. Child exit is polled cooperatively;
+  there is no pidfd reactor yet.
 - Process builtins and `std.process` wrappers require `!{Process}`. The checker
   emits `SAQ1035` when a builtin is used without the declaration and propagates
   the effect through wrapper calls; private functions are checked too.
@@ -247,6 +251,7 @@ executor_shutdown()  -> i32   stop/cancel/join; returns dropped states
 | reactor/timer | implemented: `poll(2)` readiness for TCP/Unix streams + millisecond timer primitive |
 | task-level async drop | implemented (cancel/await/shutdown destroys state) |
 | user-defined async destructors (`impl Drop { async fn drop }`) | implemented for live parameters/locals/results (path-insensitive move analysis) |
+| poll-based user `Future` + `await` lowering | implemented for `Poll<T>`/`Future::poll`; cooperative yield polling, no waker/Pin |
 | stdlib modules | `std.collections`, `std.core`, `std.math`, `std.io` and `std.time` have real Rust implementations and compiled `.sqi` modules |
 | panic strategy | `--panic unwind` (exit 101) and `--panic abort` (SIGABRT), including worker-task propagation |
 | allocator interface | implemented: system/tracking modes, fail-after injection, hook table, arena and pointer access helpers |
@@ -296,8 +301,11 @@ so they exit 101 in unwind mode and abort in abort mode.
 current function. A panic in unwind mode longjmps to that frame, the handler
 receives the message and its value becomes the catch result; execution resumes
 after the catch expression. Nested catches work through a frame stack. Abort
-mode ignores catch frames. v0 rejects `return`/`break`/`continue`/`?` in the
-body and `catch` inside async functions so frames cannot be skipped.
+mode ignores catch frames. In `async fn`, catch has a persistent phase/result
+local: each poll re-establishes `setjmp`/`push_frame` while the body is active
+and pops frames before suspending. Body/handler may `await`, and a panic after
+an await reaches the handler. v0 rejects `return`/`break`/`continue`/`?` in the
+catch body so frames cannot be skipped.
 
 ## Reactor and timer
 
@@ -403,13 +411,22 @@ suspended inside the scope, the runtime cancels the remaining children and reaps
 them. `Send` checking rejects spawn arguments that would move non-thread-safe
 values across the executor.
 
+User-defined futures use a simplified poll trait: `Poll<T>` is `Ready(T)` or
+`Pending`, and `Future` provides `type Output` plus
+`fn poll(&mut self) -> Poll<Output>`. `value.await` lowers to a cooperative loop
+that polls, yields with `yield_now` while `Pending`, and persists the future and
+result slot across suspension points. `timeout_any_future(future, ms, &mut out)`
+polls an arbitrary user future inline and races it against the timer queue,
+copying the output on completion or returning false on expiry. There is no waker
+or `Pin`, and non-Copy output drop tracking is limited.
 `await` is also lowered inside `if`/`match` branches and `for` loops over arrays,
-`Vec<T>` and numeric ranges. Branch result slots and loop array/vector/range/
-index state are persisted in task state. The `collections::Iterator` trait is
-available for manual `.next()` iteration, but `for` does not yet consume
-arbitrary `Iterator` implementors, and streaming async iterables are not
-supported; built-in `for` iteration covers arrays, `collections::Vec<T>` and
-i32/i64 ranges (`a..b`, `a..=b`).
+`Vec<T>`, numeric ranges and any type implementing `collections::Iterator`.
+`Iterator` loops lower to repeated `next()` calls and an `Option` match; the
+iterator value and loop state are persisted across suspension points. Branch
+result slots and array/vector/range/index state are persisted in task state.
+Streaming async iterables (`async next`) are not supported yet, but synchronous
+`Iterator` implementors, arrays, `collections::Vec<T>` and i32/i64 ranges
+(`a..b`, `a..=b`) are.
 `Send` for user-defined negative impls is not implemented. Process scopes are
 thread-local: a child spawned inside a task that migrates to another worker
 thread is not attached to the lexical process scope.

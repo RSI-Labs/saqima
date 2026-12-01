@@ -186,9 +186,13 @@ let value = catch {
   catch result and execution continues after the expression.
 - Body and handler must produce the same type.
 - `catch` is not intercepted in `--panic abort` mode; SIGABRT still terminates.
+- `catch` works in `async fn`: the body and handler may `await`. The state
+  machine re-establishes a panic frame at the start of every poll and pops it
+  before suspending, so a panic after an await still reaches the handler.
+  Nested async catches are supported through a frame stack.
 - v0 restrictions: catch bodies cannot use `return`, `break`, `continue` or
-  `?`, and `catch` is not supported inside `async fn` yet. These restrictions
-  keep the panic-frame stack balanced; the handler may return normally.
+  `?`. These restrictions keep the panic-frame stack balanced; the handler may
+  return normally.
 
 ## Effects
 
@@ -280,8 +284,13 @@ let value = task.await;
 - `spawn` returns a task handle.
 - `async { ... }` blocks capture referenced outer locals by value and use their
   tail expression as the result type; they can be passed to `spawn`.
-- `for` loops iterate arrays and numeric i32/i64 ranges (`0..n`, `0..=n`);
-  `await` inside the body is lowered into the async state machine.
+- `for` loops iterate arrays, numeric i32/i64 ranges (`0..n`, `0..=n`) and any
+  type implementing `collections::Iterator` (via `next()`/`Option`); `await`
+  inside the body is lowered into the async state machine.
+- User-defined futures implement `Future` with
+  `fn poll(&mut self) -> Poll<Output>`; awaiting one polls it and yields while
+  `Pending`. `timeout_any_future(future, ms, &mut out)` races such a future
+  against a timer. The API is cooperative and has no waker or `Pin`.
 - `process { ... }` is a structured process scope: children spawned by
   `spawn_process`/`process_spawn` inside the block are terminated and reaped
   when the block exits.
@@ -289,8 +298,9 @@ let value = task.await;
   `process_termination_signal` and `process_is_running` expose lifecycle and
   exit status.
 - `spawn_process_pty` attaches a child to a raw-mode pseudo-terminal;
-  `Child::signal` sends arbitrary per-child signals, and `wait_timeout` returns
-  the exit code, terminating signal and timeout status.
+  `Child::signal`/`signal_group` send per-child or process-group signals,
+  `set_pty_size`/`pty_size` control the terminal dimensions, and `wait_timeout`
+  returns the exit code, terminating signal and timeout status.
 - `new_process_vector()`/`ProcessVector::push` build length-prefixed argv or
   environment entries; newlines and spaces are preserved and PATH is inherited
   on environment replacement.

@@ -284,15 +284,24 @@ fn rejects_catch_early_exit_and_async_context() {
         "#,
         "SAQ1031",
     );
-    assert_error(
+}
+
+#[test]
+fn checks_async_catch_with_await() {
+    assert_ok(
         r#"
         module demo;
         async fn main() -> i32 {
-            let value = catch { 1 } with message { 2 };
-            0
+            let value = catch {
+                await yield_now();
+                1
+            } with message {
+                await yield_now();
+                2
+            };
+            value
         }
         "#,
-        "SAQ1031",
     );
 }
 

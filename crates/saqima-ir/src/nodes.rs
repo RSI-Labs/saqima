@@ -147,6 +147,8 @@ pub enum IrExprKind {
     Catch {
         body: IrBlock,
         param: LocalId,
+        state: LocalId,
+        result: LocalId,
         handler: IrBlock,
     },
     Builtin {
@@ -446,10 +448,14 @@ impl From<&TypedExprKind> for IrExprKind {
             TypedExprKind::Catch {
                 body,
                 param,
+                state,
+                result,
                 handler,
             } => IrExprKind::Catch {
                 body: IrBlock::from(body),
                 param: *param,
+                state: *state,
+                result: *result,
                 handler: IrBlock::from(handler),
             },
             TypedExprKind::Builtin { name, args } => IrExprKind::Builtin {

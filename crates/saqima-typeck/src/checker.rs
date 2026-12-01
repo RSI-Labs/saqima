@@ -3032,13 +3032,6 @@ impl TypeChecker {
                 handler,
                 span,
             } => {
-                if self.current_is_async() {
-                    self.error(
-                        "SAQ1031",
-                        "`catch` is not supported in async functions yet",
-                        *span,
-                    );
-                }
                 if block_has_catch_exit(body) {
                     self.error(
                         "SAQ1031",
@@ -3067,10 +3060,15 @@ impl TypeChecker {
                     );
                     Ty::Error
                 };
+                let state = self.add_local(&format!("__catch_state_{}", span.start), Ty::I32, true);
+                let result =
+                    self.add_local(&format!("__catch_result_{}", span.start), ty.clone(), true);
                 TypedExpr::new(
                     TypedExprKind::Catch {
                         body,
                         param: local,
+                        state,
+                        result,
                         handler,
                     },
                     ty,

@@ -534,6 +534,7 @@ fn expr_text(expr: &TypedExpr) -> String {
             body,
             param,
             handler,
+            ..
         } => format!(
             "catch {{ {} }} with %v{} {{ {} }}",
             block_text(body),

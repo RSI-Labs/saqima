@@ -375,6 +375,7 @@ impl<'a> Builder<'a> {
                 body,
                 param,
                 handler,
+                ..
             } => {
                 self.walk_block(body, false);
                 let checkpoint = self.block_locals.len();

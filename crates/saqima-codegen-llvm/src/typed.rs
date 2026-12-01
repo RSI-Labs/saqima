@@ -520,6 +520,8 @@ struct AsyncCtx {
     child_ptrs: Vec<String>,
     scope_slots: Vec<String>,
     slots: Vec<(String, AsyncSlotKind)>,
+    catch_plans: Vec<AsyncCatchPlan>,
+    next_catch: usize,
     poll_labels: Vec<String>,
     resume_labels: Vec<String>,
     pending_labels: Vec<String>,
@@ -535,6 +537,12 @@ struct StructInstance {
 struct EnumInstance {
     name: String,
     args: Vec<Ty>,
+}
+
+#[derive(Clone)]
+struct AsyncCatchPlan {
+    state: LocalId,
+    handler: String,
 }
 
 /// One type's destruction work: an optional custom `Drop` method followed by
@@ -593,6 +601,7 @@ struct Emitter<'a> {
     debug_await_cursor: usize,
     debug_locations: BTreeMap<(usize, u32), usize>,
     debug_async: bool,
+    async_catch_depth: usize,
     process_scope_stack: Vec<String>,
 }
 
@@ -637,6 +646,7 @@ impl<'a> Emitter<'a> {
             debug_await_cursor: 0,
             debug_locations: BTreeMap::new(),
             debug_async: false,
+            async_catch_depth: 0,
             process_scope_stack: Vec::new(),
         }
     }
@@ -1445,6 +1455,12 @@ entry:
         self.out.push_str(&format!(
             "  %tagp = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 0\n  store i32 0, ptr %tagp\n"
         ));
+        for (state, _) in async_catches(&function.body) {
+            let field = 1 + state.0;
+            self.out.push_str(&format!(
+                "  %catchstate{field} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {field}\n  store i32 0, ptr %catchstate{field}\n"
+            ));
+        }
         for (index, param) in function.params.iter().enumerate() {
             let llvm_ty = self.llvm_ty(&param.ty)?;
             let field = 1 + index;
@@ -2021,6 +2037,39 @@ entry:
             "  {flags} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {flags_index}\n"
         ));
         let (drop_bits, result_bit) = self.async_drop_layout(function);
+        let catch_ids = async_catches(&function.body);
+        let catch_plans: Vec<AsyncCatchPlan> = catch_ids
+            .iter()
+            .map(|(state, _)| AsyncCatchPlan {
+                state: *state,
+                handler: self.new_label(),
+            })
+            .collect();
+        if !catch_plans.is_empty() {
+            self.out.push_str("  br label %catch_check_0\n");
+            for (index, plan) in catch_plans.iter().enumerate() {
+                let next = if index + 1 < catch_plans.len() {
+                    format!("catch_check_{}", index + 1)
+                } else {
+                    "catch_dispatch".to_string()
+                };
+                let state_slot = self
+                    .locals
+                    .get(&plan.state)
+                    .map(|(slot, _)| slot.clone())
+                    .ok_or_else(|| CodegenError::Unsupported("missing catch state slot".into()))?;
+                let phase = self.new_temp();
+                let is_body = self.new_temp();
+                let buffer = self.new_temp();
+                let status = self.new_temp();
+                let panicked = self.new_temp();
+                self.out.push_str(&format!(
+                    "catch_check_{index}:\n  {phase} = load i32, ptr {state_slot}\n  {is_body} = icmp eq i32 {phase}, 1\n  br i1 {is_body}, label %catch_body_{index}, label %{next}\ncatch_body_{index}:\n  {buffer} = alloca [512 x i8], align 16\n  {status} = call i32 @setjmp(ptr {buffer})\n  {panicked} = icmp ne i32 {status}, 0\n  br i1 {panicked}, label %{}, label %catch_push_{index}\ncatch_push_{index}:\n  call void @saq_panic_push_frame(ptr {buffer})\n  br label %{next}\n",
+                    plan.handler
+                ));
+            }
+            self.out.push_str("catch_dispatch:\n");
+        }
 
         if sites == 0 {
             self.out.push_str("  br label %start\nstart:\n");
@@ -2050,6 +2099,8 @@ entry:
             child_ptrs,
             scope_slots,
             slots,
+            catch_plans,
+            next_catch: 0,
             poll_labels,
             resume_labels,
             pending_labels,
@@ -2077,8 +2128,10 @@ entry:
 
     fn finish_async_poll(&mut self, ctx: &AsyncCtx) {
         self.out.push_str(&format!(
-            "  store i32 {}, ptr {}\n  ret i32 1\n",
-            ctx.done_tag, ctx.state_field
+            "  store i32 {}, ptr {}\n{}  ret i32 1\n",
+            ctx.done_tag,
+            ctx.state_field,
+            self.async_catch_pop_code()
         ));
         self.terminated = true;
     }
@@ -2126,7 +2179,122 @@ entry:
             IrExprKind::Match { scrutinee, arms } => {
                 self.emit_async_match(scrutinee, arms, &expr.ty, ctx)
             }
+            IrExprKind::Catch {
+                body,
+                param,
+                state,
+                result,
+                handler,
+            } => self.emit_async_catch(body, *param, *state, *result, handler, &expr.ty, ctx),
             _ => self.gen_expr(expr),
+        }
+    }
+
+    fn async_catch_pop_code(&self) -> String {
+        "  call void @saq_panic_pop_frame()\n".repeat(self.async_catch_depth)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_async_catch(
+        &mut self,
+        body: &IrBlock,
+        param: LocalId,
+        state: LocalId,
+        result: LocalId,
+        handler: &IrBlock,
+        result_ty: &Ty,
+        ctx: &mut AsyncCtx,
+    ) -> Result<Value, CodegenError> {
+        let index = ctx.next_catch;
+        ctx.next_catch += 1;
+        let plan = ctx
+            .catch_plans
+            .get(index)
+            .cloned()
+            .ok_or_else(|| CodegenError::Unsupported("missing async catch plan".into()))?;
+        let state_slot = self
+            .locals
+            .get(&state)
+            .map(|(slot, _)| slot.clone())
+            .ok_or_else(|| CodegenError::Unsupported("missing catch state local".into()))?;
+        let result_slot = self
+            .locals
+            .get(&result)
+            .map(|(slot, _)| slot.clone())
+            .ok_or_else(|| CodegenError::Unsupported("missing catch result local".into()))?;
+        let param_slot = self
+            .locals
+            .get(&param)
+            .map(|(slot, _)| slot.clone())
+            .ok_or_else(|| CodegenError::Unsupported("missing catch message local".into()))?;
+        let result_llvm = if *result_ty == Ty::Unit {
+            None
+        } else {
+            Some(self.llvm_ty(result_ty)?)
+        };
+        let buffer = self.new_temp();
+        let status = self.new_temp();
+        let panicked = self.new_temp();
+        let body_label = self.new_label();
+        self.out.push_str(&format!(
+            "  store i32 1, ptr {state_slot}\n  {buffer} = alloca [512 x i8], align 16\n  {status} = call i32 @setjmp(ptr {buffer})\n  {panicked} = icmp ne i32 {status}, 0\n  br i1 {panicked}, label %{}, label %{body_label}\n{body_label}:\n  call void @saq_panic_push_frame(ptr {buffer})\n",
+            plan.handler
+        ));
+        self.terminated = false;
+        self.async_catch_depth += 1;
+        let body_value = self.emit_async_block_value(body, ctx)?;
+        self.async_catch_depth -= 1;
+        if !self.terminated {
+            self.out.push_str("  call void @saq_panic_pop_frame()\n");
+            if let Some(llvm_ty) = &result_llvm {
+                let value = body_value.ok_or_else(|| {
+                    CodegenError::Unsupported("async catch body produced no value".into())
+                })?;
+                self.out.push_str(&format!(
+                    "  store {llvm_ty} {}, ptr {result_slot}\n",
+                    value.operand
+                ));
+            }
+            self.out.push_str(&format!(
+                "  store i32 3, ptr {state_slot}\n  br label %merge_{index}\n"
+            ));
+        }
+        self.out.push_str(&format!(
+            "{}:\n  call void @saq_panic_pop_frame()\n  store i32 2, ptr {state_slot}\n",
+            plan.handler
+        ));
+        let message = self.new_temp();
+        self.out.push_str(&format!(
+            "  {message} = call ptr @saq_panic_message()\n  store ptr {message}, ptr {param_slot}\n"
+        ));
+        self.terminated = false;
+        let handler_value = self.emit_async_block_value(handler, ctx)?;
+        if !self.terminated {
+            if let Some(llvm_ty) = &result_llvm {
+                let value = handler_value.ok_or_else(|| {
+                    CodegenError::Unsupported("async catch handler produced no value".into())
+                })?;
+                self.out.push_str(&format!(
+                    "  store {llvm_ty} {}, ptr {result_slot}\n",
+                    value.operand
+                ));
+            }
+            self.out.push_str(&format!(
+                "  store i32 3, ptr {state_slot}\n  br label %merge_{index}\n"
+            ));
+        }
+        self.out.push_str(&format!("merge_{index}:\n"));
+        self.terminated = false;
+        if let Some(llvm_ty) = result_llvm {
+            let value = self.new_temp();
+            self.out
+                .push_str(&format!("  {value} = load {llvm_ty}, ptr {result_slot}\n"));
+            Ok(Value {
+                operand: value,
+                ty: result_ty.clone(),
+            })
+        } else {
+            Ok(Value::unit())
         }
     }
 
@@ -2638,8 +2806,9 @@ entry:
                     self.gen_expr(arg)?;
                 }
                 self.out.push_str(&format!(
-                    "  store i32 {site}, ptr {}\n  ret i32 0\n{resume}:\n",
-                    ctx.state_field
+                    "  store i32 {site}, ptr {}\n{}  ret i32 0\n{resume}:\n",
+                    ctx.state_field,
+                    self.async_catch_pop_code()
                 ));
                 self.terminated = false;
                 return Ok(None);
@@ -2674,8 +2843,9 @@ entry:
                 ));
                 let did_park = self.new_temp();
                 self.out.push_str(&format!(
-                    "  {did_park} = icmp eq i32 {parked}, 1\n  br i1 {did_park}, label %{parked_label}, label %{resume}\n{parked_label}:\n  store i32 {site}, ptr {}\n  ret i32 2\n{resume}:\n",
-                    ctx.state_field
+                    "  {did_park} = icmp eq i32 {parked}, 1\n  br i1 {did_park}, label %{parked_label}, label %{resume}\n{parked_label}:\n  store i32 {site}, ptr {}\n{}  ret i32 2\n{resume}:\n",
+                    ctx.state_field,
+                    self.async_catch_pop_code()
                 ));
                 let loaded_ptr = self.new_temp();
                 let loaded_timer = self.new_temp();
@@ -2701,8 +2871,9 @@ entry:
                 ));
                 let did_park = self.new_temp();
                 self.out.push_str(&format!(
-                    "  {did_park} = icmp eq i32 {parked}, 1\n  br i1 {did_park}, label %{parked_label}, label %{resume}\n{parked_label}:\n  store i32 {site}, ptr {}\n  ret i32 2\n{resume}:\n",
-                    ctx.state_field
+                    "  {did_park} = icmp eq i32 {parked}, 1\n  br i1 {did_park}, label %{parked_label}, label %{resume}\n{parked_label}:\n  store i32 {site}, ptr {}\n{}  ret i32 2\n{resume}:\n",
+                    ctx.state_field,
+                    self.async_catch_pop_code()
                 ));
                 self.terminated = false;
                 return Ok(None);
@@ -2731,8 +2902,9 @@ entry:
                 ));
                 let did_park = self.new_temp();
                 self.out.push_str(&format!(
-                    "  {did_park} = icmp eq i32 {parked}, 1\n  br i1 {did_park}, label %{parked_label}, label %{resume}\n{parked_label}:\n  store i32 {site}, ptr {}\n  ret i32 2\n{resume}:\n",
-                    ctx.state_field
+                    "  {did_park} = icmp eq i32 {parked}, 1\n  br i1 {did_park}, label %{parked_label}, label %{resume}\n{parked_label}:\n  store i32 {site}, ptr {}\n{}  ret i32 2\n{resume}:\n",
+                    ctx.state_field,
+                    self.async_catch_pop_code()
                 ));
                 self.terminated = false;
                 return Ok(None);
@@ -2779,8 +2951,11 @@ entry:
                 let parked = self.new_temp();
                 let parked_label = self.new_label();
                 self.out.push_str(&format!(
-                    "  {ready} = icmp eq i32 {status}, 1\n  {parked} = icmp eq i32 {status}, 2\n  br i1 {ready}, label %{resume}, label %{parked_label}\n{parked_label}:\n  br i1 {parked}, label %{parked_label}_park, label %{pending}\n{parked_label}_park:\n  store i32 {site}, ptr {}\n  ret i32 2\n{pending}:\n  store i32 {site}, ptr {}\n  ret i32 0\n{resume}:\n",
-                    ctx.state_field, ctx.state_field
+                    "  {ready} = icmp eq i32 {status}, 1\n  {parked} = icmp eq i32 {status}, 2\n  br i1 {ready}, label %{resume}, label %{parked_label}\n{parked_label}:\n  br i1 {parked}, label %{parked_label}_park, label %{pending}\n{parked_label}_park:\n  store i32 {site}, ptr {}\n{}  ret i32 2\n{pending}:\n  store i32 {site}, ptr {}\n{}  ret i32 0\n{resume}:\n",
+                    ctx.state_field,
+                    self.async_catch_pop_code(),
+                    ctx.state_field,
+                    self.async_catch_pop_code()
                 ));
                 self.terminated = false;
                 let result = if ret_ty == Ty::Unit {
@@ -4407,6 +4582,7 @@ entry:
                 body,
                 param,
                 handler,
+                ..
             } => {
                 let result_ty = expr.ty.clone();
                 let buffer = self.new_temp();
@@ -10997,6 +11173,75 @@ fn async_await_expr(expr: &IrExpr, kinds: &mut Vec<bool>) {
                 async_await_expr(&arm.body, kinds);
             }
         }
+        IrExprKind::Catch { body, handler, .. } => {
+            kinds.extend(async_await_kinds(body));
+            kinds.extend(async_await_kinds(handler));
+        }
+        _ => {}
+    }
+}
+
+fn async_catches(block: &IrBlock) -> Vec<(LocalId, LocalId)> {
+    let mut catches = Vec::new();
+    async_catches_block(block, &mut catches);
+    catches
+}
+
+fn async_catches_block(block: &IrBlock, catches: &mut Vec<(LocalId, LocalId)>) {
+    for stmt in &block.stmts {
+        match stmt {
+            IrStmt::Let {
+                init: Some(expr), ..
+            } => async_catches_expr(expr, catches),
+            IrStmt::Expr(expr) => async_catches_expr(expr, catches),
+            IrStmt::Return(Some(expr)) => async_catches_expr(expr, catches),
+            IrStmt::While { body, .. } | IrStmt::Loop { body } => {
+                async_catches_block(body, catches);
+            }
+            IrStmt::For { iter, body, .. } => {
+                async_catches_expr(iter, catches);
+                async_catches_block(body, catches);
+            }
+            _ => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        async_catches_expr(tail, catches);
+    }
+}
+
+fn async_catches_expr(expr: &IrExpr, catches: &mut Vec<(LocalId, LocalId)>) {
+    match &expr.kind {
+        IrExprKind::If {
+            then_block,
+            else_branch,
+            ..
+        } => {
+            async_catches_block(then_block, catches);
+            if let Some(else_branch) = else_branch {
+                async_catches_expr(else_branch, catches);
+            }
+        }
+        IrExprKind::Match { scrutinee, arms } => {
+            async_catches_expr(scrutinee, catches);
+            for arm in arms {
+                async_catches_expr(&arm.body, catches);
+            }
+        }
+        IrExprKind::Scope { block } | IrExprKind::Block(block) => {
+            async_catches_block(block, catches);
+        }
+        IrExprKind::Catch {
+            body,
+            state,
+            result,
+            handler,
+            ..
+        } => {
+            catches.push((*state, *result));
+            async_catches_block(body, catches);
+            async_catches_block(handler, catches);
+        }
         _ => {}
     }
 }
@@ -12304,6 +12549,68 @@ fn main() -> i32 {
             }
             "#);
         assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn async_catch_handles_panic_after_await() {
+        let source = r#"
+            module demo;
+            async fn step(value: i32) -> i32 {
+                await yield_now();
+                if value == 0 { panic("async-boom"); }
+                value
+            }
+            async fn main() -> i32 {
+                let a = catch {
+                    let x = step(2).await;
+                    x + 1
+                } with message { -1 };
+                let b = catch {
+                    let x = step(0).await;
+                    x
+                } with message {
+                    println_str(message);
+                    7
+                };
+                let c = catch {
+                    step(0).await
+                } with message {
+                    await yield_now();
+                    9
+                };
+                if a == 3 && b == 7 && c == 9 { 42 } else { 1 }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42);
+        assert!(stdout.contains("async-boom"), "{stdout}");
+    }
+
+    #[test]
+    fn async_catch_supports_nested_bodies_and_handler_awaits() {
+        let source = r#"
+            module demo;
+            async fn main() -> i32 {
+                let value = catch {
+                    let inner = catch {
+                        await yield_now();
+                        panic("inner-async");
+                        1
+                    } with inner_message {
+                        await yield_now();
+                        2
+                    };
+                    await yield_now();
+                    panic("outer-async");
+                    inner + 3
+                } with outer_message {
+                    4
+                };
+                if value == 4 { 42 } else { 1 }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
     }
 
     #[test]

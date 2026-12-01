@@ -545,6 +545,8 @@ pub enum TypedExprKind {
     Catch {
         body: TypedBlock,
         param: LocalId,
+        state: LocalId,
+        result: LocalId,
         handler: TypedBlock,
     },
     Builtin {
