@@ -6,7 +6,6 @@ use saqima_common::{
 };
 use serde::Serialize;
 
-use crate::catch::block_has_catch_exit;
 use crate::hir::*;
 use crate::{DynBinding, Ty};
 
@@ -3547,13 +3546,6 @@ impl TypeChecker {
                 handler,
                 span,
             } => {
-                if block_has_catch_exit(body) {
-                    self.error(
-                        "SAQ1031",
-                        "`catch` bodies cannot use return, break, continue or `?` yet",
-                        body.span,
-                    );
-                }
                 let body = self.check_block(body, expected);
                 self.scopes.push(BTreeMap::new());
                 let local = self.add_local(&param.name, Ty::String, false);

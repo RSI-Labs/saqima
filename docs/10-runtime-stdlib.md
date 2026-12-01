@@ -304,8 +304,9 @@ after the catch expression. Nested catches work through a frame stack. Abort
 mode ignores catch frames. In `async fn`, catch has a persistent phase/result
 local: each poll re-establishes `setjmp`/`push_frame` while the body is active
 and pops frames before suspending. Body/handler may `await`, and a panic after
-an await reaches the handler. v0 rejects `return`/`break`/`continue`/`?` in the
-catch body so frames cannot be skipped.
+an await reaches the handler. Early exits (`return`, `break`, `continue`, `?`)
+pop the active catch frames before leaving; `break`/`continue` pop only frames
+inside the loop being exited.
 
 ## Reactor and timer
 
@@ -380,7 +381,9 @@ planned.
 
 `?` propagates `Err`/`None` when the enclosing function returns the same type;
 when the error type differs, it calls an explicit
-`E1::into_error(self) -> E2` inherent method. There is no blanket
+`E1::into_error(self) -> E2` inherent method. Async `?` stores the function
+result in task state and finishes the poll; it also works inside async catch
+bodies with frame cleanup. There is no blanket
 `From`/`Into`. `unwrap_or`/`unwrap`/`ok`/`err` consume `self`; only the
 predicates borrow. Reference matching copies the scrutinee, so it is only
 appropriate for copy-like payloads. Generic containers and iterators remain
@@ -415,14 +418,17 @@ values across the executor.
 User-defined futures use a poll trait: `Poll<T>` is `Ready(T)` or `Pending`, and
 `Future` provides `type Output` plus
 `fn poll(&mut self, cx: &mut Context) -> Poll<Output>`. `value.await` creates a
-`Context` with a task-retaining `Waker`, polls the future, and parks the task
-with `task_park` while `Pending`; a waker call or timeout wake re-enqueues the
-task with the future/context/result state persisted. The direct async-main
+`Context` with a task-retaining `Waker`, moves the future into `pin_future`,
+polls through the internal `pin_as_mut` borrow, and parks the task with
+`task_park` while `Pending`; a waker call or timeout wake re-enqueues the task
+with the pinned future/context/result state persisted. The pin lives in a fixed
+async task-state slot, so the future address is stable across polls. `Pin<T>`
+exposes no safe accessor that could move the value out. The direct async-main
 bridge falls back to yielding when no worker task owns the poll. `Waker` is
 cloneable and releases its task reference on drop. `timeout_any_future(future,
 ms, &mut out)` uses a waker context plus a timer registration, copying the
-output on completion or returning false on expiry. True `Pin` immovability and
-non-Copy output drop tracking are not implemented.
+output on completion or returning false on expiry. `Unpin`, self-referential
+`unsafe` pin projections and non-Copy output drop tracking are not implemented.
 `await` is also lowered inside `if`/`match` branches and `for` loops over arrays,
 `Vec<T>`, numeric ranges and any type implementing `collections::Iterator`.
 `Iterator` loops lower to repeated `next()` calls and an `Option` match; the

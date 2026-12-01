@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 761
+total tests: 768
 ```
 
 Coverage includes:
@@ -5591,9 +5591,9 @@ Lowering:
 - `saq_panic_message()` supplies the handler parameter;
 - body and handler store into one result slot and branch to a merge label.
 
-v0 restrictions: catch bodies cannot use `return`, `break`, `continue` or `?`
-(the frame stack would be skipped), and `catch` is rejected inside `async fn`.
-The handler itself may return normally.
+Early exits (`return`, `break`, `continue`, `?`) pop the active catch frames
+before leaving. `catch` is also supported inside `async fn`, including awaits
+in the body/handler; the state machine re-establishes frames per poll.
 
 ### Evidence
 
@@ -5956,8 +5956,9 @@ test result: ok. 126 passed
 ```
 
 Limitations: the catch body stack still unwinds; the handler resumes execution
-after the catch expression, not at the panic site. Catch bodies cannot use
-`return`/`break`/`continue`/`?`. The panic frame stack holds up to 64 frames.
+after the catch expression, not at the panic site. Async `?` inside a catch is
+still blocked by the separate async-`Result` return limitation. The panic frame
+stack holds up to 64 frames.
 
 ## 4bu. Async-only `timer_sleep_ms` (implicit await)
 
@@ -5995,9 +5996,9 @@ running 1 test
 test result: ok. 1 passed   # SAQ1033 in sync fn
 
 $ cargo test -p saqima-typeck --quiet
-running 159 tests
+running 158 tests
 ...
-test result: ok. 159 passed
+test result: ok. 158 passed
 
 $ cargo test -p saqima-codegen-llvm --quiet
 running 127 tests
@@ -6008,4 +6009,134 @@ test result: ok. 127 passed
 Limitations: `timer_sleep_ms` still cannot be used inside a synchronous helper
 called from async code; that helper must be made async or use an explicit
 scheduling boundary.
+
+## 4bv. Catch-frame cleanup for early exits
+
+`return`, `break`, `continue` and `?` are now allowed inside catch bodies and
+pop the correct number of panic frames:
+
+- loops record the catch depth at entry in `loop_catch_depths`;
+- `break`/`continue` pop `current_depth - loop_depth`, so a loop inside a catch
+  keeps its frame while a loop outside the catch pops the catch frame;
+- `return` and `?` pop every active catch frame before `ret`;
+- async returns/suspensions use the same total depth (`sync + async`);
+- `?` in a sync catch returns from the function after popping; cleanup was
+  verified by calling the function twice and then catching a later panic.
+
+### Evidence
+
+```text
+$ saq build /tmp/catchearly ...
+build=0
+$ /tmp/catchearly/app
+run=42
+```
+
+The sync program checks `return 7` inside a catch, `break` from a catch inside a
+loop followed by a panic caught by an outer catch, `continue` iteration, and
+`?` returning `Err(5)` twice before a later panic is still caught.
+
+```text
+$ saq build /tmp/asyncearly2 ...
+build=0
+$ /tmp/asyncearly2/app
+run=42
+```
+
+The async program checks return, break and continue inside catches with awaits
+elsewhere in the functions.
+
+```text
+$ cargo test -p saqima-codegen-llvm --quiet catch_early
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-typeck --quiet checks_catch_early
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-typeck --quiet
+running 158 tests
+...
+test result: ok. 158 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+running 129 tests
+...
+test result: ok. 129 passed
+```
+
+Async functions can now return `Result`; `?` inside an async catch stores the
+function result in task state, finishes the poll and pops all catch frames.
+Catch still resumes after the expression, not at the panic point.
+
+## 4bw. Async `Result` returns, async catch `?` and nested enum payloads
+
+Three limitations were removed:
+
+1. `type_size_align` now sizes `Ty::Enum` and generic enum types using
+   `enum_payload_layout` (tag + 4-byte gap + payload, aligned to the payload
+   alignment), so enums can be payloads of other enums/structs/async state.
+2. Async functions may return `Result`; a `?` in async code uses a new
+   `emit_async_try` lowering:
+   - on `Ok`, extract the payload and continue;
+   - on `Err`, convert if needed, store the function result into the task
+     result slot, set the result ownership bit, pop active catch frames and
+     finish the poll with `ret 1`.
+3. Async `?` inside a catch body now pops the catch frame before returning,
+   verified by catching a later panic.
+
+`async_await_expr`, `async_slots_expr` and `async_catches_expr` now recurse into
+`Try`, so `fail().await?` counts its await site and works.
+
+### Evidence
+
+```text
+$ saq build /tmp/asyncearly ...
+build=0
+$ /tmp/asyncearly/app
+5
+5
+42
+33
+7
+40
+run=42
+```
+
+This checks: async `?` returns `Err(5)` twice, async break/continue/return
+inside catches, and a later panic still caught by an outer catch.
+
+```text
+$ saq build /tmp/asyncparts/q2 ...
+build=0
+$ /tmp/asyncparts/q2/app
+run=42
+```
+
+An async function returns `Result<i32, i32>` and propagates `Err` through `?`.
+
+```text
+async_catch_try_early_exit_pops_frames ... ok
+nested_enum_payloads_roundtrip ... ok
+checks_async_catch_try_early_exit ... ok
+```
+
+```text
+$ cargo test -p saqima-typeck --quiet
+running 158 tests
+...
+test result: ok. 158 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+running 131 tests
+...
+test result: ok. 131 passed
+```
+
+Limitations: direct recursive enums (an enum containing itself without an
+indirection) would recurse during layout and are not supported; 128-bit enum
+payloads are still rejected.
 

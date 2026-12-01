@@ -262,27 +262,38 @@ fn rejects_catch_handler_type_mismatch() {
 }
 
 #[test]
-fn rejects_catch_early_exit_and_async_context() {
-    assert_error(
+fn checks_catch_early_exits() {
+    assert_ok(
         r#"
         module demo;
-        fn main() -> i32 {
+        enum Result<T, E> { Ok(T), Err(E) }
+        fn fail() -> Result<i32, i32> { Result::Err(5) }
+        fn early() -> i32 {
             let value = catch { return 1; } with message { 2 };
-            0
+            value
         }
-        "#,
-        "SAQ1031",
-    );
-    assert_error(
-        r#"
-        module demo;
-        fn try_value() -> Result<i32, i32> { Result::Ok(1) }
-        fn main() -> i32 {
-            let value = catch { let inner = try_value()?; inner } with message { 2 };
-            0
+        fn break_loop() -> i32 {
+            var i = 0;
+            while i < 3 {
+                let _ = catch { if i == 1 { break; } 0 } with message { 0 };
+                i = i + 1;
+            }
+            i
         }
+        fn continue_loop() -> i32 {
+            var i = 0;
+            while i < 3 {
+                i = i + 1;
+                let _ = catch { if i == 1 { continue; } 0 } with message { 0 };
+            }
+            i
+        }
+        fn try_inside() -> Result<i32, i32> {
+            let value: i32 = catch { let inner = fail()?; inner } with message { 2 };
+            Result::Ok(value)
+        }
+        fn main() -> i32 { 0 }
         "#,
-        "SAQ1031",
     );
 }
 
@@ -297,6 +308,24 @@ fn rejects_timer_sleep_ms_in_sync_functions() {
         }
         "#,
         "SAQ1033",
+    );
+}
+
+#[test]
+fn checks_async_catch_try_early_exit() {
+    assert_ok(
+        r#"
+        module demo;
+        enum Result<T, E> { Ok(T), Err(E) }
+        async fn fail() -> Result<i32, i32> { Result::Err(5) }
+        async fn main() -> Result<i32, i32> {
+            let value: i32 = catch {
+                let x = fail().await?;
+                x
+            } with message { 9 };
+            Result::Ok(value)
+        }
+        "#,
     );
 }
 

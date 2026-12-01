@@ -247,6 +247,11 @@ supported v0 surface.
   runs. `resume` calls `saq_resume`. Snapshots are stack + `ucontext` (and the
   macOS `mcontext`) copies and are never mutated, so they can be resumed many
   times.
+- An async `?` on `Err` stores the function's `Result` into the task result
+  slot, sets the result flag, pops catch frames and finishes the poll instead
+  of emitting a synchronous `ret`.
+- Enum payload sizing uses `enum_payload_layout` recursively, so enums may be
+  payloads of structs/enums and async state.
 - `timer_sleep_ms(ms)` is an implicit async suspension; `.await` is accepted
   but not required. Codegen counts bare calls as await sites, creates a timer
   with `saq_timer_after_ns`, stores its handle in the await child slot, calls
@@ -354,6 +359,13 @@ Async catch uses task-state `catch_state`/`catch_result` locals:
 - the handler label pops the body frame, stores phase `2`, binds
   `saq_panic_message()`, and runs the handler (which may await);
 - nested catches push multiple frames; a panic reaches the innermost handler.
+
+Early exits emit frame pops using a static catch-depth counter:
+
+- `return` and `?` pop every active catch frame before `ret`;
+- `break`/`continue` pop frames inside the target loop; loops record the catch
+  depth at entry, so a loop inside the catch keeps its frame;
+- async returns and suspensions use the same total depth.
 
 The runtime keeps a thread-local stack of up to 64 frames, so nested catches
 and worker-task guards compose. `saq_panic_abort` ignores frames.

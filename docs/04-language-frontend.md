@@ -190,9 +190,10 @@ let value = catch {
   machine re-establishes a panic frame at the start of every poll and pops it
   before suspending, so a panic after an await still reaches the handler.
   Nested async catches are supported through a frame stack.
-- v0 restrictions: catch bodies cannot use `return`, `break`, `continue` or
-  `?`. These restrictions keep the panic-frame stack balanced; the handler may
-  return normally.
+- Early exits are safe: `return`, `break`, `continue` and `?` inside a catch
+  body pop the active catch frames before leaving. A `break`/`continue` only
+  pops frames inside the loop being exited; `return`/`?` pop all active catch
+  frames.
 
 ## Effects
 

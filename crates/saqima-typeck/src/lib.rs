@@ -6,7 +6,6 @@
 //! and the build driver share the same semantics.
 
 mod borrow;
-mod catch;
 mod checker;
 mod hir;
 mod ty;

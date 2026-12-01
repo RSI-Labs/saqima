@@ -602,6 +602,8 @@ struct Emitter<'a> {
     debug_locations: BTreeMap<(usize, u32), usize>,
     debug_async: bool,
     async_catch_depth: usize,
+    sync_catch_depth: usize,
+    loop_catch_depths: Vec<usize>,
     process_scope_stack: Vec<String>,
 }
 
@@ -647,6 +649,8 @@ impl<'a> Emitter<'a> {
             debug_locations: BTreeMap::new(),
             debug_async: false,
             async_catch_depth: 0,
+            sync_catch_depth: 0,
+            loop_catch_depths: Vec::new(),
             process_scope_stack: Vec::new(),
         }
     }
@@ -2180,6 +2184,10 @@ entry:
                 then_block,
                 else_branch,
             } => self.emit_async_if(cond, then_block, else_branch.as_deref(), &expr.ty, ctx),
+            IrExprKind::Try {
+                expr: inner,
+                converter,
+            } => self.emit_async_try(inner, &expr.ty, converter.as_ref(), ctx),
             IrExprKind::Match { scrutinee, arms } => {
                 self.emit_async_match(scrutinee, arms, &expr.ty, ctx)
             }
@@ -2195,7 +2203,20 @@ entry:
     }
 
     fn async_catch_pop_code(&self) -> String {
-        "  call void @saq_panic_pop_frame()\n".repeat(self.async_catch_depth)
+        self.catch_pop_code(self.total_catch_depth())
+    }
+
+    fn total_catch_depth(&self) -> usize {
+        self.sync_catch_depth + self.async_catch_depth
+    }
+
+    fn catch_pop_code(&self, frames: usize) -> String {
+        "  call void @saq_panic_pop_frame()\n".repeat(frames)
+    }
+
+    fn loop_catch_pop_code(&self) -> String {
+        let target = self.loop_catch_depths.last().copied().unwrap_or(0);
+        self.catch_pop_code(self.total_catch_depth().saturating_sub(target))
     }
 
     fn emit_async_timer_sleep_ms(
@@ -2245,6 +2266,234 @@ entry:
         Ok(())
     }
 
+    fn emit_async_try(
+        &mut self,
+        inner: &IrExpr,
+        result_ty: &Ty,
+        converter: Option<&(String, String)>,
+        ctx: &mut AsyncCtx,
+    ) -> Result<Value, CodegenError> {
+        let value = self.emit_async_expr_value(inner, ctx)?;
+        let Some((enum_name, enum_args)) = enum_parts(&value.ty) else {
+            return Err(CodegenError::Unsupported(
+                "`?` on a non-enum expression".into(),
+            ));
+        };
+        let info = self
+            .program
+            .enums
+            .get(&enum_name)
+            .ok_or_else(|| CodegenError::Unsupported("unknown enum".into()))?;
+        let variants = if info.generic_params.is_empty() {
+            info.variants.clone()
+        } else {
+            instantiate_enum_variants(info, &enum_args)?
+        };
+        let success = if variants.iter().any(|variant| variant.name == "Ok") {
+            "Ok"
+        } else if variants.iter().any(|variant| variant.name == "Some") {
+            "Some"
+        } else {
+            return Err(CodegenError::Unsupported(
+                "`?` requires an `Ok` or `Some` variant".into(),
+            ));
+        };
+        let ok_index = variants
+            .iter()
+            .position(|variant| variant.name == success)
+            .ok_or_else(|| CodegenError::Unsupported("`?` success variant missing".into()))?;
+        let ok_ty = variants
+            .get(ok_index)
+            .and_then(|variant| variant.fields.first())
+            .cloned()
+            .unwrap_or(Ty::Unit);
+        if variants
+            .iter()
+            .all(|variant| variant.name != "Err" && variant.name != "None")
+        {
+            return Err(CodegenError::Unsupported(
+                "`?` requires an `Err` or `None` variant".into(),
+            ));
+        }
+        let expected_ret = self
+            .current_ret
+            .clone()
+            .ok_or_else(|| CodegenError::Unsupported("`?` outside a function".into()))?;
+        if expected_ret != value.ty && converter.is_none() {
+            return Err(CodegenError::Unsupported(
+                "`?` return type does not match the function".into(),
+            ));
+        }
+        let inner_layouts = enum_payload_layout(self.program, &enum_name, &enum_args)?.2;
+        let enum_ty = self.llvm_ty(&value.ty)?;
+        let slot = self.new_temp();
+        self.out.push_str(&format!(
+            "  {slot} = alloca {enum_ty}\n  store {enum_ty} {}, ptr {slot}\n",
+            value.operand
+        ));
+        let tag_ptr = self.new_temp();
+        self.out.push_str(&format!(
+            "  {tag_ptr} = getelementptr inbounds {enum_ty}, ptr {slot}, i32 0, i32 0\n"
+        ));
+        let tag = self.new_temp();
+        self.out
+            .push_str(&format!("  {tag} = load i32, ptr {tag_ptr}\n"));
+        let ok_label = self.new_label();
+        let err_label = self.new_label();
+        let merge_label = self.new_label();
+        let result_llvm = self.llvm_ty(result_ty)?;
+        let result_slot = self.new_temp();
+        self.out
+            .push_str(&format!("  {result_slot} = alloca {result_llvm}\n"));
+        let is_ok = self.new_temp();
+        self.out
+            .push_str(&format!("  {is_ok} = icmp eq i32 {tag}, {ok_index}\n"));
+        self.out.push_str(&format!(
+            "  br i1 {is_ok}, label %{ok_label}, label %{err_label}\n"
+        ));
+        self.out.push_str(&format!("{ok_label}:\n"));
+        self.terminated = false;
+        let offset = inner_layouts
+            .get(ok_index)
+            .and_then(|layout| layout.first())
+            .map(|(_, offset)| *offset)
+            .unwrap_or(0);
+        let payload_base = self.new_temp();
+        self.out.push_str(&format!(
+            "  {payload_base} = getelementptr inbounds {enum_ty}, ptr {slot}, i32 0, i32 2\n"
+        ));
+        let payload_ptr = self.new_temp();
+        self.out.push_str(&format!(
+            "  {payload_ptr} = getelementptr inbounds i8, ptr {payload_base}, i64 {offset}\n"
+        ));
+        let ok_llvm = self.llvm_ty(&ok_ty)?;
+        let converted = self.new_temp();
+        self.out.push_str(&format!(
+            "  {converted} = load {ok_llvm}, ptr {payload_ptr}, align 1\n  store {result_llvm} {converted}, ptr {result_slot}\n  br label %{merge_label}\n"
+        ));
+
+        self.out.push_str(&format!("{err_label}:\n"));
+        let outer_value = if let Some((module, name)) = converter {
+            let err_index = variants
+                .iter()
+                .position(|variant| variant.name == "Err")
+                .ok_or_else(|| CodegenError::Unsupported("`?` requires an `Err` variant".into()))?;
+            let inner_err_ty = variants
+                .get(err_index)
+                .and_then(|variant| variant.fields.first())
+                .cloned()
+                .ok_or_else(|| CodegenError::Unsupported("`?` Err payload missing".into()))?;
+            let inner_err_llvm = self.llvm_ty(&inner_err_ty)?;
+            let inner_offset = inner_layouts
+                .get(err_index)
+                .and_then(|layout| layout.first())
+                .map(|(_, offset)| *offset)
+                .unwrap_or(0);
+            let inner_payload_base = self.new_temp();
+            self.out.push_str(&format!(
+                "  {inner_payload_base} = getelementptr inbounds {enum_ty}, ptr {slot}, i32 0, i32 2\n"
+            ));
+            let inner_payload_ptr = self.new_temp();
+            self.out.push_str(&format!(
+                "  {inner_payload_ptr} = getelementptr inbounds i8, ptr {inner_payload_base}, i64 {inner_offset}\n"
+            ));
+            let inner_error = self.new_temp();
+            self.out.push_str(&format!(
+                "  {inner_error} = load {inner_err_llvm}, ptr {inner_payload_ptr}, align 1\n"
+            ));
+            let (outer_name, outer_args) = enum_parts(&expected_ret).ok_or_else(|| {
+                CodegenError::Unsupported("`?` converted return type must be an enum".into())
+            })?;
+            let outer_info = self
+                .program
+                .enums
+                .get(&outer_name)
+                .ok_or_else(|| CodegenError::Unsupported("unknown converted enum".into()))?;
+            let outer_variants = if outer_info.generic_params.is_empty() {
+                outer_info.variants.clone()
+            } else {
+                instantiate_enum_variants(outer_info, &outer_args)?
+            };
+            let outer_err_index = outer_variants
+                .iter()
+                .position(|variant| variant.name == "Err")
+                .ok_or_else(|| CodegenError::Unsupported("converted enum needs Err".into()))?;
+            let outer_err_ty = outer_variants
+                .get(outer_err_index)
+                .and_then(|variant| variant.fields.first())
+                .cloned()
+                .ok_or_else(|| CodegenError::Unsupported("converted Err payload missing".into()))?;
+            let outer_err_llvm = self.llvm_ty(&outer_err_ty)?;
+            let converter_symbol = symbol(module, name);
+            let converted_err = self.new_temp();
+            self.out.push_str(&format!(
+                "  {converted_err} = call {outer_err_llvm} @{converter_symbol}({inner_err_llvm} {inner_error})\n"
+            ));
+            let outer_enum_ty = self.llvm_ty(&expected_ret)?;
+            let (_, _, outer_layouts) =
+                enum_payload_layout(self.program, &outer_name, &outer_args)?;
+            let outer_offset = outer_layouts
+                .get(outer_err_index)
+                .and_then(|layout| layout.first())
+                .map(|(_, offset)| *offset)
+                .unwrap_or(0);
+            let outer_slot = self.new_temp();
+            self.out
+                .push_str(&format!("  {outer_slot} = alloca {outer_enum_ty}\n"));
+            let outer_tag_ptr = self.new_temp();
+            self.out.push_str(&format!(
+                "  {outer_tag_ptr} = getelementptr inbounds {outer_enum_ty}, ptr {outer_slot}, i32 0, i32 0\n  store i32 {outer_err_index}, ptr {outer_tag_ptr}\n"
+            ));
+            let outer_payload_base = self.new_temp();
+            self.out.push_str(&format!(
+                "  {outer_payload_base} = getelementptr inbounds {outer_enum_ty}, ptr {outer_slot}, i32 0, i32 2\n"
+            ));
+            let outer_payload_ptr = self.new_temp();
+            self.out.push_str(&format!(
+                "  {outer_payload_ptr} = getelementptr inbounds i8, ptr {outer_payload_base}, i64 {outer_offset}\n  store {outer_err_llvm} {converted_err}, ptr {outer_payload_ptr}, align 1\n"
+            ));
+            let outer_value = self.new_temp();
+            self.out.push_str(&format!(
+                "  {outer_value} = load {outer_enum_ty}, ptr {outer_slot}\n"
+            ));
+            Value {
+                operand: outer_value,
+                ty: expected_ret.clone(),
+            }
+        } else {
+            let err_value = self.new_temp();
+            self.out
+                .push_str(&format!("  {err_value} = load {enum_ty}, ptr {slot}\n"));
+            Value {
+                operand: err_value,
+                ty: value.ty.clone(),
+            }
+        };
+        let result_ptr = ctx
+            .result_ptr
+            .clone()
+            .ok_or_else(|| CodegenError::Unsupported("async `?` without a result slot".into()))?;
+        let expected_llvm = self.llvm_ty(&expected_ret)?;
+        self.out.push_str(&format!(
+            "  store {expected_llvm} {}, ptr {result_ptr}\n",
+            outer_value.operand
+        ));
+        if let Some(bit) = ctx.result_bit {
+            self.async_set_flag(&ctx.flags, bit, true);
+        }
+        self.finish_async_poll(ctx);
+
+        self.out.push_str(&format!("{merge_label}:\n"));
+        self.terminated = false;
+        let result = self.new_temp();
+        self.out.push_str(&format!(
+            "  {result} = load {result_llvm}, ptr {result_slot}\n"
+        ));
+        Ok(Value {
+            operand: result,
+            ty: result_ty.clone(),
+        })
+    }
     #[allow(clippy::too_many_arguments)]
     fn emit_async_catch(
         &mut self,
@@ -2464,6 +2713,7 @@ entry:
                 }
                 IrStmt::Break => {
                     if let Some((target, _)) = self.break_targets.last() {
+                        self.out.push_str(&self.loop_catch_pop_code());
                         self.out.push_str(&format!("  br label %{target}\n"));
                         self.terminated = true;
                     } else {
@@ -2472,6 +2722,7 @@ entry:
                 }
                 IrStmt::Continue => {
                     if let Some((_, target)) = self.break_targets.last() {
+                        self.out.push_str(&self.loop_catch_pop_code());
                         self.out.push_str(&format!("  br label %{target}\n"));
                         self.terminated = true;
                     } else {
@@ -2509,11 +2760,13 @@ entry:
             condition.operand
         ));
         self.out.push_str(&format!("{body_label}:\n"));
+        self.loop_catch_depths.push(self.total_catch_depth());
         self.break_targets
             .push((exit_label.clone(), cond_label.clone()));
         self.terminated = false;
         self.emit_async_block_value(body, ctx)?;
         self.break_targets.pop();
+        self.loop_catch_depths.pop();
         if !self.terminated {
             self.out.push_str(&format!("  br label %{cond_label}\n"));
         }
@@ -2527,11 +2780,13 @@ entry:
         let exit_label = self.new_label();
         self.out.push_str(&format!("  br label %{body_label}\n"));
         self.out.push_str(&format!("{body_label}:\n"));
+        self.loop_catch_depths.push(self.total_catch_depth());
         self.break_targets
             .push((exit_label.clone(), body_label.clone()));
         self.terminated = false;
         self.emit_async_block_value(body, ctx)?;
         self.break_targets.pop();
+        self.loop_catch_depths.pop();
         if !self.terminated {
             self.out.push_str(&format!("  br label %{body_label}\n"));
         }
@@ -2799,11 +3054,13 @@ entry:
         if let Some(bit) = ctx.drop_bits.get(&local).copied() {
             self.async_set_flag(&ctx.flags, bit, true);
         }
+        self.loop_catch_depths.push(self.total_catch_depth());
         self.break_targets
             .push((exit_label.clone(), increment_label.clone()));
         self.terminated = false;
         self.emit_async_block_value(body, ctx)?;
         self.break_targets.pop();
+        self.loop_catch_depths.pop();
         if !self.terminated {
             self.out
                 .push_str(&format!("  br label %{increment_label}\n"));
@@ -4038,11 +4295,13 @@ entry:
             condition.operand
         ));
         self.out.push_str(&format!("{body_label}:\n"));
+        self.loop_catch_depths.push(self.total_catch_depth());
         self.break_targets
             .push((exit_label.clone(), cond_label.clone()));
         self.terminated = false;
         self.emit_block_value(body)?;
         self.break_targets.pop();
+        self.loop_catch_depths.pop();
         if !self.terminated {
             self.out.push_str(&format!("  br label %{cond_label}\n"));
         }
@@ -4056,11 +4315,13 @@ entry:
         let exit_label = self.new_label();
         self.out.push_str(&format!("  br label %{body_label}\n"));
         self.out.push_str(&format!("{body_label}:\n"));
+        self.loop_catch_depths.push(self.total_catch_depth());
         self.break_targets
             .push((exit_label.clone(), body_label.clone()));
         self.terminated = false;
         self.emit_block_value(body)?;
         self.break_targets.pop();
+        self.loop_catch_depths.pop();
         if !self.terminated {
             self.out.push_str(&format!("  br label %{body_label}\n"));
         }
@@ -4134,11 +4395,13 @@ entry:
             self.out
                 .push_str(&format!("  store {element_ty} {item}, ptr {slot}\n"));
         }
+        self.loop_catch_depths.push(self.total_catch_depth());
         self.break_targets
             .push((exit_label.clone(), increment_label.clone()));
         self.terminated = false;
         self.emit_block_value(body)?;
         self.break_targets.pop();
+        self.loop_catch_depths.pop();
         if !self.terminated {
             self.out
                 .push_str(&format!("  br label %{increment_label}\n"));
@@ -4222,11 +4485,13 @@ entry:
             self.out
                 .push_str(&format!("  store {element_ty} {item}, ptr {slot}\n"));
         }
+        self.loop_catch_depths.push(self.total_catch_depth());
         self.break_targets
             .push((exit_label.clone(), increment_label.clone()));
         self.terminated = false;
         self.emit_block_value(body)?;
         self.break_targets.pop();
+        self.loop_catch_depths.pop();
         if !self.terminated {
             self.out
                 .push_str(&format!("  br label %{increment_label}\n"));
@@ -4627,7 +4892,10 @@ entry:
                     "  call void @saq_panic_push_frame(ptr {buffer})\n"
                 ));
                 self.terminated = false;
+                let outer_depth = self.sync_catch_depth;
+                self.sync_catch_depth += 1;
                 let body_value = self.emit_block_value(body)?;
+                self.sync_catch_depth = outer_depth;
                 if !self.terminated {
                     self.out.push_str("  call void @saq_panic_pop_frame()\n");
                     if let Some((slot, llvm_ty)) = &result_slot {
@@ -4649,6 +4917,7 @@ entry:
                     ));
                 }
                 self.terminated = false;
+                self.sync_catch_depth = outer_depth;
                 let handler_value = self.emit_block_value(handler)?;
                 if !self.terminated {
                     if let Some((slot, llvm_ty)) = &result_slot {
@@ -4765,6 +5034,8 @@ entry:
                 };
                 self.emit_scope_cleanup(true)?;
                 self.emit_sync_drops()?;
+                self.out
+                    .push_str(&self.catch_pop_code(self.total_catch_depth()));
                 match result {
                     Some(value) => {
                         let ty = self.llvm_ty(&value.ty)?;
@@ -4778,6 +5049,7 @@ entry:
             }
             IrExprKind::Break => {
                 if let Some((target, _)) = self.break_targets.last() {
+                    self.out.push_str(&self.loop_catch_pop_code());
                     self.out.push_str(&format!("  br label %{target}\n"));
                 }
                 self.terminated = true;
@@ -4785,6 +5057,7 @@ entry:
             }
             IrExprKind::Continue => {
                 if let Some((_, target)) = self.break_targets.last() {
+                    self.out.push_str(&self.loop_catch_pop_code());
                     self.out.push_str(&format!("  br label %{target}\n"));
                 }
                 self.terminated = true;
@@ -5194,12 +5467,15 @@ entry:
             ));
             let outer_value = self.new_temp();
             self.out.push_str(&format!(
-                "  {outer_value} = load {outer_enum_ty}, ptr {outer_slot}\n  ret {outer_enum_ty} {outer_value}\n"
+                "  {outer_value} = load {outer_enum_ty}, ptr {outer_slot}\n{}  ret {outer_enum_ty} {outer_value}\n",
+                self.catch_pop_code(self.total_catch_depth())
             ));
         } else {
             let err_value = self.new_temp();
             self.out
                 .push_str(&format!("  {err_value} = load {enum_ty}, ptr {slot}\n"));
+            self.out
+                .push_str(&self.catch_pop_code(self.total_catch_depth()));
             self.out.push_str(&format!("  ret {enum_ty} {err_value}\n"));
         }
         self.terminated = true;
@@ -10215,16 +10491,20 @@ fn type_size_align(program: &IrProgram, ty: &Ty) -> Result<(usize, usize), Codeg
             if program.structs.contains_key(name) {
                 let (size, align, _) = struct_layout(program, name, args)?;
                 (size, align)
+            } else if program.enums.contains_key(name) {
+                let (payload, payload_align, _) = enum_payload_layout(program, name, args)?;
+                let align = payload_align.max(4);
+                (align_up(8 + payload.max(1), align), align)
             } else {
                 return Err(CodegenError::Unsupported(format!(
-                    "nested enum payload `{name}` is not supported yet"
+                    "unknown generic type `{name}`"
                 )));
             }
         }
-        Ty::Enum(_) => {
-            return Err(CodegenError::Unsupported(
-                "nested enum payloads are not supported yet".into(),
-            ));
+        Ty::Enum(name) => {
+            let (payload, payload_align, _) = enum_payload_layout(program, name, &[])?;
+            let align = payload_align.max(4);
+            (align_up(8 + payload.max(1), align), align)
         }
         Ty::I128 | Ty::U128 => {
             return Err(CodegenError::Unsupported(
@@ -11182,6 +11462,7 @@ fn async_await_expr(expr: &IrExpr, kinds: &mut Vec<bool>) {
                 async_await_expr(&arm.body, kinds);
             }
         }
+        IrExprKind::Try { expr, .. } => async_await_expr(expr, kinds),
         IrExprKind::Catch { body, handler, .. } => {
             kinds.extend(async_await_kinds(body));
             kinds.extend(async_await_kinds(handler));
@@ -11237,6 +11518,7 @@ fn async_catches_expr(expr: &IrExpr, catches: &mut Vec<(LocalId, LocalId)>) {
                 async_catches_expr(&arm.body, catches);
             }
         }
+        IrExprKind::Try { expr, .. } => async_catches_expr(expr, catches),
         IrExprKind::Scope { block } | IrExprKind::Block(block) => {
             async_catches_block(block, catches);
         }
@@ -12657,6 +12939,57 @@ fn main() -> i32 {
     }
 
     #[test]
+    fn async_catch_try_early_exit_pops_frames() {
+        let source = r#"
+            module demo;
+            enum Result<T, E> { Ok(T), Err(E) }
+            async fn fail() -> Result<i32, i32> { Result::Err(5) }
+            async fn try_catch() -> Result<i32, i32> {
+                let value: i32 = catch {
+                    let x = fail().await?;
+                    x
+                } with message { 9 };
+                Result::Ok(value)
+            }
+            async fn main() -> i32 {
+                let first = try_catch().await;
+                let second = try_catch().await;
+                let first_err = match first { Result::Ok(_) => -1, Result::Err(error) => error };
+                let second_err = match second { Result::Ok(_) => -1, Result::Err(error) => error };
+                let recovered = catch { panic("after-async-try"); 1 } with message { 40 };
+                if first_err == 5 && second_err == 5 && recovered == 40 { 42 } else { 1 }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn nested_enum_payloads_roundtrip() {
+        let source = r#"
+            module demo;
+            enum Inner { A(i32), B }
+            enum Outer { Wrap(Inner), Empty }
+            fn inner_value(value: Inner) -> i32 {
+                match value {
+                    Inner::A(number) => number,
+                    Inner::B => 0,
+                }
+            }
+            fn main() -> i32 {
+                let inner = Inner::A(42);
+                let outer = Outer::Wrap(inner);
+                match outer {
+                    Outer::Wrap(value) => inner_value(value),
+                    Outer::Empty => 1,
+                }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
     fn catch_handles_panics_and_resumes_after_the_expression() {
         let source = r#"
             module demo;
@@ -13030,6 +13363,138 @@ fn main() -> i32 {
             }
             "#);
         assert_eq!(code, 7);
+    }
+
+    #[test]
+    fn catch_early_exits_pop_panic_frames() {
+        let source = r#"
+            module demo;
+            enum Result<T, E> { Ok(T), Err(E) }
+
+            fn early_return(mode: i32) -> i32 {
+                let value = catch {
+                    if mode == 0 { return 7; }
+                    1
+                } with message { 9 };
+                value
+            }
+
+            fn break_outer_catch() -> i32 {
+                let outer = catch {
+                    var i = 0;
+                    var steps = 0;
+                    while i < 3 {
+                        let _ = catch {
+                            steps = steps + 1;
+                            if steps == 2 { break; }
+                            0
+                        } with message { 0 };
+                        i = i + 1;
+                    }
+                    panic("after-break");
+                    1
+                } with message { 42 };
+                outer
+            }
+
+            fn continue_catch() -> i32 {
+                var count = 0;
+                var i = 0;
+                while i < 4 {
+                    i = i + 1;
+                    let _ = catch {
+                        if i == 2 { continue; }
+                        count = count + 1;
+                        0
+                    } with message { 0 };
+                    count = count + 10;
+                }
+                count
+            }
+
+            fn fail() -> Result<i32, i32> { Result::Err(5) }
+
+            fn try_inside_catch() -> Result<i32, i32> {
+                let value: i32 = catch {
+                    let x = fail()?;
+                    x
+                } with message { 9 };
+                Result::Ok(value)
+            }
+
+            fn main() -> i32 {
+                let early = early_return(0);
+                let broken = break_outer_catch();
+                let continued = continue_catch();
+                let first = try_inside_catch();
+                let second = try_inside_catch();
+                let first_err = match first { Result::Ok(_) => -1, Result::Err(error) => error };
+                let second_err = match second { Result::Ok(_) => -1, Result::Err(error) => error };
+                let recovered = catch { panic("after-try"); 1 } with message { 40 };
+                if early == 7 && broken == 42 && continued == 33
+                    && first_err == 5 && second_err == 5 && recovered == 40
+                { 42 } else { 1 }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn async_catch_early_exits_pop_frames() {
+        let source = r#"
+            module demo;
+            async fn early_return() -> i32 {
+                let value = catch {
+                    return 7;
+                } with message { 9 };
+                value
+            }
+            async fn break_outer_catch() -> i32 {
+                let outer = catch {
+                    var i = 0;
+                    var steps = 0;
+                    while i < 3 {
+                        let _ = catch {
+                            steps = steps + 1;
+                            if steps == 2 { break; }
+                            0
+                        } with message { 0 };
+                        i = i + 1;
+                    }
+                    panic("after-break");
+                    1
+                } with message { 42 };
+                outer
+            }
+            async fn continue_catch() -> i32 {
+                var count = 0;
+                var i = 0;
+                while i < 4 {
+                    i = i + 1;
+                    let _ = catch {
+                        if i == 2 { continue; }
+                        count = count + 1;
+                        0
+                    } with message { 0 };
+                    count = count + 10;
+                }
+                count
+            }
+            async fn main() -> i32 {
+                let early = early_return().await;
+                let broken = break_outer_catch().await;
+                let continued = continue_catch().await;
+                let recovered = catch { panic("after-async"); 1 } with message { 40 };
+                if early == 7 && broken == 42 && continued == 33 && recovered == 40 {
+                    42
+                } else {
+                    1
+                }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
     }
 
     #[test]
