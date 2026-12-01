@@ -419,6 +419,72 @@ fn rejects_try_with_a_wrong_error_conversion() {
 }
 
 #[test]
+fn checks_closures() {
+    assert_ok(
+        r#"
+        module demo;
+        struct Point { x: i32, y: i32 }
+        fn apply(f: fn(i32) -> i32, value: i32) -> i32 { f(value) }
+        fn main() -> i32 {
+            let base = 10;
+            let add_base = |x: i32| -> i32 { x + base };
+            let twice = |x: i32| -> i32 { add_base(x) * 2 };
+            let answer = || -> i32 { twice(16) };
+            let point = Point { x: 3, y: 7 };
+            let sum_point = |p: Point| -> i32 { p.x + p.y };
+            let direct = apply(|x| x + 1, 41);
+            add_base(32) + twice(11) + answer() + sum_point(point) + direct
+        }
+        "#,
+    );
+}
+
+#[test]
+fn rejects_bad_closures() {
+    assert_error(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            let f = |x| x + 1;
+            0
+        }
+        "#,
+        "SAQ1004",
+    );
+    assert_error(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            let f = |x: i32| x + 1;
+            0
+        }
+        "#,
+        "SAQ1004",
+    );
+    assert_error(
+        r#"
+        module demo;
+        fn apply(f: fn(i32) -> i32, value: i32) -> i32 { f(value) }
+        fn main() -> i32 {
+            let base = 1;
+            apply(|x| x + base, 1)
+        }
+        "#,
+        "SAQ1004",
+    );
+    assert_error(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            let f = |x: i32| -> i32 { x };
+            f("no")
+        }
+        "#,
+        "SAQ1004",
+    );
+}
+
+#[test]
 fn checks_or_patterns() {
     assert_ok(
         r#"

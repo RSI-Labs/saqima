@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 801
+total tests: 805
 ```
 
 Coverage includes:
@@ -6735,3 +6735,103 @@ duplicate binding in one pattern.
 Limitations: or-patterns do not bind different names per alternative; nested
 `@` subpatterns remain unimplemented (the parser accepts them but typeck only
 binds the outer name).
+
+## 4cf. Capture-by-value closures
+
+Closures are now parsed and lowered end to end:
+
+```sqi
+let base = 10;
+let add_base = |x: i32| -> i32 { x + base };
+let twice = |x: i32| -> i32 { add_base(x) * 2 };
+for value in values.iter().map(|x| *x * 2) { ... }
+```
+
+Frontend:
+
+- `Expr::Closure { params: Vec<ClosureParam>, ret: Option<Type>, body, span }`;
+  `|x: T, y: T| -> U { ... }`, `|x| expr` and `|| expr` parse in expression
+  position. `|` also remains the or-pattern token in patterns.
+- The checker resolves annotated parameter/return types, or takes them from an
+  expected `fn(...)` type. Unannotated closures without an expectation report
+  `SAQ1004`; arity/type mismatches are `SAQ1004`/`SAQ1005`.
+- Capture analysis scans the checked body for `LocalId`s below the closure's
+  snapshot and copies their current types. Captured locals are copied by value
+  into the record; the body is remapped so its locals are `captures..., params...`.
+- Non-capturing closures with an expected function type become
+  `TypedExprKind::Function(closure_fn)`. Capturing closures in a `fn(...)`
+  position are rejected with a message to bind them with `let`.
+
+Lowering:
+
+- Each closure emits a private `TypedFunction` named `__saq_closure_<offset>_call`
+  with parameters `captures...` then the declared parameters.
+- The value is a synthesized private struct
+  `__saq_closure_<offset> { code: fn(captures..., params...) -> ret, cap0, ... }`
+  initialized with the function constant and the captured values.
+- Calling a closure value uses the existing indirect-call path: the checker
+  stores the record in a temporary, calls `Field { code }` with the capture
+  fields followed by the arguments, and codegen emits `call <ret> <callee>(...)`.
+- `check_method_call` now propagates a concrete substituted parameter type to
+  arguments, so `values.iter().map(|x| *x * 2)` infers `fn(&i32) -> i32` from
+  the generic `map` signature.
+
+### Evidence
+
+```text
+$ saq build /tmp/closure1 ...
+build=0
+$ /tmp/closure1/app
+run=42
+
+$ saq build /tmp/closure2 ...        # std.collections map/filter
+build=0
+$ /tmp/closure2/app
+run=42
+
+$ saq build /tmp/closure3 ...
+build=0
+$ /tmp/closure3/app
+run=42
+```
+
+`/tmp/closure1` covers a non-capturing typed closure, a capturing closure, a
+closure with `return` inside the body, a non-capturing closure passed to
+`fn(i32) -> i32`, and a closure body that is a block.
+`/tmp/closure2` uses `values.iter().map(|x| *x * 2)` and `.filter(...)`.
+`/tmp/closure3` covers closure-to-closure calls, a zero-parameter closure,
+struct parameters and nested closures capturing the outer closure's captures.
+
+Negative evidence: `values.iter().map(|x| *x * factor)` with captured `factor`
+fails with `SAQ1004: capturing closures cannot be used where fn(...) is
+expected`.
+
+```text
+$ cargo test -p saqima-codegen-llvm --quiet closures
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-typeck --quiet closures
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-driver --test std_modules --quiet closure
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-typeck --quiet
+running 173 tests
+test result: ok. 173 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+running 145 tests
+test result: ok. 145 passed
+```
+
+Limitations: closures are synchronous only; captures are by value (no capture
+by reference), closures cannot be passed where `fn(...)` is expected once they
+capture, they are private/not part of stable ABI, and there is no automatic
+`Drop` for captured owned values.

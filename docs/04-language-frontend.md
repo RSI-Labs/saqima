@@ -377,11 +377,25 @@ and FFI trade-offs; this is an open decision.
 
 ## Closures
 
-- Capture by shared reference, mutable reference or move.
-- Capture modes are explicit in the semantic model even when inferred.
-- A closure that crosses a stable boundary must use a stable environment
-  representation with explicit lifecycle operations. Compiler-generated closure
-  layouts are never public ABI.
+- Syntax: `|x: i32, y: i32| -> i32 { ... }`, `|x| x + 1`, `|| 42`.
+- Parameter and return types may be inferred from an expected `fn(...)` type
+  (for example an argument of `map`/`filter`); otherwise they must be
+  annotated. A missing type with no expectation is `SAQ1004`.
+- Captures are **by value**. The checker scans the checked body for locals
+  declared outside the closure and copies them into the closure record. The
+  closure body sees immutable copies; mutating a captured local is a normal
+  borrow/assignment error in the closure.
+- A closure lowers to a compiler-generated private struct
+  `{ code: fn(captures..., params...), cap0, cap1, ... }` plus a private
+  function taking the captures followed by the parameters. The struct and
+  function are never exported.
+- Non-capturing closures decay to a plain `fn(...)` value when an expected
+  function type is present, so they can be passed to `map`/`filter`.
+  Capturing closures are only callable directly after binding them with `let`;
+  passing one where `fn(...)` is expected is `SAQ1004`.
+- Closures are synchronous only. Async closures and closures crossing a stable
+  module/ABI boundary are not supported; compiler-generated closure layouts are
+  never public ABI.
 
 ## Contracts and unsafe
 
@@ -395,8 +409,8 @@ and FFI trade-offs; this is an open decision.
 
 ## Not implemented yet
 
-- closures and non-function first-class callables (plain function pointers and
-  indirect calls are implemented); direct recursive payloads without `Box<T>`;
+- async closures, capture by reference and closures crossing module/ABI
+  boundaries; direct recursive payloads without `Box<T>`;
 - explicit lifetime parameters, higher-ranked lifetimes and two-phase borrows;
 - specialization;
 - async cancellation, task spawn and a threaded executor;

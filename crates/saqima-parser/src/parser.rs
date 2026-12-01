@@ -1596,6 +1596,48 @@ impl Parser {
         }
     }
 
+    fn parse_closure(&mut self) -> Result<Expr, ParseError> {
+        let start_token = self.bump();
+        let start = start_token.span.start;
+        let empty_params = matches!(start_token.kind, TokenKind::PipePipe);
+        let mut params = Vec::new();
+        if !empty_params {
+            if !self.at(&TokenKind::Pipe) {
+                loop {
+                    let name = self.expect_ident()?;
+                    let ty = if self.eat(&TokenKind::Colon) {
+                        Some(self.parse_type()?)
+                    } else {
+                        None
+                    };
+                    params.push(ClosureParam { name, ty });
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+            }
+            self.expect(&TokenKind::Pipe)?;
+        }
+        let ret = if self.eat(&TokenKind::Arrow) {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        let body = if self.at(&TokenKind::LBrace) {
+            let block = self.parse_block()?;
+            Expr::Block(block)
+        } else {
+            self.parse_expr()?
+        };
+        let end = body.span().end;
+        Ok(Expr::Closure {
+            params,
+            ret,
+            body: Box::new(body),
+            span: Span::new(start, end),
+        })
+    }
+
     fn parse_primary(&mut self) -> Result<Expr, ParseError> {
         match self.peek_kind().clone() {
             TokenKind::Int(_) => {
@@ -1718,6 +1760,7 @@ impl Parser {
             TokenKind::For => self.parse_for(),
             TokenKind::Handle => self.parse_handle(),
             TokenKind::Catch => self.parse_catch(),
+            TokenKind::Pipe | TokenKind::PipePipe => self.parse_closure(),
             TokenKind::Await => {
                 let start = self.bump().span.start;
                 let expr = self.parse_unary()?;

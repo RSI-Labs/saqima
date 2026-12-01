@@ -126,7 +126,23 @@ Plain function pointers are supported end to end:
   structs such as `collections::Pipeline<T>`).
 
 Generic or async function values are rejected: they need monomorphization or a
-state-machine wrapper. Closures are not implemented.
+state-machine wrapper.
+
+Closures lower to a private record plus a private function. For
+`|x: i32| -> i32 { x + base }` capturing `base: i32`:
+
+```text
+%struct.__saq_closure_10 = type { ptr, i32 }
+define i32 @saq_demo___saq_closure_10_call(i32 %cap0, i32 %x) { ... }
+```
+
+The record is initialized with the function constant and one field per
+captured local (by value). Calling a closure bound with `let` stores the record
+in a temporary, loads `code`, extracts the captured fields in order, appends the
+call arguments and emits an indirect `call`. A non-capturing closure with an
+expected `fn(...)` type is emitted as a function constant directly. Non-capture
+closures can therefore feed `map`/`filter`; capturing closures cannot be used
+where a `fn(...)` value is expected.
 
 ### Example
 

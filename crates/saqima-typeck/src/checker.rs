@@ -256,6 +256,15 @@ pub struct TypeChecker {
     rechecked_bodies: BTreeSet<String>,
     pending_async_fns: Vec<TypedFunction>,
     async_block_effects: BTreeMap<String, BTreeSet<String>>,
+    closure_types: BTreeMap<String, ClosureInfo>,
+}
+
+#[derive(Debug, Clone)]
+struct ClosureInfo {
+    /// `(field name, captured type, struct field index)`.
+    captures: Vec<(String, Ty, usize)>,
+    params: Vec<Ty>,
+    ret: Ty,
 }
 
 impl TypeChecker {
@@ -345,6 +354,7 @@ impl TypeChecker {
             rechecked_bodies: BTreeSet::new(),
             pending_async_fns: Vec::new(),
             async_block_effects: BTreeMap::new(),
+            closure_types: BTreeMap::new(),
         }
     }
 
@@ -3438,6 +3448,12 @@ impl TypeChecker {
         match expr {
             Expr::Literal(literal) => self.check_literal(literal, expected),
             Expr::Path(path) => self.check_path(path, expected),
+            Expr::Closure {
+                params,
+                ret,
+                body,
+                span,
+            } => self.check_closure(params, ret.as_ref(), body, *span, expected),
             Expr::Call { callee, args, span } => self.check_call(callee, args, *span, expected),
             Expr::Binary { op, lhs, rhs, span } => self.check_binary(*op, lhs, rhs, *span),
             Expr::Unary { op, expr, span } => self.check_unary(*op, expr, *span),
@@ -4648,15 +4664,18 @@ impl TypeChecker {
             }
             let mut final_args = vec![receiver];
             for (index, arg) in args.iter().enumerate() {
-                let expected = signature.params.get(index + 1).cloned();
-                let mut arg =
-                    self.check_expr(arg, if is_generic { None } else { expected.as_ref() });
+                let pattern_expected = signature.params.get(index + 1).cloned();
+                let substituted = pattern_expected
+                    .as_ref()
+                    .map(|ty| substitute(ty, &substitution));
+                let expected_for_check = substituted.as_ref().filter(|ty| !ty_has_type_param(ty));
+                let mut arg = self.check_expr(arg, expected_for_check);
                 if is_generic {
-                    if let Some(expected) = &expected {
+                    if let Some(expected) = &pattern_expected {
                         unify_pattern(expected, &arg.ty, &mut substitution);
                     }
                 }
-                let expected = expected.map(|ty| substitute(&ty, &substitution));
+                let expected = pattern_expected.map(|ty| substitute(&ty, &substitution));
                 if let Some(expected) = &expected {
                     if matches!(arg.kind, TypedExprKind::Int(_)) && expected.is_integer() {
                         arg.ty = expected.clone();
@@ -4716,6 +4735,11 @@ impl TypeChecker {
         }
 
         let callee = self.check_expr(callee, None);
+        if let Ty::Struct(closure_name) = &callee.ty {
+            if let Some(info) = self.closure_types.get(closure_name).cloned() {
+                return self.check_closure_call(callee, info, args, span);
+            }
+        }
         if let Ty::Fn { params, ret } = callee.ty.clone() {
             if args.len() != params.len() {
                 self.error(
@@ -5329,6 +5353,418 @@ impl TypeChecker {
             ret,
             span,
         )
+    }
+
+    fn check_closure(
+        &mut self,
+        params: &[ClosureParam],
+        ret_ast: Option<&Type>,
+        body: &Expr,
+        span: Span,
+        expected: Option<&Ty>,
+    ) -> TypedExpr {
+        let generics = self.current_generics();
+        let expected_fn = match expected {
+            Some(Ty::Fn { params, ret }) => Some((params.clone(), (**ret).clone())),
+            _ => None,
+        };
+        let mut param_tys = Vec::with_capacity(params.len());
+        for (index, param) in params.iter().enumerate() {
+            let annotated = param.ty.as_ref().map(|ty| self.resolve_type(ty, &generics));
+            let from_expected = expected_fn
+                .as_ref()
+                .and_then(|(params, _)| params.get(index).cloned());
+            let ty = match (annotated, from_expected) {
+                (Some(annotated), Some(expected)) => {
+                    if annotated != expected
+                        && !matches!(annotated, Ty::Error)
+                        && !matches!(expected, Ty::Error)
+                    {
+                        self.error(
+                            "SAQ1004",
+                            format!(
+                                "closure parameter `{}` expects `{}`, found `{}`",
+                                param.name.name,
+                                expected.display(),
+                                annotated.display()
+                            ),
+                            span,
+                        );
+                    }
+                    annotated
+                }
+                (Some(annotated), None) => annotated,
+                (None, Some(expected)) => expected,
+                (None, None) => {
+                    self.error(
+                        "SAQ1004",
+                        format!(
+                            "closure parameter `{}` needs a type annotation or an expected fn type",
+                            param.name.name
+                        ),
+                        span,
+                    );
+                    Ty::Error
+                }
+            };
+            param_tys.push(ty);
+        }
+        if let Some((expected_params, _)) = &expected_fn {
+            if expected_params.len() != params.len() {
+                self.error(
+                    "SAQ1005",
+                    format!(
+                        "closure expects {} parameter(s), but the expected fn type has {}",
+                        params.len(),
+                        expected_params.len()
+                    ),
+                    span,
+                );
+            }
+        }
+        let ret = match (
+            ret_ast.map(|ty| self.resolve_type(ty, &generics)),
+            expected_fn.as_ref().map(|(_, ret)| ret.clone()),
+        ) {
+            (Some(annotated), Some(expected)) => {
+                if annotated != expected
+                    && !matches!(annotated, Ty::Error)
+                    && !matches!(expected, Ty::Error)
+                {
+                    self.error(
+                        "SAQ1004",
+                        format!(
+                            "closure return type expects `{}`, found `{}`",
+                            expected.display(),
+                            annotated.display()
+                        ),
+                        span,
+                    );
+                }
+                annotated
+            }
+            (Some(annotated), None) => annotated,
+            (None, Some(expected)) => expected,
+            (None, None) => {
+                self.error(
+                    "SAQ1004",
+                    "closure return type needs an annotation or an expected fn type",
+                    span,
+                );
+                Ty::Error
+            }
+        };
+
+        let name = format!("__saq_closure_{}", span.start);
+        let function_name = format!("{name}_call");
+        let snapshot_len = self.locals.len();
+        let saved_current = self.current.clone();
+        let saved_handled = std::mem::take(&mut self.handled_effects);
+        let saved_process_reported = self.process_effect_reported;
+        let ambient_process = saved_current
+            .as_ref()
+            .is_some_and(|current| current.declared_effects.contains("Process"));
+        let mut declared_effects = BTreeSet::new();
+        if ambient_process {
+            declared_effects.insert("Process".to_string());
+        }
+        self.current = Some(CurrentFn {
+            ret: ret.clone(),
+            declared_effects,
+            inferred_effects: BTreeSet::new(),
+            is_public: false,
+            is_async: false,
+            generic_params: Vec::new(),
+            generic_bounds: BTreeMap::new(),
+            saw_return: false,
+        });
+        self.process_effect_reported = false;
+        self.scopes.push(BTreeMap::new());
+        for (param, ty) in params.iter().zip(&param_tys) {
+            self.add_local(&param.name.name, ty.clone(), false);
+        }
+        let mut body_block = match body {
+            Expr::Block(block) => self.check_block(block, Some(&ret)),
+            other => {
+                let expression = self.check_expr(other, Some(&ret));
+                let ty = expression.ty.clone();
+                TypedBlock {
+                    stmts: Vec::new(),
+                    tail: Some(Box::new(expression)),
+                    ty,
+                    span,
+                }
+            }
+        };
+        if let Some(tail) = body_block.tail.take() {
+            let coerced = self.coerce_to(*tail, &ret);
+            body_block.ty = coerced.ty.clone();
+            body_block.tail = Some(Box::new(coerced));
+        }
+        let synthetic_effects = self
+            .current
+            .as_ref()
+            .map(|current| {
+                current
+                    .declared_effects
+                    .union(&current.inferred_effects)
+                    .cloned()
+                    .collect::<BTreeSet<String>>()
+            })
+            .unwrap_or_default();
+        self.current = saved_current;
+        self.handled_effects = saved_handled;
+        self.process_effect_reported = saved_process_reported;
+        self.scopes.pop();
+
+        let mut used = BTreeSet::new();
+        collect_typed_block_locals(&body_block, &mut used);
+        let capture_ids: Vec<LocalId> = used
+            .into_iter()
+            .filter(|id| (id.0 as usize) < snapshot_len)
+            .collect();
+        let capture_locals: Vec<LocalInfo> = capture_ids
+            .iter()
+            .map(|id| self.locals[id.0 as usize].clone())
+            .collect();
+        let capture_count = capture_locals.len();
+        let mut mapping = BTreeMap::new();
+        let mut locals = Vec::new();
+        for (index, local) in capture_locals.iter().enumerate() {
+            let new_id = LocalId(index as u32);
+            mapping.insert(local.id, new_id);
+            locals.push(LocalInfo {
+                id: new_id,
+                name: local.name.clone(),
+                ty: local.ty.clone(),
+                mutable: local.mutable,
+            });
+        }
+        for (offset, local) in self.locals.iter().skip(snapshot_len).enumerate() {
+            let new_id = LocalId((capture_count + offset) as u32);
+            mapping.insert(local.id, new_id);
+            locals.push(LocalInfo {
+                id: new_id,
+                name: local.name.clone(),
+                ty: local.ty.clone(),
+                mutable: local.mutable,
+            });
+        }
+        remap_typed_block(&mut body_block, &mapping);
+        let mut typed_params: Vec<TypedParam> = capture_locals
+            .iter()
+            .map(|local| TypedParam {
+                name: local.name.clone(),
+                ty: local.ty.clone(),
+            })
+            .collect();
+        for (param, ty) in params.iter().zip(&param_tys) {
+            typed_params.push(TypedParam {
+                name: param.name.name.clone(),
+                ty: ty.clone(),
+            });
+        }
+        let function = TypedFunction {
+            module: self.module_name.clone(),
+            name: function_name.clone(),
+            params: typed_params,
+            ret: ret.clone(),
+            effects: synthetic_effects.clone(),
+            generic_params: Vec::new(),
+            generic_bounds: BTreeMap::new(),
+            is_async: false,
+            is_public: false,
+            locals,
+            body: body_block,
+            span,
+        };
+        self.pending_async_fns.push(function);
+        self.locals.truncate(snapshot_len);
+        self.record_effects(&synthetic_effects, span);
+
+        if capture_count == 0 {
+            if expected_fn.is_some() {
+                return TypedExpr::new(
+                    TypedExprKind::Function(function_name),
+                    Ty::Fn {
+                        params: param_tys,
+                        ret: Box::new(ret),
+                    },
+                    span,
+                );
+            }
+        } else if expected_fn.is_some() {
+            self.error(
+                "SAQ1004",
+                "capturing closures cannot be used where `fn(...)` is expected; bind the closure with `let` and call it directly",
+                span,
+            );
+        }
+
+        let code_ty = Ty::Fn {
+            params: capture_locals
+                .iter()
+                .map(|local| local.ty.clone())
+                .chain(param_tys.iter().cloned())
+                .collect(),
+            ret: Box::new(ret.clone()),
+        };
+        let mut fields = vec![FieldInfo {
+            name: "code".to_string(),
+            ty: code_ty.clone(),
+            index: 0,
+        }];
+        let mut init_fields = vec![(
+            "code".to_string(),
+            TypedExpr::new(TypedExprKind::Function(function_name), code_ty, span),
+        )];
+        let mut captures = Vec::new();
+        for (index, local) in capture_locals.iter().enumerate() {
+            let name = format!("cap{index}");
+            fields.push(FieldInfo {
+                name: name.clone(),
+                ty: local.ty.clone(),
+                index: index + 1,
+            });
+            init_fields.push((
+                name.clone(),
+                TypedExpr::new(TypedExprKind::Local(local.id), local.ty.clone(), span),
+            ));
+            captures.push((name, local.ty.clone(), index + 1));
+        }
+        self.structs.insert(
+            name.clone(),
+            StructInfo {
+                name: name.clone(),
+                fields,
+                generic_params: Vec::new(),
+                generic_bounds: BTreeMap::new(),
+                is_public: false,
+            },
+        );
+        self.closure_types.insert(
+            name.clone(),
+            ClosureInfo {
+                captures,
+                params: param_tys,
+                ret: ret.clone(),
+            },
+        );
+        TypedExpr::new(
+            TypedExprKind::StructInit {
+                name: name.clone(),
+                type_args: Vec::new(),
+                fields: init_fields,
+            },
+            Ty::Struct(name),
+            span,
+        )
+    }
+
+    fn check_closure_call(
+        &mut self,
+        callee: TypedExpr,
+        info: ClosureInfo,
+        args: &[Expr],
+        span: Span,
+    ) -> TypedExpr {
+        if args.len() != info.params.len() {
+            self.error(
+                "SAQ1005",
+                format!(
+                    "closure expects {} argument(s), found {}",
+                    info.params.len(),
+                    args.len()
+                ),
+                span,
+            );
+        }
+        let mut checked_args = Vec::new();
+        for (index, arg) in args.iter().enumerate() {
+            let expected = info.params.get(index);
+            let mut value = self.check_expr(arg, expected);
+            if let Some(expected) = expected {
+                if matches!(value.kind, TypedExprKind::Int(_)) && expected.is_integer() {
+                    value.ty = expected.clone();
+                }
+                if matches!(value.kind, TypedExprKind::Float(_)) && expected.is_float() {
+                    value.ty = expected.clone();
+                }
+                value = self.coerce_to(value, expected);
+                if !compatible(expected, &value.ty) {
+                    self.error(
+                        "SAQ1004",
+                        format!(
+                            "closure argument {} expects `{}`, found `{}`",
+                            index + 1,
+                            expected.display(),
+                            value.ty.display()
+                        ),
+                        value.span,
+                    );
+                }
+            }
+            checked_args.push(value);
+        }
+        let Ty::Struct(closure_name) = callee.ty.clone() else {
+            return TypedExpr::error(span);
+        };
+        let temp = self.add_local(
+            &format!("__saq_closure_value_{}", span.start),
+            Ty::Struct(closure_name),
+            false,
+        );
+        let temp_expr = TypedExpr::new(TypedExprKind::Local(temp), callee.ty.clone(), span);
+        let code_ty = Ty::Fn {
+            params: info
+                .captures
+                .iter()
+                .map(|(_, ty, _)| ty.clone())
+                .chain(info.params.iter().cloned())
+                .collect(),
+            ret: Box::new(info.ret.clone()),
+        };
+        let code = TypedExpr::new(
+            TypedExprKind::Field {
+                base: Box::new(temp_expr.clone()),
+                field: "code".to_string(),
+                index: 0,
+            },
+            code_ty,
+            span,
+        );
+        let mut call_args = Vec::new();
+        for (field, ty, index) in &info.captures {
+            call_args.push(TypedExpr::new(
+                TypedExprKind::Field {
+                    base: Box::new(temp_expr.clone()),
+                    field: field.clone(),
+                    index: *index,
+                },
+                ty.clone(),
+                span,
+            ));
+        }
+        call_args.extend(checked_args);
+        let call = TypedExpr::new(
+            TypedExprKind::IndirectCall {
+                callee: Box::new(code),
+                args: call_args,
+            },
+            info.ret.clone(),
+            span,
+        );
+        let block = TypedBlock {
+            stmts: vec![TypedStmt::Let {
+                local: temp,
+                init: Some(callee),
+                span,
+            }],
+            tail: Some(Box::new(call)),
+            ty: info.ret.clone(),
+            span,
+        };
+        TypedExpr::new(TypedExprKind::Block(block), info.ret, span)
     }
 
     fn typed_call_is_async(&self, call: &TypedExpr) -> bool {
@@ -8178,6 +8614,7 @@ fn expr_uses_resume(expr: &Expr) -> bool {
         | Expr::Try { expr, .. }
         | Expr::Cast { expr, .. }
         | Expr::Paren(expr, _) => expr_uses_resume(expr),
+        Expr::Closure { body, .. } => expr_uses_resume(body),
         Expr::Assign { target, value, .. } => expr_uses_resume(target) || expr_uses_resume(value),
         Expr::Field { base, .. } => expr_uses_resume(base),
         Expr::Index { base, index, .. } => expr_uses_resume(base) || expr_uses_resume(index),
@@ -8245,6 +8682,7 @@ fn stmt_has_async_block(stmt: &Stmt) -> bool {
 fn expr_has_async_block(expr: &Expr) -> bool {
     match expr {
         Expr::AsyncBlock { .. } => true,
+        Expr::Closure { .. } => false,
         Expr::Literal(_) | Expr::Path(_) => false,
         Expr::Call { callee, args, .. } => {
             expr_has_async_block(callee) || args.iter().any(expr_has_async_block)

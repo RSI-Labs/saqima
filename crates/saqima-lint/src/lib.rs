@@ -327,6 +327,7 @@ impl Linter<'_> {
             | Expr::For { body, .. }
             | Expr::Handle { body, .. }
             | Expr::AsyncBlock { block: body, .. } => self.lint_block_unreachable(body),
+            Expr::Closure { body, .. } => self.lint_expr_unreachable(body),
             Expr::Catch { body, handler, .. } => {
                 self.lint_block_unreachable(body);
                 self.lint_block_unreachable(handler);
@@ -447,6 +448,7 @@ fn collect_expr_lets(expr: &Expr, out: &mut Vec<(String, Span)>) {
         Expr::AsyncBlock { block, .. }
         | Expr::Scope { block, .. }
         | Expr::Process { block, .. } => collect_lets(block, out),
+        Expr::Closure { body, .. } => collect_expr_lets(body, out),
         Expr::Call { callee, args, .. } => {
             collect_expr_lets(callee, out);
             for arg in args {
@@ -516,6 +518,12 @@ fn collect_block_uses(block: &Block, used: &mut BTreeSet<String>) {
 
 fn collect_expr_uses(expr: &Expr, used: &mut BTreeSet<String>) {
     match expr {
+        Expr::Closure { params, body, .. } => {
+            for param in params {
+                used.insert(param.name.name.clone());
+            }
+            collect_expr_uses(body, used);
+        }
         Expr::Path(path) => {
             if path.segments.len() == 1 {
                 used.insert(path.segments[0].name.clone());

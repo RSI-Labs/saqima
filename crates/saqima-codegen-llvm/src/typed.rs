@@ -13413,6 +13413,47 @@ fn main() -> i32 {
     }
 
     #[test]
+    fn compiles_closures_with_captures() {
+        let source = r#"
+            module demo;
+            struct Point { x: i32, y: i32 }
+            fn apply(f: fn(i32) -> i32, value: i32) -> i32 { f(value) }
+            fn main() -> i32 {
+                let base = 10;
+                let add_base = |x: i32| -> i32 { x + base };
+                let twice = |x: i32| -> i32 { add_base(x) * 2 };
+                let answer = || -> i32 { twice(16) };
+                let clamped = |x: i32| -> i32 {
+                    if x > 100 { return 100; }
+                    x
+                };
+                let point = Point { x: 3, y: 7 };
+                let sum_point = |p: Point| -> i32 { p.x + p.y };
+                let nested = |x: i32| -> i32 {
+                    let inner = |y: i32| -> i32 { y + base };
+                    inner(x) + 1
+                };
+                let direct = apply(|x| x + 1, 41);
+                let a = add_base(32);
+                let b = twice(11);
+                let c = answer();
+                let d = clamped(200);
+                let e = sum_point(point);
+                let f = nested(31);
+                if a == 42 && b == 42 && c == 52 && d == 100
+                    && e == 10 && f == 42 && direct == 42
+                {
+                    42
+                } else {
+                    1
+                }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
     fn matches_or_patterns() {
         let source = r#"
             module demo;

@@ -509,6 +509,51 @@ fn builds_and_runs_std_map_filter_adapters() {
 }
 
 #[test]
+fn builds_and_runs_std_closure_adapters() {
+    let dir = tempfile::tempdir().unwrap();
+    for file in ["collections.sqi", "core.sqi"] {
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-std/src")
+            .join(file);
+        std::fs::copy(library, dir.path().join(file)).unwrap();
+    }
+    std::fs::write(
+        dir.path().join("main.sqi"),
+        r#"
+        module app.main;
+        import core;
+        import collections;
+
+        fn main() -> i32 {
+            let mut values: Vec<i32> = vec_new();
+            let _ = values.push(1);
+            let _ = values.push(2);
+            let _ = values.push(3);
+            let _ = values.push(4);
+            var mapped = 0;
+            for value in values.iter().map(|x| *x * 2) {
+                mapped = mapped + value;
+            }
+            var filtered = 0;
+            for value in values.iter().filter(|x| *x % 2 == 0) {
+                filtered = filtered + value;
+            }
+            values.free();
+            if mapped == 20 && filtered == 6 { 42 } else { 1 }
+        }
+        "#,
+    )
+    .unwrap();
+    let project = Project::load(dir.path()).unwrap();
+    let output = dir.path().join("app");
+    let checked = project.build(&output, &options()).unwrap();
+    assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+    let result = Command::new(&output).output().unwrap();
+    assert_eq!(result.status.code(), Some(42));
+    assert!(result.stderr.is_empty(), "{:?}", result.stderr);
+}
+
+#[test]
 fn builds_and_runs_std_io_module() {
     let dir = tempfile::tempdir().unwrap();
     let library =

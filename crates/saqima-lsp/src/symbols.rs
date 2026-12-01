@@ -286,6 +286,21 @@ impl SymbolIndex {
                 self.collect_block(body, scope);
                 self.collect_block(handler, scope);
             }
+            Expr::Closure {
+                params, body, span, ..
+            } => {
+                for param in params {
+                    self.add(
+                        param.name.name.clone(),
+                        SymbolKind::Variable,
+                        param.name.span,
+                        format!("parameter {}", param.name.name),
+                        Some(*span),
+                        true,
+                    );
+                }
+                self.collect_expr(body, scope);
+            }
             Expr::While { body, .. }
             | Expr::Loop { body, .. }
             | Expr::For { body, .. }

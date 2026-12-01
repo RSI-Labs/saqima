@@ -30,7 +30,7 @@ and compile to a native executable. It is the contract behind
 | assertion builtins | yes | yes | yes | `assert`, `assert_eq_i32`, `panic` |
 | `async fn` / `await` | yes | yes | state machine + work-stealing pool | `spawn`/`await`/`cancel`, join, shutdown, async task drop |
 | references/pointers | yes | NLL liveness | partial | inferred regions; no explicit lifetime syntax yet |
-| closures/lambdas | parsed as function types | pending | pending | |
+| closures/lambdas | `|x: T| -> U { ... }` | capture-by-value analysis, expected-type inference | record struct + indirect call; non-capturing decays to `fn` | no async/capturing-to-`fn` |
 | slices/tuples | parsed | pending | pending | |
 | `dyn Trait` | yes | object safety, multi-trait + supertrait closure upcast, associated-type bindings | yes | `&dyn A + B`, `&dyn Derived -> &dyn Base`, `&dyn Container<Item = i32>`, header vtables |
 | contracts/FFI/unsafe | parsed | C ABI declarations + safety checks | `extern "C"`/`#[ffi(C)]`, raw symbol calls | unsafe blocks and C exports pending |

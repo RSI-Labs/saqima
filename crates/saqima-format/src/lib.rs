@@ -682,6 +682,23 @@ impl Formatter {
                 LiteralKind::Bool(value) => value.to_string(),
             },
             Expr::Path(path) => self.format_path_with_args(path),
+            Expr::Closure {
+                params, ret, body, ..
+            } => {
+                let params = params
+                    .iter()
+                    .map(|param| match &param.ty {
+                        Some(ty) => format!("{}: {}", param.name.name, self.format_type(ty)),
+                        None => param.name.name.clone(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let ret = ret
+                    .as_ref()
+                    .map(|ty| format!(" -> {}", self.format_type(ty)))
+                    .unwrap_or_default();
+                format!("|{params}|{ret} {}", self.format_expr_prec(body, level, 0))
+            }
             Expr::Call { callee, args, .. } => {
                 let callee = self.format_expr_prec(callee, level, PREC_POSTFIX);
                 format!(

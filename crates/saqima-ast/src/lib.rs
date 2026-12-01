@@ -419,6 +419,13 @@ pub struct LetStmt {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClosureParam {
+    pub name: Ident,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ty: Option<Type>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Expr {
     Literal(Literal),
     Path(Path),
@@ -509,6 +516,12 @@ pub enum Expr {
         block: Block,
         span: Span,
     },
+    Closure {
+        params: Vec<ClosureParam>,
+        ret: Option<Type>,
+        body: Box<Expr>,
+        span: Span,
+    },
     Await {
         expr: Box<Expr>,
         span: Span,
@@ -561,6 +574,7 @@ impl Expr {
             | Expr::AsyncBlock { span, .. }
             | Expr::Scope { span, .. }
             | Expr::Process { span, .. }
+            | Expr::Closure { span, .. }
             | Expr::Await { span, .. }
             | Expr::Try { span, .. }
             | Expr::Cast { span, .. }
