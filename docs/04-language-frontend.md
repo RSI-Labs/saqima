@@ -414,6 +414,12 @@ and FFI trade-offs; this is an open decision.
 - Closures are synchronous only. Async closures and closures crossing a stable
   module/ABI boundary are not supported; compiler-generated closure layouts are
   never public ABI.
+- Generic functions can be used as values when the instantiation is known:
+  `let f: fn(i32) -> i32 = id;` or `let f = id::<i32>;`. The checker unifies
+  the generic signature with the expected `fn(...)` type or the explicit
+  turbofish arguments; codegen emits a local monomorphization and uses its
+  address. Async generic function values and generic function values that
+  still contain type parameters are rejected.
 
 ## Contracts and unsafe
 

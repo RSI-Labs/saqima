@@ -423,6 +423,10 @@ impl Parser {
             if !self.eat(&TokenKind::ColonColon) {
                 break;
             }
+            if self.at(&TokenKind::Lt) {
+                args = self.parse_type_args()?;
+                break;
+            }
             segments.push(self.expect_path_segment()?);
         }
 

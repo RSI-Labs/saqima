@@ -520,6 +520,11 @@ pub enum TypedExprKind {
     Str(String),
     Local(LocalId),
     Function(String),
+    GenericFunction {
+        module: String,
+        name: String,
+        type_args: Vec<Ty>,
+    },
     Call {
         module: String,
         function: String,
@@ -855,6 +860,7 @@ fn shift_expr(expr: &mut TypedExpr, delta: isize) {
         | TypedExprKind::Str(_)
         | TypedExprKind::Local(_)
         | TypedExprKind::Function(_)
+        | TypedExprKind::GenericFunction { .. }
         | TypedExprKind::Break
         | TypedExprKind::Continue
         | TypedExprKind::Error => {}

@@ -461,6 +461,18 @@ fn expr_text(expr: &TypedExpr) -> String {
         TypedExprKind::Str(value) => format!("{value:?}"),
         TypedExprKind::Local(id) => format!("%v{}", id.0),
         TypedExprKind::Function(name) => format!("fn {name}"),
+        TypedExprKind::GenericFunction {
+            module,
+            name,
+            type_args,
+        } => format!(
+            "fn {module}::{name}<{}>",
+            type_args
+                .iter()
+                .map(Ty::display)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         TypedExprKind::Call {
             module,
             function,

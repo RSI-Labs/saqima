@@ -117,6 +117,11 @@ pub enum IrExprKind {
     Str(String),
     Local(LocalId),
     Function(String),
+    GenericFunction {
+        module: String,
+        name: String,
+        type_args: Vec<Ty>,
+    },
     Call {
         module: String,
         function: String,
@@ -408,6 +413,15 @@ impl From<&TypedExprKind> for IrExprKind {
             TypedExprKind::Str(value) => IrExprKind::Str(value.clone()),
             TypedExprKind::Local(id) => IrExprKind::Local(*id),
             TypedExprKind::Function(name) => IrExprKind::Function(name.clone()),
+            TypedExprKind::GenericFunction {
+                module,
+                name,
+                type_args,
+            } => IrExprKind::GenericFunction {
+                module: module.clone(),
+                name: name.clone(),
+                type_args: type_args.clone(),
+            },
             TypedExprKind::Call {
                 module,
                 function,

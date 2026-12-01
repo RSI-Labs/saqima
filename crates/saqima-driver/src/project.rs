@@ -1263,6 +1263,13 @@ fn collect_expr_dependencies(expr: &TypedExpr, module: &str, out: &mut BTreeSet<
         TypedExprKind::Function(name) => {
             out.insert(format!("{module}::{name}"));
         }
+        TypedExprKind::GenericFunction {
+            module: function_module,
+            name,
+            ..
+        } => {
+            out.insert(format!("{function_module}::{name}"));
+        }
         TypedExprKind::IndirectCall { callee, args } => {
             collect_expr_dependencies(callee, module, out);
             for arg in args {

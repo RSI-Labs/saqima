@@ -125,8 +125,10 @@ Plain function pointers are supported end to end:
 - fields and struct payloads may hold function pointers (including generic
   structs such as `collections::Pipeline<T>`).
 
-Generic or async function values are rejected: they need monomorphization or a
-state-machine wrapper.
+Generic function values are monomorphized at their use site: the expected
+`fn(...)` type fixes the type arguments, the resolver queues a concrete body,
+and the value is the address of that local specialization. Async function
+values are still rejected because they need a state-machine wrapper.
 
 Closures lower to a private record plus a private function. For
 `|x: i32| -> i32 { x + base }` capturing `base: i32`:

@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 822
+total tests: 826
 ```
 
 Coverage includes:
@@ -6212,7 +6212,8 @@ Compiler:
   callee has type `fn(...) -> ...`.
 - `IrExprKind::Function(name)` lowers to the LLVM function constant
   `@symbol` (module resolved through the resolved-function/external tables).
-  Generic and async function values are rejected.
+  Generic function values are monomorphized at use sites; async function
+  values are still rejected (see 4cl).
 - indirect calls evaluate the callee to `ptr` and emit
   `call <ret> <callee>(<args>)`.
 - name resolution, dependency collection, borrow checking, drop/local traversal,
@@ -6271,9 +6272,10 @@ running 132 tests
 test result: ok. 132 passed
 ```
 
-Limitations: closures and generic/async function values are not supported;
-pipelines hold at most four stages (extra stages are ignored) and map preserves
-the element type; iterator handles still do not carry borrow lifetimes.
+Limitations: closures were not supported at this point (added later), generic
+function values are covered in 4cl, and async function values are still
+rejected. Pipelines hold at most four stages and map preserves the element type;
+iterator borrow lifetimes were added later.
 
 ## 4bz. Struct-variant enums and generic unit-variant inference
 
@@ -7395,3 +7397,125 @@ drop tracking is codegen-order based at branch merges (a move on one path can
 suppress a drop on another, leaking rather than double-freeing), and
 `break`/`continue` do not yet run all inner-scope drop glue. General user-defined
 drop glue for non-Box synchronous aggregates remains partial.
+
+## 4cl. Generic function values
+
+A generic function has no address until its type arguments are known. The
+compiler now monomorphizes at the use site:
+
+```sqi
+fn id<T>(value: T) -> T { value }
+
+let f: fn(i32) -> i32 = id;
+let g = id::<i64>;
+let h = make_id();          // fn make_id() -> fn(i32) -> i32 { id }
+```
+
+Frontend:
+
+- `TypedExprKind::GenericFunction { module, name, type_args }` records the
+  definition and chosen type arguments.
+- `check_path` detects a function with `generic_params` and either:
+  - unifies the signature with an expected `Ty::Fn` (parameters and return),
+    or
+  - resolves explicit turbofish arguments (`id::<i64>`); the parser now accepts
+    `::<...>` in paths.
+- Missing expectations, arity/type mismatches and still-generic type arguments
+  are `SAQ1004`; async generic function values are `SAQ1014`.
+- Generic bounds are checked for the inferred concrete arguments and effects
+  are recorded at value creation.
+
+Codegen:
+
+- `rewrite_expr` turns `IrExprKind::GenericFunction` into
+  `IrExprKind::Function(specialized)` through `FunctionResolver::specialize`.
+- The resolver queues a concrete body, substitutes parameter/local/result
+  types and emits it in the local module, so the value is an ordinary function
+  pointer to `@saq_<local>_<specialized>`.
+- Imported generic definitions use the same path; the project supplies the
+  external generic body and the specialization is emitted into the importing
+  module.
+- The value then flows through the existing indirect-call, struct-field and
+  return-value paths.
+
+### Evidence
+
+```text
+$ saq build /tmp/genfn ...
+build=0
+$ /tmp/genfn/app
+run=42
+```
+
+Covers `let f: fn(i32) -> i32 = id`, a second `i64` instantiation, passing `id`
+to an `fn(i32) -> i32` parameter, storing it in a struct field, and an indirect
+call through the field.
+
+```text
+$ saq build /tmp/genfn-explicit ...
+build=0
+$ /tmp/genfn-explicit/app
+run=42          # id::<i32>
+
+$ saq build /tmp/genfn-ret ...
+build=0
+$ /tmp/genfn-ret/app
+run=42          # generic value returned from a function
+
+$ saq build /tmp/genfn-import ...
+build=0
+$ /tmp/genfn-import/app
+run=42          # imported lib::id specialized in app.main
+```
+
+Negative diagnostics:
+
+```text
+$ saq check /tmp/genfn-noexpect
+Error[SAQ1004]: generic function `id` needs a concrete `fn(...)` type or
+                explicit type arguments
+
+$ saq check /tmp/genfn-mismatch
+Error[SAQ1004]: generic function `id` has type `fn(i32) -> i32`, not
+                `fn(i32) -> i64`
+
+$ saq check /tmp/genfn-asynclocal
+Error[SAQ1014]: async function values are not supported yet
+
+$ saq check /tmp/genfn-genericouter
+Error[SAQ1004]: generic function `id` needs concrete type arguments; generic
+                function values inside generic functions are not supported yet
+```
+
+```text
+$ cargo test -p saqima-codegen-llvm --quiet generic_function_values
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-typeck --quiet generic_function_values
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-driver --test generic_function_values --quiet
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-typeck --quiet
+running 184 tests
+...
+test result: ok. 184 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+running 151 tests
+...
+test result: ok. 151 passed
+```
+
+Limitations: explicit type arguments must use the `::<...>` turbofish form;
+`id<T>` is still parsed as a comparison. Async generic function values still
+need a state-machine wrapper, and generic function values that still contain
+type parameters are rejected. Effects are recorded where the value is created,
+not where the indirect call happens.

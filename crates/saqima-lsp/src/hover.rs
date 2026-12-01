@@ -412,6 +412,7 @@ fn visit_expr(
         | TypedExprKind::Str(_)
         | TypedExprKind::Local(_)
         | TypedExprKind::Function(_)
+        | TypedExprKind::GenericFunction { .. }
         | TypedExprKind::Break
         | TypedExprKind::Continue
         | TypedExprKind::Error => {}

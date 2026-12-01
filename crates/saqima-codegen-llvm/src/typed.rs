@@ -4913,6 +4913,9 @@ entry:
                 }
                 Ok(Value { operand: temp, ty })
             }
+            IrExprKind::GenericFunction { .. } => Err(CodegenError::Unsupported(
+                "generic function value was not monomorphized".into(),
+            )),
             IrExprKind::Function(name) => {
                 let (module, ty) = if let Some(definition) = self.resolved.get(name) {
                     if !definition.generic_params.is_empty() {
@@ -10472,7 +10475,9 @@ impl FunctionResolver {
                 }
             }
         }
-        let specialized = substitute_function(&definition, &substitution, specialized_name.clone());
+        let mut specialized =
+            substitute_function(&definition, &substitution, specialized_name.clone());
+        specialized.module = self.local_module.clone();
         self.queue.push(specialized);
         Ok(specialized_name)
     }
@@ -10731,6 +10736,16 @@ fn rewrite_block(block: &mut IrBlock, resolver: &mut FunctionResolver) -> Result
 }
 
 fn rewrite_expr(expr: &mut IrExpr, resolver: &mut FunctionResolver) -> Result<(), CodegenError> {
+    if let IrExprKind::GenericFunction {
+        module,
+        name,
+        type_args,
+    } = &expr.kind
+    {
+        let specialized = resolver.specialize(module, name, type_args)?;
+        expr.kind = IrExprKind::Function(specialized);
+        return Ok(());
+    }
     match &mut expr.kind {
         IrExprKind::IndirectCall { callee, args } => {
             rewrite_expr(callee, resolver)?;
@@ -10901,6 +10916,7 @@ fn rewrite_expr(expr: &mut IrExpr, resolver: &mut FunctionResolver) -> Result<()
         | IrExprKind::Str(_)
         | IrExprKind::Local(_)
         | IrExprKind::Function(_)
+        | IrExprKind::GenericFunction { .. }
         | IrExprKind::Break
         | IrExprKind::Continue
         | IrExprKind::Error => {}
@@ -11313,6 +11329,9 @@ fn collect_expr_types(expr: &IrExpr, queue: &mut Vec<Ty>) {
             }
             queue.extend(type_args.iter().cloned());
         }
+        IrExprKind::GenericFunction { type_args, .. } => {
+            queue.extend(type_args.iter().cloned());
+        }
         IrExprKind::Builtin { args, .. } => {
             for arg in args {
                 collect_expr_types(arg, queue);
@@ -11501,6 +11520,11 @@ fn substitute_expr(expr: &mut IrExpr, substitution: &BTreeMap<String, Ty>) {
             for arg in args {
                 substitute_expr(arg, substitution);
             }
+            for ty in type_args.iter_mut() {
+                *ty = substitute_ty(ty, substitution);
+            }
+        }
+        IrExprKind::GenericFunction { type_args, .. } => {
             for ty in type_args.iter_mut() {
                 *ty = substitute_ty(ty, substitution);
             }
@@ -14446,6 +14470,38 @@ fn main() -> i32 {
                 let value = unwrap(Wrapper::Value { inner: 40, tag: 2 });
                 let none = unwrap(Wrapper::Empty);
                 if circle == 12 && rect == 42 && empty == 0 && value == 40 && none == -1 {
+                    42
+                } else {
+                    1
+                }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn compiles_generic_function_values() {
+        let source = r#"
+            module demo;
+            fn id<T>(value: T) -> T { value }
+            fn apply(f: fn(i32) -> i32, value: i32) -> i32 { f(value) }
+            struct Mapper { f: fn(i32) -> i32 }
+            fn make() -> fn(i32) -> i32 { id }
+            fn main() -> i32 {
+                let f: fn(i32) -> i32 = id;
+                let g: fn(i64) -> i64 = id;
+                let t = id::<u8>;
+                let a = f(41);
+                let b = g(42 as i64);
+                let u = t(7 as u8);
+                let c = apply(id, 42);
+                let mapper = Mapper { f: id };
+                let d = (mapper.f)(42);
+                let h = make();
+                let e = h(42);
+                if a == 41 && b == 42 as i64 && u == 7 as u8
+                    && c == 42 && d == 42 && e == 42 {
                     42
                 } else {
                     1

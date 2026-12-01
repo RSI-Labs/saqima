@@ -4099,12 +4099,15 @@ impl TypeChecker {
                 let ty = self.local_ty(local);
                 return TypedExpr::new(TypedExprKind::Local(local), ty, path.span);
             }
-            if self.functions.contains_key(name) {
-                let ty = Ty::Fn {
-                    params: self.functions[name].params.clone(),
-                    ret: Box::new(self.functions[name].ret.clone()),
-                };
-                return TypedExpr::new(TypedExprKind::Function(name.clone()), ty, path.span);
+            if let Some(signature) = self.functions.get(name).cloned() {
+                if signature.generic_params.is_empty() {
+                    let ty = Ty::Fn {
+                        params: signature.params.clone(),
+                        ret: Box::new(signature.ret.clone()),
+                    };
+                    return TypedExpr::new(TypedExprKind::Function(name.clone()), ty, path.span);
+                }
+                return self.check_generic_function_value(path, name, signature, expected);
             }
             self.error("SAQ1002", format!("unknown name `{name}`"), path.span);
             return TypedExpr::error(path.span);
@@ -4844,6 +4847,143 @@ impl TypeChecker {
         }
         self.error("SAQ1006", "expression is not callable", span);
         TypedExpr::error(span)
+    }
+
+    fn check_generic_function_value(
+        &mut self,
+        path: &Path,
+        name: &str,
+        signature: FnSig,
+        expected: Option<&Ty>,
+    ) -> TypedExpr {
+        let span = path.span;
+        if signature.is_async {
+            self.error(
+                "SAQ1014",
+                "async function values are not supported yet".to_string(),
+                span,
+            );
+        }
+        if signature.module != self.module_name
+            && !self.externals.generic_functions.contains_key(name)
+        {
+            self.error(
+                "SAQ1014",
+                format!(
+                    "generic function `{name}` from module `{}` has no exported body",
+                    signature.module
+                ),
+                span,
+            );
+        }
+        let generics = self.current_generics();
+        let explicit: Vec<Ty> = path
+            .args
+            .iter()
+            .map(|ty| self.resolve_type(ty, &generics))
+            .collect();
+        let mut substitution: BTreeMap<String, Ty> = BTreeMap::new();
+        if !explicit.is_empty() {
+            if explicit.len() != signature.generic_params.len() {
+                self.error(
+                    "SAQ1005",
+                    format!(
+                        "function `{name}` expects {} type argument(s), found {}",
+                        signature.generic_params.len(),
+                        explicit.len()
+                    ),
+                    span,
+                );
+            }
+            for (param, ty) in signature.generic_params.iter().zip(&explicit) {
+                substitution.insert(param.clone(), ty.clone());
+            }
+        } else {
+            let Some(Ty::Fn { params, ret }) = expected else {
+                self.error(
+                    "SAQ1004",
+                    format!(
+                        "generic function `{name}` needs a concrete `fn(...)` type or explicit type arguments"
+                    ),
+                    span,
+                );
+                return TypedExpr::error(span);
+            };
+            if params.len() != signature.params.len() {
+                self.error(
+                    "SAQ1005",
+                    format!(
+                        "generic function `{name}` expects {} parameter(s), but the expected fn type has {}",
+                        signature.params.len(),
+                        params.len()
+                    ),
+                    span,
+                );
+            }
+            for (param_ty, expected_ty) in signature.params.iter().zip(params) {
+                unify_pattern(param_ty, expected_ty, &mut substitution);
+            }
+            unify_pattern(&signature.ret, ret, &mut substitution);
+        }
+        for param in &signature.generic_params {
+            if !substitution.contains_key(param) {
+                self.error(
+                    "SAQ1004",
+                    format!("cannot infer type parameter `{param}` for `{name}`"),
+                    span,
+                );
+            }
+        }
+        for (param, bounds) in &signature.generic_bounds {
+            if let Some(concrete) = substitution.get(param) {
+                self.check_bounds(concrete, bounds, span);
+            }
+        }
+        let type_args: Vec<Ty> = signature
+            .generic_params
+            .iter()
+            .map(|param| substitution.get(param).cloned().unwrap_or(Ty::Error))
+            .collect();
+        if type_args.iter().any(ty_has_type_param) {
+            self.error(
+                "SAQ1004",
+                format!(
+                    "generic function `{name}` needs concrete type arguments; generic function values inside generic functions are not supported yet"
+                ),
+                span,
+            );
+        }
+        let fn_ty = Ty::Fn {
+            params: signature
+                .params
+                .iter()
+                .map(|param| substitute(param, &substitution))
+                .collect(),
+            ret: Box::new(substitute(&signature.ret, &substitution)),
+        };
+        if let Some(expected) = expected {
+            if !compatible(expected, &fn_ty) {
+                self.error(
+                    "SAQ1004",
+                    format!(
+                        "generic function `{name}` has type `{}`, not `{}`",
+                        fn_ty.display(),
+                        expected.display()
+                    ),
+                    span,
+                );
+            }
+        }
+        self.record_effects(&signature.effects, span);
+        TypedExpr::new(
+            TypedExprKind::GenericFunction {
+                module: signature.module,
+                name: name.to_string(),
+                type_args,
+            },
+            fn_ty,
+            span,
+        )
     }
 
     fn check_user_call(
@@ -8585,6 +8725,16 @@ impl DependencyKeys {
                     self.add_expr(arg, checker);
                 }
             }
+            TypedExprKind::GenericFunction {
+                module,
+                name,
+                type_args,
+            } => {
+                self.add_call(checker, module, name);
+                for ty in type_args {
+                    self.add_ty(ty);
+                }
+            }
             TypedExprKind::IndirectCall { callee, args } => {
                 self.add_expr(callee, checker);
                 for arg in args {
@@ -9112,6 +9262,7 @@ fn collect_typed_expr_locals(expr: &TypedExpr, out: &mut BTreeSet<LocalId>) {
         | TypedExprKind::Char(_)
         | TypedExprKind::Str(_)
         | TypedExprKind::Function(_)
+        | TypedExprKind::GenericFunction { .. }
         | TypedExprKind::Break
         | TypedExprKind::Continue
         | TypedExprKind::Error => {}
@@ -9293,6 +9444,7 @@ fn remap_typed_expr(expr: &mut TypedExpr, mapping: &BTreeMap<LocalId, LocalId>) 
         | TypedExprKind::Char(_)
         | TypedExprKind::Str(_)
         | TypedExprKind::Function(_)
+        | TypedExprKind::GenericFunction { .. }
         | TypedExprKind::Break
         | TypedExprKind::Continue
         | TypedExprKind::Error => {}
@@ -9391,6 +9543,7 @@ fn typed_expr_has_return(expr: &TypedExpr) -> bool {
         | TypedExprKind::Str(_)
         | TypedExprKind::Local(_)
         | TypedExprKind::Function(_)
+        | TypedExprKind::GenericFunction { .. }
         | TypedExprKind::Break
         | TypedExprKind::Continue
         | TypedExprKind::Error => false,

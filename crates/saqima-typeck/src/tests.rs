@@ -1061,6 +1061,79 @@ fn rejects_bad_struct_variant_fields() {
 }
 
 #[test]
+fn checks_generic_function_values() {
+    assert_ok(
+        r#"
+        module demo;
+        fn id<T>(value: T) -> T { value }
+        fn apply(f: fn(i32) -> i32, value: i32) -> i32 { f(value) }
+        struct Mapper { f: fn(i32) -> i32 }
+        fn make() -> fn(i32) -> i32 { id }
+        fn main() -> i32 {
+            let f: fn(i32) -> i32 = id;
+            let g: fn(i64) -> i64 = id;
+            let t = id::<u8>;
+            let a = f(41);
+            let b = g(42 as i64);
+            let u = t(7 as u8);
+            let c = apply(id, 42);
+            let mapper = Mapper { f: id };
+            let d = (mapper.f)(42);
+            let h = make();
+            let e = h(42);
+            if a == 41 && b == 42 as i64 && u == 7 as u8
+                && c == 42 && d == 42 && e == 42
+            {
+                0
+            } else {
+                1
+            }
+        }
+        "#,
+    );
+}
+
+#[test]
+fn rejects_bad_generic_function_values() {
+    assert_error(
+        r#"
+        module demo;
+        fn id<T>(value: T) -> T { value }
+        fn main() -> i32 { let f = id; 0 }
+        "#,
+        "SAQ1004",
+    );
+    assert_error(
+        r#"
+        module demo;
+        fn id<T>(value: T) -> T { value }
+        fn main() -> i32 { let f: fn(i32) -> i64 = id; 0 }
+        "#,
+        "SAQ1004",
+    );
+    assert_error(
+        r#"
+        module demo;
+        async fn id<T>(value: T) -> T { value }
+        fn main() -> i32 { let f: fn(i32) -> i32 = id; 0 }
+        "#,
+        "SAQ1014",
+    );
+    assert_error(
+        r#"
+        module demo;
+        fn id<T>(value: T) -> T { value }
+        fn wrap<T>(value: T) -> i32 {
+            let f: fn(T) -> T = id;
+            0
+        }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1004",
+    );
+}
+
+#[test]
 fn checks_function_pointer_values_and_indirect_calls() {
     let program = assert_ok(
         r#"

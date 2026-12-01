@@ -353,6 +353,7 @@ impl<'a> Builder<'a> {
             | TypedExprKind::Char(_)
             | TypedExprKind::Str(_)
             | TypedExprKind::Function(_)
+            | TypedExprKind::GenericFunction { .. }
             | TypedExprKind::Error => {}
             TypedExprKind::Call { args, .. } | TypedExprKind::Builtin { args, .. } => {
                 for arg in args {
