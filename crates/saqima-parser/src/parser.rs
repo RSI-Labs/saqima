@@ -580,6 +580,7 @@ impl Parser {
 
         let mut fields = Vec::new();
         let mut tuple_fields = Vec::new();
+        let mut invariants = Vec::new();
 
         if self.eat(&TokenKind::LParen) {
             if !self.at(&TokenKind::RParen) {
@@ -594,6 +595,16 @@ impl Parser {
             self.expect(&TokenKind::Semicolon)?;
         } else if self.eat(&TokenKind::LBrace) {
             while !self.at(&TokenKind::RBrace) {
+                if self.at_contract_keyword("invariant")
+                    && self.token_at(1).kind == TokenKind::LBrace
+                {
+                    self.bump();
+                    invariants.push(self.parse_block()?);
+                    continue;
+                }
+                if !invariants.is_empty() {
+                    return self.error("fields must be declared before struct invariants");
+                }
                 let _field_attrs = self.parse_attributes()?;
                 let field_vis = self.parse_visibility();
                 let field_name = self.expect_ident()?;
@@ -607,6 +618,12 @@ impl Parser {
                     span: field_span,
                 });
                 if !self.eat(&TokenKind::Comma) {
+                    if self.at(&TokenKind::RBrace)
+                        || (self.at_contract_keyword("invariant")
+                            && self.token_at(1).kind == TokenKind::LBrace)
+                    {
+                        continue;
+                    }
                     break;
                 }
             }
@@ -622,6 +639,7 @@ impl Parser {
             generics,
             fields,
             tuple_fields,
+            invariants,
             attrs,
             span: Span::new(start, end),
         })

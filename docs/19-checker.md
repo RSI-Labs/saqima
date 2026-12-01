@@ -1092,6 +1092,12 @@ executor_shutdown()  explicit shutdown, returns dropped states
 
 - AST, parser and interface extraction: implemented.
 - Name resolution: implemented for module-local names.
+- Struct invariants: named-field structs may declare `invariant { expr }`
+  clauses after their fields. The checker binds `self` to the struct type,
+  requires a single `bool` expression with no statements/locals
+  (`SAQ1028`/`SAQ1038`), and stores the typed invariants on `StructInfo`.
+  Codegen evaluates them after construction and after direct assignments to the
+  struct or its fields. Generic and tuple structs are rejected for now.
 - Contracts: `requires`/`ensures` expressions are checked in the function's
   parameter scope (`ensures` additionally binds `result` to the return type) and
   must be `bool` (`SAQ1038`). The clauses are carried on `TypedFunction`/IR so

@@ -1078,6 +1078,64 @@ fn rejects_bad_struct_variant_fields() {
 }
 
 #[test]
+fn checks_struct_invariants() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        struct Range {
+            start: i32,
+            end: i32,
+            invariant { self.start <= self.end }
+        }
+        fn main() -> i32 {
+            var range = Range { start: 1, end: 2 };
+            range.end = 3;
+            range.end
+        }
+        "#,
+    );
+    assert_eq!(program.structs["Range"].invariants.len(), 1);
+    assert!(program.structs["Range"].invariant_self.is_some());
+}
+
+#[test]
+fn rejects_bad_struct_invariants() {
+    assert_error(
+        r#"
+        module demo;
+        struct Range {
+            start: i32,
+            invariant { self.start + 1 }
+        }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1038",
+    );
+    assert_error(
+        r#"
+        module demo;
+        struct Range {
+            start: i32,
+            invariant { let value = 1; self.start == value }
+        }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1028",
+    );
+    assert_error(
+        r#"
+        module demo;
+        struct Boxed<T> {
+            value: T,
+            invariant { true }
+        }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1028",
+    );
+}
+
+#[test]
 fn checks_higher_ranked_lifetimes() {
     assert_ok(
         r#"

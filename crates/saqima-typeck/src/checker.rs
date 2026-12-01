@@ -536,6 +536,8 @@ impl TypeChecker {
                         lifetime_params: lifetime_names(&definition.generics),
                         generic_params: generics,
                         generic_bounds: generic_bounds(&definition.generics),
+                        invariants: Vec::new(),
+                        invariant_self: None,
                         is_public: definition.vis == Visibility::Public,
                     };
                     if self
@@ -768,6 +770,7 @@ impl TypeChecker {
                     if let Some(info) = self.structs.get_mut(&definition.name.name) {
                         info.fields = fields;
                     }
+                    self.check_struct_invariants(definition);
                 }
                 Item::Enum(definition) => {
                     let generics = self
@@ -6077,6 +6080,8 @@ impl TypeChecker {
                 fields,
                 generic_params: Vec::new(),
                 generic_bounds: BTreeMap::new(),
+                invariants: Vec::new(),
+                invariant_self: None,
                 is_public: false,
             },
         );
@@ -8145,6 +8150,88 @@ impl TypeChecker {
                 }
             }
             Type::Unit(_) | Type::Never(_) | Type::Infer(_) => {}
+        }
+    }
+
+    fn check_struct_invariants(&mut self, definition: &StructDef) {
+        if definition.invariants.is_empty() {
+            return;
+        }
+        if !definition.tuple_fields.is_empty() {
+            self.error(
+                "SAQ1028",
+                "struct invariants require named fields".to_string(),
+                definition.span,
+            );
+            return;
+        }
+        let Some(info) = self.structs.get(&definition.name.name).cloned() else {
+            return;
+        };
+        if !info.generic_params.is_empty() {
+            self.error(
+                "SAQ1028",
+                "struct invariants on generic structs are not supported yet".to_string(),
+                definition.span,
+            );
+            return;
+        }
+        let locals_before = self.locals.len();
+        let scopes_before = self.scopes.len();
+        self.scopes.push(BTreeMap::new());
+        let self_local = self.add_local("self", Ty::Struct(info.name.clone()), false);
+        let mut invariants = Vec::new();
+        for block in &definition.invariants {
+            let checked = self.check_block(block, Some(&Ty::Bool));
+            if !checked.stmts.is_empty() {
+                self.error(
+                    "SAQ1028",
+                    "a struct invariant must be a single expression without statements".to_string(),
+                    block.span,
+                );
+                continue;
+            }
+            let Some(tail) = checked.tail else {
+                self.error(
+                    "SAQ1038",
+                    "a struct invariant must produce a `bool`".to_string(),
+                    block.span,
+                );
+                continue;
+            };
+            let tail = *tail;
+            if !compatible(&tail.ty, &Ty::Bool) {
+                self.error(
+                    "SAQ1038",
+                    format!(
+                        "struct invariant must have type `bool`, found `{}`",
+                        tail.ty.display()
+                    ),
+                    block.span,
+                );
+                continue;
+            }
+            let mut used = BTreeSet::new();
+            collect_typed_expr_locals(&tail, &mut used);
+            used.remove(&self_local);
+            if !used.is_empty() {
+                self.error(
+                    "SAQ1028",
+                    "a struct invariant cannot declare or reference locals other than `self`"
+                        .to_string(),
+                    block.span,
+                );
+                continue;
+            }
+            invariants.push(tail);
+        }
+        self.scopes.truncate(scopes_before);
+        self.locals.truncate(locals_before);
+        if !invariants.is_empty() {
+            if let Some(info) = self.structs.get_mut(&definition.name.name) {
+                info.invariants = invariants;
+                info.invariant_self = Some(self_local);
+            }
         }
     }
 

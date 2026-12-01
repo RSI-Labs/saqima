@@ -30,7 +30,7 @@ pub struct FieldInfo {
     pub index: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StructInfo {
     pub name: String,
     pub fields: Vec<FieldInfo>,
@@ -38,6 +38,10 @@ pub struct StructInfo {
     pub lifetime_params: Vec<String>,
     pub generic_params: Vec<String>,
     pub generic_bounds: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invariants: Vec<TypedExpr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invariant_self: Option<LocalId>,
     pub is_public: bool,
 }
 

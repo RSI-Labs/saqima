@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 856
+total tests: 861
 ```
 
 Coverage includes:
@@ -8440,3 +8440,114 @@ Where-clause bounds are merged for local/imported body checking only when the
 predicate target is a simple generic parameter; predicates on compound types
 are validated but not enforced. Trait method declarations and extern
 declarations do not run the body-oriented lifetime validator.
+
+## 4cu. Struct invariants
+
+Named-field structs can declare invariants after their fields:
+
+```sqi
+struct Range {
+    start: i32,
+    end: i32,
+    invariant { self.start <= self.end }
+}
+```
+
+Frontend:
+
+- `StructDef` gains `invariants: Vec<Block>`; the parser accepts one or more
+  `invariant { ... }` clauses only after all fields.
+- The formatter emits invariants after fields and remains idempotent.
+- Type checking binds `self` to the struct type and checks each clause:
+  - the block must be a single expression without statements (`SAQ1028`);
+  - it must have type `bool` (`SAQ1038`);
+  - it may not declare or reference locals other than `self` (`SAQ1028`);
+  - generic structs and tuple structs report `SAQ1028` for now.
+- Typed invariants and the `self` local id are stored on `StructInfo`; they are
+  implementation detail and are not serialized into `.smi`.
+
+Codegen:
+
+- `StructInit` already builds the value in an alloca; invariant checks run
+  after all fields are stored and before the value is loaded. `self` is mapped
+  to that slot for the invariant expression.
+- Direct assignments are checked after the store:
+  - assignment to a whole struct local;
+  - field assignment, using the containing struct's slot/pointer;
+  - index/deref assignment where the assigned place is a struct.
+- A failed check calls `saq_panic`/`saq_panic_abort` with
+  `invariant failed in <Struct>`, so `catch` can recover.
+- Project codegen merges all modules' `StructInfo` values, so constructing an
+  imported struct in another module still runs the defining module's invariant.
+
+### Evidence
+
+```text
+$ saq build /tmp/invariant1 ...
+build=0
+$ /tmp/invariant1/app
+0
+run=26
+```
+
+The program covers a successful construction, a failing construction caught by
+`catch` (7), a whole-struct assignment whose new value fails construction (8),
+a failing field assignment (9), and a succeeding field assignment (0). The
+return value is `ok.end + failures = 2 + 7 + 8 + 9 = 26`.
+
+```text
+$ saq build /tmp/invariant-import ...
+build=0
+$ /tmp/invariant-import/app
+run=17
+```
+
+`lib::make` and the importing module's `Range { ... }` both run the invariant;
+the failures return 7 and 8 and the good value contributes `end == 2`.
+
+Negative diagnostics:
+
+```text
+$ saq check /tmp/inv-nonbool
+Error[SAQ1038]: struct invariant must have type `bool`, found `i32`
+
+$ saq check /tmp/inv-stmts
+Error[SAQ1028]: a struct invariant must be a single expression without statements
+
+$ saq check /tmp/inv-generic
+Error[SAQ1028]: struct invariants on generic structs are not supported yet
+
+$ saq check /tmp/inv-order
+Error: parse error ... fields must be declared before struct invariants
+```
+
+```text
+$ cargo test -p saqima-typeck --quiet struct_invariants
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet struct_invariants
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-format --quiet struct_invariants
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-driver --test struct_invariants --quiet
+running 1 test
+.
+test result: ok. 1 passed
+```
+
+Limitations: invariants are limited to non-generic named-field structs and a
+single boolean expression with no local declarations. Checks run after
+construction and direct assignments, but not after `&mut` method calls or
+mutations through references (field assignment through `&mut` is itself not
+supported by the checker yet). Invariant expressions are type-checked but not
+effect- or borrow-analyzed, are not part of `.smi`, and cannot be verified at
+compile time. Async construction/assignment uses the same codegen path but is
+not separately covered yet.

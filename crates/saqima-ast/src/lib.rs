@@ -153,6 +153,8 @@ pub struct StructDef {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tuple_fields: Vec<Type>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invariants: Vec<Block>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attrs: Vec<Attribute>,
     pub span: Span,
 }

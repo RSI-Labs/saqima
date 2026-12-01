@@ -457,6 +457,23 @@ and FFI trade-offs; this is an open decision.
   `bool` (`SAQ1038`). Contracts are implementation detail: they are not part of
   `.smi`, and async functions or body-less declarations with clauses are
   `SAQ1028` for now.
+- Named-field structs may declare boolean invariants:
+
+  ```sqi
+  struct Range {
+      start: i32,
+      end: i32,
+      invariant { self.start <= self.end }
+  }
+  ```
+
+  `self` is bound to the struct value. Invariants must be a single expression
+  without statements and must produce `bool` (`SAQ1028`/`SAQ1038`). They are
+  checked after construction, whole-struct assignment, and direct field/index
+  assignment; a failure uses the normal panic path and is catchable with
+  `catch`. Invariants are implementation detail and not part of `.smi`.
+  Generic structs, tuple structs and mutations performed through method calls
+  are not supported yet.
 - `assert` / `debug_assert` are library macros/functions.
 - `unsafe` blocks are explicit (`unsafe { ... }`); the checker requires them
   for calls to `unsafe fn`, FFI/`extern "C"` calls and raw-pointer dereferences.

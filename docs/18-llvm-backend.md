@@ -313,6 +313,10 @@ supported v0 surface.
 - Higher-ranked binders (`for<'a> fn(...)`, `where for<'a> ...`) are erased
   with the rest of the lifetime information; the lowered function-pointer type
   is the same `ptr`.
+- Struct invariants are emitted as runtime boolean checks after the struct
+  fields are stored and after direct assignments; `self` is mapped to the
+  constructed/assigned struct slot and a failed check calls the normal panic
+  handler.
 - `#[ffi(C)] pub extern "C" fn` definitions emit an unmangled C wrapper
   `define <ret> @<name>(...)` that calls the internal mangled symbol; exported
   definitions use only C-safe scalar/pointer types and `main` cannot be

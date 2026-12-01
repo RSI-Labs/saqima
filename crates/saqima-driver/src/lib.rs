@@ -985,6 +985,8 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                         lifetime_params,
                         generic_params,
                         generic_bounds,
+                        invariants: Vec::new(),
+                        invariant_self: None,
                         is_public: true,
                     },
                 );

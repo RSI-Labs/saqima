@@ -4268,6 +4268,80 @@ done:
         Ok(())
     }
 
+    fn emit_struct_invariants(&mut self, name: &str, slot: &str) -> Result<(), CodegenError> {
+        let Some(info) = self.program.structs.get(name).cloned() else {
+            return Ok(());
+        };
+        let Some(self_local) = info.invariant_self else {
+            return Ok(());
+        };
+        if info.invariants.is_empty() {
+            return Ok(());
+        }
+        let previous = self
+            .locals
+            .insert(self_local, (slot.to_string(), Ty::Struct(name.to_string())));
+        let previous_bit = self.sync_drop_bits.remove(&self_local);
+        let mut result = Ok(());
+        for invariant in &info.invariants {
+            let ir = IrExpr::from(invariant);
+            if let Err(error) =
+                self.emit_contract_assertions(std::slice::from_ref(&ir), "invariant", name)
+            {
+                result = Err(error);
+                break;
+            }
+        }
+        match previous {
+            Some(previous) => {
+                self.locals.insert(self_local, previous);
+            }
+            None => {
+                self.locals.remove(&self_local);
+            }
+        }
+        if let Some(bit) = previous_bit {
+            self.sync_drop_bits.insert(self_local, bit);
+        }
+        result
+    }
+
+    fn invariant_place(
+        &mut self,
+        target: &IrExpr,
+        stored_place: &str,
+    ) -> Result<Option<(String, String)>, CodegenError> {
+        match &target.kind {
+            IrExprKind::Local(_) => {
+                let Some(name) = struct_name_of_ty(&target.ty) else {
+                    return Ok(None);
+                };
+                Ok(Some((name, stored_place.to_string())))
+            }
+            IrExprKind::Field { base, .. } => {
+                let Some(name) = struct_name_of_ty(&base.ty) else {
+                    return Ok(None);
+                };
+                let pointer = match &base.ty {
+                    Ty::Struct(_) | Ty::Generic(_, _) => self.gen_place(base)?,
+                    Ty::Ref { .. } | Ty::Ptr { .. } => self.gen_expr(base)?.operand,
+                    _ => return Ok(None),
+                };
+                Ok(Some((name, pointer)))
+            }
+            IrExprKind::Index { .. }
+            | IrExprKind::Unary {
+                op: UnOp::Deref, ..
+            } => {
+                let Some(name) = struct_name_of_ty(&target.ty) else {
+                    return Ok(None);
+                };
+                Ok(Some((name, stored_place.to_string())))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn emit_contract_assertions(
         &mut self,
         exprs: &[IrExpr],
@@ -5441,6 +5515,9 @@ done:
                 if let Some(id) = target_local {
                     self.sync_set_flag(id, true);
                 }
+                if let Some((name, pointer)) = self.invariant_place(target, &place)? {
+                    self.emit_struct_invariants(&name, &pointer)?;
+                }
                 Ok(Value::unit())
             }
             IrExprKind::Field { .. } | IrExprKind::Index { .. } => {
@@ -5524,6 +5601,7 @@ done:
                         value.operand
                     ));
                 }
+                self.emit_struct_invariants(name, &slot)?;
                 let temp = self.new_temp();
                 self.out
                     .push_str(&format!("  {temp} = load {struct_ty}, ptr {slot}\n"));
@@ -12171,6 +12249,14 @@ fn ty_tag(ty: &Ty) -> String {
     }
 }
 
+fn struct_name_of_ty(ty: &Ty) -> Option<String> {
+    match ty {
+        Ty::Struct(name) | Ty::Generic(name, _) => Some(name.clone()),
+        Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => struct_name_of_ty(inner),
+        _ => None,
+    }
+}
+
 fn inner_ty(ty: &Ty) -> &Ty {
     match ty {
         Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => inner,
@@ -14982,6 +15068,44 @@ fn main() -> i32 {
         "#;
         let (code, stdout) = run(source);
         assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn compiles_struct_invariants() {
+        let source = r#"
+            module demo;
+            struct Range {
+                start: i32,
+                end: i32,
+                invariant { self.start <= self.end }
+            }
+            fn make(start: i32, end: i32) -> Range {
+                Range { start: start, end: end }
+            }
+            fn main() -> i32 {
+                let ok = make(1, 2);
+                let bad_construct = catch {
+                    let bad = Range { start: 3, end: 2 };
+                    bad.start
+                } with message { 7 };
+                var range = Range { start: 1, end: 2 };
+                let bad_assign = catch {
+                    range = Range { start: 5, end: 4 };
+                    0
+                } with message { 8 };
+                let bad_field = catch {
+                    range.end = 0;
+                    0
+                } with message { 9 };
+                let good_field = catch {
+                    range.end = 3;
+                    0
+                } with message { 10 };
+                ok.end + bad_construct + bad_assign + bad_field + good_field
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 26, "stdout={stdout}");
     }
 
     #[test]
