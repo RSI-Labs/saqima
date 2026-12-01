@@ -1243,7 +1243,7 @@ fn collect_expr_dependencies(expr: &TypedExpr, module: &str, out: &mut BTreeSet<
         TypedExprKind::DynCoerce { expr, .. }
         | TypedExprKind::Cast { expr }
         | TypedExprKind::Await { expr }
-        | TypedExprKind::Try { expr }
+        | TypedExprKind::Try { expr, .. }
         | TypedExprKind::Unary { expr, .. }
         | TypedExprKind::Field { base: expr, .. } => {
             collect_expr_dependencies(expr, module, out);

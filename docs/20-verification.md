@@ -5825,3 +5825,76 @@ freeing the container during iteration is unchecked; iterators are
 index-based and have no `map`/`filter` adapters; queue storage is not compacted
 during pops.
 
+## 4bs. `?` error-type conversion via `into_error`
+
+`?` now supports differing error types with an explicit inherent hook:
+
+```sqi
+impl ParseError {
+    pub fn into_error(self) -> AppError {
+        AppError { code: self.code, empty: self.empty }
+    }
+}
+
+fn run(value: i32) -> Result<i32, AppError> {
+    let parsed = parse_number(value)?; // ParseError -> AppError
+    Result::Ok(parsed * 2)
+}
+```
+
+Type checking:
+
+- if the inner and enclosing `Result` types are identical, existing propagation
+  is unchanged;
+- otherwise the success types must match exactly and
+  `E1::into_error(self) -> E2` must exist, take the inner error by value and
+  return the enclosing error type; generic converters are rejected;
+- no hook produces `SAQ1017` with the expected signature.
+
+Codegen `gen_try`:
+
+- extracts the inner `Err` payload using `enum_payload_layout`;
+- calls the converter symbol directly;
+- builds the enclosing `Result::Err` (tag + payload) and returns it.
+
+### Evidence
+
+```text
+$ saq build /tmp/errconv --optimization debug ...
+build=0
+$ /tmp/errconv/app
+run=42
+```
+
+The program converts both a payload error (`ParseError { code: 5 }` ->
+`AppError { code: 5 }` -> 5) and an empty error (-> 7), plus a success path (42).
+
+```text
+$ cargo test -p saqima-codegen-llvm --quiet try_converts_error
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-typeck --quiet try_
+running 6 tests
+......
+test result: ok. 6 passed
+
+$ cargo test -p saqima-typeck --quiet
+running 155 tests
+...
+test result: ok. 155 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+running 124 tests
+...
+test result: ok. 124 passed
+```
+
+The negative tests cover a missing hook and a hook returning the wrong type
+(`SAQ1017`).
+
+Limitations: conversion is an explicit inherent `into_error` by value, not a
+blanket `From`/`Into` trait; success types must match exactly; enum-in-enum
+payloads are still unsupported, so the verified example uses struct errors.
+

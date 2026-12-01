@@ -144,6 +144,28 @@ to the language's explicit signatures. Do not attempt full global inference:
 public signatures are explicit, local inference is best-effort, and error
 messages must include the expected type.
 
+### `?` error conversion
+
+If the `?` expression produces `Result<T, E1>` and the enclosing function
+returns `Result<T, E2>` with a different error type, define an explicit
+conversion hook:
+
+```sqi
+impl ParseError {
+    pub fn into_error(self) -> AppError {
+        AppError { code: self.code, empty: self.empty }
+    }
+}
+
+fn run() -> Result<i32, AppError> {
+    let value = parse()?; // ParseError -> AppError
+    Result::Ok(value)
+}
+```
+
+The hook must take `self` by value and return the function's error type. There
+is no blanket `From`/`Into`; the success types must match exactly.
+
 ### Error recovery: `catch`
 
 `catch` installs a local panic boundary and resumes after the expression when
@@ -266,6 +288,9 @@ let value = task.await;
 - `process_cancel(handle, grace_ms)`, `process_kill`, `process_exit_code`,
   `process_termination_signal` and `process_is_running` expose lifecycle and
   exit status.
+- `spawn_process_pty` attaches a child to a raw-mode pseudo-terminal;
+  `Child::signal` sends arbitrary per-child signals, and `wait_timeout` returns
+  the exit code, terminating signal and timeout status.
 - `new_process_vector()`/`ProcessVector::push` build length-prefixed argv or
   environment entries; newlines and spaces are preserved and PATH is inherited
   on environment replacement.

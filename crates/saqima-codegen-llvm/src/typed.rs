@@ -4562,7 +4562,10 @@ entry:
                     self.gen_expr(inner)
                 }
             }
-            IrExprKind::Try { expr: inner } => self.gen_try(inner, &expr.ty),
+            IrExprKind::Try {
+                expr: inner,
+                converter,
+            } => self.gen_try(inner, &expr.ty, converter.as_ref()),
             IrExprKind::Return(value) => {
                 let result = match value {
                     Some(value) => {
@@ -4799,7 +4802,12 @@ entry:
         }
     }
 
-    fn gen_try(&mut self, inner: &IrExpr, result_ty: &Ty) -> Result<Value, CodegenError> {
+    fn gen_try(
+        &mut self,
+        inner: &IrExpr,
+        result_ty: &Ty,
+        converter: Option<&(String, String)>,
+    ) -> Result<Value, CodegenError> {
         let value = self.gen_expr(inner)?;
         let Some((enum_name, enum_args)) = enum_parts(&value.ty) else {
             return Err(CodegenError::Unsupported(
@@ -4846,11 +4854,12 @@ entry:
             .current_ret
             .clone()
             .ok_or_else(|| CodegenError::Unsupported("`?` outside a function".into()))?;
-        if expected_ret != value.ty {
+        if expected_ret != value.ty && converter.is_none() {
             return Err(CodegenError::Unsupported(
                 "`?` return type does not match the function".into(),
             ));
         }
+        let inner_layouts = enum_payload_layout(self.program, &enum_name, &enum_args)?.2;
 
         let enum_ty = self.llvm_ty(&value.ty)?;
         let slot = self.new_temp();
@@ -4914,10 +4923,96 @@ entry:
         self.out.push_str(&format!("  br label %{merge_label}\n"));
 
         self.out.push_str(&format!("{err_label}:\n"));
-        let err_value = self.new_temp();
-        self.out
-            .push_str(&format!("  {err_value} = load {enum_ty}, ptr {slot}\n"));
-        self.out.push_str(&format!("  ret {enum_ty} {err_value}\n"));
+        if let Some((module, name)) = converter {
+            let err_index = variants
+                .iter()
+                .position(|variant| variant.name == "Err")
+                .ok_or_else(|| CodegenError::Unsupported("`?` requires an `Err` variant".into()))?;
+            let inner_err_ty = variants
+                .get(err_index)
+                .and_then(|variant| variant.fields.first())
+                .cloned()
+                .ok_or_else(|| CodegenError::Unsupported("`?` Err payload missing".into()))?;
+            let inner_err_llvm = self.llvm_ty(&inner_err_ty)?;
+            let inner_offset = inner_layouts
+                .get(err_index)
+                .and_then(|layout| layout.first())
+                .map(|(_, offset)| *offset)
+                .unwrap_or(0);
+            let inner_payload_base = self.new_temp();
+            self.out.push_str(&format!(
+                "  {inner_payload_base} = getelementptr inbounds {enum_ty}, ptr {slot}, i32 0, i32 2\n"
+            ));
+            let inner_payload_ptr = self.new_temp();
+            self.out.push_str(&format!(
+                "  {inner_payload_ptr} = getelementptr inbounds i8, ptr {inner_payload_base}, i64 {inner_offset}\n"
+            ));
+            let inner_error = self.new_temp();
+            self.out.push_str(&format!(
+                "  {inner_error} = load {inner_err_llvm}, ptr {inner_payload_ptr}, align 1\n"
+            ));
+
+            let (outer_name, outer_args) = enum_parts(&expected_ret).ok_or_else(|| {
+                CodegenError::Unsupported("`?` converted return type must be an enum".into())
+            })?;
+            let outer_info = self
+                .program
+                .enums
+                .get(&outer_name)
+                .ok_or_else(|| CodegenError::Unsupported("unknown converted enum".into()))?;
+            let outer_variants = if outer_info.generic_params.is_empty() {
+                outer_info.variants.clone()
+            } else {
+                instantiate_enum_variants(outer_info, &outer_args)?
+            };
+            let outer_err_index = outer_variants
+                .iter()
+                .position(|variant| variant.name == "Err")
+                .ok_or_else(|| CodegenError::Unsupported("converted enum needs Err".into()))?;
+            let outer_err_ty = outer_variants
+                .get(outer_err_index)
+                .and_then(|variant| variant.fields.first())
+                .cloned()
+                .ok_or_else(|| CodegenError::Unsupported("converted Err payload missing".into()))?;
+            let outer_err_llvm = self.llvm_ty(&outer_err_ty)?;
+            let converter_symbol = symbol(module, name);
+            let converted = self.new_temp();
+            self.out.push_str(&format!(
+                "  {converted} = call {outer_err_llvm} @{converter_symbol}({inner_err_llvm} {inner_error})\n"
+            ));
+            let outer_enum_ty = self.llvm_ty(&expected_ret)?;
+            let (_, _, outer_layouts) =
+                enum_payload_layout(self.program, &outer_name, &outer_args)?;
+            let outer_offset = outer_layouts
+                .get(outer_err_index)
+                .and_then(|layout| layout.first())
+                .map(|(_, offset)| *offset)
+                .unwrap_or(0);
+            let outer_slot = self.new_temp();
+            self.out
+                .push_str(&format!("  {outer_slot} = alloca {outer_enum_ty}\n"));
+            let outer_tag_ptr = self.new_temp();
+            self.out.push_str(&format!(
+                "  {outer_tag_ptr} = getelementptr inbounds {outer_enum_ty}, ptr {outer_slot}, i32 0, i32 0\n  store i32 {outer_err_index}, ptr {outer_tag_ptr}\n"
+            ));
+            let outer_payload_base = self.new_temp();
+            self.out.push_str(&format!(
+                "  {outer_payload_base} = getelementptr inbounds {outer_enum_ty}, ptr {outer_slot}, i32 0, i32 2\n"
+            ));
+            let outer_payload_ptr = self.new_temp();
+            self.out.push_str(&format!(
+                "  {outer_payload_ptr} = getelementptr inbounds i8, ptr {outer_payload_base}, i64 {outer_offset}\n  store {outer_err_llvm} {converted}, ptr {outer_payload_ptr}, align 1\n"
+            ));
+            let outer_value = self.new_temp();
+            self.out.push_str(&format!(
+                "  {outer_value} = load {outer_enum_ty}, ptr {outer_slot}\n  ret {outer_enum_ty} {outer_value}\n"
+            ));
+        } else {
+            let err_value = self.new_temp();
+            self.out
+                .push_str(&format!("  {err_value} = load {enum_ty}, ptr {slot}\n"));
+            self.out.push_str(&format!("  ret {enum_ty} {err_value}\n"));
+        }
         self.terminated = true;
 
         self.out.push_str(&format!("{merge_label}:\n"));
@@ -9790,7 +9885,7 @@ fn rewrite_expr(expr: &mut IrExpr, resolver: &mut FunctionResolver) -> Result<()
             rewrite_block(handler, resolver)?;
         }
         IrExprKind::Cast { expr } => rewrite_expr(expr, resolver)?,
-        IrExprKind::Await { expr } | IrExprKind::Try { expr } => rewrite_expr(expr, resolver)?,
+        IrExprKind::Await { expr } | IrExprKind::Try { expr, .. } => rewrite_expr(expr, resolver)?,
         IrExprKind::SpawnTask { call, .. } => rewrite_expr(call, resolver)?,
         IrExprKind::CancelTask { task } => rewrite_expr(task, resolver)?,
         IrExprKind::Resume { value } => rewrite_expr(value, resolver)?,
@@ -10237,7 +10332,9 @@ fn collect_expr_types(expr: &IrExpr, queue: &mut Vec<Ty>) {
         }
         IrExprKind::Block(block) => collect_block_types(block, queue),
         IrExprKind::Cast { expr } => collect_expr_types(expr, queue),
-        IrExprKind::Await { expr } | IrExprKind::Try { expr } => collect_expr_types(expr, queue),
+        IrExprKind::Await { expr } | IrExprKind::Try { expr, .. } => {
+            collect_expr_types(expr, queue)
+        }
         IrExprKind::SpawnTask { call, result_ty } => {
             collect_expr_types(call, queue);
             queue.push(result_ty.clone());
@@ -10433,7 +10530,7 @@ fn substitute_expr(expr: &mut IrExpr, substitution: &BTreeMap<String, Ty>) {
             *block = substitute_block(block, substitution);
         }
         IrExprKind::Cast { expr } => substitute_expr(expr, substitution),
-        IrExprKind::Await { expr } | IrExprKind::Try { expr } => {
+        IrExprKind::Await { expr } | IrExprKind::Try { expr, .. } => {
             substitute_expr(expr, substitution)
         }
         IrExprKind::SpawnTask { call, result_ty } => {
@@ -10807,7 +10904,7 @@ fn expr_has_return(expr: &IrExpr) -> bool {
         IrExprKind::Unary { expr, .. }
         | IrExprKind::Cast { expr }
         | IrExprKind::Await { expr }
-        | IrExprKind::Try { expr }
+        | IrExprKind::Try { expr, .. }
         | IrExprKind::DynCoerce { expr, .. } => expr_has_return(expr),
         IrExprKind::Assign { target, value } => expr_has_return(target) || expr_has_return(value),
         IrExprKind::Field { base, .. } => expr_has_return(base),
@@ -10985,7 +11082,7 @@ fn count_async_scopes(block: &IrBlock) -> usize {
 fn count_scopes_expr(expr: &IrExpr) -> usize {
     match &expr.kind {
         IrExprKind::Scope { block } => 1 + count_async_scopes(block),
-        IrExprKind::Await { expr } | IrExprKind::Try { expr } | IrExprKind::Cast { expr } => {
+        IrExprKind::Await { expr } | IrExprKind::Try { expr, .. } | IrExprKind::Cast { expr } => {
             count_scopes_expr(expr)
         }
         _ => 0,
@@ -12370,6 +12467,46 @@ fn main() -> i32 {
             }
             "#);
         assert_eq!(code, 3);
+    }
+
+    #[test]
+    fn try_converts_error_types_through_into_error() {
+        let source = r#"
+            module demo;
+            enum Result<T, E> { Ok(T), Err(E) }
+            struct ParseError { code: i32, empty: bool }
+            struct AppError { code: i32, empty: bool }
+
+            impl ParseError {
+                pub fn into_error(self) -> AppError {
+                    AppError { code: self.code, empty: self.empty }
+                }
+            }
+
+            fn parse_number(value: i32) -> Result<i32, ParseError> {
+                if value < 0 { return Result::Err(ParseError { code: 5, empty: false }); }
+                if value == 0 { return Result::Err(ParseError { code: 0, empty: true }); }
+                Result::Ok(value + 1)
+            }
+
+            fn run(value: i32) -> Result<i32, AppError> {
+                let parsed = parse_number(value)?;
+                Result::Ok(parsed * 2)
+            }
+
+            fn error_code(error: AppError) -> i32 {
+                if error.empty { 7 } else { error.code }
+            }
+
+            fn main() -> i32 {
+                let good = match run(20) { Result::Ok(value) => value, Result::Err(_) => -1 };
+                let empty = match run(0) { Result::Ok(_) => -1, Result::Err(error) => error_code(error) };
+                let bad = match run(-1) { Result::Ok(_) => -1, Result::Err(error) => error_code(error) };
+                if good == 42 && empty == 7 && bad == 5 { 42 } else { 1 }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
     }
 
     #[test]

@@ -297,6 +297,76 @@ fn rejects_catch_early_exit_and_async_context() {
 }
 
 #[test]
+fn checks_try_error_type_conversion() {
+    assert_ok(
+        r#"
+        module demo;
+        enum Result<T, E> { Ok(T), Err(E) }
+        struct InnerError { code: i32 }
+        struct OuterError { code: i32 }
+        impl InnerError {
+            fn into_error(self) -> OuterError {
+                OuterError { code: self.code }
+            }
+        }
+        fn inner() -> Result<i32, InnerError> {
+            Result::Err(InnerError { code: 1 })
+        }
+        fn outer() -> Result<i32, OuterError> {
+            let value = inner()?;
+            Result::Ok(value)
+        }
+        fn main() -> i32 { 0 }
+        "#,
+    );
+}
+
+#[test]
+fn rejects_try_without_an_error_conversion() {
+    assert_error(
+        r#"
+        module demo;
+        enum Result<T, E> { Ok(T), Err(E) }
+        struct InnerError { code: i32 }
+        struct OuterError { code: i32 }
+        fn inner() -> Result<i32, InnerError> {
+            Result::Err(InnerError { code: 1 })
+        }
+        fn outer() -> Result<i32, OuterError> {
+            let value = inner()?;
+            Result::Ok(value)
+        }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1017",
+    );
+}
+
+#[test]
+fn rejects_try_with_a_wrong_error_conversion() {
+    assert_error(
+        r#"
+        module demo;
+        enum Result<T, E> { Ok(T), Err(E) }
+        struct InnerError { code: i32 }
+        struct OuterError { code: i32 }
+        impl InnerError {
+            fn into_error(self) -> i32 { self.code }
+        }
+        fn inner() -> Result<i32, InnerError> {
+            Result::Err(InnerError { code: 1 })
+        }
+        fn outer() -> Result<i32, OuterError> {
+            let value = inner()?;
+            Result::Ok(value)
+        }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1017",
+    );
+}
+
+#[test]
 fn checks_generic_function_inference() {
     let program = assert_ok(
         r#"

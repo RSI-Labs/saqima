@@ -619,6 +619,8 @@ pub enum TypedExprKind {
     },
     Try {
         expr: Box<TypedExpr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        converter: Option<(String, String)>,
     },
     Return(Option<Box<TypedExpr>>),
     Break,
@@ -755,7 +757,7 @@ fn shift_expr(expr: &mut TypedExpr, delta: isize) {
         | TypedExprKind::Await { expr }
         | TypedExprKind::CancelTask { task: expr }
         | TypedExprKind::Resume { value: expr }
-        | TypedExprKind::Try { expr }
+        | TypedExprKind::Try { expr, .. }
         | TypedExprKind::Unary { expr, .. }
         | TypedExprKind::Field { base: expr, .. } => shift_expr(expr, delta),
         TypedExprKind::Catch { body, handler, .. } => {

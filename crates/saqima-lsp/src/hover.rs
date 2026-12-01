@@ -336,7 +336,7 @@ fn visit_expr(
         | TypedExprKind::Await { expr }
         | TypedExprKind::CancelTask { task: expr }
         | TypedExprKind::Resume { value: expr }
-        | TypedExprKind::Try { expr } => visit_expr(expr, offset, program, best),
+        | TypedExprKind::Try { expr, .. } => visit_expr(expr, offset, program, best),
         TypedExprKind::SpawnTask { call, .. } => visit_expr(call, offset, program, best),
         TypedExprKind::Binary { lhs, rhs, .. } => {
             visit_expr(lhs, offset, program, best);

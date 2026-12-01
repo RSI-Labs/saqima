@@ -459,7 +459,7 @@ impl<'a> Builder<'a> {
             TypedExprKind::Cast { expr } | TypedExprKind::Await { expr } => {
                 self.emit_value(expr);
             }
-            TypedExprKind::Try { expr } => self.emit_value(expr),
+            TypedExprKind::Try { expr, .. } => self.emit_value(expr),
             TypedExprKind::Return(value) => self.emit_return(value.as_deref(), expr.span),
             TypedExprKind::Break => self.emit_jump(true, expr.span),
             TypedExprKind::Continue => self.emit_jump(false, expr.span),

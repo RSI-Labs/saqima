@@ -3118,6 +3118,8 @@ impl TypeChecker {
             }
             Expr::Try { expr, span } => {
                 let inner = self.check_expr(expr, None);
+                let ret = self.current_ret();
+                let mut converter = None;
                 let ty = match &inner.ty {
                     Ty::Enum(name) | Ty::Generic(name, _) => {
                         let info = self.enums.get(name).cloned();
@@ -3147,32 +3149,115 @@ impl TypeChecker {
                             .as_ref()
                             .and_then(|info| info.variant("None"))
                             .is_some();
-                        let value = if let (Some(ok), Some(_)) = (ok, err) {
-                            Some(ok)
+                        let (inner_ok, inner_err) = if let (Some(ok), Some(err)) = (ok, err) {
+                            (Some(ok), Some(err))
                         } else if none {
-                            some
+                            (some, None)
                         } else {
-                            None
+                            (None, None)
                         };
-                        match value {
-                            Some(ok) => {
-                                let ret = self.current_ret();
-                                if ret != inner.ty {
+                        let Some(inner_ok) = inner_ok else {
+                            self.error(
+                                "SAQ1017",
+                                "`?` requires an enum with `Ok`/`Err` or `Some`/`None` variants",
+                                *span,
+                            );
+                            return TypedExpr::error(*span);
+                        };
+                        if ret == inner.ty {
+                            inner_ok
+                        } else {
+                            let ret_info = match &ret {
+                                Ty::Enum(ret_name) | Ty::Generic(ret_name, _) => {
+                                    self.enums.get(ret_name).cloned()
+                                }
+                                _ => None,
+                            };
+                            let ret_substitution: BTreeMap<String, Ty> = match &ret {
+                                Ty::Generic(_, args) => ret_info
+                                    .as_ref()
+                                    .map(|info| {
+                                        info.generic_params
+                                            .iter()
+                                            .cloned()
+                                            .zip(args.iter().cloned())
+                                            .collect()
+                                    })
+                                    .unwrap_or_default(),
+                                _ => BTreeMap::new(),
+                            };
+                            let ret_field = |variant: &str| {
+                                ret_info
+                                    .as_ref()
+                                    .and_then(|info| info.variant(variant))
+                                    .and_then(|variant| variant.fields.first())
+                                    .map(|ty| substitute(ty, &ret_substitution))
+                            };
+                            let ret_ok = ret_field("Ok");
+                            let ret_err = ret_field("Err");
+                            if let (Some(ret_ok), Some(inner_err), Some(ret_err)) =
+                                (ret_ok, inner_err, ret_err)
+                            {
+                                if !compatible(&ret_ok, &inner_ok) {
                                     self.error(
                                         "SAQ1017",
                                         format!(
-                                            "`?` in a function returning `{}` needs a matching return type",
-                                            ret.display()
+                                            "`?` success type `{}` does not match return type `{}`",
+                                            inner_ok.display(),
+                                            ret_ok.display()
                                         ),
                                         *span,
                                     );
                                 }
-                                ok
-                            }
-                            None => {
+                                if ret_err == inner_err {
+                                    inner_ok
+                                } else if let Some((_, signature)) =
+                                    self.lookup_method(&inner_err, "into_error")
+                                {
+                                    let receiver = signature.params.first();
+                                    if !signature.generic_params.is_empty()
+                                        || !receiver.is_some_and(|receiver| {
+                                            compatible(receiver, &inner_err)
+                                        })
+                                        || !compatible(&signature.ret, &ret_err)
+                                    {
+                                        self.error(
+                                            "SAQ1017",
+                                            format!(
+                                                "`into_error` on `{}` must take `self` and return `{}`",
+                                                inner_err.display(),
+                                                ret_err.display()
+                                            ),
+                                            *span,
+                                        );
+                                    } else {
+                                        converter = Some((
+                                            signature.module.clone(),
+                                            signature.name.clone(),
+                                        ));
+                                    }
+                                    inner_ok
+                                } else {
+                                    self.error(
+                                        "SAQ1017",
+                                        format!(
+                                            "`?` cannot convert error `{}` to `{}`; define `{}.into_error(self) -> {}`",
+                                            inner_err.display(),
+                                            ret_err.display(),
+                                            inner_err.display(),
+                                            ret_err.display()
+                                        ),
+                                        *span,
+                                    );
+                                    Ty::Error
+                                }
+                            } else {
                                 self.error(
                                     "SAQ1017",
-                                    "`?` requires an enum with `Ok`/`Err` or `Some`/`None` variants",
+                                    format!(
+                                        "`?` in a function returning `{}` needs a matching Result return type",
+                                        ret.display()
+                                    ),
                                     *span,
                                 );
                                 Ty::Error
@@ -3195,6 +3280,7 @@ impl TypeChecker {
                 TypedExpr::new(
                     TypedExprKind::Try {
                         expr: Box::new(inner),
+                        converter,
                     },
                     ty,
                     *span,
@@ -6729,7 +6815,7 @@ impl DependencyKeys {
             TypedExprKind::Unary { expr, .. }
             | TypedExprKind::Cast { expr }
             | TypedExprKind::Await { expr }
-            | TypedExprKind::Try { expr } => self.add_expr(expr, checker),
+            | TypedExprKind::Try { expr, .. } => self.add_expr(expr, checker),
             TypedExprKind::Assign { target, value } => {
                 self.add_expr(target, checker);
                 self.add_expr(value, checker);
@@ -6969,7 +7055,7 @@ fn typed_expr_has_return(expr: &TypedExpr) -> bool {
         TypedExprKind::Unary { expr, .. }
         | TypedExprKind::Cast { expr }
         | TypedExprKind::Await { expr }
-        | TypedExprKind::Try { expr }
+        | TypedExprKind::Try { expr, .. }
         | TypedExprKind::DynCoerce { expr, .. }
         | TypedExprKind::SpawnTask { call: expr, .. }
         | TypedExprKind::CancelTask { task: expr }
@@ -7083,7 +7169,7 @@ fn strip_receiver(mut ty: &Ty) -> &Ty {
 
 fn struct_name_of(ty: &Ty) -> Option<String> {
     match ty {
-        Ty::Struct(name) | Ty::Generic(name, _) => Some(name.clone()),
+        Ty::Struct(name) | Ty::Enum(name) | Ty::Generic(name, _) => Some(name.clone()),
         Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => struct_name_of(inner),
         _ => None,
     }

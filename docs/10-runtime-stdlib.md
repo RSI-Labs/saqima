@@ -112,6 +112,14 @@ EffectContext
 - Cancellation sends SIGTERM, waits up to a grace period, then SIGKILL; exit
   status distinguishes normal exit (`exit_code`) from signal termination
   (`termination_signal`, status `128 + signal`).
+- `spawn_process_pty` / `spawn_process_pty_argv` open a pseudo-terminal master,
+  attach its slave as the child's controlling terminal and configure raw termios
+  (no echo or canonical processing). Stdout and stderr share the terminal.
+  Window-size and job-control APIs are not exposed yet.
+- `Child::signal(sig)` sends an arbitrary per-child POSIX signal;
+  `wait_timeout(ms)` returns a `ProcessStatus` with the exit code, terminating
+  signal and timeout/normal-exit flags; `signal_and_wait(sig, ms)` combines
+  them. Child exit is polled cooperatively; there is no pidfd reactor yet.
 - Process builtins and `std.process` wrappers require `!{Process}`. The checker
   emits `SAQ1035` when a builtin is used without the declaration and propagates
   the effect through wrapper calls; private functions are checked too.
@@ -361,9 +369,11 @@ file/TCP line reads keep the four most recent payloads stable; older payloads
 are overwritten. Generic containers beyond the i32 specializations remain
 planned.
 
-Limitations: `?` requires the same `Result`/`Option` return type (there is no
-error-type conversion). `unwrap_or`/`unwrap`/`ok`/`err` consume `self`; only
-the predicates borrow. Reference matching copies the scrutinee, so it is only
+`?` propagates `Err`/`None` when the enclosing function returns the same type;
+when the error type differs, it calls an explicit
+`E1::into_error(self) -> E2` inherent method. There is no blanket
+`From`/`Into`. `unwrap_or`/`unwrap`/`ok`/`err` consume `self`; only the
+predicates borrow. Reference matching copies the scrutinee, so it is only
 appropriate for copy-like payloads. Generic containers and iterators remain
 planned.
 
@@ -395,10 +405,11 @@ values across the executor.
 
 `await` is also lowered inside `if`/`match` branches and `for` loops over arrays,
 `Vec<T>` and numeric ranges. Branch result slots and loop array/vector/range/
-index state are persisted in task state. Limitations: there is no general
-`Iterator` protocol, so user-defined/streaming async iterables are not
-supported; built-in iteration covers arrays, `collections::Vec<T>` and i32/i64
-ranges (`a..b`, `a..=b`).
+index state are persisted in task state. The `collections::Iterator` trait is
+available for manual `.next()` iteration, but `for` does not yet consume
+arbitrary `Iterator` implementors, and streaming async iterables are not
+supported; built-in `for` iteration covers arrays, `collections::Vec<T>` and
+i32/i64 ranges (`a..b`, `a..=b`).
 `Send` for user-defined negative impls is not implemented. Process scopes are
 thread-local: a child spawned inside a task that migrates to another worker
 thread is not attached to the lexical process scope.

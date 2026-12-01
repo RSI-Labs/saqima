@@ -221,6 +221,7 @@ pub enum IrExprKind {
     },
     Try {
         expr: Box<IrExpr>,
+        converter: Option<(String, String)>,
     },
     Return(Option<Box<IrExpr>>),
     Break,
@@ -541,8 +542,9 @@ impl From<&TypedExprKind> for IrExprKind {
             TypedExprKind::Resume { value } => IrExprKind::Resume {
                 value: Box::new(IrExpr::from(value.as_ref())),
             },
-            TypedExprKind::Try { expr } => IrExprKind::Try {
+            TypedExprKind::Try { expr, converter } => IrExprKind::Try {
                 expr: Box::new(IrExpr::from(expr.as_ref())),
+                converter: converter.clone(),
             },
             TypedExprKind::Return(value) => IrExprKind::Return(
                 value
