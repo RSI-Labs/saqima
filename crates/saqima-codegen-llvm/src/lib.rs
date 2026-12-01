@@ -16,6 +16,8 @@ use saqima_common::hash_bytes;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod c_header;
+pub use c_header::emit_c_header;
 pub mod typed;
 pub use typed::{
     compile_ir_text_to_executable, compile_ir_text_to_object, compile_ir_to_object,

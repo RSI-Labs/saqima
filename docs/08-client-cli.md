@@ -110,6 +110,7 @@ saq interface <path> [--artifact <file>] [--binary]
 saq interface-check <artifact.smi> <source> [--json] [--require-signature]
 saq abi <path> [--check] [--manifest-output <file>]
 saq abi-check <manifest.json> [--available-dependency NAME]... [--json]
+saq header <path> [--output <file>]
 saq hash <path>
 saq fmt <path> [--check|--write]
 saq lint <path> [--json] [--deny] [--allow RULE]
@@ -292,6 +293,7 @@ saq test examples/tests.sqi --filter arithmetic --list
 saq doc examples/doc.sqi --output /tmp/saqima-doc.json
 saq doc examples/doc.sqi --html --output /tmp/saqima-doc.html
 saq doc examples/doc.sqi --hash
+saq header examples/ffi.sqi --output /tmp/ffi.h
 saq dbg examples/hello.sqi --batch --break saq_example_hello_add --run
 saq build examples/project --optimization release --thin-lto
 saq lto-index examples/project --optimization release \

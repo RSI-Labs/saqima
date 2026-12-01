@@ -429,7 +429,28 @@ arguments may use the same C-safe types; codegen promotes `i8`/`i16` to `i32`,
 with the explicit varargs function type (for example `call i32 (ptr, ...)
 @printf(...)`). Other varargs are passed according to their Saqima type.
 
-Not implemented yet: C header generation/parsing, custom `--link` libraries,
+## C headers
+
+`saq header <file-or-project> [--output <file>]` type-checks the module/project
+and emits a C header containing:
+
+- prototypes for `#[ffi(C)] pub extern "C" fn` exported definitions, using the
+  unmangled C symbol names;
+- prototypes for `extern "C"`/`#[ffi(C)]` declarations, including variadic
+  `...` declarations;
+- `typedef`s for callback/function-pointer signatures, deduplicated by
+  signature;
+- `#include <stdint.h>`/`<stddef.h>`, an include guard derived from the module
+  name, and an `extern "C"`/`#endif` guard for C++.
+
+C-safe scalars map to fixed-width integer types, floats to `float`/`double`,
+`String`/`str` to `const char *`, references/pointers to `const void *`/`void *`,
+and callbacks to generated `saq_callback_N` typedefs. Function parameters are
+named `arg0`, `arg1`, ... in the generated header; callers use the C ABI
+directly. The header is implementation-facing: callback provenance, ownership
+and panic behavior still follow the limitations described above.
+
+Not implemented yet: C header parsing/import, custom `--link` libraries,
 ownership/safety contracts for exported definitions, public variadic `.smi`
 declarations and a stable plugin ABI.
 

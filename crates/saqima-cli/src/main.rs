@@ -17,7 +17,8 @@ use saqima_client::{
     LocalCache, PackagePrepareOptions,
 };
 use saqima_codegen_llvm::{
-    compile_ir_text_to_executable, CodegenBackend, CodegenOptions, OptLevel, StubBackend,
+    compile_ir_text_to_executable, emit_c_header, CodegenBackend, CodegenOptions, OptLevel,
+    StubBackend,
 };
 use saqima_common::{
     hash_bytes, hash_canonical_json, ActionPriority, ActionRequirements, ContentHash,
@@ -327,6 +328,13 @@ enum Command {
         /// Reject unsigned interface artifacts.
         #[arg(long)]
         require_signature: bool,
+    },
+    /// Generate a C header for `#[ffi(C)]` exports and extern declarations.
+    Header {
+        path: PathBuf,
+        /// Write the header to a file instead of stdout.
+        #[arg(long)]
+        output: Option<PathBuf>,
     },
     /// Print the stable ABI descriptor and optionally check compatibility.
     Abi {
@@ -1173,6 +1181,7 @@ async fn main() -> Result<()> {
             json,
             require_signature,
         } => run_interface_check(&artifact, &source, json, require_signature),
+        Command::Header { path, output } => run_header(&path, output.as_deref()),
         Command::Abi {
             path,
             check,
@@ -2771,6 +2780,60 @@ fn run_interface(
                 .with_context(|| format!("writing {}", path.display()))?;
             println!("interface artifact: {}", path.display());
         }
+    }
+    Ok(())
+}
+
+fn run_header(path: &std::path::Path, output: Option<&std::path::Path>) -> Result<()> {
+    let header = if path.is_dir() {
+        let project = Project::load(path)?;
+        let check = project.check();
+        if !check.is_ok() {
+            for diagnostic in check.diagnostics.iter().filter(|item| item.is_error()) {
+                eprintln!(
+                    "{:?}[{}]: {}",
+                    diagnostic.severity, diagnostic.code, diagnostic.message
+                );
+            }
+            anyhow::bail!("C header generation failed: source has errors");
+        }
+        let programs = check
+            .modules
+            .iter()
+            .filter_map(|module| module.program.as_ref())
+            .collect::<Vec<_>>();
+        emit_c_header(&programs).map_err(|error| anyhow::anyhow!(error))?
+    } else {
+        let compiler = Compiler::new();
+        let check = compiler.check_path(path)?;
+        if !check.is_ok() {
+            for diagnostic in check.diagnostics.iter().filter(|item| item.is_error()) {
+                eprintln!(
+                    "{:?}[{}]: {}",
+                    diagnostic.severity, diagnostic.code, diagnostic.message
+                );
+            }
+            anyhow::bail!("C header generation failed: source has errors");
+        }
+        let typed = check
+            .typed
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("source did not produce a typed program"))?;
+        emit_c_header(&[typed]).map_err(|error| anyhow::anyhow!(error))?
+    };
+    match output {
+        Some(output) => {
+            if let Some(parent) = output.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)
+                        .with_context(|| format!("creating {}", parent.display()))?;
+                }
+            }
+            std::fs::write(output, &header)
+                .with_context(|| format!("writing {}", output.display()))?;
+            println!("header: {}", output.display());
+        }
+        None => print!("{header}"),
     }
     Ok(())
 }
