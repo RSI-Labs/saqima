@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 775
+total tests: 779
 ```
 
 Coverage includes:
@@ -6265,5 +6265,88 @@ test result: ok. 132 passed
 
 Limitations: closures and generic/async function values are not supported;
 pipelines hold at most four stages (extra stages are ignored) and map preserves
-the element type; iterator handles still do not carry borrow lifetimes.
+the element type; iterator handles still do not carry borrow lifetimes.\n\n## 4bz. Struct-variant enums and generic unit-variant inference
+
+Enums now support all three draft variant forms at construction and pattern
+level:
+
+```text
+enum Shape {
+    Circle { radius: i32 },
+    Rect { width: i32, height: i32 },
+    Empty,
+}
+
+let shape = Shape::Circle { radius: 2 };
+match shape {
+    Shape::Circle { radius } => ...,
+    Shape::Rect { width, height } => ...,
+    Shape::Empty => ...,
+}
+```
+
+Compiler changes:
+
+- `VariantInfo` gains `field_names` (serde default). The checker records names
+  for struct variants; the interface already encoded `"field: Type"` strings,
+  so the driver parses names back when importing `.smi` files and the binary
+  codec is unchanged.
+- `check_struct_init` detects `Enum::Variant { ... }` with a two-segment path
+  and builds `EnumInit` with fields reordered into declaration order; it infers
+  generic arguments from field types and reports `SAQ1007` (unknown/duplicate
+  field), `SAQ1008` (missing field) and `SAQ1004` (type mismatch).
+- `check_pattern` maps `Enum::Variant { name: pattern, .. }` to
+  `TypedPattern::EnumVariant` in declaration order, filling omitted fields with
+  wildcards; codegen's existing positional payload binder is reused.
+- `check_user_call` now propagates a fully concrete parameter type as the
+  expected type for arguments. This lets `take(Wrapper::Empty)` infer
+  `Wrapper<i32>` while generic parameters (`fn f<T>(T)`) still infer from the
+  argument.
+
+Enum payload layout is unchanged (declaration order, existing alignment rules),
+so no new backend paths were needed.
+
+### Evidence
+
+```text
+$ saq build /tmp/structvariant ...       run=42   # non-generic struct variants
+$ saq build /tmp/svgeneric ...          run=42   # generic struct variant + `..`
+$ saq build /tmp/svproject ...          run=42   # cross-module via .smi
+```
+
+The cross-module program constructs `Shape::Circle`/`Shape::Rect` in the app,
+calls a library `area(Shape)` that matches them, and matches in the app too.
+
+```text
+$ cargo test -p saqima-codegen-llvm --quiet compiles_struct_variant_enums
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-typeck --quiet struct_variant
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-driver --test struct_variants --quiet
+running 1 test
+.
+test result: ok. 1 passed   # including a cached second build
+
+$ cargo test -p saqima-typeck --quiet
+running 161 tests
+...
+test result: ok. 161 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+running 133 tests
+...
+test result: ok. 133 passed
+```
+
+Limitations: struct-variant patterns support only binding and wildcard
+subpatterns (nested payload patterns are still rejected); duplicate field
+checks apply to construction, while patterns with missing fields become
+wildcards; direct recursive enum payloads and 128-bit enum payloads remain
+unsupported.
 

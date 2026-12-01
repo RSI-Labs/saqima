@@ -1004,9 +1004,20 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                                 parse_interface_type(ty, &generic_params, &known)
                             })
                             .collect::<Result<Vec<_>, String>>()?;
+                        let field_names = variant
+                            .fields
+                            .iter()
+                            .map(|field| {
+                                field
+                                    .split_once(": ")
+                                    .map(|(name, _)| name.to_string())
+                                    .unwrap_or_default()
+                            })
+                            .collect();
                         Ok(VariantInfo {
                             name: variant.name.clone(),
                             fields,
+                            field_names,
                         })
                     })
                     .collect::<Result<Vec<_>, String>>()?;

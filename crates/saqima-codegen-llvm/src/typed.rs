@@ -10734,6 +10734,7 @@ fn instantiate_enum_variants(
                 .iter()
                 .map(|ty| substitute_ty(ty, &substitution))
                 .collect(),
+            field_names: variant.field_names.clone(),
         })
         .collect())
 }
@@ -13057,6 +13058,49 @@ fn main() -> i32 {
                 match outer {
                     Outer::Wrap(value) => inner_value(value),
                     Outer::Empty => 1,
+                }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn compiles_struct_variant_enums() {
+        let source = r#"
+            module demo;
+            enum Shape {
+                Circle { radius: i32 },
+                Rect { width: i32, height: i32 },
+                Empty,
+            }
+            enum Wrapper<T> {
+                Value { inner: T, tag: i32 },
+                Empty,
+            }
+            fn area(shape: Shape) -> i32 {
+                match shape {
+                    Shape::Circle { radius } => radius * radius * 3,
+                    Shape::Rect { width, height } => width * height,
+                    Shape::Empty => 0,
+                }
+            }
+            fn unwrap(wrapper: Wrapper<i32>) -> i32 {
+                match wrapper {
+                    Wrapper::Value { inner, .. } => inner,
+                    Wrapper::Empty => -1,
+                }
+            }
+            fn main() -> i32 {
+                let circle = area(Shape::Circle { radius: 2 });
+                let rect = area(Shape::Rect { width: 6, height: 7 });
+                let empty = area(Shape::Empty);
+                let value = unwrap(Wrapper::Value { inner: 40, tag: 2 });
+                let none = unwrap(Wrapper::Empty);
+                if circle == 12 && rect == 42 && empty == 0 && value == 40 && none == -1 {
+                    42
+                } else {
+                    1
                 }
             }
         "#;

@@ -419,6 +419,95 @@ fn rejects_try_with_a_wrong_error_conversion() {
 }
 
 #[test]
+fn checks_struct_variant_enums() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        enum Shape {
+            Circle { radius: i32 },
+            Rect { width: i32, height: i32 },
+            Empty,
+        }
+        enum Wrapper<T> {
+            Value { inner: T, tag: i32 },
+            Empty,
+        }
+        fn area(shape: Shape) -> i32 {
+            match shape {
+                Shape::Circle { radius } => radius,
+                Shape::Rect { width, .. } => width,
+                Shape::Empty => 0,
+            }
+        }
+        fn unwrap(wrapper: Wrapper<i32>) -> i32 {
+            match wrapper {
+                Wrapper::Value { inner, .. } => inner,
+                Wrapper::Empty => -1,
+            }
+        }
+        fn main() -> i32 {
+            let a = area(Shape::Rect { width: 42, height: 1 });
+            let b = unwrap(Wrapper::Value { inner: 42, tag: 0 });
+            let c = unwrap(Wrapper::Empty);
+            if a == 42 && b == 42 && c == -1 { 0 } else { 1 }
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}
+
+#[test]
+fn rejects_bad_struct_variant_fields() {
+    assert_error(
+        r#"
+        module demo;
+        enum Shape { Circle { radius: i32 }, Empty }
+        fn main() -> i32 {
+            let shape = Shape::Circle { diameter: 2 };
+            0
+        }
+        "#,
+        "SAQ1007",
+    );
+    assert_error(
+        r#"
+        module demo;
+        enum Shape { Circle { radius: i32 }, Empty }
+        fn main() -> i32 {
+            let shape = Shape::Circle { };
+            0
+        }
+        "#,
+        "SAQ1008",
+    );
+    assert_error(
+        r#"
+        module demo;
+        enum Shape { Circle { radius: i32 }, Empty }
+        fn main() -> i32 {
+            let shape = Shape::Circle { radius: "two" };
+            0
+        }
+        "#,
+        "SAQ1004",
+    );
+    assert_error(
+        r#"
+        module demo;
+        enum Shape { Circle { radius: i32 }, Empty }
+        fn main() -> i32 {
+            let shape = Shape::Circle { radius: 2 };
+            match shape {
+                Shape::Circle { diameter } => diameter,
+                Shape::Empty => 0,
+            }
+        }
+        "#,
+        "SAQ1007",
+    );
+}
+
+#[test]
 fn checks_function_pointer_values_and_indirect_calls() {
     let program = assert_ok(
         r#"

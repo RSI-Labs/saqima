@@ -746,20 +746,27 @@ impl TypeChecker {
                             );
                             continue;
                         }
-                        let fields = match &variant.fields {
-                            VariantFields::Unit => Vec::new(),
-                            VariantFields::Tuple(types) => types
-                                .iter()
-                                .map(|ty| self.resolve_type(ty, &generics))
-                                .collect(),
-                            VariantFields::Struct(fields) => fields
-                                .iter()
-                                .map(|field| self.resolve_type(&field.ty, &generics))
-                                .collect(),
+                        let (fields, field_names) = match &variant.fields {
+                            VariantFields::Unit => (Vec::new(), Vec::new()),
+                            VariantFields::Tuple(types) => (
+                                types
+                                    .iter()
+                                    .map(|ty| self.resolve_type(ty, &generics))
+                                    .collect(),
+                                Vec::new(),
+                            ),
+                            VariantFields::Struct(fields) => (
+                                fields
+                                    .iter()
+                                    .map(|field| self.resolve_type(&field.ty, &generics))
+                                    .collect(),
+                                fields.iter().map(|field| field.name.name.clone()).collect(),
+                            ),
                         };
                         variants.push(VariantInfo {
                             name: variant.name.name.clone(),
                             fields,
+                            field_names,
                         });
                     }
                     if let Some(info) = self.enums.get_mut(&definition.name.name) {
@@ -4781,9 +4788,21 @@ impl TypeChecker {
         }
 
         // Check arguments without expectations first, then infer generic
-        // parameters from the actual argument types.
-        let checked_args: Vec<TypedExpr> =
-            args.iter().map(|arg| self.check_expr(arg, None)).collect();
+        // parameters from the actual argument types. A fully concrete
+        // parameter type is still propagated so enum unit variants and
+        // integer/float literals can use it.
+        let checked_args: Vec<TypedExpr> = args
+            .iter()
+            .enumerate()
+            .map(|(index, arg)| {
+                let expected = signature
+                    .params
+                    .get(index)
+                    .map(|param| substitute(param, &substitution))
+                    .filter(|ty| !ty_has_type_param(ty));
+                self.check_expr(arg, expected.as_ref())
+            })
+            .collect();
 
         if explicit_args.is_empty() {
             for (param_ty, arg) in signature.params.iter().zip(&checked_args) {
@@ -6208,6 +6227,176 @@ impl TypeChecker {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn check_struct_variant_init(
+        &mut self,
+        info: &EnumInfo,
+        variant: &VariantInfo,
+        path: &Path,
+        fields: &[FieldInit],
+        span: Span,
+        expected: Option<&Ty>,
+    ) -> TypedExpr {
+        let enum_name = info.name.clone();
+        let variant_name = variant.name.clone();
+        let generics = self.current_generics();
+        let explicit: Vec<Ty> = path
+            .args
+            .iter()
+            .map(|arg| self.resolve_type(arg, &generics))
+            .collect();
+        let mut type_args = explicit;
+        if type_args.is_empty() {
+            if let Some(Ty::Generic(expected_name, expected_args)) = expected {
+                if expected_name == &enum_name && expected_args.len() == info.generic_params.len() {
+                    type_args = expected_args.clone();
+                }
+            }
+        }
+        if !info.generic_params.is_empty()
+            && !type_args.is_empty()
+            && type_args.len() != info.generic_params.len()
+        {
+            self.error(
+                "SAQ1004",
+                format!(
+                    "enum `{enum_name}` expects {} type argument(s), found {}",
+                    info.generic_params.len(),
+                    type_args.len()
+                ),
+                span,
+            );
+            type_args.truncate(info.generic_params.len());
+            while type_args.len() < info.generic_params.len() {
+                type_args.push(Ty::Error);
+            }
+        }
+        let infer = !info.generic_params.is_empty() && type_args.is_empty();
+        let mut substitution: BTreeMap<String, Ty> = info
+            .generic_params
+            .iter()
+            .cloned()
+            .zip(type_args.iter().cloned())
+            .collect();
+
+        let mut provided: Vec<(String, TypedExpr)> = Vec::new();
+        let mut seen = HashSet::new();
+        for field in fields {
+            let field_name = field.name.name.clone();
+            if !seen.insert(field_name.clone()) {
+                self.error(
+                    "SAQ1007",
+                    format!("field `{field_name}` initialized twice"),
+                    field.span,
+                );
+            }
+            let Some(index) = variant
+                .field_names
+                .iter()
+                .position(|name| name == &field_name)
+            else {
+                self.error(
+                    "SAQ1007",
+                    format!(
+                        "enum variant `{enum_name}::{variant_name}` has no field `{field_name}`"
+                    ),
+                    field.span,
+                );
+                continue;
+            };
+            let pattern_ty = variant.fields.get(index).cloned().unwrap_or(Ty::Error);
+            let field_ty = substitute(&pattern_ty, &substitution);
+            let value = if infer {
+                let value = self.check_expr(&field.value, None);
+                unify_pattern(&pattern_ty, &value.ty, &mut substitution);
+                value
+            } else {
+                let value = self.check_expr(&field.value, Some(&field_ty));
+                self.coerce_to(value, &field_ty)
+            };
+            provided.push((field_name, value));
+        }
+
+        if infer {
+            for param in &info.generic_params {
+                match substitution.get(param) {
+                    Some(ty) => type_args.push(ty.clone()),
+                    None => {
+                        self.error(
+                            "SAQ1004",
+                            format!("cannot infer type parameter `{param}` for `{enum_name}`"),
+                            span,
+                        );
+                        type_args.push(Ty::Error);
+                    }
+                }
+            }
+            substitution = info
+                .generic_params
+                .iter()
+                .cloned()
+                .zip(type_args.iter().cloned())
+                .collect();
+        }
+
+        let mut ordered = Vec::new();
+        for (index, field_name) in variant.field_names.iter().enumerate() {
+            let field_ty = variant
+                .fields
+                .get(index)
+                .cloned()
+                .map(|ty| substitute(&ty, &substitution))
+                .unwrap_or(Ty::Error);
+            if let Some(position) = provided.iter().position(|(name, _)| name == field_name) {
+                let (_, mut value) = provided.remove(position);
+                if matches!(value.kind, TypedExprKind::Int(_)) && field_ty.is_integer() {
+                    value.ty = field_ty.clone();
+                }
+                if matches!(value.kind, TypedExprKind::Float(_)) && field_ty.is_float() {
+                    value.ty = field_ty.clone();
+                }
+                value = self.coerce_to(value, &field_ty);
+                if !compatible(&field_ty, &value.ty) {
+                    self.error(
+                        "SAQ1004",
+                        format!(
+                            "field `{field_name}` expects `{}`, found `{}`",
+                            field_ty.display(),
+                            value.ty.display()
+                        ),
+                        value.span,
+                    );
+                }
+                ordered.push(value);
+            } else {
+                self.error(
+                    "SAQ1008",
+                    format!(
+                        "missing field `{field_name}` in `{enum_name}::{variant_name}` initializer"
+                    ),
+                    span,
+                );
+                ordered.push(TypedExpr::error(span));
+            }
+        }
+
+        let ty = if info.generic_params.is_empty() {
+            Ty::Enum(info.name.clone())
+        } else {
+            Ty::Generic(info.name.clone(), type_args.clone())
+        };
+        TypedExpr::new(
+            TypedExprKind::EnumInit {
+                enum_name,
+                type_args,
+                variant: variant_name,
+                fields: ordered,
+            },
+            ty,
+            span,
+        )
+    }
+
     fn check_struct_init(
         &mut self,
         path: &Path,
@@ -6215,6 +6404,16 @@ impl TypeChecker {
         span: Span,
         expected: Option<&Ty>,
     ) -> TypedExpr {
+        if path.segments.len() == 2 {
+            let enum_name = path.segments[0].name.clone();
+            let variant_name = path.segments[1].name.clone();
+            if let Some(info) = self.enums.get(&enum_name).cloned() {
+                if let Some(variant) = info.variant(&variant_name).cloned() {
+                    return self
+                        .check_struct_variant_init(&info, &variant, path, fields, span, expected);
+                }
+            }
+        }
         let name = path.as_string();
         let Some(info) = self.structs.get(&name).cloned() else {
             self.error("SAQ1007", format!("unknown struct `{name}`"), span);
@@ -6596,8 +6795,63 @@ impl TypeChecker {
                 TypedPattern::Wildcard
             }
             Pattern::Struct {
-                path, fields, span, ..
+                path,
+                fields,
+                span,
+                rest,
             } => {
+                if path.segments.len() == 2 {
+                    let enum_name = path.segments[0].name.clone();
+                    let variant_name = path.segments[1].name.clone();
+                    if let Some(info) = self.enums.get(&enum_name).cloned() {
+                        if let Some(variant) = info.variant(&variant_name).cloned() {
+                            let type_args = match scrutinee {
+                                Ty::Generic(name, args) if name == &enum_name => args.clone(),
+                                _ => Vec::new(),
+                            };
+                            let substitution: BTreeMap<String, Ty> =
+                                info.generic_params.iter().cloned().zip(type_args).collect();
+                            for (field_name, _) in fields {
+                                if !variant
+                                    .field_names
+                                    .iter()
+                                    .any(|name| name == &field_name.name)
+                                {
+                                    self.error(
+                                        "SAQ1007",
+                                        format!(
+                                            "enum variant `{enum_name}::{variant_name}` has no field `{}`",
+                                            field_name.name
+                                        ),
+                                        field_name.span,
+                                    );
+                                }
+                            }
+                            let mut typed = Vec::new();
+                            for (index, field_name) in variant.field_names.iter().enumerate() {
+                                let field_ty = variant
+                                    .fields
+                                    .get(index)
+                                    .cloned()
+                                    .map(|ty| substitute(&ty, &substitution))
+                                    .unwrap_or(Ty::Error);
+                                if let Some((_, field_pattern)) =
+                                    fields.iter().find(|(name, _)| &name.name == field_name)
+                                {
+                                    typed.push(self.check_pattern(field_pattern, &field_ty));
+                                } else {
+                                    typed.push(TypedPattern::Wildcard);
+                                }
+                            }
+                            let _ = rest;
+                            return TypedPattern::EnumVariant {
+                                enum_name,
+                                variant: variant_name,
+                                fields: typed,
+                            };
+                        }
+                    }
+                }
                 let name = path.as_string();
                 let Some(info) = self.structs.get(&name).cloned() else {
                     self.error("SAQ1007", format!("unknown struct `{name}`"), *span);
@@ -8310,6 +8564,21 @@ fn strip_receiver(mut ty: &Ty) -> &Ty {
             Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => ty = inner,
             _ => return ty,
         }
+    }
+}
+
+fn ty_has_type_param(ty: &Ty) -> bool {
+    match ty {
+        Ty::Param(_) => true,
+        Ty::Array(inner, _) | Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } | Ty::Task(inner) => {
+            ty_has_type_param(inner)
+        }
+        Ty::Generic(_, args) => args.iter().any(ty_has_type_param),
+        Ty::Fn { params, ret } => params.iter().any(ty_has_type_param) || ty_has_type_param(ret),
+        Ty::Dyn { bindings, .. } => bindings
+            .values()
+            .any(|binding| ty_has_type_param(&binding.ty)),
+        _ => false,
     }
 }
 

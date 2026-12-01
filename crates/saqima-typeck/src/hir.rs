@@ -49,6 +49,10 @@ impl StructInfo {
 pub struct VariantInfo {
     pub name: String,
     pub fields: Vec<Ty>,
+    /// Field names for struct variants, in declaration order. Empty for unit
+    /// and tuple variants.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub field_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -63,7 +63,11 @@ Design decisions:
   compiler magic. `libs/saqima-std/src/core.sqi` defines both and implements
   their methods in generic `impl` blocks; methods on enums use the same lookup
   and monomorphization path as struct methods. `expr?` propagates `Err`/`None`
-  when the function returns the same `Result`/`Option` type.
+  when the function returns the same `Result`/`Option` type. Enums support unit,
+  tuple and struct variants; struct variants are built with
+  `Enum::Variant { field: value }` and matched with the same named-field
+  syntax (shorthand and `..` are accepted). Field names cross the `.smi`
+  interface, so imported enums keep them.
 - **Paths carry generic arguments.** `Vec<T>` is `Path { segments, args }`.
 - **Effects are part of the function signature.** They are stored separately
   from the return type so they can enter the interface hash.
