@@ -1150,12 +1150,176 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                 externals.effect_methods.insert(name.clone(), parsed);
                 externals.effects.insert(name.clone());
             }
-            InterfaceItem::Impl { .. }
-            | InterfaceItem::Const { .. }
-            | InterfaceItem::TypeAlias { .. } => {}
+            InterfaceItem::Impl {
+                trait_path,
+                self_ty,
+                methods,
+            } => {
+                // Impl blocks are exported through the interface as a self type
+                // plus method signature strings. Recover the impl generics from
+                // the self type so imported methods can participate in method
+                // lookup, specialization selection and cross-module dispatch.
+                // Interfaces produced by older compilers may contain impls for
+                // types that are not part of this module's struct/enum table
+                // (for example an imported type or a builtin generic). Skip
+                // those impls instead of making the whole interface unusable.
+                let impl_generics = impl_type_generics(self_ty, &known);
+                let Ok(parsed_self) = parse_interface_type(self_ty, &impl_generics, &known) else {
+                    continue;
+                };
+                if let Some(trait_path) = trait_path {
+                    let trait_name = trait_path
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(trait_path)
+                        .to_string();
+                    let key = format!("{trait_name}|{}", parsed_self.display());
+                    externals.trait_impls.insert(key.clone());
+                    externals
+                        .trait_impl_modules
+                        .insert(key, interface.module.clone());
+                    if let Ty::Generic(name, _) = &parsed_self {
+                        let head = format!("{trait_name}|{name}");
+                        externals.trait_impls.insert(head.clone());
+                        externals
+                            .trait_impl_modules
+                            .insert(head, interface.module.clone());
+                    }
+                    externals.impl_records.push(saqima_typeck::TraitImplRecord {
+                        trait_name,
+                        self_ty: parsed_self.clone(),
+                        generics: impl_generics.clone(),
+                        module: interface.module.clone(),
+                        is_effect: false,
+                    });
+                }
+                for method in methods {
+                    let Ok((method_name, mut signature)) = parse_interface_signature(
+                        method,
+                        &interface.module,
+                        &parsed_self.display(),
+                        &known,
+                        &impl_generics,
+                        &[],
+                        &BTreeMap::new(),
+                        true,
+                    ) else {
+                        continue;
+                    };
+                    for param in &mut signature.params {
+                        *param = substitute_self(param, &parsed_self);
+                    }
+                    signature.ret = substitute_self(&signature.ret, &parsed_self);
+                    if externals
+                        .methods
+                        .insert(signature.name.clone(), signature)
+                        .is_some()
+                    {
+                        return Err(format!(
+                            "interface `{}` declares method `{method_name}` for `{}` more than once",
+                            interface.module,
+                            parsed_self.display()
+                        ));
+                    }
+                }
+            }
+            InterfaceItem::Const { .. } | InterfaceItem::TypeAlias { .. } => {}
         }
     }
     Ok(externals)
+}
+
+/// Recover the type parameters of an impl self type from its textual form.
+///
+/// Interface impl items do not carry a separate generic list, so any identifier
+/// in the self type that is not a known struct/enum, primitive or keyword is
+/// treated as a type parameter. This covers `Wrapper<T>` and `Pair<T, U>`.
+fn impl_type_generics(self_ty: &str, known: &BTreeMap<String, bool>) -> Vec<String> {
+    let mut generics = Vec::new();
+    let mut current = String::new();
+    let mut lifetime = false;
+    for ch in self_ty.chars().chain(std::iter::once(' ')) {
+        if ch == '\'' && current.is_empty() {
+            lifetime = true;
+            continue;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            current.push(ch);
+            continue;
+        }
+        if !current.is_empty() {
+            let name = std::mem::take(&mut current);
+            if lifetime {
+                lifetime = false;
+                continue;
+            }
+            let is_keyword = matches!(
+                name.as_str(),
+                "Self" | "mut" | "const" | "dyn" | "impl" | "struct" | "enum" | "fn" | "for"
+            );
+            if !is_keyword
+                && !known.contains_key(&name)
+                && primitive_type(&name).is_none()
+                && !generics.contains(&name)
+            {
+                generics.push(name);
+            }
+        }
+        lifetime = false;
+    }
+    generics
+}
+
+/// Replace `Self` inside an interface signature with the impl self type.
+fn substitute_self(ty: &Ty, self_ty: &Ty) -> Ty {
+    match ty {
+        Ty::Param(name) if name == "Self" => self_ty.clone(),
+        Ty::Array(element, length) => {
+            Ty::Array(Box::new(substitute_self(element, self_ty)), *length)
+        }
+        Ty::Generic(name, args) => Ty::Generic(
+            name.clone(),
+            args.iter()
+                .map(|arg| substitute_self(arg, self_ty))
+                .collect(),
+        ),
+        Ty::Dyn { traits, bindings } => Ty::Dyn {
+            traits: traits.clone(),
+            bindings: bindings
+                .iter()
+                .map(|(name, binding)| {
+                    (
+                        name.clone(),
+                        saqima_typeck::DynBinding {
+                            args: binding
+                                .args
+                                .iter()
+                                .map(|arg| substitute_self(arg, self_ty))
+                                .collect(),
+                            ty: substitute_self(&binding.ty, self_ty),
+                        },
+                    )
+                })
+                .collect(),
+        },
+        Ty::Task(inner) => Ty::Task(Box::new(substitute_self(inner, self_ty))),
+        Ty::Ref { mutable, inner } => Ty::Ref {
+            mutable: *mutable,
+            inner: Box::new(substitute_self(inner, self_ty)),
+        },
+        Ty::Ptr { mutable, inner } => Ty::Ptr {
+            mutable: *mutable,
+            inner: Box::new(substitute_self(inner, self_ty)),
+        },
+        Ty::Fn { params, ret } => Ty::Fn {
+            params: params
+                .iter()
+                .map(|param| substitute_self(param, self_ty))
+                .collect(),
+            ret: Box::new(substitute_self(ret, self_ty)),
+        },
+        other => other.clone(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2514,6 +2678,81 @@ fn main() -> i32 { pipeline() }
             &artifact.interface,
         );
         assert!(!wrong_effect_arg.is_ok());
+    }
+
+    #[test]
+    fn smi_interface_reconstructs_specialized_impl_methods() {
+        let lib_source = r#"
+            module lib;
+            pub trait Show { fn show(&self) -> i32; }
+            pub struct Wrapper<T> { pub value: T }
+            pub struct Inner<T> { pub value: T }
+            impl<T> Show for Wrapper<T> {
+                fn show(&self) -> i32 { 1 }
+            }
+            impl<T> Show for Wrapper<Inner<T>> {
+                fn show(&self) -> i32 { 2 }
+            }
+            impl Show for Wrapper<i32> {
+                fn show(&self) -> i32 { 42 }
+            }
+        "#;
+        let parsed = parse_module(lib_source);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        let interface =
+            ModuleInterface::from_ast(parsed.module.as_ref().expect("parsed lib module"));
+
+        let externals = externals_from_interface(&interface).expect("decode impl surface");
+        for key in [
+            "Wrapper<T>::show",
+            "Wrapper<Inner<T>>::show",
+            "Wrapper<i32>::show",
+        ] {
+            assert!(
+                externals.methods.contains_key(key),
+                "missing imported method `{key}`: {:?}",
+                externals.methods.keys().collect::<Vec<_>>()
+            );
+        }
+        assert!(externals.trait_impls.contains("Show|Wrapper<Inner<T>>"));
+        assert_eq!(
+            externals
+                .trait_impl_modules
+                .get("Show|Wrapper<Inner<T>>")
+                .map(String::as_str),
+            Some("lib")
+        );
+
+        // Interface-only imports cannot monomorphize generic bodies, but the
+        // concrete specialization can be checked and called normally.
+        let app_source = r#"
+            module app;
+            import lib;
+            fn main() -> i32 {
+                let specific = Wrapper { value: 7 };
+                if specific.show() == 42 { 42 } else { 1 }
+            }
+        "#;
+        let output = Compiler::new().check_source_with_interface(app_source, "app.sqi", &interface);
+        assert!(output.is_ok(), "{:?}", output.diagnostics);
+        let program = output.typed.expect("typed program");
+        assert!(program.external_methods.contains_key("Wrapper<i32>::show"));
+        assert!(program.external_methods.contains_key("Wrapper<T>::show"));
+        assert!(program.trait_impls.contains("Show|Wrapper<Inner<T>>"));
+
+        // Impls for types outside the module's struct/enum table (builtin
+        // generics, imported types) are skipped rather than rejecting the
+        // whole interface.
+        let builtin_source = r#"
+            module builtin_impl;
+            pub trait Local { fn local(&self) -> i32; }
+            impl Local for Vec<i32> { fn local(&self) -> i32 { 1 } }
+        "#;
+        let parsed = parse_module(builtin_source);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        let builtin_interface =
+            ModuleInterface::from_ast(parsed.module.as_ref().expect("parsed builtin module"));
+        assert!(externals_from_interface(&builtin_interface).is_ok());
     }
 
     #[test]

@@ -230,6 +230,126 @@ pub fn impl_types_overlap(
     unify_impl_types(&left, &right, &mut substitution)
 }
 
+/// Return true when one impl pattern is a strict specialization of the other.
+///
+/// `general` covers `specific` when every concrete type matched by `specific`
+/// is also matched by `general`. Exactly one direction must hold for a valid
+/// specialization; equivalent patterns and unordered overlaps are conflicts.
+pub fn impl_allows_specialization(
+    left: &Ty,
+    left_generics: &[String],
+    right: &Ty,
+    right_generics: &[String],
+) -> bool {
+    let left_covers_right = impl_covers(left, left_generics, right, right_generics);
+    let right_covers_left = impl_covers(right, right_generics, left, left_generics);
+    left_covers_right != right_covers_left
+}
+
+pub fn impl_covers(
+    general: &Ty,
+    general_generics: &[String],
+    specific: &Ty,
+    specific_generics: &[String],
+) -> bool {
+    let general = rename_impl_params(general, general_generics, "@general:");
+    let specific = rename_impl_params(specific, specific_generics, "@specific:");
+    let mut substitution = BTreeMap::new();
+    match_impl_pattern(&general, &specific, &mut substitution)
+}
+
+fn match_impl_pattern(
+    general: &Ty,
+    specific: &Ty,
+    substitution: &mut BTreeMap<String, Ty>,
+) -> bool {
+    match general {
+        Ty::Param(name) if name.starts_with("@general:") => {
+            if let Some(bound) = substitution.get(name) {
+                return bound == specific;
+            }
+            if contains_param(specific, name) {
+                return false;
+            }
+            substitution.insert(name.clone(), specific.clone());
+            true
+        }
+        Ty::Param(name) => matches!(specific, Ty::Param(other) if other == name),
+        Ty::Unit => matches!(specific, Ty::Unit),
+        Ty::Bool => matches!(specific, Ty::Bool),
+        Ty::I8 => matches!(specific, Ty::I8),
+        Ty::I16 => matches!(specific, Ty::I16),
+        Ty::I32 => matches!(specific, Ty::I32),
+        Ty::I64 => matches!(specific, Ty::I64),
+        Ty::I128 => matches!(specific, Ty::I128),
+        Ty::U8 => matches!(specific, Ty::U8),
+        Ty::U16 => matches!(specific, Ty::U16),
+        Ty::U32 => matches!(specific, Ty::U32),
+        Ty::U64 => matches!(specific, Ty::U64),
+        Ty::U128 => matches!(specific, Ty::U128),
+        Ty::Usize => matches!(specific, Ty::Usize),
+        Ty::Isize => matches!(specific, Ty::Isize),
+        Ty::F32 => matches!(specific, Ty::F32),
+        Ty::F64 => matches!(specific, Ty::F64),
+        Ty::Char => matches!(specific, Ty::Char),
+        Ty::String => matches!(specific, Ty::String),
+        Ty::Str => matches!(specific, Ty::Str),
+        Ty::Never => matches!(specific, Ty::Never),
+        Ty::Error => matches!(specific, Ty::Error),
+        Ty::Struct(name) => matches!(specific, Ty::Struct(other) if other == name),
+        Ty::Enum(name) => matches!(specific, Ty::Enum(other) if other == name),
+        Ty::Generic(name, args) => match specific {
+            Ty::Generic(other, other_args) => {
+                other == name
+                    && args.len() == other_args.len()
+                    && args.iter().zip(other_args).all(|(general, specific)| {
+                        match_impl_pattern(general, specific, substitution)
+                    })
+            }
+            _ => false,
+        },
+        Ty::Ref { mutable, inner, .. } => match specific {
+            Ty::Ref {
+                mutable: other_mut,
+                inner: other_inner,
+                ..
+            } => mutable == other_mut && match_impl_pattern(inner, other_inner, substitution),
+            _ => false,
+        },
+        Ty::Ptr { mutable, inner } => match specific {
+            Ty::Ptr {
+                mutable: other_mut,
+                inner: other_inner,
+            } => mutable == other_mut && match_impl_pattern(inner, other_inner, substitution),
+            _ => false,
+        },
+        Ty::Task(inner) => match specific {
+            Ty::Task(other) => match_impl_pattern(inner, other, substitution),
+            _ => false,
+        },
+        Ty::Array(element, length) => match specific {
+            Ty::Array(other, other_length) => {
+                length == other_length && match_impl_pattern(element, other, substitution)
+            }
+            _ => false,
+        },
+        Ty::Fn { params, ret } => match specific {
+            Ty::Fn {
+                params: other_params,
+                ret: other_ret,
+            } => {
+                params.len() == other_params.len()
+                    && params.iter().zip(other_params).all(|(general, specific)| {
+                        match_impl_pattern(general, specific, substitution)
+                    })
+                    && match_impl_pattern(ret, other_ret, substitution)
+            }
+            _ => false,
+        },
+        Ty::Dyn { .. } => general == specific,
+    }
+}
+
 fn rename_impl_params(ty: &Ty, generics: &[String], prefix: &str) -> Ty {
     match ty {
         Ty::Param(name) => {

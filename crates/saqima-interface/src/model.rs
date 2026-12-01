@@ -155,11 +155,18 @@ impl ModuleInterface {
                     });
                 }
                 Item::Impl(definition) => {
+                    // Trait impl methods are part of the trait contract and are
+                    // callable wherever the trait is visible, even without an
+                    // explicit `pub` on the method. Inherent impl methods keep
+                    // explicit visibility.
+                    let is_trait_impl = definition.trait_path.is_some();
                     let methods: Vec<_> = definition
                         .items
                         .iter()
                         .filter_map(|item| match item {
-                            Item::Fn(function) if function.vis == Visibility::Public => {
+                            Item::Fn(function)
+                                if is_trait_impl || function.vis == Visibility::Public =>
+                            {
                                 Some(format_fn_signature(function))
                             }
                             _ => None,

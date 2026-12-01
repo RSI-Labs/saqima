@@ -372,6 +372,12 @@ impl Externals {
                         &record.self_ty,
                         &record.generics,
                     )
+                    && !crate::ty::impl_allows_specialization(
+                        &existing.self_ty,
+                        &existing.generics,
+                        &record.self_ty,
+                        &record.generics,
+                    )
             }) {
                 return Err(format!(
                     "conflicting implementations of `{}` for `{}` in modules `{}` and `{}`",

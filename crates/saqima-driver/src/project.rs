@@ -1624,6 +1624,67 @@ mod tests {
         assert_eq!(status.code(), Some(42));
     }
 
+    #[test]
+    fn builds_and_runs_cross_module_trait_specialization() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            r#"
+            module lib;
+            pub trait Show { fn show(&self) -> i32; }
+            pub struct Wrapper<T> { pub value: T }
+            pub struct Inner<T> { pub value: T }
+            impl<T> Show for Wrapper<T> {
+                fn show(&self) -> i32 { 1 }
+            }
+            impl<T> Show for Wrapper<Inner<T>> {
+                fn show(&self) -> i32 { 2 }
+            }
+            impl Show for Wrapper<i32> {
+                fn show(&self) -> i32 { 42 }
+            }
+            pub fn show_generic<T>(value: Wrapper<T>) -> i32 { value.show() }
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import lib;
+            fn describe<T: Show>(value: T) -> i32 { value.show() }
+            fn main() -> i32 {
+                let generic = Wrapper { value: true };
+                let nested = Wrapper { value: Inner { value: true } };
+                let specific = Wrapper { value: 7 };
+                let dynamic_generic: &dyn Show = &generic;
+                let dynamic_nested: &dyn Show = &nested;
+                let dynamic_specific: &dyn Show = &specific;
+                let ok = generic.show() == 1
+                    && nested.show() == 2
+                    && specific.show() == 42
+                    && describe(generic) == 1
+                    && describe(nested) == 2
+                    && describe(specific) == 42
+                    && show_generic(generic) == 1
+                    && show_generic(nested) == 2
+                    && show_generic(specific) == 42
+                    && dynamic_generic.show() == 1
+                    && dynamic_nested.show() == 2
+                    && dynamic_specific.show() == 42;
+                if ok { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let status = Command::new(&output).status().unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
     fn incremental_database() -> Arc<Mutex<QueryDatabase>> {
         Arc::new(Mutex::new(QueryDatabase::open_in_memory().unwrap()))
     }

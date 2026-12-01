@@ -3978,14 +3978,34 @@ fn rejects_duplicate_trait_impl() {
 }
 
 #[test]
-fn rejects_overlapping_generic_and_concrete_impls() {
+fn allows_specialized_generic_and_concrete_impls() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        trait Marker { fn mark(&self) -> i32; }
+        struct Wrapper<T> { value: T }
+        impl<T> Marker for Wrapper<T> {
+            fn mark(&self) -> i32 { 1 }
+        }
+        impl Marker for Wrapper<i32> {
+            fn mark(&self) -> i32 { 2 }
+        }
+        fn main() -> i32 { 0 }
+        "#,
+    );
+    assert!(program.trait_impls.contains("Marker|Wrapper<i32>"));
+    assert!(program.trait_impls.contains("Marker|Wrapper"));
+}
+
+#[test]
+fn rejects_incomparable_overlapping_impls() {
     assert_error(
         r#"
         module demo;
         trait Marker {}
-        struct Wrapper<T> { value: T }
-        impl<T> Marker for Wrapper<T> {}
-        impl Marker for Wrapper<i32> {}
+        struct Pair<T, U> { first: T, second: U }
+        impl<T> Marker for Pair<T, i32> {}
+        impl<U> Marker for Pair<bool, U> {}
         fn main() -> i32 { 0 }
         "#,
         "SAQ1031",
@@ -4049,8 +4069,8 @@ fn accepts_disjoint_method_bearing_impls() {
 }
 
 #[test]
-fn rejects_overlapping_method_bearing_impls() {
-    assert_error(
+fn allows_specialized_method_bearing_impls() {
+    assert_ok(
         r#"
         module demo;
         trait Show { fn show(&self) -> i32; }
@@ -4063,7 +4083,6 @@ fn rejects_overlapping_method_bearing_impls() {
         }
         fn main() -> i32 { 0 }
         "#,
-        "SAQ1031",
     );
 }
 
@@ -4168,7 +4187,7 @@ fn impl_record(
 }
 
 #[test]
-fn externals_merge_rejects_overlapping_impl_records() {
+fn externals_merge_allows_specialized_impl_records() {
     let mut left = crate::Externals::default();
     left.impl_records.push(impl_record(
         "Marker",
@@ -4181,6 +4200,25 @@ fn externals_merge_rejects_overlapping_impl_records() {
         "Marker",
         Ty::Generic("Wrapper".to_string(), vec![Ty::I32]),
         &[],
+        "right",
+    ));
+    assert!(left.merge(&right).is_ok());
+}
+
+#[test]
+fn externals_merge_rejects_equivalent_impl_records() {
+    let mut left = crate::Externals::default();
+    left.impl_records.push(impl_record(
+        "Marker",
+        Ty::Generic("Wrapper".to_string(), vec![Ty::Param("T".to_string())]),
+        &["T"],
+        "left",
+    ));
+    let mut right = crate::Externals::default();
+    right.impl_records.push(impl_record(
+        "Marker",
+        Ty::Generic("Wrapper".to_string(), vec![Ty::Param("U".to_string())]),
+        &["U"],
         "right",
     ));
     assert!(left.merge(&right).is_err());

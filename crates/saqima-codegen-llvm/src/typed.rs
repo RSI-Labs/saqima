@@ -10103,12 +10103,12 @@ done:
                             concrete.display()
                         )));
                     }
-                    if module == self.program.module {
+                    if definition.module == self.program.module {
                         specialized_name(&method_key, &type_args)
                     } else {
                         format!(
                             "imported_{}_{}__{}",
-                            sanitize(&module),
+                            sanitize(&definition.module),
                             sanitize(&method_key),
                             type_args.iter().map(ty_tag).collect::<Vec<_>>().join("_")
                         )
@@ -10117,7 +10117,7 @@ done:
                 // Specialized external methods are emitted in this module even
                 // though their definition module is the dependency.
                 let symbol_module = if definition.generic_params.is_empty() {
-                    module.clone()
+                    definition.module.clone()
                 } else {
                     self.program.module.clone()
                 };
@@ -10925,13 +10925,15 @@ struct FunctionResolver {
 }
 
 impl FunctionResolver {
+    fn definition(&self, name: &str) -> Option<&IrFunction> {
+        self.definitions
+            .values()
+            .find(|function| function.name == name)
+    }
+
     fn method_key(&self, concrete: &Ty, method: &str) -> Option<String> {
-        let keys = self
-            .definitions
-            .keys()
-            .map(|(_, name)| name.clone())
-            .collect::<Vec<_>>();
-        method_key_from_keys(concrete, method, &keys)
+        let functions = self.definitions.values().collect::<Vec<_>>();
+        method_key_from_functions(concrete, method, &functions)
     }
 
     fn specialize(
@@ -11307,6 +11309,15 @@ fn rewrite_expr(expr: &mut IrExpr, resolver: &mut FunctionResolver) -> Result<()
                                 .method_key(&receiver.ty, method)
                                 .unwrap_or_else(|| format!("{head}::{method}"));
                             *function = method_key.clone();
+                            // The impl may live in a different module from the
+                            // trait or the head type (orphan rules allow either
+                            // owner), so trust the definition that was found.
+                            let definition_module = resolver
+                                .definitions
+                                .iter()
+                                .find(|((_, name), _)| name == &method_key)
+                                .map(|((module, _), _)| module.clone())
+                                .unwrap_or(definition_module);
                             let method_is_generic = resolver
                                 .definitions
                                 .get(&(definition_module.clone(), method_key.clone()))
@@ -11328,6 +11339,35 @@ fn rewrite_expr(expr: &mut IrExpr, resolver: &mut FunctionResolver) -> Result<()
                                         )?;
                                         *function = specialized;
                                         *module = resolver.local_module.clone();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if !module.is_empty() {
+                // A call inside a generic body was typed against the generic
+                // impl before monomorphization replaced `T`. Re-select the most
+                // specific impl for the now-concrete receiver and refresh the
+                // specialization arguments.
+                if let Some((key_head, method)) = function.rsplit_once("::") {
+                    let key_head = key_head.split('<').next().unwrap_or(key_head);
+                    if let Some(receiver) = args.first() {
+                        if !contains_type_param(&receiver.ty)
+                            && concrete_type_name(&receiver.ty).as_deref() == Some(key_head)
+                        {
+                            if let Some(resolved) = resolver.method_key(&receiver.ty, method) {
+                                if let Some(definition) = resolver.definition(&resolved).cloned() {
+                                    *function = resolved;
+                                    *module = definition.module.clone();
+                                    if definition.generic_params.is_empty() {
+                                        type_args.clear();
+                                    } else if let Some(receiver_args) =
+                                        generic_type_args(&receiver.ty)
+                                    {
+                                        if receiver_args.len() == definition.generic_params.len() {
+                                            *type_args = receiver_args;
+                                        }
                                     }
                                 }
                             }
@@ -11464,43 +11504,68 @@ fn strip_refs(ty: &Ty) -> &Ty {
     }
 }
 
-fn method_key_from_keys(concrete: &Ty, method: &str, keys: &[String]) -> Option<String> {
+fn method_key_from_functions(
+    concrete: &Ty,
+    method: &str,
+    functions: &[&IrFunction],
+) -> Option<String> {
     let concrete = strip_refs(concrete);
     let exact = format!("{}::{method}", concrete.display());
-    if keys.iter().any(|key| key == &exact) {
+    if functions.iter().any(|function| function.name == exact) {
         return Some(exact);
     }
     let head = concrete_type_name(concrete)?;
-    let prefix = format!("{head}<");
     let suffix = format!("::{method}");
-    keys.iter()
-        .filter(|key| key.ends_with(&suffix) && key.starts_with(&prefix))
-        .min_by_key(|key| key.len())
-        .cloned()
-}
-
-fn program_method_keys(program: &IrProgram) -> Vec<String> {
-    let mut keys = program.methods.keys().cloned().collect::<Vec<_>>();
-    keys.extend(
-        program
-            .external_method_bodies
-            .values()
-            .map(|function| function.name.clone()),
-    );
-    keys.extend(program.external_generic_methods.keys().cloned());
-    keys.extend(
-        program
-            .external_generic_methods
-            .values()
-            .map(|function| function.name.clone()),
-    );
-    keys.sort();
-    keys.dedup();
-    keys
+    let mut best: Option<&IrFunction> = None;
+    for function in functions {
+        if !function.name.ends_with(&suffix) {
+            continue;
+        }
+        let Some(self_type) = function.params.first().map(|param| strip_refs(&param.ty)) else {
+            continue;
+        };
+        if concrete_type_name(self_type).as_deref() != Some(head.as_str()) {
+            continue;
+        }
+        if !saqima_typeck::impl_covers(self_type, &function.generic_params, concrete, &[]) {
+            continue;
+        }
+        let replace = match best {
+            None => true,
+            Some(best_function) => {
+                let best_type = best_function
+                    .params
+                    .first()
+                    .map(|param| strip_refs(&param.ty))
+                    .unwrap_or(&Ty::Error);
+                saqima_typeck::impl_covers(
+                    best_type,
+                    &best_function.generic_params,
+                    self_type,
+                    &function.generic_params,
+                ) && !saqima_typeck::impl_covers(
+                    self_type,
+                    &function.generic_params,
+                    best_type,
+                    &best_function.generic_params,
+                )
+            }
+        };
+        if replace {
+            best = Some(function);
+        }
+    }
+    best.map(|function| function.name.clone())
 }
 
 fn program_method_key(program: &IrProgram, concrete: &Ty, method: &str) -> Option<String> {
-    method_key_from_keys(concrete, method, &program_method_keys(program))
+    let functions = program
+        .methods
+        .values()
+        .chain(program.external_method_bodies.values())
+        .chain(program.external_generic_methods.values())
+        .collect::<Vec<_>>();
+    method_key_from_functions(concrete, method, &functions)
 }
 
 fn program_method<'a>(program: &'a IrProgram, key: &str) -> Option<&'a IrFunction> {
@@ -15235,6 +15300,66 @@ fn main() -> i32 {
         "#;
         let (code, stdout) = run(source);
         assert_eq!(code, 33, "stdout={stdout}");
+    }
+
+    #[test]
+    fn compiles_trait_impl_specialization() {
+        let source = r#"
+            module demo;
+            trait Show { fn show(&self) -> i32; }
+            struct Wrapper<T> { value: T }
+            struct Inner<T> { value: T }
+            impl<T> Show for Wrapper<T> {
+                fn show(&self) -> i32 { 1 }
+            }
+            impl<T> Show for Wrapper<Inner<T>> {
+                fn show(&self) -> i32 { 2 }
+            }
+            impl Show for Wrapper<i32> {
+                fn show(&self) -> i32 { 42 }
+            }
+            fn describe<T: Show>(value: T) -> i32 { value.show() }
+            fn show_generic<T>(value: Wrapper<T>) -> i32 { value.show() }
+            fn main() -> i32 {
+                let generic = Wrapper { value: true };
+                let nested = Wrapper { value: Inner { value: true } };
+                let specific = Wrapper { value: 7 };
+                let a = generic.show();
+                let b = nested.show();
+                let c = specific.show();
+                let g = describe(generic);
+                let h = describe(nested);
+                let i = describe(specific);
+                let j = show_generic(generic);
+                let k = show_generic(nested);
+                let l = show_generic(specific);
+                let dyn_generic: &dyn Show = &generic;
+                let dyn_nested: &dyn Show = &nested;
+                let dyn_specific: &dyn Show = &specific;
+                let d = dyn_generic.show();
+                let e = dyn_nested.show();
+                let f = dyn_specific.show();
+                if a == 1
+                    && b == 2
+                    && c == 42
+                    && g == 1
+                    && h == 2
+                    && i == 42
+                    && j == 1
+                    && k == 2
+                    && l == 42
+                    && d == 1
+                    && e == 2
+                    && f == 42
+                {
+                    42
+                } else {
+                    1
+                }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
     }
 
     #[test]

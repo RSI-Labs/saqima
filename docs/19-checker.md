@@ -418,53 +418,73 @@ stores the specialized symbol in the vtable. A different receiver instantiation
 specialization is generated in the importing module when the impl lives in a
 dependency, so cross-module vtables link correctly.
 
-### Coherence and the orphan rule
+### Coherence, specialization and the orphan rule
 
 Trait impls are checked when the impl is collected:
 
-- **overlap/conflict (`SAQ1031`)**: for a given trait, two impl self types must
-  not describe the same concrete type;
+- **conflict (`SAQ1031`)**: two impls of a trait must either be disjoint or one
+  must be a strict specialization of the other;
+- **specialization**: `impl<T> Trait for Wrapper<T>` is a general impl and
+  `impl Trait for Wrapper<i32>` or `impl<T> Trait for Wrapper<Inner<T>>` is a
+  strictly more specific impl; the specific impl wins for matching receivers;
+- **ambiguous overlap (`SAQ1031`)**: `Pair<T, i32>` and `Pair<bool, U>` overlap
+  but neither covers the other, so they are rejected;
 - **orphan (`SAQ1032`)**: a trait impl must be in a module that declares either
   the trait or the self type; an impl of an imported trait for an imported type
   is rejected;
 - duplicate methods for the *same impl self type* remain a separate `SAQ1002`
   error;
 - method keys include the full impl self type (`Wrapper<i32>::show`,
-  `Wrapper<T>::show`), so disjoint concrete impls of the same head type can
-  each define a method.
+  `Wrapper<T>::show`, `Wrapper<Inner<T>>::show`), so disjoint and specialized
+  impls of the same head type can each define a method.
 
-Overlap uses alpha-renamed impl parameters and unification:
+The specialization relation is computed by matching the general impl pattern
+against the specific one after alpha-renaming impl parameters. Exactly one
+direction must hold:
 
 ```text
-impl<T> Marker for Wrapper<T>      overlaps Wrapper<i32>
-impl<T> Marker for Wrapper<T>      overlaps impl<U> Marker for Wrapper<U>
-impl<T> Marker for Pair<T, T>      does NOT overlap Pair<i32, bool>
-impl Marker for Wrapper<i32>       does NOT overlap Wrapper<bool>
+impl<T> Marker for Wrapper<T>       specializes Wrapper<i32>
+impl<T> Marker for Wrapper<T>       specializes Wrapper<Inner<T>>
+impl<T> Marker for Wrapper<T>       conflicts with impl<U> Marker for Wrapper<U>
+impl<T> Marker for Pair<T, i32>     conflicts with impl<U> Marker for Pair<bool, U>
+impl<T> Marker for Pair<T, T>       disjoint from Pair<i32, bool>
+impl Marker for Wrapper<i32>        disjoint from Wrapper<bool>
 ```
+
+Static method lookup and vtable construction both choose the most specific
+matching impl, independent of declaration order. A call inside a generic body is
+typed against the generic impl and re-resolved by codegen once
+monomorphization substitutes the receiver type, so `fn f<T>(w: Wrapper<T>)`
+calls `Wrapper<i32>::show` when `T = i32`. A generic impl method is
+monomorphized for the receiver's type arguments; when the impl lives in a
+dependency, the specialization is emitted in the importing module. Imported
+impl blocks are reconstructed from the interface (self type, impl generics and
+method signatures), so interface-only imports can select concrete
+specializations for type checking; full cross-module codegen and vtable
+linking use the project body closure.
 
 `TraitImplRecord { trait_name, self_ty, generics, module, is_effect }` is
 exported by a module (local records only) and merged into importers. The record
 has no span, so coherence metadata does not change canonical IR. Project query/dependency cache schema v15 persists these records; a
 dependency's impl records are visible to its importers.
 
-Effects use the same overlap check (`SAQ1031`) for handler impls, but the
+Effects use the same conflict check (`SAQ1031`) for handler impls, but the
 orphan rule is defined only for traits.
 
 ### Current limitations
 
-- `impl<T> Trait for Wrapper<T>` and a concrete `Wrapper<i32>` impl are
-  rejected as overlapping (`SAQ1031`);
-- disjoint concrete impls may define methods because the key contains the impl
-  self type; overlapping generic/concrete impls are still rejected by
-  coherence;
-- method lookup tries an exact self-type key first and then a generic pattern
-  key, so `Wrapper<i32>::show` wins over `Wrapper<T>::show` when both are
-  present;
+- specialization is pattern-based: only a strict one-way coverage relation is
+  accepted; incomparable overlaps are rejected rather than ordered by
+  priorities or negative bounds;
+- associated-type bindings are not part of the specificity ordering; two
+  impls that differ only in associated-type values are still checked as
+  conflicts;
+- method lookup uses the receiver's concrete type arguments; specialization
+  through trait-object values requires a vtable generated for that concrete
+  type;
 - generic impl methods are monomorphized for each concrete receiver type when
   building a vtable; method generics beyond the impl/receiver parameters are
   still rejected by object safety;
-- a method-bearing disjoint impl still requires non-overlapping self types;
-  specialization/overlap resolution is not implemented;
 - trait objects are not allowed as enum payload fields.
 
 ### Structured scopes and Send

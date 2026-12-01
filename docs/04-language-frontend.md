@@ -154,7 +154,10 @@ Rules to specify:
 - associated types and constants;
 - default methods;
 - object safety for `dyn Trait`;
-- specialization: not in v1, or only behind an explicit feature.
+- trait-impl specialization: a strictly more specific impl may override a
+  more general one (for example `impl<T> Show for Wrapper<T>` and
+  `impl Show for Wrapper<i32>`); equivalent and incomparable overlaps remain
+  coherence errors.
 
 ### Generics
 

@@ -1250,6 +1250,7 @@ impl TypeChecker {
             }
             let mut impl_effect = None;
             let mut impl_trait = None;
+            let is_trait_impl = block.trait_path.is_some();
             if let Some(trait_path) = &block.trait_path {
                 let trait_name = trait_path.as_string();
                 if self.effects.contains(&trait_name) {
@@ -1496,7 +1497,7 @@ impl TypeChecker {
                     is_async: function.is_async,
                     is_unsafe: function.is_unsafe,
                     variadic: false,
-                    is_public: function.vis == Visibility::Public,
+                    is_public: is_trait_impl || function.vis == Visibility::Public,
                 };
                 if self
                     .method_defs
@@ -1635,7 +1636,7 @@ impl TypeChecker {
     fn lookup_method(&self, receiver: &Ty, method: &str) -> Option<(String, FnSig)> {
         let receiver = strip_receiver(receiver);
         let head = struct_name_of(receiver)?;
-        let mut fallback = None;
+        let mut best: Option<(String, FnSig, Ty, Vec<String>)> = None;
         let candidates = self
             .method_defs
             .iter()
@@ -1655,13 +1656,31 @@ impl TypeChecker {
             if self_type == receiver {
                 return Some((key.clone(), signature.clone()));
             }
-            let mut substitution = BTreeMap::new();
-            unify_pattern(self_type, receiver, &mut substitution);
-            if !substitution.is_empty() && fallback.is_none() {
-                fallback = Some((key.clone(), signature.clone()));
+            if !crate::ty::impl_covers(self_type, &signature.generic_params, receiver, &[]) {
+                continue;
+            }
+            let candidate_generics = signature.generic_params.clone();
+            let more_specific = best
+                .as_ref()
+                .is_none_or(|(_, _, best_type, best_generics)| {
+                    crate::ty::impl_covers(best_type, best_generics, self_type, &candidate_generics)
+                        && !crate::ty::impl_covers(
+                            self_type,
+                            &candidate_generics,
+                            best_type,
+                            best_generics,
+                        )
+                });
+            if more_specific {
+                best = Some((
+                    key.clone(),
+                    signature.clone(),
+                    self_type.clone(),
+                    candidate_generics,
+                ));
             }
         }
-        fallback
+        best.map(|(key, signature, _, _)| (key, signature))
     }
 
     fn is_send(&self, ty: &Ty) -> bool {
@@ -1889,6 +1908,12 @@ impl TypeChecker {
             record.trait_name == trait_name
                 && record.is_effect == is_effect
                 && crate::ty::impl_types_overlap(
+                    &record.self_ty,
+                    &record.generics,
+                    self_type,
+                    impl_generics,
+                )
+                && !crate::ty::impl_allows_specialization(
                     &record.self_ty,
                     &record.generics,
                     self_type,

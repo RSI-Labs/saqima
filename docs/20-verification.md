@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 896
+total tests: 901
 ```
 
 Coverage includes:
@@ -78,6 +78,8 @@ Coverage includes:
   lockfile baseline comparison;
 - generic impl dynamic-dispatch targets with per-instantiation vtable
   specialization;
+- trait-impl specialization: a strictly more specific impl overrides a general
+  one in static method lookup, dynamic vtables and cross-module imports;
 - LSP hover types and signature help from checked typed HIR;
 - stable LSP semantic tokens for the full document;
 - bounded GAT trait objects with `Output<i32> = i32` bindings and supertrait
@@ -9339,3 +9341,109 @@ Limitations: this is not a full C frontend. Preprocessor conditionals/macros,
 enums/unions by value, function-pointer return types, attributes with complex
 macro expansions and C++ headers are unsupported. LP64 type widths are assumed.
 Skipped declarations are comments unless `--strict` is used.
+
+## 4dd. Trait-impl specialization
+
+Trait coherence now distinguishes three relations between two impls of the same
+trait: disjoint, one-way specialization and ambiguous overlap. A strictly more
+specific impl overrides a general impl for matching receivers; equivalent and
+incomparable overlaps remain `SAQ1031` errors.
+
+Implementation:
+
+- `ty::impl_covers` matches a general impl pattern against a specific pattern
+  after alpha-renaming impl parameters; `impl_allows_specialization` requires
+  exactly one direction to hold.
+- Coherence (`checker.rs`) and cross-module `Externals::merge` allow a
+  specialization pair and still reject duplicate/equivalent patterns.
+- Method lookup (`checker.rs`) chooses the most specific imported or local
+  method pattern instead of the first generic fallback; `Wrapper<i32>::show`
+  wins over `Wrapper<T>::show`, and `Wrapper<Inner<T>>::show` wins over
+  `Wrapper<T>::show` for nested receivers.
+- Codegen (`typed.rs`) uses the same specificity relation for `program_method_key`
+  and `FunctionResolver::method_key`, and vtable entries use the actual
+  definition module for symbol names. Calls inside generic bodies are
+  re-resolved after monomorphization substitutes the receiver type, so a
+  generic helper in a dependency dispatches to a concrete specialization.
+- Interface import (`externals_from_interface`) reconstructs impl self types,
+  impl generics, method signatures and impl-module provenance from
+  `InterfaceItem::Impl`, so interface-only imports can select concrete
+  specializations during type checking; codegen and vtable linking use the
+  project body closure.
+- Trait impl methods are exported even without an explicit `pub`, matching
+  their role as part of the trait contract.
+
+Example:
+
+```sqi
+trait Show { fn show(&self) -> i32; }
+struct Wrapper<T> { value: T }
+struct Inner<T> { value: T }
+impl<T> Show for Wrapper<T> { fn show(&self) -> i32 { 1 } }
+impl<T> Show for Wrapper<Inner<T>> { fn show(&self) -> i32 { 2 } }
+impl Show for Wrapper<i32> { fn show(&self) -> i32 { 42 } }
+
+fn describe<T: Show>(value: T) -> i32 { value.show() }
+
+fn main() -> i32 {
+    let generic = Wrapper { value: true };
+    let nested = Wrapper { value: Inner { value: true } };
+    let specific = Wrapper { value: 7 };
+    let dynamic: &dyn Show = &specific;
+    if generic.show() == 1
+        && nested.show() == 2
+        && specific.show() == 42
+        && describe(nested) == 2
+        && dynamic.show() == 42
+    { 42 } else { 1 }
+}
+```
+
+### Evidence
+
+```text
+$ cargo test -p saqima-typeck --quiet
+test result: ok. 210 passed; 0 failed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+test result: ok. 172 passed; 0 failed
+
+$ cargo test -p saqima-driver --lib --quiet
+test result: ok. 112 passed; 0 failed
+```
+
+Key tests:
+
+```text
+test tests::allows_specialized_generic_and_concrete_impls ... ok
+test tests::allows_specialized_method_bearing_impls ... ok
+test tests::rejects_incomparable_overlapping_impls ... ok
+test tests::externals_merge_allows_specialized_impl_records ... ok
+test tests::smi_interface_reconstructs_specialized_impl_methods ... ok
+test project::tests::builds_and_runs_cross_module_trait_specialization ... ok
+test typed::tests::compiles_trait_impl_specialization ... ok
+```
+
+The project test builds a library containing the general, nested-specific and
+concrete impls and a generic `show_generic<T>(Wrapper<T>)` helper, plus an app
+that uses direct calls, a trait-bound generic function, the imported generic
+helper and `&dyn Show`; it asserts exit code 42.
+
+`scripts/check.sh` now builds a specialization fixture, asserts exit 42, and
+still checks the duplicate-impl coherence error:
+
+```text
+==> trait impl specialization smoke test
+...
+/tmp/saqima-check-specialization
+==> trait coherence smoke test
+OK
+check_exit=0
+total_tests=901
+```
+
+Limitations: specificity is structural (no negative bounds or priorities);
+associated-type bindings do not participate in ordering; interface-only imports
+can select concrete specializations but cannot monomorphize generic method
+bodies without the dependency bodies. Incomparable overlaps remain rejected
+rather than resolved by declaration order.
