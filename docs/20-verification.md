@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 826
+total tests: 829
 ```
 
 Coverage includes:
@@ -7392,11 +7392,9 @@ test result: ok. 150 passed
 Negative tests cover `box_get` after `box_take`/`box_free` (`SAQ1013`).
 
 Limitations: `box_get` copies that contain owning boxes are aliases, not new
-owners; moving such an alias into another owner can still double-free. Sync
-drop tracking is codegen-order based at branch merges (a move on one path can
-suppress a drop on another, leaking rather than double-freeing), and
-`break`/`continue` do not yet run all inner-scope drop glue. General user-defined
-drop glue for non-Box synchronous aggregates remains partial.
+owners; moving such an alias into another owner can still double-free. The
+codegen-order-based sync tracking described here was replaced by runtime ownership
+flags and break/continue scope cleanup in 4cm.
 
 ## 4cl. Generic function values
 
@@ -7519,3 +7517,114 @@ Limitations: explicit type arguments must use the `::<...>` turbofish form;
 need a state-machine wrapper, and generic function values that still contain
 type parameters are rejected. Effects are recorded where the value is created,
 not where the indirect call happens.
+
+## 4cm. Path-sensitive, scope-complete synchronous drop glue
+
+Synchronous drops previously used codegen-time `moved`/`initialized` sets. A
+move in one branch marked the local moved for the whole function, so the other
+branch leaked; `break`/`continue` skipped inner-scope drops. Box and user-defined
+aggregate drops now use runtime ownership flags:
+
+```text
+%sync_flags = alloca i32      ; one bit per droppable local
+store i32 0, ptr %sync_flags
+```
+
+- `sync_drop_bits` assigns a bit to each droppable non-alias local (Box, structs
+  with custom `Drop`/droppable fields, enums with droppable payloads).
+- The bit is set on `let` initialization, on droppable parameters at function
+  entry, and after assignment. Loading a droppable local by value clears it
+  (move). `box_take`/`box_free` therefore transfer ownership correctly.
+- `emit_sync_drop_local` tests the bit, drops through the type's `DropPlan`
+  (custom Drop, fields, enum payloads, Box dealloc), then clears the bit.
+  Branch merges are naturally path-sensitive because the flag lives in memory.
+- Assignment to a droppable local drops the previous value before storing the
+  new one (self-assignment is skipped).
+- `sync_block_scopes` records the locals declared by each `IrBlock`.
+  `loop_scope_depths` marks the scope depth outside the current loop;
+  `break`/`continue` drop every inner scope down to that depth. Array and
+  `Vec<T>` `for` bodies push the loop variable into an extra scope, set its bit
+  per iteration and drop it on normal iteration exit, continue, or break.
+- `sync_active` is false while emitting async functions, so fallback `gen_expr`
+  paths in async lowering cannot accidentally use the synchronous flags.
+
+### Evidence
+
+```text
+$ saq build /tmp/droppath1 --allocator tracking ...
+build=0
+$ /tmp/droppath1/app
+0
+0
+run=42          # move on one branch, keep/drop on the other; both released
+```
+
+```text
+$ saq build /tmp/droppath2 --allocator tracking ...
+build=0
+$ /tmp/droppath2/app
+run=42          # Box break and continue inner-scope cleanup
+```
+
+```text
+$ saq build /tmp/droppath3 --allocator tracking ...
+build=0
+$ /tmp/droppath3/app
+7
+7
+run=42          # custom Drop: moved into consume vs dropped in the other branch
+```
+
+```text
+$ saq build /tmp/droppath4 ...
+build=0
+$ /tmp/droppath4/app
+1
+2
+run=42          # assignment drops the old Resource, then the new one at scope exit
+```
+
+```text
+$ saq build /tmp/droppath5 ...
+build=0
+$ /tmp/droppath5/app
+1
+2
+run=42          # continue drops the iteration-local Resource
+```
+
+Negative test: using a box after a branch moved it reports
+`SAQ1013: cannot borrow moved value`.
+
+```text
+$ cargo test -p saqima-codegen-llvm --quiet sync_drop_flags
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet break_and_continue
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-typeck --quiet branch_moves
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-typeck --quiet
+running 185 tests
+...
+test result: ok. 185 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+running 153 tests
+...
+test result: ok. 153 passed
+```
+
+Limitations: the ownership mask is an `i32`, so at most 31 droppable locals are
+tracked per function (the async drop mask has the same limit); `box_get`
+aliases are still excluded from ownership; and dropping a field moved out of a
+still-owned aggregate is not modeled separately. Async functions retain their
+existing task-state drop-bit machinery.

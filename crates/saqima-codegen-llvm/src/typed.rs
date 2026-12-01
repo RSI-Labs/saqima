@@ -601,9 +601,11 @@ struct Emitter<'a> {
     active_drop_bits: BTreeMap<LocalId, u32>,
     scope_stack: Vec<ScopeRef>,
     sync_drop_locals: Option<Vec<(LocalId, Ty)>>,
-    sync_initialized: Option<BTreeSet<LocalId>>,
-    sync_moved: Option<BTreeSet<LocalId>>,
-    sync_aliased: Option<BTreeSet<LocalId>>,
+    sync_active: bool,
+    sync_drop_bits: BTreeMap<LocalId, u32>,
+    sync_flags: Option<String>,
+    sync_block_scopes: Vec<Vec<LocalId>>,
+    loop_scope_depths: Vec<usize>,
     debug_subprogram: Option<usize>,
     debug_statement_lines: Vec<u32>,
     debug_await_lines: Vec<u32>,
@@ -651,9 +653,11 @@ impl<'a> Emitter<'a> {
             active_drop_bits: BTreeMap::new(),
             scope_stack: Vec::new(),
             sync_drop_locals: None,
-            sync_initialized: None,
-            sync_moved: None,
-            sync_aliased: None,
+            sync_active: false,
+            sync_drop_bits: BTreeMap::new(),
+            sync_flags: None,
+            sync_block_scopes: Vec::new(),
+            loop_scope_depths: Vec::new(),
             debug_subprogram: None,
             debug_statement_lines: Vec::new(),
             debug_await_lines: Vec::new(),
@@ -1415,6 +1419,7 @@ entry:
     }
 
     fn emit_async_function(&mut self, function: &IrFunction) -> Result<(), CodegenError> {
+        self.sync_active = false;
         if async_has_nested_return(&function.body, true) {
             return Err(CodegenError::Unsupported(
                 "`return` inside async control flow is not supported yet".into(),
@@ -4015,24 +4020,73 @@ entry:
         ))
     }
 
+    fn sync_set_flag(&mut self, id: LocalId, value: bool) {
+        if !self.sync_active {
+            return;
+        }
+        let (Some(flags), Some(bit)) = (
+            self.sync_flags.clone(),
+            self.sync_drop_bits.get(&id).copied(),
+        ) else {
+            return;
+        };
+        let mask = 1i32 << (bit % 31);
+        let current = self.new_temp();
+        let updated = self.new_temp();
+        self.out
+            .push_str(&format!("  {current} = load i32, ptr {flags}\n"));
+        if value {
+            self.out
+                .push_str(&format!("  {updated} = or i32 {current}, {mask}\n"));
+        } else {
+            let clear = !mask;
+            self.out
+                .push_str(&format!("  {updated} = and i32 {current}, {clear}\n"));
+        }
+        self.out
+            .push_str(&format!("  store i32 {updated}, ptr {flags}\n"));
+    }
+
+    fn emit_sync_drop_local(&mut self, id: LocalId) -> Result<(), CodegenError> {
+        if !self.sync_active {
+            return Ok(());
+        }
+        let Some(bit) = self.sync_drop_bits.get(&id).copied() else {
+            return Ok(());
+        };
+        let Some(flags) = self.sync_flags.clone() else {
+            return Ok(());
+        };
+        let Some((slot, ty)) = self.locals.get(&id).cloned() else {
+            return Ok(());
+        };
+        let mask = 1i32 << (bit % 31);
+        let mask_value = self.new_temp();
+        let selected = self.new_temp();
+        let present = self.new_temp();
+        let drop_label = self.new_label();
+        let done_label = self.new_label();
+        self.out.push_str(&format!(
+            "  {mask_value} = load i32, ptr {flags}\n  {selected} = and i32 {mask_value}, {mask}\n  {present} = icmp ne i32 {selected}, 0\n  br i1 {present}, label %{drop_label}, label %{done_label}\n{drop_label}:\n"
+        ));
+        self.emit_drop_plan(&slot, &ty, &flags, &mask_value, bit)?;
+        self.sync_set_flag(id, false);
+        self.out
+            .push_str(&format!("  br label %{done_label}\n{done_label}:\n"));
+        Ok(())
+    }
+
     fn emit_sync_scope_drops(&mut self, locals: &[LocalId]) -> Result<(), CodegenError> {
-        let moved = self.sync_moved.clone().unwrap_or_default();
-        let initialized = self.sync_initialized.clone().unwrap_or_default();
-        let aliased = self.sync_aliased.clone().unwrap_or_default();
         for id in locals.iter().rev() {
-            if aliased.contains(id) || moved.contains(id) || !initialized.contains(id) {
-                continue;
-            }
-            let Some((slot, ty)) = self.locals.get(id).cloned() else {
-                continue;
-            };
-            if self.drop_plan(&ty).is_none() {
-                continue;
-            }
-            self.emit_drop_plan(&slot, &ty, "null", "-1", 0)?;
-            if let Some(moved) = &mut self.sync_moved {
-                moved.insert(*id);
-            }
+            self.emit_sync_drop_local(*id)?;
+        }
+        Ok(())
+    }
+
+    fn emit_sync_drops_to_depth(&mut self, depth: usize) -> Result<(), CodegenError> {
+        let scopes = self.sync_block_scopes.clone();
+        for scope in scopes.iter().skip(depth).rev() {
+            self.emit_sync_scope_drops(scope)?;
         }
         Ok(())
     }
@@ -4041,19 +4095,8 @@ entry:
         let Some(locals) = self.sync_drop_locals.clone() else {
             return Ok(());
         };
-        let moved = self.sync_moved.clone().unwrap_or_default();
-        let initialized = self.sync_initialized.clone().unwrap_or_default();
-        for (id, ty) in locals {
-            if moved.contains(&id) || !initialized.contains(&id) {
-                continue;
-            }
-            if self.drop_plan(&ty).is_none() {
-                continue;
-            }
-            let Some((slot, _)) = self.locals.get(&id).cloned() else {
-                continue;
-            };
-            self.emit_drop_plan(&slot, &ty, "null", "-1", 0)?;
+        for (id, _) in locals.iter().rev() {
+            self.emit_sync_drop_local(*id)?;
         }
         Ok(())
     }
@@ -4084,12 +4127,12 @@ entry:
     }
 
     fn emit_function(&mut self, function: &IrFunction) -> Result<(), CodegenError> {
+        self.sync_active = true;
         self.locals.clear();
         self.break_targets.clear();
         self.current_ret = Some(function.ret.clone());
         self.terminated = false;
         let aliased = box_get_aliased_locals(&function.body);
-        self.sync_aliased = Some(aliased.clone());
         self.sync_drop_locals = if function.is_async {
             None
         } else {
@@ -4102,20 +4145,23 @@ entry:
                     .collect(),
             )
         };
-        self.sync_initialized = if function.is_async {
-            None
-        } else {
-            let mut initialized = BTreeSet::new();
-            for local in function.locals.iter().take(function.params.len()) {
-                initialized.insert(local.id);
+        self.sync_drop_bits.clear();
+        self.sync_flags = None;
+        self.sync_block_scopes.clear();
+        self.loop_scope_depths.clear();
+        if !function.is_async {
+            let mut bit = 0u32;
+            for local in &function.locals {
+                if aliased.contains(&local.id) || self.drop_plan(&local.ty).is_none() {
+                    continue;
+                }
+                self.sync_drop_bits.insert(local.id, bit);
+                bit += 1;
             }
-            Some(initialized)
-        };
-        self.sync_moved = if function.is_async {
-            None
-        } else {
-            Some(BTreeSet::new())
-        };
+            if bit > 0 {
+                self.sync_flags = Some("%sync_flags".to_string());
+            }
+        }
         let debug = self.debug_function_metadata(function)?;
         let debug_subprogram = debug.as_ref().map(|(subprogram, _, _)| *subprogram);
         self.begin_debug_lines(&function.name, false, debug_subprogram);
@@ -4144,6 +4190,10 @@ entry:
             let name = format!("%v{}", local.id.0);
             self.out.push_str(&format!("  {name} = alloca {ty}\n"));
             self.locals.insert(local.id, (name, local.ty.clone()));
+        }
+        if self.sync_flags.is_some() {
+            self.out
+                .push_str("  %sync_flags = alloca i32\n  store i32 0, ptr %sync_flags\n");
         }
         if let Some((subprogram, location, _)) = debug {
             let file = self.debug_file.unwrap_or(0);
@@ -4175,6 +4225,13 @@ entry:
             let llvm_ty = self.llvm_ty(&ty)?;
             self.out
                 .push_str(&format!("  store {llvm_ty} %arg{index}, ptr {slot}\n"));
+        }
+        for index in 0..function.params.len() {
+            if let Some(local) = function.locals.get(index) {
+                if self.sync_drop_bits.contains_key(&local.id) {
+                    self.sync_set_flag(local.id, true);
+                }
+            }
         }
 
         let body_start = self.out.len();
@@ -4550,8 +4607,8 @@ entry:
                                 value.operand
                             ));
                         }
-                        if let Some(initialized) = &mut self.sync_initialized {
-                            initialized.insert(*local);
+                        if self.sync_drop_bits.contains_key(local) {
+                            self.sync_set_flag(*local, true);
                         }
                     }
                 }
@@ -4586,12 +4643,16 @@ entry:
                 self.terminated = true;
             }
             IrStmt::Break => {
+                let depth = self.loop_scope_depths.last().copied().unwrap_or(0);
+                self.emit_sync_drops_to_depth(depth)?;
                 if let Some((target, _)) = self.break_targets.last() {
                     self.out.push_str(&format!("  br label %{target}\n"));
                 }
                 self.terminated = true;
             }
             IrStmt::Continue => {
+                let depth = self.loop_scope_depths.last().copied().unwrap_or(0);
+                self.emit_sync_drops_to_depth(depth)?;
                 if let Some((_, target)) = self.break_targets.last() {
                     self.out.push_str(&format!("  br label %{target}\n"));
                 }
@@ -4608,6 +4669,7 @@ entry:
                 declared.push(*local);
             }
         }
+        self.sync_block_scopes.push(declared.clone());
         for stmt in &block.stmts {
             if self.terminated {
                 break;
@@ -4619,6 +4681,7 @@ entry:
         }
 
         if self.terminated {
+            self.sync_block_scopes.pop();
             return Ok(None);
         }
         let tail = if let Some(tail) = &block.tail {
@@ -4629,6 +4692,7 @@ entry:
         if !self.terminated {
             self.emit_sync_scope_drops(&declared)?;
         }
+        self.sync_block_scopes.pop();
         Ok(tail)
     }
 
@@ -4647,8 +4711,11 @@ entry:
         self.loop_catch_depths.push(self.total_catch_depth());
         self.break_targets
             .push((exit_label.clone(), cond_label.clone()));
+        let loop_depth = self.sync_block_scopes.len();
+        self.loop_scope_depths.push(loop_depth);
         self.terminated = false;
         self.emit_block_value(body)?;
+        self.loop_scope_depths.pop();
         self.break_targets.pop();
         self.loop_catch_depths.pop();
         if !self.terminated {
@@ -4667,8 +4734,11 @@ entry:
         self.loop_catch_depths.push(self.total_catch_depth());
         self.break_targets
             .push((exit_label.clone(), body_label.clone()));
+        let loop_depth = self.sync_block_scopes.len();
+        self.loop_scope_depths.push(loop_depth);
         self.terminated = false;
         self.emit_block_value(body)?;
+        self.loop_scope_depths.pop();
         self.break_targets.pop();
         self.loop_catch_depths.pop();
         if !self.terminated {
@@ -4744,11 +4814,20 @@ entry:
             self.out
                 .push_str(&format!("  store {element_ty} {item}, ptr {slot}\n"));
         }
+        self.sync_set_flag(local, true);
         self.loop_catch_depths.push(self.total_catch_depth());
         self.break_targets
             .push((exit_label.clone(), increment_label.clone()));
+        let loop_depth = self.sync_block_scopes.len();
+        self.loop_scope_depths.push(loop_depth);
+        self.sync_block_scopes.push(vec![local]);
         self.terminated = false;
         self.emit_block_value(body)?;
+        self.sync_block_scopes.pop();
+        if !self.terminated {
+            self.emit_sync_drop_local(local)?;
+        }
+        self.loop_scope_depths.pop();
         self.break_targets.pop();
         self.loop_catch_depths.pop();
         if !self.terminated {
@@ -4834,11 +4913,20 @@ entry:
             self.out
                 .push_str(&format!("  store {element_ty} {item}, ptr {slot}\n"));
         }
+        self.sync_set_flag(local, true);
         self.loop_catch_depths.push(self.total_catch_depth());
         self.break_targets
             .push((exit_label.clone(), increment_label.clone()));
+        let loop_depth = self.sync_block_scopes.len();
+        self.loop_scope_depths.push(loop_depth);
+        self.sync_block_scopes.push(vec![local]);
         self.terminated = false;
         self.emit_block_value(body)?;
+        self.sync_block_scopes.pop();
+        if !self.terminated {
+            self.emit_sync_drop_local(local)?;
+        }
+        self.loop_scope_depths.pop();
         self.break_targets.pop();
         self.loop_catch_depths.pop();
         if !self.terminated {
@@ -4897,11 +4985,7 @@ entry:
                 let temp = self.new_temp();
                 self.out
                     .push_str(&format!("  {temp} = load {llvm_ty}, ptr {slot}\n"));
-                if self.drop_plan(&ty).is_some() {
-                    if let Some(moved) = &mut self.sync_moved {
-                        moved.insert(*id);
-                    }
-                }
+                self.sync_set_flag(*id, false);
                 // Loading a droppable value by value is a move. Clearing the
                 // ownership flag at runtime makes destruction path-sensitive:
                 // a move on one branch does not suppress a drop on another.
@@ -5097,11 +5181,27 @@ entry:
                 }
             },
             IrExprKind::Assign { target, value } => {
-                let place = self.gen_place(target)?;
+                let same_local = matches!(
+                    (&target.kind, &value.kind),
+                    (IrExprKind::Local(left), IrExprKind::Local(right)) if left == right
+                );
+                let target_local = match &target.kind {
+                    IrExprKind::Local(id) => Some(*id),
+                    _ => None,
+                };
                 let value = self.gen_expr(value)?;
+                if let Some(id) = target_local {
+                    if !same_local {
+                        self.emit_sync_drop_local(id)?;
+                    }
+                }
+                let place = self.gen_place(target)?;
                 let ty = self.llvm_ty(&value.ty)?;
                 self.out
                     .push_str(&format!("  store {ty} {}, ptr {place}\n", value.operand));
+                if let Some(id) = target_local {
+                    self.sync_set_flag(id, true);
+                }
                 Ok(Value::unit())
             }
             IrExprKind::Field { .. } | IrExprKind::Index { .. } => {
@@ -13906,6 +14006,105 @@ fn main() -> i32 {
         options.allocator.mode = AllocatorMode::Tracking;
         let (code, stdout) = run_with_options(source, &options);
         assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn sync_drop_flags_are_path_sensitive() {
+        let source = r#"
+            module demo;
+            struct Resource { value: i32 }
+            impl Drop for Resource {
+                fn drop(&mut self) { println_i32(self.value); }
+            }
+            fn consume(resource: Resource) -> i32 {
+                let _ = resource.value;
+                0
+            }
+            fn moved_branch(flag: bool) {
+                let boxed = box_new(1);
+                if flag {
+                    let _ = box_take(boxed);
+                }
+            }
+            fn resource_branch(flag: bool) -> i32 {
+                let resource = Resource { value: 7 };
+                if flag { consume(resource) } else { 0 }
+            }
+            fn main() -> i32 {
+                moved_branch(true);
+                let moved = allocator_live_count();
+                moved_branch(false);
+                let kept = allocator_live_count();
+                let a = resource_branch(true);
+                let b = resource_branch(false);
+                if moved == 0 as i64 && kept == 0 as i64 && a == 0 && b == 0 {
+                    42
+                } else {
+                    1
+                }
+            }
+        "#;
+        let mut options = options();
+        options.allocator.mode = AllocatorMode::Tracking;
+        let (code, stdout) = run_with_options(source, &options);
+        assert_eq!(code, 42, "stdout={stdout}");
+        assert_eq!(stdout, "7\n7\n");
+    }
+
+    #[test]
+    fn break_and_continue_drop_inner_scopes() {
+        let source = r#"
+            module demo;
+            struct Resource { value: i32 }
+            impl Drop for Resource {
+                fn drop(&mut self) { println_i32(self.value); }
+            }
+            fn break_cleanup() -> i64 {
+                var i = 0;
+                while i < 1 {
+                    {
+                        let boxed = box_new(2);
+                        let _ = box_get(&boxed);
+                        break;
+                    }
+                }
+                allocator_live_count()
+            }
+            fn continue_cleanup() -> i64 {
+                var i = 0;
+                while i < 3 {
+                    i = i + 1;
+                    let boxed = box_new(i);
+                    if i < 3 { continue; }
+                    let _ = box_get(&boxed);
+                }
+                allocator_live_count()
+            }
+            fn resource_continue() {
+                var i = 0;
+                while i < 2 {
+                    i = i + 1;
+                    let resource = Resource { value: i };
+                    if i == 1 { continue; }
+                    let _ = resource.value;
+                }
+            }
+            fn main() -> i32 {
+                let broken = break_cleanup();
+                let continued = continue_cleanup();
+                resource_continue();
+                if broken == 0 as i64 && continued == 0 as i64 {
+                    42
+                } else {
+                    1
+                }
+            }
+        "#;
+        let mut options = options();
+        options.allocator.mode = AllocatorMode::Tracking;
+        let (code, stdout) = run_with_options(source, &options);
+        assert_eq!(code, 42, "stdout={stdout}");
+        assert_eq!(stdout, "1\n2\n");
     }
 
     #[test]

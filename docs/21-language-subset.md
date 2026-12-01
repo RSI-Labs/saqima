@@ -83,7 +83,8 @@ saq run examples/features.sqi
   alternatives must bind the same names with the same types.
 - Recursive payloads use `Box<T>` (`box_new`, `box_get`, `box_take`,
   `box_free`); unboxed cycles are rejected with a diagnostic. Un-moved boxes
-  are auto-deallocated at scope exit/return; `box_get` copies are aliases.
+  are auto-deallocated at scope exit/return with path-sensitive ownership
+  flags; break/continue clean inner scopes; `box_get` copies are aliases.
 
 ### Generics
 

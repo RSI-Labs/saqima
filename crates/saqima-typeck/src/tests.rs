@@ -772,6 +772,23 @@ fn rejects_bad_nested_payload_patterns() {
 }
 
 #[test]
+fn rejects_using_a_box_after_a_branch_moves_it() {
+    assert_error(
+        r#"
+        module demo;
+        fn main(flag: bool) -> i32 {
+            let boxed = box_new(1);
+            if flag {
+                let _ = box_take(boxed);
+            }
+            box_get(&boxed)
+        }
+        "#,
+        "SAQ1013",
+    );
+}
+
+#[test]
 fn rejects_using_a_box_after_it_is_consumed() {
     assert_error(
         r#"

@@ -120,9 +120,12 @@ leak into `.smi`.
   `box_take(Box<T>) -> T` (load and free) and `box_free(Box<T>)`. It is the
   supported way to build recursive enums/structs. Un-moved `Box<T>` locals and
   fields are deallocated automatically at scope exit and function return;
-  `box_take`/`box_free` remain available for early consumption. A value
-  returned by `box_get` is a borrowed copy: if it contains owning boxes it
-  aliases the box's contents and is not auto-dropped.
+  `box_take`/`box_free` remain available for early consumption. Synchronous
+  drops are path-sensitive: ownership is tracked in a runtime flag per local,
+  so a move on one branch does not suppress a drop on another, and
+  `break`/`continue` drop locals from the exited inner scopes. A value returned
+  by `box_get` is a borrowed copy: if it contains owning boxes it aliases the
+  box's contents and is not auto-dropped.
 - Type inference for local expressions and generic arguments.
 - No implicit numeric coercions except explicitly defined literals.
 
