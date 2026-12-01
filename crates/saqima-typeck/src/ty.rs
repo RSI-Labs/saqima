@@ -178,7 +178,7 @@ impl Ty {
                 format!("dyn {}", parts.join(" + "))
             }
             Ty::Task(inner) => format!("Task<{}>", inner.display()),
-            Ty::Ref { mutable, inner } => {
+            Ty::Ref { mutable, inner, .. } => {
                 if *mutable {
                     format!("&mut {}", inner.display())
                 } else {
@@ -335,10 +335,12 @@ fn unify_impl_types(left: &Ty, right: &Ty, substitution: &mut BTreeMap<String, T
             Ty::Ref {
                 mutable: left_mut,
                 inner: left_inner,
+                ..
             },
             Ty::Ref {
                 mutable: right_mut,
                 inner: right_inner,
+                ..
             },
         ) => left_mut == right_mut && unify_impl_types(left_inner, right_inner, substitution),
         (

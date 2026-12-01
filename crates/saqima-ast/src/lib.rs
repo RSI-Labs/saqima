@@ -247,6 +247,8 @@ pub struct GenericParam {
     pub name: Ident,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bounds: Vec<Path>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lifetime_bounds: Vec<String>,
     pub span: Span,
 }
 
@@ -331,6 +333,8 @@ pub struct TypeAlias {
 pub enum Type {
     Path(Path),
     Ref {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lifetime: Option<String>,
         mutable: bool,
         inner: Box<Type>,
         span: Span,

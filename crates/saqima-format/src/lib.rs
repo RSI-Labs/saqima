@@ -1217,19 +1217,12 @@ fn format_generics(generics: &[GenericParam]) -> String {
         generics
             .iter()
             .map(|param| {
-                if param.bounds.is_empty() {
+                let mut bounds = param.bounds.iter().map(Path::as_string).collect::<Vec<_>>();
+                bounds.extend(param.lifetime_bounds.iter().cloned());
+                if bounds.is_empty() {
                     param.name.name.clone()
                 } else {
-                    format!(
-                        "{}: {}",
-                        param.name.name,
-                        param
-                            .bounds
-                            .iter()
-                            .map(Path::as_string)
-                            .collect::<Vec<_>>()
-                            .join(" + ")
-                    )
+                    format!("{}: {}", param.name.name, bounds.join(" + "))
                 }
             })
             .collect::<Vec<_>>()

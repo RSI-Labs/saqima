@@ -174,11 +174,15 @@ whole array.
 
 ### Lifetimes
 
-The source language does not yet have explicit lifetime parameters or labels.
-Regions are inferred:
+The source language supports explicit lifetime parameters on functions and type
+definitions, lifetime annotations on references, and lifetime bounds
+(`'a: 'b`, `T: 'a`). Elided lifetimes are still inferred; use-site lifetime
+arguments on named types are not part of the grammar yet. Regions are inferred:
 
 - a reference may not outlive the storage of its referent;
-- returning a reference to a parameter is allowed;
+- returning a reference to a parameter is allowed when its declared lifetime
+  outlives the function's declared return lifetime (including `'a: 'b` bounds
+  and `'static`); otherwise `SAQ1020`;
 - returning a reference to a local, or storing a borrow of an inner-block local
   in an outer reference and using it later, is rejected with `SAQ1020`;
 - a borrow in a block tail that points at a block local is rejected through the
@@ -200,11 +204,11 @@ assignment or move site; richer notes and fix-its are planned.
 
 ### Approximations
 
-- explicit lifetime syntax, higher-ranked lifetimes and lifetime bounds are not
-  part of the 0.1 grammar yet;
+- higher-ranked lifetimes and explicit lifetime arguments on named types are
+  not part of the 0.1 grammar yet;
 - alias classes cover direct reference-like copies and borrowing aggregates,
-  but the language still has no explicit lifetime parameters, so signatures
-  cannot express arbitrary inter-parameter lifetime relationships;
+  but only declared outlives bounds are modeled, not full variance or
+  higher-ranked relationships;
 - kill points for holder loans are computed in node order; exotic CFG joins may
   keep a loan live slightly longer than necessary (conservative);
 - two-phase borrows and general user-defined drop glue are not modeled yet; async destructors cover owned parameters, locals and results.
@@ -1092,6 +1096,7 @@ executor_shutdown()  explicit shutdown, returns dropped states
   answers, escaping continuations and a stable cross-version protocol are pending.
 - Borrow checking: implemented as NLL liveness, move/maybe-moved and
   storage-lifetime analysis, including references and borrows hidden inside
-  aggregates (iterator views); explicit lifetime syntax is pending.
+  aggregates (iterator views), explicit lifetime parameters/annotations and
+  declared lifetime bounds.
 - Query database: persistent SQLite check memoization, per-function dependency hashing with skipped body checks, function-granular canonical value reuse, IR-keyed codegen caching and LRU/byte quotas; project-wide module/function dependency cache (P3); cross-package graph invalidation implemented; persistent package metadata cache, signing and vendoring implemented in `saqima-package`.
 - Type system: static/dynamic traits, supertrait upcasting, associated types, GAT projection, `dyn Trait<Item = ...>` bindings, bounded GAT trait objects, generic impl dynamic-dispatch targets, and trait/effect coherence plus the orphan rule are implemented.

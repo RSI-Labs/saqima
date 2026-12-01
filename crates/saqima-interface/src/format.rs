@@ -20,11 +20,20 @@ pub fn format_path(path: &Path) -> String {
 pub fn format_type(ty: &Type) -> String {
     match ty {
         Type::Path(path) => format_path(path),
-        Type::Ref { mutable, inner, .. } => {
+        Type::Ref {
+            lifetime,
+            mutable,
+            inner,
+            ..
+        } => {
+            let lifetime = lifetime
+                .as_ref()
+                .map(|lifetime| format!("{lifetime} "))
+                .unwrap_or_default();
             if *mutable {
-                format!("&mut {}", format_type(inner))
+                format!("&{lifetime}mut {}", format_type(inner))
             } else {
-                format!("&{}", format_type(inner))
+                format!("&{lifetime}{}", format_type(inner))
             }
         }
         Type::Pointer { mutable, inner, .. } => {
@@ -110,19 +119,12 @@ pub fn format_type(ty: &Type) -> String {
 }
 
 pub fn format_generic_param(param: &GenericParam) -> String {
-    if param.bounds.is_empty() {
+    let mut bounds = param.bounds.iter().map(format_path).collect::<Vec<_>>();
+    bounds.extend(param.lifetime_bounds.iter().cloned());
+    if bounds.is_empty() {
         param.name.name.clone()
     } else {
-        format!(
-            "{}: {}",
-            param.name.name,
-            param
-                .bounds
-                .iter()
-                .map(format_path)
-                .collect::<Vec<_>>()
-                .join(" + ")
-        )
+        format!("{}: {}", param.name.name, bounds.join(" + "))
     }
 }
 

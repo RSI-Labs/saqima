@@ -11633,6 +11633,7 @@ fn signature_from_typed(function: &IrFunction) -> saqima_typeck::FnSig {
             .collect(),
         ret: function.ret.clone(),
         effects: function.effects.clone(),
+        lifetime_params: Vec::new(),
         generic_params: function.generic_params.clone(),
         generic_bounds: function.generic_bounds.clone(),
         is_async: function.is_async,
@@ -11893,10 +11894,12 @@ fn unify_ir_pattern(pattern: &Ty, actual: &Ty, substitution: &mut BTreeMap<Strin
             Ty::Ref {
                 mutable: expected,
                 inner: expected_inner,
+                ..
             },
             Ty::Ref {
                 mutable: actual_mut,
                 inner: actual_inner,
+                ..
             },
         ) if expected == actual_mut => unify_ir_pattern(expected_inner, actual_inner, substitution),
         (
@@ -11963,7 +11966,7 @@ fn ty_tag(ty: &Ty) -> String {
             args.iter().map(ty_tag).collect::<Vec<_>>().join("_")
         ),
         Ty::Struct(name) | Ty::Enum(name) | Ty::Param(name) => sanitize(name),
-        Ty::Ref { mutable, inner } => format!(
+        Ty::Ref { mutable, inner, .. } => format!(
             "{}ref_{}",
             if *mutable { "mut_" } else { "" },
             ty_tag(inner)
@@ -13379,6 +13382,7 @@ fn main() -> i32 {
                     params: vec![Ty::I32, Ty::I32],
                     ret: Ty::I32,
                     effects: BTreeSet::new(),
+                    lifetime_params: Vec::new(),
                     generic_params: Vec::new(),
                     generic_bounds: BTreeMap::new(),
                     is_async: false,
@@ -14798,6 +14802,35 @@ fn main() -> i32 {
                 let c = h(7 as u8);
                 let d = p(21);
                 if a == 40 && b == 42 as i64 && c == 7 as u8 && d == 42 {
+                    42
+                } else {
+                    1
+                }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn compiles_explicit_lifetimes() {
+        let source = r#"
+            module demo;
+            struct Pair<'a> { left: &'a i32, right: &'a i32 }
+            fn first<'a>(a: &'a i32, b: &'a i32) -> &'a i32 { b }
+            fn reborrow<'a>(a: &'a i32) -> &'a i32 { &*a }
+            fn rebind<'a: 'b, 'b>(a: &'a i32) -> &'b i32 { a }
+            fn keep<'a, T: 'a>(value: &'a T) -> &'a T { value }
+            fn sum(pair: &Pair) -> i32 { *pair.left + *pair.right }
+            fn main() -> i32 {
+                let x = 40;
+                let y = 2;
+                let pair = Pair { left: &x, right: &y };
+                let a = *first(&x, &y);
+                let b = *reborrow(&x);
+                let c = *rebind(&x);
+                let d = *keep(&x);
+                if a == 2 && b == 40 && c == 40 && d == 40 && sum(&pair) == 42 {
                     42
                 } else {
                     1

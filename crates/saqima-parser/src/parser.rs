@@ -718,9 +718,15 @@ impl Parser {
             self.bump();
 
             let mut bounds = Vec::new();
+            let mut lifetime_bounds = Vec::new();
             if self.eat(&TokenKind::Colon) {
                 loop {
-                    bounds.push(self.parse_path(true)?);
+                    if let TokenKind::Lifetime(lifetime) = self.peek_kind().clone() {
+                        self.bump();
+                        lifetime_bounds.push(format!("'{lifetime}"));
+                    } else {
+                        bounds.push(self.parse_path(true)?);
+                    }
                     if !self.eat(&TokenKind::Plus) {
                         break;
                     }
@@ -730,6 +736,7 @@ impl Parser {
             params.push(GenericParam {
                 name,
                 bounds,
+                lifetime_bounds,
                 span: token.span,
             });
 
@@ -878,6 +885,7 @@ impl Parser {
                 return Ok(Param {
                     name: Ident::new("self", token.span),
                     ty: Type::Ref {
+                        lifetime: None,
                         mutable,
                         inner: Box::new(Type::Infer(token.span)),
                         span,
@@ -1072,13 +1080,18 @@ impl Parser {
         match self.peek_kind() {
             TokenKind::Amp => {
                 let amp = self.bump();
-                if matches!(self.peek_kind(), TokenKind::Lifetime(_)) {
-                    self.bump();
-                }
+                let lifetime = match self.peek_kind().clone() {
+                    TokenKind::Lifetime(name) => {
+                        self.bump();
+                        Some(format!("'{name}"))
+                    }
+                    _ => None,
+                };
                 let mutable = self.eat(&TokenKind::Mut);
                 let inner = self.parse_type()?;
                 let span = Span::new(amp.span.start, inner.span().end);
                 Ok(Type::Ref {
+                    lifetime,
                     mutable,
                     inner: Box::new(inner),
                     span,

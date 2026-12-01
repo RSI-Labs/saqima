@@ -1683,12 +1683,52 @@ impl<'a> FunctionAnalysis<'a> {
                                 node.span,
                             ));
                         }
+                        if let Some(source_lifetime) = self.return_lifetime_mismatch(loan) {
+                            diagnostics.push(Diagnostic::error(
+                                "SAQ1020",
+                                format!(
+                                    "returned reference has lifetime `{}`, but its source parameter has lifetime `{source_lifetime}`",
+                                    self.function
+                                        .return_lifetime
+                                        .as_deref()
+                                        .unwrap_or("'static")
+                                ),
+                                node.span,
+                            ));
+                        }
                     }
                 }
                 if let Some(returned) = returned {
+                    if let Some(source_lifetime) = self.returned_local_lifetime_mismatch(*returned)
+                    {
+                        diagnostics.push(Diagnostic::error(
+                            "SAQ1020",
+                            format!(
+                                "returned reference has lifetime `{}`, but its source parameter has lifetime `{source_lifetime}`",
+                                self.function
+                                    .return_lifetime
+                                    .as_deref()
+                                    .unwrap_or("'static")
+                            ),
+                            node.span,
+                        ));
+                    }
                     for loan_id in self.held_loans(*returned) {
                         if let Some(loan) = self.cfg.loans.get(loan_id) {
                             let target = loan.place.local;
+                            if let Some(source_lifetime) = self.return_lifetime_mismatch(loan) {
+                                diagnostics.push(Diagnostic::error(
+                                    "SAQ1020",
+                                    format!(
+                                        "returned reference has lifetime `{}`, but its source parameter has lifetime `{source_lifetime}`",
+                                        self.function
+                                            .return_lifetime
+                                            .as_deref()
+                                            .unwrap_or("'static")
+                                    ),
+                                    node.span,
+                                ));
+                            }
                             if self.is_param(target) {
                                 continue;
                             }
@@ -1713,6 +1753,56 @@ impl<'a> FunctionAnalysis<'a> {
 
         for diagnostic in diagnostics {
             self.report(diagnostic);
+        }
+    }
+
+    fn lifetime_outlives(&self, source: &str, target: &str) -> bool {
+        if source == target || source == "'static" {
+            return true;
+        }
+        let mut stack = vec![source.to_string()];
+        let mut visited = BTreeSet::new();
+        while let Some(current) = stack.pop() {
+            if !visited.insert(current.clone()) {
+                continue;
+            }
+            let Some(bounds) = self.function.lifetime_bounds.get(&current) else {
+                continue;
+            };
+            for bound in bounds {
+                if bound == target || bound == "'static" {
+                    return true;
+                }
+                stack.push(bound.clone());
+            }
+        }
+        false
+    }
+
+    fn returned_local_lifetime_mismatch(&self, local: LocalId) -> Option<String> {
+        let return_lifetime = self.function.return_lifetime.as_ref()?;
+        if !self.is_param(local) {
+            return None;
+        }
+        let param = self.function.params.get(local.0 as usize)?;
+        match &param.lifetime {
+            Some(lifetime) if self.lifetime_outlives(lifetime, return_lifetime) => None,
+            Some(lifetime) => Some(lifetime.clone()),
+            None => None,
+        }
+    }
+
+    fn return_lifetime_mismatch(&self, loan: &Loan) -> Option<String> {
+        let return_lifetime = self.function.return_lifetime.as_ref()?;
+        let target = loan.place.local;
+        if !self.is_param(target) {
+            return None;
+        }
+        let param = self.function.params.get(target.0 as usize)?;
+        match &param.lifetime {
+            Some(lifetime) if self.lifetime_outlives(lifetime, return_lifetime) => None,
+            Some(lifetime) => Some(lifetime.clone()),
+            None => None,
         }
     }
 

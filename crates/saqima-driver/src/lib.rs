@@ -964,7 +964,8 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                 fields,
                 ..
             } => {
-                let (generic_params, generic_bounds) = interface_generics(generics)?;
+                let (generic_params, lifetime_params, generic_bounds) =
+                    interface_generics(generics)?;
                 let fields = fields
                     .iter()
                     .enumerate()
@@ -981,6 +982,7 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                     StructInfo {
                         name: name.clone(),
                         fields,
+                        lifetime_params,
                         generic_params,
                         generic_bounds,
                         is_public: true,
@@ -992,7 +994,8 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                 generics,
                 variants,
             } => {
-                let (generic_params, generic_bounds) = interface_generics(generics)?;
+                let (generic_params, lifetime_params, generic_bounds) =
+                    interface_generics(generics)?;
                 let variants = variants
                     .iter()
                     .map(|variant| {
@@ -1026,6 +1029,7 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                     EnumInfo {
                         name: name.clone(),
                         variants,
+                        lifetime_params,
                         generic_params,
                         generic_bounds,
                         is_public: true,
@@ -1041,7 +1045,8 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                 effects,
                 ..
             } => {
-                let (generic_params, generic_bounds) = interface_generics(generics)?;
+                let (generic_params, lifetime_params, generic_bounds) =
+                    interface_generics(generics)?;
                 let params = params
                     .iter()
                     .map(|param| parse_interface_type(&param.ty, &generic_params, &known))
@@ -1056,6 +1061,7 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                     params,
                     ret,
                     effects: effects.iter().cloned().collect(),
+                    lifetime_params,
                     generic_bounds,
                     generic_params,
                     is_async: *is_async,
@@ -1079,7 +1085,7 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                 assoc_types,
                 methods,
             } => {
-                let (owner_params, owner_bounds) = interface_generics(generics)?;
+                let (owner_params, owner_lifetimes, owner_bounds) = interface_generics(generics)?;
                 let mut parsed = BTreeMap::new();
                 for method in methods {
                     let (method_name, signature) = parse_interface_signature(
@@ -1088,6 +1094,7 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                         name,
                         &known,
                         &owner_params,
+                        &owner_lifetimes,
                         &owner_bounds,
                         true,
                     )?;
@@ -1114,6 +1121,7 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                         &interface.module,
                         name,
                         &known,
+                        &[],
                         &[],
                         &BTreeMap::new(),
                         false,
@@ -1142,6 +1150,7 @@ fn parse_interface_signature(
     owner: &str,
     known: &BTreeMap<String, bool>,
     owner_generics: &[String],
+    owner_lifetimes: &[String],
     owner_bounds: &BTreeMap<String, Vec<String>>,
     allow_self: bool,
 ) -> Result<(String, FnSig), String> {
@@ -1166,6 +1175,7 @@ fn parse_interface_signature(
     }
     rest = &rest[name_end..];
     let mut method_generics = Vec::new();
+    let mut method_lifetimes = Vec::new();
     let mut method_bounds = BTreeMap::new();
     if rest.starts_with('<') {
         let (group, after) = take_balanced(rest, '<', '>')
@@ -1176,7 +1186,8 @@ fn parse_interface_signature(
             .collect::<Vec<_>>();
         let parsed = interface_generics(&generic_texts)?;
         method_generics = parsed.0;
-        method_bounds = parsed.1;
+        method_lifetimes = parsed.1;
+        method_bounds = parsed.2;
         rest = after;
     }
     if !rest.starts_with('(') {
@@ -1198,6 +1209,8 @@ fn parse_interface_signature(
     let ret_text = ret_text.strip_prefix("-> ").map(str::trim);
     let mut generics = owner_generics.to_vec();
     generics.extend(method_generics);
+    let mut lifetimes = owner_lifetimes.to_vec();
+    lifetimes.extend(method_lifetimes);
     let mut generic_bounds = owner_bounds.clone();
     generic_bounds.extend(method_bounds);
     let mut type_generics = generics.clone();
@@ -1253,6 +1266,7 @@ fn parse_interface_signature(
             params,
             ret,
             effects,
+            lifetime_params: lifetimes,
             generic_params: generics,
             generic_bounds,
             is_async,
@@ -1291,10 +1305,11 @@ pub fn externals_from_interfaces(interfaces: &[ModuleInterface]) -> Result<Exter
     Ok(externals)
 }
 
-type InterfaceGenerics = (Vec<String>, BTreeMap<String, Vec<String>>);
+type InterfaceGenerics = (Vec<String>, Vec<String>, BTreeMap<String, Vec<String>>);
 
 fn interface_generics(generics: &[String]) -> Result<InterfaceGenerics, String> {
     let mut names = Vec::new();
+    let mut lifetimes = Vec::new();
     let mut bounds = BTreeMap::new();
     for generic in generics {
         let (name, generic_bounds) = match generic.split_once(':') {
@@ -1311,12 +1326,16 @@ fn interface_generics(generics: &[String]) -> Result<InterfaceGenerics, String> 
         if name.is_empty() {
             return Err("interface contains an empty generic parameter".to_string());
         }
-        names.push(name.to_string());
-        if !generic_bounds.is_empty() {
-            bounds.insert(name.to_string(), generic_bounds);
+        if name.starts_with('\'') {
+            lifetimes.push(name.to_string());
+        } else {
+            names.push(name.to_string());
+            if !generic_bounds.is_empty() {
+                bounds.insert(name.to_string(), generic_bounds);
+            }
         }
     }
-    Ok((names, bounds))
+    Ok((names, lifetimes, bounds))
 }
 
 fn parse_interface_type(
@@ -1334,16 +1353,21 @@ fn parse_interface_type(
     if text == "!" || text == "Never" {
         return Ok(Ty::Never);
     }
-    if let Some(rest) = text.strip_prefix("&mut ") {
-        return Ok(Ty::Ref {
-            mutable: true,
-            inner: Box::new(parse_interface_type(rest, generics, known)?),
-        });
-    }
     if let Some(rest) = text.strip_prefix('&') {
+        let (rest, lifetime) = match rest.split_once(' ') {
+            Some((lifetime, rest)) if lifetime.starts_with('\'') => {
+                (rest, Some(lifetime.to_string()))
+            }
+            _ => (rest, None),
+        };
+        let _ = lifetime;
+        let mutable = rest
+            .strip_prefix("mut ")
+            .map(|rest| (true, rest))
+            .unwrap_or((false, rest));
         return Ok(Ty::Ref {
-            mutable: false,
-            inner: Box::new(parse_interface_type(rest, generics, known)?),
+            mutable: mutable.0,
+            inner: Box::new(parse_interface_type(mutable.1, generics, known)?),
         });
     }
     if let Some(rest) = text.strip_prefix("*mut ") {

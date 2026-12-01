@@ -1078,6 +1078,63 @@ fn rejects_bad_struct_variant_fields() {
 }
 
 #[test]
+fn checks_explicit_lifetimes() {
+    assert_ok(
+        r#"
+        module demo;
+        struct Pair<'a> { left: &'a i32, right: &'a i32 }
+        fn first<'a>(a: &'a i32, b: &'a i32) -> &'a i32 { b }
+        fn reborrow<'a>(a: &'a i32) -> &'a i32 { &*a }
+        fn rebind<'a: 'b, 'b>(a: &'a i32) -> &'b i32 { a }
+        fn keep<'a, T: 'a>(value: &'a T) -> &'a T { value }
+        fn sum(pair: &Pair) -> i32 { *pair.left + *pair.right }
+        fn main() -> i32 {
+            let x = 40;
+            let y = 2;
+            let pair = Pair { left: &x, right: &y };
+            *first(&x, &y) + *reborrow(&x) + *rebind(&x) + *keep(&x) + sum(&pair) - 164
+        }
+        "#,
+    );
+}
+
+#[test]
+fn rejects_bad_explicit_lifetimes() {
+    assert_error(
+        r#"
+        module demo;
+        fn pick<'a, 'b>(a: &'a i32, b: &'b i32) -> &'a i32 { b }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1020",
+    );
+    assert_error(
+        r#"
+        module demo;
+        fn first(a: &'missing i32) -> i32 { *a }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1004",
+    );
+    assert_error(
+        r#"
+        module demo;
+        fn keep<'a, T: 'missing>(value: &'a T) -> &'a T { value }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1004",
+    );
+    assert_error(
+        r#"
+        module demo;
+        struct Pair<'a, 'a> { left: &'a i32 }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1004",
+    );
+}
+
+#[test]
 fn checks_generic_function_values() {
     assert_ok(
         r#"

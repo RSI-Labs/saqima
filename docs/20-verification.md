@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 832
+total tests: 836
 ```
 
 Coverage includes:
@@ -6952,11 +6952,11 @@ running 145 tests
 test result: ok. 145 passed
 ```
 
-Limitations: there is still no explicit lifetime syntax, so generic signatures
-cannot express arbitrary inter-parameter lifetime relationships; the analysis
-is flow-sensitive within one function and conservative at complex CFG joins;
-Box drop glue was added later in 4ck, while general synchronous aggregate drop
-glue remains partial.
+Limitations: this round still relied on inferred lifetimes; explicit lifetime
+parameters and outlives bounds were added later in 4co. The analysis is
+flow-sensitive within one function and conservative at complex CFG joins; Box
+drop glue was added later in 4ck, while general synchronous aggregate drop glue
+remains partial.
 
 ## 4ch. Synchronous catch `resume()` at statement granularity
 
@@ -7748,3 +7748,112 @@ Limitations: an indirect async function-value call runs the blocking
 v0 sync-call bridge, so it is useful for adapting async functions to
 callbacks/adapters but cannot be awaited as a task value. Async generic values
 inside generic functions still require concrete type arguments.
+
+## 4co. Explicit lifetime parameters and bounds
+
+Lifetime syntax now has a semantic path instead of being parsed and discarded:
+
+```sqi
+fn first<'a>(a: &'a i32, b: &'a i32) -> &'a i32 { b }
+fn rebind<'a: 'b, 'b>(a: &'a i32) -> &'b i32 { a }
+fn keep<'a, T: 'a>(value: &'a T) -> &'a T { value }
+struct Pair<'a> { left: &'a i32, right: &'a i32 }
+```
+
+Frontend:
+
+- `Type::Ref` stores an optional lifetime; `&'a T` and `&'a mut T` preserve it.
+- `GenericParam` gains `lifetime_bounds`; `parse_generics` accepts `'a`, `'a: 'b`
+  and `T: 'a`.
+- Type checking splits lifetime parameters from type parameters:
+  `FnSig.lifetime_params`, `StructInfo.lifetime_params`,
+  `EnumInfo.lifetime_params`. Calls no longer try to infer `'a` as a type
+  argument.
+- Declarations are validated: duplicate lifetime parameters, undeclared
+  lifetimes in references, and undeclared lifetime bounds report `SAQ1004`.
+- Interface formatting/parsing preserves `&'a T`; imported signatures and
+  methods split lifetime parameters in the driver, so cross-module calls work.
+- `TypedParam.lifetime`, `TypedFunction.return_lifetime` and
+  `TypedFunction.lifetime_bounds` carry the erased metadata to borrow checking.
+
+Borrow checking:
+
+- A returned reference with an explicit return lifetime must originate from a
+  parameter whose declared lifetime outlives it (`lifetime_outlives`, including
+  transitive `'a: 'b` bounds and `'static`). Direct returns and returned local
+  aliases are both checked; mismatches report
+  `SAQ1020: returned reference has lifetime 'a, but its source parameter has
+  lifetime 'b`.
+- Storage-lifetime rules for locals remain unchanged, and elided lifetimes keep
+  using NLL inference.
+
+### Evidence
+
+```text
+$ saq build /tmp/lifetimegood ...
+build=0
+$ /tmp/lifetimegood/app
+run=42          # first/reborrow with matching explicit lifetimes
+
+$ saq build /tmp/lifetimeimport ...
+build=0
+$ /tmp/lifetimeimport/app
+run=42          # imported lib::first<'a> via .smi lifetime metadata
+
+$ saq build /tmp/lifetimestruct ...
+build=0
+$ /tmp/lifetimestruct/app
+run=42          # struct Pair<'a>
+
+$ saq build /tmp/lifetimebounds ...
+build=0
+$ /tmp/lifetimebounds/app
+run=42          # 'a: 'b and T: 'a bounds
+```
+
+Negative diagnostics:
+
+```text
+$ saq check /tmp/lifetimebad
+Error[SAQ1020]: returned reference has lifetime `'a`, but its source parameter
+                has lifetime `'b`
+
+$ saq check /tmp/lifetimeundecl
+Error[SAQ1004]: undeclared lifetime `'missing`
+
+$ saq check /tmp/lifetimeboundsbad
+Error[SAQ1004]: undeclared lifetime bound `'missing`
+```
+
+```text
+$ cargo test -p saqima-codegen-llvm --quiet explicit_lifetimes
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-typeck --quiet explicit_lifetimes
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-driver --test explicit_lifetimes --quiet
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-typeck --quiet
+running 188 tests
+...
+test result: ok. 188 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+running 155 tests
+...
+test result: ok. 155 passed
+```
+
+Limitations: higher-ranked lifetimes (`for<'a>`) and use-site lifetime
+arguments on named types (`Pair<'a>`) are not supported. Struct/enum lifetime
+parameters are validated at declaration but not tracked as part of the value
+type at construction; NLL still governs those references. The explicit outlives
+rule covers returned references, not arbitrary variance/field projections.

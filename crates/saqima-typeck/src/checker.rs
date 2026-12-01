@@ -137,6 +137,7 @@ pub fn exports_from_program(program: &TypedProgram) -> Externals {
                     .collect(),
                 ret: function.ret.clone(),
                 effects: function.effects.clone(),
+                lifetime_params: Vec::new(),
                 generic_params: Vec::new(),
                 generic_bounds: function.generic_bounds.clone(),
                 is_async: function.is_async,
@@ -165,6 +166,7 @@ pub fn exports_from_program(program: &TypedProgram) -> Externals {
                     .collect(),
                 ret: function.ret.clone(),
                 effects: function.effects.clone(),
+                lifetime_params: Vec::new(),
                 generic_params: function.generic_params.clone(),
                 generic_bounds: function.generic_bounds.clone(),
                 is_async: function.is_async,
@@ -293,6 +295,7 @@ impl TypeChecker {
                         .collect(),
                     ret: function.ret.clone(),
                     effects: function.effects.clone(),
+                    lifetime_params: Vec::new(),
                     generic_params: function.generic_params.clone(),
                     generic_bounds: function.generic_bounds.clone(),
                     is_async: function.is_async,
@@ -525,6 +528,7 @@ impl TypeChecker {
                     let info = StructInfo {
                         name: definition.name.name.clone(),
                         fields: Vec::new(),
+                        lifetime_params: lifetime_names(&definition.generics),
                         generic_params: generics,
                         generic_bounds: generic_bounds(&definition.generics),
                         is_public: definition.vis == Visibility::Public,
@@ -547,6 +551,7 @@ impl TypeChecker {
                     let info = EnumInfo {
                         name: definition.name.name.clone(),
                         variants: Vec::new(),
+                        lifetime_params: lifetime_names(&definition.generics),
                         generic_params: generics,
                         generic_bounds: generic_bounds(&definition.generics),
                         is_public: definition.vis == Visibility::Public,
@@ -655,6 +660,7 @@ impl TypeChecker {
                         params,
                         ret,
                         effects,
+                        lifetime_params: lifetime_names(&definition.generics),
                         generic_params: generics.clone(),
                         generic_bounds: generic_bounds(&definition.generics),
                         is_async: method.is_async,
@@ -701,6 +707,7 @@ impl TypeChecker {
                         params,
                         ret,
                         effects: BTreeSet::new(),
+                        lifetime_params: lifetime_names(&method.generics),
                         generic_params: generics,
                         generic_bounds: BTreeMap::new(),
                         is_async: method.is_async,
@@ -721,6 +728,16 @@ impl TypeChecker {
                         .get(&definition.name.name)
                         .map(|info| info.generic_params.clone())
                         .unwrap_or_default();
+                    let lifetimes: BTreeSet<String> = self
+                        .structs
+                        .get(&definition.name.name)
+                        .map(|info| info.lifetime_params.iter().cloned().collect())
+                        .unwrap_or_default();
+                    self.validate_lifetime_bounds(
+                        &definition.generics,
+                        &lifetimes,
+                        definition.span,
+                    );
                     let mut fields = Vec::new();
                     let mut seen = HashSet::new();
                     for (index, field) in definition.fields.iter().enumerate() {
@@ -732,6 +749,7 @@ impl TypeChecker {
                             );
                             continue;
                         }
+                        self.validate_type_lifetimes(&field.ty, &lifetimes, field.span);
                         let ty = self.resolve_type(&field.ty, &generics);
                         fields.push(FieldInfo {
                             name: field.name.name.clone(),
@@ -749,6 +767,16 @@ impl TypeChecker {
                         .get(&definition.name.name)
                         .map(|info| info.generic_params.clone())
                         .unwrap_or_default();
+                    let lifetimes: BTreeSet<String> = self
+                        .enums
+                        .get(&definition.name.name)
+                        .map(|info| info.lifetime_params.iter().cloned().collect())
+                        .unwrap_or_default();
+                    self.validate_lifetime_bounds(
+                        &definition.generics,
+                        &lifetimes,
+                        definition.span,
+                    );
                     let mut variants = Vec::new();
                     let mut seen = HashSet::new();
                     for variant in &definition.variants {
@@ -762,20 +790,30 @@ impl TypeChecker {
                         }
                         let (fields, field_names) = match &variant.fields {
                             VariantFields::Unit => (Vec::new(), Vec::new()),
-                            VariantFields::Tuple(types) => (
-                                types
-                                    .iter()
-                                    .map(|ty| self.resolve_type(ty, &generics))
-                                    .collect(),
-                                Vec::new(),
-                            ),
-                            VariantFields::Struct(fields) => (
-                                fields
-                                    .iter()
-                                    .map(|field| self.resolve_type(&field.ty, &generics))
-                                    .collect(),
-                                fields.iter().map(|field| field.name.name.clone()).collect(),
-                            ),
+                            VariantFields::Tuple(types) => {
+                                for ty in types {
+                                    self.validate_type_lifetimes(ty, &lifetimes, variant.span);
+                                }
+                                (
+                                    types
+                                        .iter()
+                                        .map(|ty| self.resolve_type(ty, &generics))
+                                        .collect(),
+                                    Vec::new(),
+                                )
+                            }
+                            VariantFields::Struct(fields) => {
+                                for field in fields {
+                                    self.validate_type_lifetimes(&field.ty, &lifetimes, field.span);
+                                }
+                                (
+                                    fields
+                                        .iter()
+                                        .map(|field| self.resolve_type(&field.ty, &generics))
+                                        .collect(),
+                                    fields.iter().map(|field| field.name.name.clone()).collect(),
+                                )
+                            }
                         };
                         variants.push(VariantInfo {
                             name: variant.name.name.clone(),
@@ -965,6 +1003,7 @@ impl TypeChecker {
                 params: param_tys,
                 ret,
                 effects,
+                lifetime_params: lifetime_names(&function.generics),
                 generic_bounds: generic_bounds(&function.generics),
                 generic_params: generics,
                 is_async: function.is_async,
@@ -1339,6 +1378,11 @@ impl TypeChecker {
                     params,
                     ret,
                     effects,
+                    lifetime_params: {
+                        let mut lifetimes = lifetime_names(&block.generics);
+                        lifetimes.extend(lifetime_names(&function.generics));
+                        lifetimes
+                    },
                     generic_bounds: bounds,
                     generic_params: generics,
                     is_async: function.is_async,
@@ -1542,7 +1586,7 @@ impl TypeChecker {
             | Ty::Never
             | Ty::Error => true,
             Ty::Array(element, _) => self.is_send_depth(element, depth + 1),
-            Ty::Ref { inner, mutable } => {
+            Ty::Ref { inner, mutable, .. } => {
                 if *mutable {
                     self.is_send_depth(inner, depth + 1)
                 } else {
@@ -2576,6 +2620,23 @@ impl TypeChecker {
             saw_return: false,
         });
         self.current_bounds = signature.generic_bounds.clone();
+        let mut seen_lifetimes = BTreeSet::new();
+        for lifetime in &signature.lifetime_params {
+            if !seen_lifetimes.insert(lifetime.clone()) {
+                self.error(
+                    "SAQ1004",
+                    format!("duplicate lifetime parameter `{lifetime}`"),
+                    function.span,
+                );
+            }
+        }
+        self.validate_lifetime_bounds(&function.generics, &seen_lifetimes, function.span);
+        for param in &function.params {
+            self.validate_type_lifetimes(&param.ty, &seen_lifetimes, function.span);
+        }
+        if let Some(ret) = &function.ret {
+            self.validate_type_lifetimes(ret, &seen_lifetimes, function.span);
+        }
         self.impl_type = signature.params.first().and_then(|param| match param {
             Ty::Ref { inner, .. } | Ty::Ptr { inner, .. }
                 if matches!(inner.as_ref(), Ty::Struct(_) | Ty::Generic(_, _)) =>
@@ -2668,9 +2729,12 @@ impl TypeChecker {
                 .map(|(index, param)| TypedParam {
                     name: param.name.name.clone(),
                     ty: signature.params.get(index).cloned().unwrap_or(Ty::Error),
+                    lifetime: type_lifetime(Some(&param.ty)),
                 })
                 .collect(),
             ret,
+            return_lifetime: type_lifetime(function.ret.as_ref()),
+            lifetime_bounds: lifetime_bounds(&function.generics),
             effects,
             generic_bounds: signature.generic_bounds.clone(),
             generic_params: generics,
@@ -4448,7 +4512,7 @@ impl TypeChecker {
                 }
             }
             let receiver = self.check_expr(base, None);
-            if let Ty::Ref { inner, mutable } = receiver.ty.clone() {
+            if let Ty::Ref { inner, mutable, .. } = receiver.ty.clone() {
                 if let Ty::Dyn { traits, bindings } = inner.as_ref() {
                     let expanded = self.expanded_traits(traits);
                     let mut candidates: Vec<(String, FnSig)> = expanded
@@ -5546,6 +5610,7 @@ impl TypeChecker {
             .map(|local| TypedParam {
                 name: local.name.clone(),
                 ty: local.ty.clone(),
+                lifetime: None,
             })
             .collect();
         let function = TypedFunction {
@@ -5553,6 +5618,8 @@ impl TypeChecker {
             name: name.clone(),
             params,
             ret: ret.clone(),
+            return_lifetime: None,
+            lifetime_bounds: BTreeMap::new(),
             effects: synthetic_effects.clone(),
             generic_params: Vec::new(),
             generic_bounds: BTreeMap::new(),
@@ -5779,12 +5846,14 @@ impl TypeChecker {
             .map(|local| TypedParam {
                 name: local.name.clone(),
                 ty: local.ty.clone(),
+                lifetime: None,
             })
             .collect();
         for (param, ty) in params.iter().zip(&param_tys) {
             typed_params.push(TypedParam {
                 name: param.name.name.clone(),
                 ty: ty.clone(),
+                lifetime: None,
             });
         }
         let function = TypedFunction {
@@ -5792,6 +5861,8 @@ impl TypeChecker {
             name: function_name.clone(),
             params: typed_params,
             ret: ret.clone(),
+            return_lifetime: None,
+            lifetime_bounds: BTreeMap::new(),
             effects: synthetic_effects.clone(),
             generic_params: Vec::new(),
             generic_bounds: BTreeMap::new(),
@@ -5859,6 +5930,7 @@ impl TypeChecker {
             name.clone(),
             StructInfo {
                 name: name.clone(),
+                lifetime_params: Vec::new(),
                 fields,
                 generic_params: Vec::new(),
                 generic_bounds: BTreeMap::new(),
@@ -7842,6 +7914,83 @@ impl TypeChecker {
             .unwrap_or(false)
     }
 
+    fn validate_lifetime_bounds(
+        &mut self,
+        generics: &[GenericParam],
+        declared: &BTreeSet<String>,
+        span: Span,
+    ) {
+        let mut seen = BTreeSet::new();
+        for param in generics {
+            if param.name.name.starts_with('\'') && !seen.insert(param.name.name.clone()) {
+                self.error(
+                    "SAQ1004",
+                    format!("duplicate lifetime parameter `{}`", param.name.name),
+                    span,
+                );
+            }
+            for bound in &param.lifetime_bounds {
+                if bound != "'static" && !declared.contains(bound) {
+                    self.error(
+                        "SAQ1004",
+                        format!("undeclared lifetime bound `{bound}`"),
+                        span,
+                    );
+                }
+            }
+        }
+    }
+
+    fn validate_type_lifetimes(&mut self, ty: &Type, declared: &BTreeSet<String>, span: Span) {
+        match ty {
+            Type::Ref {
+                lifetime: Some(lifetime),
+                inner,
+                ..
+            } => {
+                if lifetime != "'static" && !declared.contains(lifetime) {
+                    self.error("SAQ1004", format!("undeclared lifetime `{lifetime}`"), span);
+                }
+                self.validate_type_lifetimes(inner, declared, span);
+            }
+            Type::Ref { inner, .. } | Type::Pointer { inner, .. } | Type::Slice(inner, _) => {
+                self.validate_type_lifetimes(inner, declared, span)
+            }
+            Type::Array { element, .. } => self.validate_type_lifetimes(element, declared, span),
+            Type::Tuple(types, _) => {
+                for ty in types {
+                    self.validate_type_lifetimes(ty, declared, span);
+                }
+            }
+            Type::Fn { params, ret, .. } => {
+                for param in params {
+                    self.validate_type_lifetimes(param, declared, span);
+                }
+                if let Some(ret) = ret {
+                    self.validate_type_lifetimes(ret, declared, span);
+                }
+            }
+            Type::Path(path) => {
+                for arg in &path.args {
+                    self.validate_type_lifetimes(arg, declared, span);
+                }
+            }
+            Type::Dyn { bounds, .. } => {
+                for bound in bounds {
+                    for arg in &bound.path.args {
+                        self.validate_type_lifetimes(arg, declared, span);
+                    }
+                    for binding in &bound.bindings {
+                        for arg in &binding.args {
+                            self.validate_type_lifetimes(arg, declared, span);
+                        }
+                    }
+                }
+            }
+            Type::Unit(_) | Type::Never(_) | Type::Infer(_) => {}
+        }
+    }
+
     fn current_generics(&self) -> Vec<String> {
         self.current
             .as_ref()
@@ -7997,10 +8146,12 @@ impl TypeChecker {
             Ty::Ref {
                 mutable: expected_mut,
                 inner: expected_inner,
+                ..
             },
             Ty::Ref {
                 mutable: value_mut,
                 inner: value_inner,
+                ..
             },
         ) = (expected, &value.ty)
         {
@@ -9570,7 +9721,28 @@ fn multi_shot_value_ty(ty: &Ty) -> bool {
 }
 
 fn generic_names(params: &[GenericParam]) -> Vec<String> {
-    params.iter().map(|param| param.name.name.clone()).collect()
+    params
+        .iter()
+        .map(|param| param.name.name.clone())
+        .filter(|name| !name.starts_with('\''))
+        .collect()
+}
+
+fn lifetime_bounds(params: &[GenericParam]) -> BTreeMap<String, Vec<String>> {
+    params
+        .iter()
+        .filter(|param| param.name.name.starts_with('\''))
+        .filter(|param| !param.lifetime_bounds.is_empty())
+        .map(|param| (param.name.name.clone(), param.lifetime_bounds.clone()))
+        .collect()
+}
+
+fn lifetime_names(params: &[GenericParam]) -> Vec<String> {
+    params
+        .iter()
+        .map(|param| param.name.name.clone())
+        .filter(|name| name.starts_with('\''))
+        .collect()
 }
 
 fn generic_bounds(params: &[GenericParam]) -> BTreeMap<String, Vec<String>> {
@@ -9690,10 +9862,12 @@ fn unify_pattern(param: &Ty, arg: &Ty, substitution: &mut BTreeMap<String, Ty>) 
             Ty::Ref {
                 mutable: a,
                 inner: a_inner,
+                ..
             },
             Ty::Ref {
                 mutable: b,
                 inner: b_inner,
+                ..
             },
         ) if a == b => unify_pattern(a_inner, b_inner, substitution),
         (
@@ -9945,11 +10119,19 @@ fn builtin_signature(name: &str) -> Option<FnSig> {
         params,
         ret,
         effects: BTreeSet::new(),
+        lifetime_params: Vec::new(),
         generic_params: Vec::new(),
         generic_bounds: BTreeMap::new(),
         is_async: false,
         is_public: true,
     })
+}
+
+fn type_lifetime(ty: Option<&Type>) -> Option<String> {
+    match ty? {
+        Type::Ref { lifetime, .. } => lifetime.clone(),
+        _ => None,
+    }
 }
 
 fn integer_literal_bounds(ty: &Ty) -> Option<(bool, u128)> {

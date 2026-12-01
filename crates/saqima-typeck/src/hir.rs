@@ -34,6 +34,8 @@ pub struct FieldInfo {
 pub struct StructInfo {
     pub name: String,
     pub fields: Vec<FieldInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lifetime_params: Vec<String>,
     pub generic_params: Vec<String>,
     pub generic_bounds: BTreeMap<String, Vec<String>>,
     pub is_public: bool,
@@ -59,6 +61,8 @@ pub struct VariantInfo {
 pub struct EnumInfo {
     pub name: String,
     pub variants: Vec<VariantInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lifetime_params: Vec<String>,
     pub generic_params: Vec<String>,
     pub generic_bounds: BTreeMap<String, Vec<String>>,
     pub is_public: bool,
@@ -74,6 +78,8 @@ impl EnumInfo {
 pub struct TypedParam {
     pub name: String,
     pub ty: Ty,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifetime: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -82,6 +88,10 @@ pub struct TypedFunction {
     pub name: String,
     pub params: Vec<TypedParam>,
     pub ret: Ty,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_lifetime: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lifetime_bounds: BTreeMap<String, Vec<String>>,
     pub effects: BTreeSet<String>,
     pub generic_params: Vec<String>,
     pub generic_bounds: BTreeMap<String, Vec<String>>,
@@ -682,6 +692,8 @@ pub struct FnSig {
     pub params: Vec<Ty>,
     pub ret: Ty,
     pub effects: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lifetime_params: Vec<String>,
     pub generic_params: Vec<String>,
     pub generic_bounds: BTreeMap<String, Vec<String>>,
     pub is_async: bool,
