@@ -27,6 +27,8 @@ pub struct Path {
     pub segments: Vec<Ident>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<Type>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lifetime_args: Vec<String>,
     pub span: Span,
 }
 

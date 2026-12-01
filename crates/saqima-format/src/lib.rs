@@ -1058,16 +1058,11 @@ impl Formatter {
 
     fn format_path_with_args(&mut self, path: &Path) -> String {
         let mut out = path.as_string();
-        if !path.args.is_empty() {
+        let mut args = path.lifetime_args.clone();
+        args.extend(path.args.iter().map(|ty| self.format_type(ty)));
+        if !args.is_empty() {
             out.push('<');
-            out.push_str(
-                &path
-                    .args
-                    .iter()
-                    .map(|ty| self.format_type(ty))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            );
+            out.push_str(&args.join(", "));
             out.push('>');
         }
         out

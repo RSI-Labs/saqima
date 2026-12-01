@@ -2,16 +2,11 @@ use saqima_ast::{Expr, FnDef, GenericParam, LiteralKind, Param, Path, Type, UnOp
 
 pub fn format_path(path: &Path) -> String {
     let mut value = path.as_string();
-    if !path.args.is_empty() {
+    let mut args = path.lifetime_args.clone();
+    args.extend(path.args.iter().map(format_type));
+    if !args.is_empty() {
         value.push('<');
-        value.push_str(
-            &path
-                .args
-                .iter()
-                .map(format_type)
-                .collect::<Vec<_>>()
-                .join(", "),
-        );
+        value.push_str(&args.join(", "));
         value.push('>');
     }
     value

@@ -1128,6 +1128,56 @@ fn rejects_unsafe_operations_outside_unsafe() {
 }
 
 #[test]
+fn checks_use_site_lifetime_arguments() {
+    assert_ok(
+        r#"
+        module demo;
+        struct Pair<'a> { left: &'a i32, right: &'a i32 }
+        fn get<'a>(pair: Pair<'a>) -> &'a i32 { pair.left }
+        fn get_static(pair: Pair<'static>) -> i32 { *pair.right }
+        fn main() -> i32 {
+            let x = 40;
+            let y = 2;
+            let pair: Pair = Pair { left: &x, right: &y };
+            let static_pair: Pair<'static> = Pair { left: &x, right: &y };
+            *get(pair) + get_static(static_pair)
+        }
+        "#,
+    );
+}
+
+#[test]
+fn rejects_bad_use_site_lifetime_arguments() {
+    assert_error(
+        r#"
+        module demo;
+        struct Pair<'a> { left: &'a i32 }
+        fn get<'a, 'b>(pair: Pair<'a, 'b>) -> i32 { *pair.left }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1004",
+    );
+    assert_error(
+        r#"
+        module demo;
+        struct Pair<'a> { left: &'a i32 }
+        fn get(pair: Pair<'missing>) -> i32 { *pair.left }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1004",
+    );
+    assert_error(
+        r#"
+        module demo;
+        struct Plain { value: i32 }
+        fn get(pair: Plain<'static>) -> i32 { pair.value }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1004",
+    );
+}
+
+#[test]
 fn checks_explicit_lifetimes() {
     assert_ok(
         r#"

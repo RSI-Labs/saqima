@@ -14837,6 +14837,25 @@ fn main() -> i32 {
     }
 
     #[test]
+    fn compiles_use_site_lifetime_arguments() {
+        let source = r#"
+            module demo;
+            struct Pair<'a> { left: &'a i32, right: &'a i32 }
+            fn get<'a>(pair: Pair<'a>) -> &'a i32 { pair.left }
+            fn get_static(pair: Pair<'static>) -> i32 { *pair.right }
+            fn main() -> i32 {
+                let x = 40;
+                let y = 2;
+                let pair: Pair = Pair { left: &x, right: &y };
+                let static_pair: Pair<'static> = Pair { left: &x, right: &y };
+                *get(pair) + get_static(static_pair)
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
     fn compiles_explicit_lifetimes() {
         let source = r#"
             module demo;

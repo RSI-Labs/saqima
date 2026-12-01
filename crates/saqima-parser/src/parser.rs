@@ -407,6 +407,7 @@ impl Parser {
         Ok(Path {
             segments,
             args: Vec::new(),
+            lifetime_args: Vec::new(),
             span: Span::new(start, end),
         })
     }
@@ -415,16 +416,21 @@ impl Parser {
         let start = self.peek().span.start;
         let mut segments = vec![self.expect_path_segment()?];
         let mut args = Vec::new();
+        let mut lifetime_args = Vec::new();
 
         loop {
             if (allow_type_args || self.generic_call_ahead()) && self.at(&TokenKind::Lt) {
-                args = self.parse_type_args()?;
+                let parsed = self.parse_type_args()?;
+                args = parsed.0;
+                lifetime_args = parsed.1;
             }
             if !self.eat(&TokenKind::ColonColon) {
                 break;
             }
             if self.at(&TokenKind::Lt) {
-                args = self.parse_type_args()?;
+                let parsed = self.parse_type_args()?;
+                args = parsed.0;
+                lifetime_args = parsed.1;
                 break;
             }
             segments.push(self.expect_path_segment()?);
@@ -437,18 +443,25 @@ impl Parser {
         Ok(Path {
             segments,
             args,
+            lifetime_args,
             span: Span::new(start, end),
         })
     }
 
-    fn parse_type_args(&mut self) -> Result<Vec<Type>, ParseError> {
+    fn parse_type_args(&mut self) -> Result<(Vec<Type>, Vec<String>), ParseError> {
         self.expect(&TokenKind::Lt)?;
         let mut args = Vec::new();
+        let mut lifetimes = Vec::new();
         if self.eat_gt() {
-            return Ok(args);
+            return Ok((args, lifetimes));
         }
         loop {
-            args.push(self.parse_type()?);
+            if let TokenKind::Lifetime(lifetime) = self.peek_kind().clone() {
+                self.bump();
+                lifetimes.push(format!("'{lifetime}"));
+            } else {
+                args.push(self.parse_type()?);
+            }
             if self.eat(&TokenKind::Comma) {
                 if self.eat_gt() {
                     break;
@@ -460,7 +473,7 @@ impl Parser {
             }
             return self.error("expected `,` or `>` in type arguments");
         }
-        Ok(args)
+        Ok((args, lifetimes))
     }
 
     fn parse_import(&mut self) -> Result<Import, ParseError> {
@@ -516,6 +529,7 @@ impl Parser {
             path: Path {
                 segments,
                 args: Vec::new(),
+                lifetime_args: Vec::new(),
                 span: path_span,
             },
             items,
@@ -1504,6 +1518,7 @@ impl Parser {
             let task_expr = Expr::Path(Path {
                 segments: vec![task_name],
                 args: Vec::new(),
+                lifetime_args: Vec::new(),
                 span,
             });
             let timeout_call = self.call_expr("timeout_into", vec![task_expr, millis, out], span);
@@ -1539,6 +1554,7 @@ impl Parser {
                 Expr::Path(Path {
                     segments: vec![set_name.clone()],
                     args: Vec::new(),
+                    lifetime_args: Vec::new(),
                     span,
                 })
             };
@@ -1572,6 +1588,7 @@ impl Parser {
             Expr::Path(Path {
                 segments: vec![set_name.clone()],
                 args: Vec::new(),
+                lifetime_args: Vec::new(),
                 span,
             })
         };
@@ -1606,6 +1623,7 @@ impl Parser {
             callee: Box::new(Expr::Path(Path {
                 segments: vec![Ident::new(name, span)],
                 args: Vec::new(),
+                lifetime_args: Vec::new(),
                 span,
             })),
             args,
@@ -1856,6 +1874,7 @@ impl Parser {
                 Expr::Path(Path {
                     segments: vec![name.clone()],
                     args: Vec::new(),
+                    lifetime_args: Vec::new(),
                     span,
                 })
             };
@@ -2117,6 +2136,7 @@ impl Parser {
                                 span: name.span,
                                 segments: vec![name.clone()],
                                 args: Vec::new(),
+                                lifetime_args: Vec::new(),
                             })
                         };
                         fields.push((name, pattern));

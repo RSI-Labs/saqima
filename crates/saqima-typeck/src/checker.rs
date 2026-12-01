@@ -757,6 +757,7 @@ impl TypeChecker {
                             continue;
                         }
                         self.validate_type_lifetimes(&field.ty, &lifetimes, field.span);
+                        self.validate_type_lifetime_arguments(&field.ty, &lifetimes, field.span);
                         let ty = self.resolve_type(&field.ty, &generics);
                         fields.push(FieldInfo {
                             name: field.name.name.clone(),
@@ -800,6 +801,11 @@ impl TypeChecker {
                             VariantFields::Tuple(types) => {
                                 for ty in types {
                                     self.validate_type_lifetimes(ty, &lifetimes, variant.span);
+                                    self.validate_type_lifetime_arguments(
+                                        ty,
+                                        &lifetimes,
+                                        variant.span,
+                                    );
                                 }
                                 (
                                     types
@@ -2643,9 +2649,11 @@ impl TypeChecker {
         self.validate_lifetime_bounds(&function.generics, &seen_lifetimes, function.span);
         for param in &function.params {
             self.validate_type_lifetimes(&param.ty, &seen_lifetimes, function.span);
+            self.validate_type_lifetime_arguments(&param.ty, &seen_lifetimes, function.span);
         }
         if let Some(ret) = &function.ret {
             self.validate_type_lifetimes(ret, &seen_lifetimes, function.span);
+            self.validate_type_lifetime_arguments(ret, &seen_lifetimes, function.span);
         }
         self.impl_type = signature.params.first().and_then(|param| match param {
             Ty::Ref { inner, .. } | Ty::Ptr { inner, .. }
@@ -3065,6 +3073,7 @@ impl TypeChecker {
                 callee: Box::new(Expr::Path(Path {
                     segments: vec![Ident::new("context_current", span)],
                     args: Vec::new(),
+                    lifetime_args: Vec::new(),
                     span,
                 })),
                 args: Vec::new(),
@@ -3079,6 +3088,7 @@ impl TypeChecker {
                 base: Box::new(Expr::Path(Path {
                     segments: vec![Ident::new(future_name, span)],
                     args: Vec::new(),
+                    lifetime_args: Vec::new(),
                     span,
                 })),
                 field: Ident::new("poll", span),
@@ -3089,6 +3099,7 @@ impl TypeChecker {
                 expr: Box::new(Expr::Path(Path {
                     segments: vec![Ident::new(context_name, span)],
                     args: Vec::new(),
+                    lifetime_args: Vec::new(),
                     span,
                 })),
                 span,
@@ -3260,6 +3271,7 @@ impl TypeChecker {
                 base: Box::new(Expr::Path(Path {
                     segments: vec![Ident::new(iterator_name, span)],
                     args: Vec::new(),
+                    lifetime_args: Vec::new(),
                     span,
                 })),
                 field: Ident::new("next", span),
@@ -7950,6 +7962,86 @@ impl TypeChecker {
             .as_ref()
             .map(|current| current.is_async)
             .unwrap_or(false)
+    }
+
+    fn validate_type_lifetime_arguments(
+        &mut self,
+        ty: &Type,
+        declared: &BTreeSet<String>,
+        span: Span,
+    ) {
+        match ty {
+            Type::Path(path) => {
+                if !path.lifetime_args.is_empty() {
+                    let name = path.as_string();
+                    let expected = self
+                        .structs
+                        .get(&name)
+                        .map(|info| info.lifetime_params.len())
+                        .or_else(|| self.enums.get(&name).map(|info| info.lifetime_params.len()));
+                    if let Some(expected) = expected {
+                        if expected == 0 {
+                            self.error(
+                                "SAQ1004",
+                                format!("type `{name}` does not take lifetime arguments"),
+                                span,
+                            );
+                        } else if path.lifetime_args.len() != expected {
+                            self.error(
+                                "SAQ1004",
+                                format!(
+                                    "type `{name}` expects {expected} lifetime argument(s), found {}",
+                                    path.lifetime_args.len()
+                                ),
+                                span,
+                            );
+                        }
+                        for lifetime in &path.lifetime_args {
+                            if lifetime != "'static"
+                                && lifetime != "'_"
+                                && !declared.contains(lifetime)
+                            {
+                                self.error(
+                                    "SAQ1004",
+                                    format!("undeclared lifetime `{lifetime}`"),
+                                    span,
+                                );
+                            }
+                        }
+                    }
+                }
+                for arg in &path.args {
+                    self.validate_type_lifetime_arguments(arg, declared, span);
+                }
+            }
+            Type::Ref { inner, .. } | Type::Pointer { inner, .. } | Type::Slice(inner, _) => {
+                self.validate_type_lifetime_arguments(inner, declared, span)
+            }
+            Type::Array { element, .. } => {
+                self.validate_type_lifetime_arguments(element, declared, span)
+            }
+            Type::Tuple(types, _) => {
+                for ty in types {
+                    self.validate_type_lifetime_arguments(ty, declared, span);
+                }
+            }
+            Type::Fn { params, ret, .. } => {
+                for param in params {
+                    self.validate_type_lifetime_arguments(param, declared, span);
+                }
+                if let Some(ret) = ret {
+                    self.validate_type_lifetime_arguments(ret, declared, span);
+                }
+            }
+            Type::Dyn { bounds, .. } => {
+                for bound in bounds {
+                    for arg in &bound.path.args {
+                        self.validate_type_lifetime_arguments(arg, declared, span);
+                    }
+                }
+            }
+            Type::Unit(_) | Type::Never(_) | Type::Infer(_) => {}
+        }
     }
 
     fn validate_lifetime_bounds(

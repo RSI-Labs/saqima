@@ -1434,14 +1434,25 @@ fn parse_interface_type(
         if generics.iter().any(|generic| generic == name) {
             return Ok(Ty::Param(name.to_string()));
         }
-        let args = split_top_level(args, ',')
-            .into_iter()
-            .map(|arg| parse_interface_type(arg, generics, known))
-            .collect::<Result<Vec<_>, String>>()?;
-        if !known.contains_key(name) {
-            return Err(format!("unknown interface type `{name}`"));
+        let parts = split_top_level(args, ',');
+        let mut type_args = Vec::new();
+        for arg in parts {
+            if arg.trim().starts_with('\'') {
+                continue;
+            }
+            type_args.push(parse_interface_type(arg, generics, known)?);
         }
-        return Ok(Ty::Generic(name.to_string(), args));
+        let Some(is_enum) = known.get(name).copied() else {
+            return Err(format!("unknown interface type `{name}`"));
+        };
+        if type_args.is_empty() {
+            return Ok(if is_enum {
+                Ty::Enum(name.to_string())
+            } else {
+                Ty::Struct(name.to_string())
+            });
+        }
+        return Ok(Ty::Generic(name.to_string(), type_args));
     }
     if generics.iter().any(|generic| generic == "Self") && text == "Self" {
         return Ok(Ty::Param("Self".to_string()));

@@ -449,8 +449,7 @@ and FFI trade-offs; this is an open decision.
 
 - async closures, capture by reference and closures crossing module/ABI
   boundaries; direct recursive payloads without `Box<T>`;
-- higher-ranked lifetimes (`for<'a>`) and use-site lifetime arguments on named
-  types (`Pair<'a>`); two-phase borrows;
+- higher-ranked lifetimes (`for<'a>`) and two-phase borrows;
 - specialization;
 - async cancellation, task spawn and a threaded executor;
 - pattern exhaustiveness diagnostics;

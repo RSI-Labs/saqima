@@ -176,8 +176,9 @@ whole array.
 
 The source language supports explicit lifetime parameters on functions and type
 definitions, lifetime annotations on references, and lifetime bounds
-(`'a: 'b`, `T: 'a`). Elided lifetimes are still inferred; use-site lifetime
-arguments on named types are not part of the grammar yet. Regions are inferred:
+(`'a: 'b`, `T: 'a`). Named types accept use-site lifetime arguments
+(`Pair<'a>`), which are validated and then erased for layout/codegen. Elided
+lifetimes are still inferred. Regions are inferred:
 
 - a reference may not outlive the storage of its referent;
 - returning a reference to a parameter is allowed when its declared lifetime
@@ -204,8 +205,7 @@ assignment or move site; richer notes and fix-its are planned.
 
 ### Approximations
 
-- higher-ranked lifetimes and explicit lifetime arguments on named types are
-  not part of the 0.1 grammar yet;
+- higher-ranked lifetimes (`for<'a>`) are not part of the 0.1 grammar yet;
 - alias classes cover direct reference-like copies and borrowing aggregates,
   but only declared outlives bounds are modeled, not full variance or
   higher-ranked relationships;

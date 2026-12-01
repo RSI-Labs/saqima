@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 841
+total tests: 844
 ```
 
 Coverage includes:
@@ -7852,8 +7852,8 @@ running 155 tests
 test result: ok. 155 passed
 ```
 
-Limitations: higher-ranked lifetimes (`for<'a>`) and use-site lifetime
-arguments on named types (`Pair<'a>`) are not supported. Struct/enum lifetime
+Limitations: higher-ranked lifetimes (`for<'a>`) are not supported. Use-site
+lifetime arguments on named types were added later in 4cq. Struct/enum lifetime
 parameters are validated at declaration but not tracked as part of the value
 type at construction; NLL still governs those references. The explicit outlives
 rule covers returned references, not arbitrary variance/field projections.
@@ -7961,3 +7961,87 @@ Limitations: raw pointer values cannot yet be created from references or
 integers beyond the existing numeric-cast rules, so most raw-pointer programs
 are FFI-shaped; unsafe blocks do not carry extra ABI/runtime state, and C
 exports/contracts remain pending.
+
+## 4cq. Use-site lifetime arguments on named types
+
+Named types now accept explicit lifetime arguments:
+
+```sqi
+struct Pair<'a> { left: &'a i32, right: &'a i32 }
+fn get<'a>(pair: Pair<'a>) -> &'a i32 { pair.left }
+fn use_static(pair: Pair<'static>) -> i32 { *pair.right }
+```
+
+Frontend:
+
+- `Path` gains `lifetime_args: Vec<String>` (serde default).
+- `parse_type_args` accepts a mix of lifetime arguments and type arguments
+  (`Pair<'a, T>`); parser paths keep the two lists separate.
+- Type checking validates:
+  - the number of lifetime arguments when any are supplied;
+  - that a type with no lifetime parameters does not receive lifetime arguments;
+  - that each lifetime is declared in the current function/type scope or is
+    `'static`/`'_`.
+- Lifetime arguments are erased from `Ty` (they do not affect layout, equality,
+  dispatch or codegen), but they remain in interface signatures.
+- AST/interface formatting emits `Pair<'a>`; the driver's interface parser
+  splits lifetime arguments from type arguments and reconstructs
+  `Struct`/`Enum` (no type args) or `Generic` (with type args).
+
+### Evidence
+
+```text
+$ saq build /tmp/lifetimetype ...
+build=0
+$ /tmp/lifetimetype/app
+run=40          # Pair<'_> at a value annotation and Pair<'a> in a function
+
+$ saq build /tmp/lifetypeimport ...
+build=0
+$ /tmp/lifetypeimport/app
+run=40          # imported Pair<'a>/Pair<'static> signatures
+
+$ saq build /tmp/lifetimetypecount ...
+Error[SAQ1004]: type `Pair` expects 1 lifetime argument(s), found 2
+```
+
+The driver lifetime test now uses `Pair<'a>` and `Pair<'static>` across
+`lib.sqi` and `app.main`, including a library function
+`first_pair<'a>(pair: Pair<'a>) -> &'a i32`.
+
+```text
+$ cargo test -p saqima-codegen-llvm --quiet use_site_lifetime
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-typeck --quiet use_site_lifetime
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-typeck --quiet bad_use_site_lifetime
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-driver --test explicit_lifetimes --quiet
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-typeck --quiet
+running 192 tests
+...
+test result: ok. 192 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+running 157 tests
+...
+test result: ok. 157 passed
+```
+
+Limitations: lifetime arguments are annotations/validation only; they are not
+part of the erased `Ty`, so constructing `Pair<'static>` from non-static
+references is not rejected by this rule (NLL still checks actual borrows).
+Higher-ranked lifetimes remain unsupported.

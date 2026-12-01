@@ -26,6 +26,7 @@ fn builds_and_runs_imported_explicit_lifetimes() {
         module lib;
         pub struct Pair<'a> { pub left: &'a i32, pub right: &'a i32 }
         pub fn first<'a>(a: &'a i32, b: &'a i32) -> &'a i32 { b }
+        pub fn first_pair<'a>(pair: Pair<'a>) -> &'a i32 { pair.right }
         "#,
     )
     .unwrap();
@@ -35,11 +36,15 @@ fn builds_and_runs_imported_explicit_lifetimes() {
         module app.main;
         import lib;
 
+        fn use_pair<'a>(pair: Pair<'a>) -> i32 { *first_pair(pair) }
+        fn use_static(pair: Pair<'static>) -> i32 { *pair.left }
+
         fn main() -> i32 {
             let x = 1;
             let y = 41;
             let pair = Pair { left: &x, right: &y };
-            *first(&x, &y) + *pair.right
+            let static_pair: Pair<'static> = Pair { left: &x, right: &y };
+            *first(&x, &y) + use_pair(pair) - use_static(static_pair)
         }
         "#,
     )
@@ -49,5 +54,5 @@ fn builds_and_runs_imported_explicit_lifetimes() {
     let checked = project.build(&output, &options()).unwrap();
     assert!(checked.is_ok(), "{:?}", checked.diagnostics);
     let result = Command::new(&output).output().unwrap();
-    assert_eq!(result.status.code(), Some(82));
+    assert_eq!(result.status.code(), Some(81));
 }

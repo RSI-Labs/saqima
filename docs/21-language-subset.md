@@ -31,7 +31,7 @@ and compile to a native executable. It is the contract behind
 | assertion builtins | yes | yes | yes | `assert`, `assert_eq_i32`, `panic` |
 | `catch` / `panic` | yes | unwind catches, `resume()` statement recovery | yes | sync/async statement-granularity resume; task-state frame re-establishment |
 | `async fn` / `await` | yes | yes | state machine + work-stealing pool | `spawn`/`await`/`cancel`, join, shutdown, async task drop |
-| references/pointers | yes | NLL + explicit lifetimes | partial | `fn f<'a>(&'a T)`, `struct S<'a>`, `'a: 'b`, `T: 'a`; no HRTB/use-site lifetime args |
+| references/pointers | yes | NLL + explicit lifetimes | partial | `fn f<'a>(&'a T)`, `struct S<'a>`, `S<'a>` at use sites, `'a: 'b`, `T: 'a`; no HRTB |
 | closures/lambdas | `|x: T| -> U { ... }` | capture-by-value analysis, expected-type inference | record struct + indirect call; non-capturing decays to `fn` | no async/capturing-to-`fn` |
 | generic function values | `fn id<T>(...)` as a value | expected `fn(...)` unification + `id::<T>` | local monomorphization address | async values use a blocking task-state wrapper |
 | slices/tuples | parsed | pending | pending | |
