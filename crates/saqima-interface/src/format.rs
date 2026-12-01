@@ -59,15 +59,25 @@ pub fn format_type(ty: &Type) -> String {
             format!("[{}; {}]", format_type(element), length)
         }
         Type::Slice(element, _) => format!("[{}]", format_type(element)),
-        Type::Fn { params, ret, .. } => {
+        Type::Fn {
+            for_lifetimes,
+            params,
+            ret,
+            ..
+        } => {
+            let binder = if for_lifetimes.is_empty() {
+                String::new()
+            } else {
+                format!("for<{}> ", for_lifetimes.join(", "))
+            };
             let params = params
                 .iter()
                 .map(format_type)
                 .collect::<Vec<_>>()
                 .join(", ");
             match ret {
-                Some(ret) => format!("fn({params}) -> {}", format_type(ret)),
-                None => format!("fn({params})"),
+                Some(ret) => format!("{binder}fn({params}) -> {}", format_type(ret)),
+                None => format!("{binder}fn({params})"),
             }
         }
         Type::Dyn { bounds, .. } => format!(

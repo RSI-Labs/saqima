@@ -1424,6 +1424,16 @@ fn parse_interface_type(
             inner, generics, known,
         )?)));
     }
+    if let Some(rest) = text.strip_prefix("for") {
+        if rest.starts_with('<') {
+            let (_, after) = take_balanced(rest, '<', '>')
+                .ok_or_else(|| format!("unterminated higher-ranked binder in `{text}`"))?;
+            return parse_interface_fn_type(after.trim(), generics, known);
+        }
+    }
+    if text.starts_with("fn(") {
+        return parse_interface_fn_type(text, generics, known);
+    }
     if generics.iter().any(|generic| generic == text) {
         return Ok(Ty::Param(text.to_string()));
     }
@@ -1463,6 +1473,37 @@ fn parse_interface_type(
         None if text == "Self" => Ok(Ty::Param("Self".to_string())),
         None => Err(format!("unknown interface type `{text}`")),
     }
+}
+
+fn parse_interface_fn_type(
+    text: &str,
+    generics: &[String],
+    known: &BTreeMap<String, bool>,
+) -> Result<Ty, String> {
+    let rest = text
+        .strip_prefix("fn")
+        .ok_or_else(|| format!("invalid function type `{text}`"))?;
+    let (params, after) =
+        take_balanced(rest, '(', ')').ok_or_else(|| format!("invalid function type `{text}`"))?;
+    let mut param_types = Vec::new();
+    for param in split_top_level(params, ',') {
+        if param.is_empty() {
+            continue;
+        }
+        param_types.push(parse_interface_type(param, generics, known)?);
+    }
+    let after = after.trim();
+    let ret = if let Some(rest) = after.strip_prefix("->") {
+        parse_interface_type(rest.trim(), generics, known)?
+    } else if after.is_empty() {
+        Ty::Unit
+    } else {
+        return Err(format!("invalid function type `{text}`"));
+    };
+    Ok(Ty::Fn {
+        params: param_types,
+        ret: Box::new(ret),
+    })
 }
 
 fn primitive_type(text: &str) -> Option<Ty> {

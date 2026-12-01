@@ -497,8 +497,13 @@ impl Formatter {
     }
 
     fn format_where(&mut self, predicate: &WherePredicate) -> String {
+        let binder = if predicate.for_lifetimes.is_empty() {
+            String::new()
+        } else {
+            format!("for<{}> ", predicate.for_lifetimes.join(", "))
+        };
         format!(
-            "{}: {}",
+            "{binder}{}: {}",
             self.format_type(&predicate.ty),
             predicate
                 .bounds
@@ -1091,11 +1096,20 @@ impl Formatter {
     fn format_type(&mut self, ty: &Type) -> String {
         match ty {
             Type::Path(path) => self.format_path_with_args(path),
-            Type::Ref { mutable, inner, .. } => {
+            Type::Ref {
+                lifetime,
+                mutable,
+                inner,
+                ..
+            } => {
+                let lifetime = lifetime
+                    .as_ref()
+                    .map(|lifetime| format!("{lifetime} "))
+                    .unwrap_or_default();
                 if *mutable {
-                    format!("&mut {}", self.format_type(inner))
+                    format!("&{lifetime}mut {}", self.format_type(inner))
                 } else {
-                    format!("&{}", self.format_type(inner))
+                    format!("&{lifetime}{}", self.format_type(inner))
                 }
             }
             Type::Pointer { mutable, inner, .. } => {
@@ -1133,15 +1147,25 @@ impl Formatter {
                 None => format!("[{}; _]", self.format_type(element)),
             },
             Type::Slice(element, _) => format!("[{}]", self.format_type(element)),
-            Type::Fn { params, ret, .. } => {
+            Type::Fn {
+                for_lifetimes,
+                params,
+                ret,
+                ..
+            } => {
+                let binder = if for_lifetimes.is_empty() {
+                    String::new()
+                } else {
+                    format!("for<{}> ", for_lifetimes.join(", "))
+                };
                 let params = params
                     .iter()
                     .map(|ty| self.format_type(ty))
                     .collect::<Vec<_>>()
                     .join(", ");
                 match ret {
-                    Some(ret) => format!("fn({params}) -> {}", self.format_type(ret)),
-                    None => format!("fn({params})"),
+                    Some(ret) => format!("{binder}fn({params}) -> {}", self.format_type(ret)),
+                    None => format!("{binder}fn({params})"),
                 }
             }
             Type::Dyn { bounds, .. } => format!(
@@ -1295,6 +1319,14 @@ mod tests {
             canonical(source),
             "module demo;\n\nstruct Point {\n pub x: i32,\n pub y: i32,\n}\n\nfn main() -> i32 {\n let p = Point { x: 40, y: 2 };\n p.x + p.y\n}\n"
         );
+    }
+
+    #[test]
+    fn formats_higher_ranked_lifetimes() {
+        let source = "module demo;\nfn apply(f: for<'a> fn(&'a i32) -> &'a i32, value: &i32) -> i32 { *f(value) }\ntrait Marker {}\nfn need<T>(value: T) -> T where for<'a> T: Marker { value }\n";
+        let expected = "module demo;\n\nfn apply(f: for<'a> fn(&'a i32) -> &'a i32, value: &i32) -> i32 {\n *f(value)\n}\n\ntrait Marker {}\n\nfn need<T>(value: T) -> T where for<'a> T: Marker {\n value\n}\n";
+        assert_eq!(canonical(source), expected);
+        assert_eq!(canonical(expected), expected);
     }
 
     #[test]

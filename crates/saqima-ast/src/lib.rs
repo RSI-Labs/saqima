@@ -270,6 +270,8 @@ pub struct GenericParam {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WherePredicate {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub for_lifetimes: Vec<String>,
     pub ty: Type,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bounds: Vec<Path>,
@@ -369,6 +371,8 @@ pub enum Type {
     },
     Slice(Box<Type>, Span),
     Fn {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        for_lifetimes: Vec<String>,
         params: Vec<Type>,
         ret: Option<Box<Type>>,
         span: Span,

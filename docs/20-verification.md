@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 851
+total tests: 856
 ```
 
 Coverage includes:
@@ -8316,3 +8316,127 @@ there is no header generation, variadic/callback support, ownership transfer
 metadata or stable plugin ABI. Panics/contract failures inside an exported
 body unwind into the C caller, which is not a stable cross-language contract.
 C symbol names are the function names, so global uniqueness is required.
+
+## 4ct. Higher-ranked lifetimes
+
+`for<'a>` binders now work on function-pointer types and where predicates:
+
+```sqi
+struct Holder { f: for<'a> fn(&'a i32) -> &'a i32 }
+
+fn identity<'a>(value: &'a i32) -> &'a i32 { value }
+fn apply(f: for<'a> fn(&'a i32) -> &'a i32, value: &i32) -> i32 { *f(value) }
+fn make() -> for<'a> fn(&'a i32) -> &'a i32 { identity }
+fn use_where<T>(value: T) -> T where for<'a> T: Marker { value }
+```
+
+Frontend:
+
+- `Type::Fn` gains `for_lifetimes: Vec<String>` (serde default).
+- `WherePredicate` gains `for_lifetimes` (serde default).
+- The parser accepts `for<'a, 'b>` before `fn(...)` types and before the type
+  of a where predicate. `for` before any other type is a parse error; nested
+  binders are rejected.
+- The AST and interface formatters emit the binder, and the driver's interface
+  parser recognizes `for<...> fn(...)` so imported signatures round-trip.
+- `format_type` for references now preserves explicit lifetimes in the source
+  formatter instead of dropping `'a`.
+
+Type checking:
+
+- A `for<'a>` binder extends the lifetime scope for the nested function
+  parameters/return type or the where predicate. Every referenced lifetime in
+  that scope must be bound or declared by the enclosing function/type
+  (`SAQ1004`).
+- Duplicate binder names and binders that shadow an outer lifetime are
+  `SAQ1004`. Binder names are validated but erased from `Ty`.
+- Use-site lifetime arguments nested under a bound function type use the same
+  extended scope, so `for<'a> fn(Pair<'a>)` validates.
+- Simple `T: Trait` where predicates are merged into
+  `FnSig.generic_bounds`, so call-site bound checking now enforces them
+  (`SAQ1018` when a concrete argument does not implement the trait). HRTB
+  lifetime arguments on the bound are validated in the binder scope.
+- Codegen sees the usual erased `Ty::Fn`; the binder and lifetime arguments
+  have no runtime or ABI representation.
+
+### Evidence
+
+```text
+$ saq build /tmp/hrtb1 ...
+hrtb_build=0
+$ /tmp/hrtb1/app
+hrtb_run=42
+```
+
+Covers a `for<'a> fn` type annotation, a struct field, a parameter, a function
+return type, an indirect call through each, and a `where for<'a> T: Marker`
+bound whose satisfaction is checked (`need(1)` fails while `need(Value)` works).
+
+`/tmp/hrtb1` computes
+`apply(identity, &x) + *f(&x) + *(holder.f)(&x) + *g(&x) + wrapped.v - 127`.
+
+```text
+$ saq build /tmp/hrtb-import ...
+build=0
+$ /tmp/hrtb-import/app
+run=42
+```
+
+The imported `.smi` signature is:
+
+```text
+fn apply(f: for<'a> fn(&'a i32) -> &'a i32, value: &i32) -> i32
+```
+
+Negative diagnostics:
+
+```text
+$ saq check /tmp/hrtb-undecl
+Error[SAQ1004]: undeclared lifetime `'b`
+
+$ saq check /tmp/hrtb-shadow
+Error[SAQ1004]: higher-ranked lifetime `'a` shadows an outer lifetime
+
+$ saq check /tmp/hrtb-dup
+Error[SAQ1004]: duplicate higher-ranked lifetime `'a`
+
+$ saq check /tmp/hrtb-parse
+Error: parse error ... `for<...>` binders are only supported on function pointer types
+
+$ saq check /tmp/hrtb-wherebound
+Error[SAQ1018]: type `i32` does not implement trait `Marker`
+
+$ saq check /tmp/hrtb-whereundecl
+Error[SAQ1004]: undeclared lifetime `'missing`
+```
+
+```text
+$ cargo test -p saqima-typeck --quiet higher_ranked
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet higher_ranked
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-format --quiet higher_ranked
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-driver --test higher_ranked_lifetimes --quiet
+running 1 test
+.
+test result: ok. 1 passed
+```
+
+Limitations: the binder is validation-only and erased, so arbitrary
+inter-parameter higher-ranked relationships are not proved by the borrow
+checker; the checker enforces declaration/escape rules and NLL storage rules.
+`dyn for<'a> Trait<'a>` and higher-ranked impl headers are not parsed yet.
+Where-clause bounds are merged for local/imported body checking only when the
+predicate target is a simple generic parameter; predicates on compound types
+are validated but not enforced. Trait method declarations and extern
+declarations do not run the body-oriented lifetime validator.

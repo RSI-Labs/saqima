@@ -112,6 +112,10 @@ leak into `.smi`.
   `fn first<'a>(a: &'a T, b: &'a T) -> &'a T`, `struct Pair<'a> { ... }`.
   References may be written `&'a T`/`&'a mut T`; elided references keep NLL
   inference. Lifetime bounds (`'a: 'b`, `T: 'a`) are parsed and validated.
+  Higher-ranked binders are supported on function-pointer types and where
+  predicates: `for<'a> fn(&'a T) -> &'a T`, `where for<'a> T: Trait<'a>`.
+  Bound lifetimes are validated for declaration/escape rules and then erased
+  with the rest of the lifetime information.
 - Integer literals accept decimal, `0x`/`0X` hex, `0b` binary and `0o` octal
   digits plus `_` separators. Their value is range-checked against the expected
   integer type (`SAQ1004` on overflow); unannotated literals default to `i32`
@@ -471,7 +475,7 @@ and FFI trade-offs; this is an open decision.
 
 - async closures, capture by reference and closures crossing module/ABI
   boundaries; direct recursive payloads without `Box<T>`;
-- higher-ranked lifetimes (`for<'a>`) and two-phase borrows;
+- two-phase borrows;
 - specialization;
 - async cancellation, task spawn and a threaded executor;
 - pattern exhaustiveness diagnostics;

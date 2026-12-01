@@ -1078,6 +1078,79 @@ fn rejects_bad_struct_variant_fields() {
 }
 
 #[test]
+fn checks_higher_ranked_lifetimes() {
+    assert_ok(
+        r#"
+        module demo;
+        trait Marker { fn mark(&self) -> i32; }
+        struct Value { v: i32 }
+        impl Marker for Value { fn mark(&self) -> i32 { self.v } }
+        struct Holder { f: for<'a> fn(&'a i32) -> &'a i32 }
+        fn identity<'a>(value: &'a i32) -> &'a i32 { value }
+        fn apply(f: for<'a> fn(&'a i32) -> &'a i32, value: &i32) -> i32 {
+            *f(value)
+        }
+        fn use_where<T>(value: T) -> T where for<'a> T: Marker { value }
+        fn make() -> for<'a> fn(&'a i32) -> &'a i32 { identity }
+        fn main() -> i32 {
+            let f: for<'a> fn(&'a i32) -> &'a i32 = identity;
+            let holder = Holder { f: identity };
+            let g = make();
+            let x = 42;
+            let wrapped = use_where(Value { v: 1 });
+            apply(identity, &x) + *f(&x) + *(holder.f)(&x) + *g(&x) + wrapped.v - 127
+        }
+        "#,
+    );
+}
+
+#[test]
+fn rejects_bad_higher_ranked_lifetimes() {
+    assert_error(
+        r#"
+        module demo;
+        fn bad(f: for<'a> fn(&'b i32) -> i32) {}
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1004",
+    );
+    assert_error(
+        r#"
+        module demo;
+        fn bad<'a>(f: for<'a> fn(&'a i32) -> i32) {}
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1004",
+    );
+    assert_error(
+        r#"
+        module demo;
+        fn bad(f: for<'a, 'a> fn(&'a i32) -> i32) {}
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1004",
+    );
+    assert_error(
+        r#"
+        module demo;
+        trait Marker { fn mark(&self) -> i32; }
+        fn need<T>(value: T) -> T where for<'a> T: Marker { value }
+        fn main() -> i32 { let _ = need(1); 0 }
+        "#,
+        "SAQ1018",
+    );
+    assert_error(
+        r#"
+        module demo;
+        trait Marker { fn mark(&self) -> i32; }
+        fn bad<T>(value: T) -> T where for<'a> T: Marker<'missing> { value }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1004",
+    );
+}
+
+#[test]
 fn checks_contracts() {
     let program = assert_ok(
         r#"

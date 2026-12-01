@@ -773,6 +773,34 @@ impl Parser {
         Ok(params)
     }
 
+    fn parse_for_lifetimes(&mut self) -> Result<Vec<String>, ParseError> {
+        self.expect(&TokenKind::For)?;
+        self.expect(&TokenKind::Lt)?;
+        let mut lifetimes = Vec::new();
+        if self.eat_gt() {
+            return Ok(lifetimes);
+        }
+        loop {
+            let token = self.peek().clone();
+            let TokenKind::Lifetime(name) = token.kind else {
+                return self.error("expected a lifetime parameter after `for<`");
+            };
+            self.bump();
+            lifetimes.push(format!("'{name}"));
+            if self.eat(&TokenKind::Comma) {
+                if self.eat_gt() {
+                    break;
+                }
+                continue;
+            }
+            if self.eat_gt() {
+                break;
+            }
+            return self.error("expected `,` or `>` in higher-ranked lifetime list");
+        }
+        Ok(lifetimes)
+    }
+
     fn parse_where_clause(&mut self) -> Result<Vec<WherePredicate>, ParseError> {
         if !self.eat(&TokenKind::Where) {
             return Ok(Vec::new());
@@ -783,6 +811,11 @@ impl Parser {
             if self.at(&TokenKind::LBrace) || self.at(&TokenKind::Semicolon) {
                 break;
             }
+            let for_lifetimes = if self.at(&TokenKind::For) {
+                self.parse_for_lifetimes()?
+            } else {
+                Vec::new()
+            };
             let ty = self.parse_type()?;
             self.expect(&TokenKind::Colon)?;
             let mut bounds = Vec::new();
@@ -793,6 +826,7 @@ impl Parser {
                 }
             }
             predicates.push(WherePredicate {
+                for_lifetimes,
                 span: ty.span(),
                 ty,
                 bounds,
@@ -1179,6 +1213,31 @@ impl Parser {
                     Ok(Type::Tuple(types, span))
                 }
             }
+            TokenKind::For => {
+                let start = self.peek().span.start;
+                let for_lifetimes = self.parse_for_lifetimes()?;
+                let ty = self.parse_type()?;
+                match ty {
+                    Type::Fn {
+                        for_lifetimes: inner,
+                        params,
+                        ret,
+                        span,
+                    } => {
+                        if !inner.is_empty() {
+                            return self.error("nested `for<...>` binders are not supported");
+                        }
+                        Ok(Type::Fn {
+                            for_lifetimes,
+                            params,
+                            ret,
+                            span: Span::new(start, span.end),
+                        })
+                    }
+                    _ => self
+                        .error("`for<...>` binders are only supported on function pointer types"),
+                }
+            }
             TokenKind::Fn => {
                 let start = self.bump().span.start;
                 self.expect(&TokenKind::LParen)?;
@@ -1202,6 +1261,7 @@ impl Parser {
                     .map(|ty| ty.span().end)
                     .unwrap_or_else(|| self.peek().span.start);
                 Ok(Type::Fn {
+                    for_lifetimes: Vec::new(),
                     params,
                     ret,
                     span: Span::new(start, end),

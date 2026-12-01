@@ -310,6 +310,9 @@ supported v0 surface.
 - Iterator views (`VecIter<T>`, `QueueIter<T>`, `Pipeline<T>`) carry an owner
   reference field in their struct layout; the borrow lifetime is compile-time
   only and disappears in LLVM IR.
+- Higher-ranked binders (`for<'a> fn(...)`, `where for<'a> ...`) are erased
+  with the rest of the lifetime information; the lowered function-pointer type
+  is the same `ptr`.
 - `#[ffi(C)] pub extern "C" fn` definitions emit an unmangled C wrapper
   `define <ret> @<name>(...)` that calls the internal mangled symbol; exported
   definitions use only C-safe scalar/pointer types and `main` cannot be

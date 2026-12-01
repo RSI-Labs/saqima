@@ -1032,6 +1032,13 @@ impl TypeChecker {
                 is_unsafe: function.is_unsafe,
                 is_public: function.vis == Visibility::Public,
             };
+            for (name, bounds) in where_clause_bounds(&function.where_clause) {
+                signature
+                    .generic_bounds
+                    .entry(name)
+                    .or_default()
+                    .extend(bounds);
+            }
 
             if let Some(abi) = &function.abi {
                 if abi != "C" {
@@ -1404,6 +1411,9 @@ impl TypeChecker {
                 }
                 let mut bounds = generic_bounds(&block.generics);
                 bounds.extend(generic_bounds(&function.generics));
+                for (name, where_bounds) in where_clause_bounds(&function.where_clause) {
+                    bounds.entry(name).or_default().extend(where_bounds);
+                }
                 let signature = FnSig {
                     module: self.module_name.clone(),
                     name: key.clone(),
@@ -2009,6 +2019,7 @@ impl TypeChecker {
                 params,
                 ret,
                 span: _,
+                ..
             } => {
                 let params = params
                     .iter()
@@ -2676,6 +2687,7 @@ impl TypeChecker {
             self.validate_type_lifetimes(ret, &seen_lifetimes, function.span);
             self.validate_type_lifetime_arguments(ret, &seen_lifetimes, function.span);
         }
+        self.validate_where_clause(&function.where_clause, &seen_lifetimes);
         self.impl_type = signature.params.first().and_then(|param| match param {
             Ty::Ref { inner, .. } | Ty::Ptr { inner, .. }
                 if matches!(inner.as_ref(), Ty::Struct(_) | Ty::Generic(_, _)) =>
@@ -8110,12 +8122,19 @@ impl TypeChecker {
                     self.validate_type_lifetime_arguments(ty, declared, span);
                 }
             }
-            Type::Fn { params, ret, .. } => {
+            Type::Fn {
+                for_lifetimes,
+                params,
+                ret,
+                ..
+            } => {
+                let mut local = declared.clone();
+                local.extend(for_lifetimes.iter().cloned());
                 for param in params {
-                    self.validate_type_lifetime_arguments(param, declared, span);
+                    self.validate_type_lifetime_arguments(param, &local, span);
                 }
                 if let Some(ret) = ret {
-                    self.validate_type_lifetime_arguments(ret, declared, span);
+                    self.validate_type_lifetime_arguments(ret, &local, span);
                 }
             }
             Type::Dyn { bounds, .. } => {
@@ -8126,6 +8145,51 @@ impl TypeChecker {
                 }
             }
             Type::Unit(_) | Type::Never(_) | Type::Infer(_) => {}
+        }
+    }
+
+    fn validate_where_clause(
+        &mut self,
+        predicates: &[WherePredicate],
+        declared: &BTreeSet<String>,
+    ) {
+        for predicate in predicates {
+            let mut local = declared.clone();
+            let mut seen = BTreeSet::new();
+            for lifetime in &predicate.for_lifetimes {
+                if !seen.insert(lifetime.clone()) {
+                    self.error(
+                        "SAQ1004",
+                        format!("duplicate higher-ranked lifetime `{lifetime}`"),
+                        predicate.span,
+                    );
+                }
+                if declared.contains(lifetime) {
+                    self.error(
+                        "SAQ1004",
+                        format!("higher-ranked lifetime `{lifetime}` shadows an outer lifetime"),
+                        predicate.span,
+                    );
+                }
+                local.insert(lifetime.clone());
+            }
+            self.validate_type_lifetimes(&predicate.ty, &local, predicate.span);
+            self.validate_type_lifetime_arguments(&predicate.ty, &local, predicate.span);
+            for bound in &predicate.bounds {
+                for lifetime in &bound.lifetime_args {
+                    if lifetime != "'static" && lifetime != "'_" && !local.contains(lifetime) {
+                        self.error(
+                            "SAQ1004",
+                            format!("undeclared lifetime `{lifetime}`"),
+                            bound.span,
+                        );
+                    }
+                }
+                for arg in &bound.args {
+                    self.validate_type_lifetimes(arg, &local, bound.span);
+                    self.validate_type_lifetime_arguments(arg, &local, bound.span);
+                }
+            }
         }
     }
 
@@ -8177,12 +8241,38 @@ impl TypeChecker {
                     self.validate_type_lifetimes(ty, declared, span);
                 }
             }
-            Type::Fn { params, ret, .. } => {
+            Type::Fn {
+                for_lifetimes,
+                params,
+                ret,
+                ..
+            } => {
+                let mut local = declared.clone();
+                let mut seen = BTreeSet::new();
+                for lifetime in for_lifetimes {
+                    if !seen.insert(lifetime.clone()) {
+                        self.error(
+                            "SAQ1004",
+                            format!("duplicate higher-ranked lifetime `{lifetime}`"),
+                            span,
+                        );
+                    }
+                    if declared.contains(lifetime) {
+                        self.error(
+                            "SAQ1004",
+                            format!(
+                                "higher-ranked lifetime `{lifetime}` shadows an outer lifetime"
+                            ),
+                            span,
+                        );
+                    }
+                    local.insert(lifetime.clone());
+                }
                 for param in params {
-                    self.validate_type_lifetimes(param, declared, span);
+                    self.validate_type_lifetimes(param, &local, span);
                 }
                 if let Some(ret) = ret {
-                    self.validate_type_lifetimes(ret, declared, span);
+                    self.validate_type_lifetimes(ret, &local, span);
                 }
             }
             Type::Path(path) => {
@@ -9960,6 +10050,26 @@ fn lifetime_names(params: &[GenericParam]) -> Vec<String> {
         .map(|param| param.name.name.clone())
         .filter(|name| name.starts_with('\''))
         .collect()
+}
+
+fn where_clause_bounds(predicates: &[WherePredicate]) -> BTreeMap<String, Vec<String>> {
+    let mut bounds = BTreeMap::new();
+    for predicate in predicates {
+        let Type::Path(path) = &predicate.ty else {
+            continue;
+        };
+        if path.segments.len() != 1 || !path.args.is_empty() || !path.lifetime_args.is_empty() {
+            continue;
+        }
+        let name = path.segments[0].name.clone();
+        for bound in &predicate.bounds {
+            bounds
+                .entry(name.clone())
+                .or_insert_with(Vec::new)
+                .push(bound.as_string());
+        }
+    }
+    bounds
 }
 
 fn generic_bounds(params: &[GenericParam]) -> BTreeMap<String, Vec<String>> {

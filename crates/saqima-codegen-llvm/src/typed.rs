@@ -14985,6 +14985,33 @@ fn main() -> i32 {
     }
 
     #[test]
+    fn compiles_higher_ranked_lifetimes() {
+        let source = r#"
+            module demo;
+            trait Marker { fn mark(&self) -> i32; }
+            struct Value { v: i32 }
+            impl Marker for Value { fn mark(&self) -> i32 { self.v } }
+            struct Holder { f: for<'a> fn(&'a i32) -> &'a i32 }
+            fn identity<'a>(value: &'a i32) -> &'a i32 { value }
+            fn apply(f: for<'a> fn(&'a i32) -> &'a i32, value: &i32) -> i32 {
+                *f(value)
+            }
+            fn use_where<T>(value: T) -> T where for<'a> T: Marker { value }
+            fn make() -> for<'a> fn(&'a i32) -> &'a i32 { identity }
+            fn main() -> i32 {
+                let f: for<'a> fn(&'a i32) -> &'a i32 = identity;
+                let holder = Holder { f: identity };
+                let g = make();
+                let x = 42;
+                let wrapped = use_where(Value { v: 1 });
+                apply(identity, &x) + *f(&x) + *(holder.f)(&x) + *g(&x) + wrapped.v - 127
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
     fn compiles_runtime_contracts() {
         let source = r#"
             module demo;
