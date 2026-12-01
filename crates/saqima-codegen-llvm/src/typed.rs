@@ -2877,6 +2877,16 @@ entry:
         if arms.is_empty() {
             return Ok(Value::unit());
         }
+        let (scrutinee_slot, scrutinee_kind) =
+            ctx.slots.get(ctx.next_slot).cloned().ok_or_else(|| {
+                CodegenError::Unsupported("missing async match place slot".into())
+            })?;
+        ctx.next_slot += 1;
+        if !matches!(scrutinee_kind, AsyncSlotKind::Value(_)) {
+            return Err(CodegenError::Unsupported(
+                "invalid async match place slot".into(),
+            ));
+        }
         let result_slot = if matches!(ty, Ty::Unit | Ty::Never) {
             None
         } else {
@@ -2907,9 +2917,8 @@ entry:
             };
         }
         let scrutinee_ty = self.llvm_ty(&scrutinee_value.ty)?;
-        let scrutinee_slot = self.new_temp();
         self.out.push_str(&format!(
-            "  {scrutinee_slot} = alloca {scrutinee_ty}\n  store {scrutinee_ty} {}, ptr {scrutinee_slot}\n",
+            "  store {scrutinee_ty} {}, ptr {scrutinee_slot}\n",
             scrutinee_value.operand
         ));
         let merge_label = self.new_label();
@@ -2923,9 +2932,6 @@ entry:
         for (index, arm) in arms.iter().enumerate() {
             if catch_all {
                 break;
-            }
-            if arm.guard.is_some() {
-                return Err(CodegenError::Unsupported("match guards".into()));
             }
             let next_label = test_labels
                 .get(index + 1)
@@ -2945,6 +2951,15 @@ entry:
             self.out.push_str(&format!("{}:\n", arm_labels[index]));
             self.terminated = false;
             self.bind_pattern_value(&arm.pattern, &scrutinee_slot, &scrutinee_value.ty)?;
+            if let Some(guard) = &arm.guard {
+                let guard_value = self.emit_async_expr_value(guard, ctx)?;
+                let guard_body = self.new_label();
+                self.out.push_str(&format!(
+                    "  br i1 {}, label %{guard_body}, label %{next_label}\n{guard_body}:\n",
+                    guard_value.operand
+                ));
+                self.terminated = false;
+            }
             let value = self.emit_async_expr_value(&arm.body, ctx)?;
             if !self.terminated {
                 if let Some((slot, llvm_ty)) = &result_slot {
@@ -2955,7 +2970,8 @@ entry:
                 }
                 self.out.push_str(&format!("  br label %{merge_label}\n"));
             }
-            catch_all = matches!(arm.pattern, IrPattern::Wildcard | IrPattern::Binding(_));
+            catch_all = matches!(arm.pattern, IrPattern::Wildcard | IrPattern::Binding(_))
+                && arm.guard.is_none();
         }
         self.out.push_str(&format!("{merge_label}:\n"));
         self.terminated = false;
@@ -5228,9 +5244,6 @@ entry:
             if catch_all {
                 break;
             }
-            if arm.guard.is_some() {
-                return Err(CodegenError::Unsupported("match guards".into()));
-            }
             let next_label = test_labels
                 .get(index + 1)
                 .cloned()
@@ -5249,6 +5262,15 @@ entry:
             self.out.push_str(&format!("{}:\n", arm_labels[index]));
             self.terminated = false;
             self.bind_pattern_value(&arm.pattern, &scrutinee_slot, &scrutinee_value.ty)?;
+            if let Some(guard) = &arm.guard {
+                let guard_value = self.gen_expr(guard)?;
+                let guard_body = self.new_label();
+                self.out.push_str(&format!(
+                    "  br i1 {}, label %{guard_body}, label %{next_label}\n{guard_body}:\n",
+                    guard_value.operand
+                ));
+                self.terminated = false;
+            }
             let value = self.gen_expr(&arm.body)?;
             if !self.terminated {
                 if let (Some((slot, llvm_ty)), Some(value)) = (&result_slot, Some(value)) {
@@ -5259,7 +5281,8 @@ entry:
                 }
                 self.out.push_str(&format!("  br label %{merge_label}\n"));
             }
-            catch_all = matches!(arm.pattern, IrPattern::Wildcard | IrPattern::Binding(_));
+            catch_all = matches!(arm.pattern, IrPattern::Wildcard | IrPattern::Binding(_))
+                && arm.guard.is_none();
         }
 
         self.out.push_str(&format!("{merge_label}:\n"));
@@ -11737,6 +11760,9 @@ fn async_await_expr(expr: &IrExpr, kinds: &mut Vec<bool>) {
         IrExprKind::Match { scrutinee, arms } => {
             async_await_expr(scrutinee, kinds);
             for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    async_await_expr(guard, kinds);
+                }
                 async_await_expr(&arm.body, kinds);
             }
         }
@@ -11793,6 +11819,9 @@ fn async_catches_expr(expr: &IrExpr, catches: &mut Vec<(LocalId, LocalId)>) {
         IrExprKind::Match { scrutinee, arms } => {
             async_catches_expr(scrutinee, catches);
             for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    async_catches_expr(guard, catches);
+                }
                 async_catches_expr(&arm.body, catches);
             }
         }
@@ -11841,6 +11870,13 @@ fn async_slots(block: &IrBlock) -> Vec<AsyncSlotKind> {
     slots
 }
 
+fn async_match_place_ty(ty: &Ty) -> Ty {
+    match ty {
+        Ty::Ref { inner, .. } => (**inner).clone(),
+        other => other.clone(),
+    }
+}
+
 fn async_slots_expr(expr: &IrExpr, slots: &mut Vec<AsyncSlotKind>) {
     match &expr.kind {
         IrExprKind::If {
@@ -11857,11 +11893,15 @@ fn async_slots_expr(expr: &IrExpr, slots: &mut Vec<AsyncSlotKind>) {
             }
         }
         IrExprKind::Match { scrutinee, arms } => {
+            slots.push(AsyncSlotKind::Value(async_match_place_ty(&scrutinee.ty)));
             if !matches!(expr.ty, Ty::Unit | Ty::Never) {
                 slots.push(AsyncSlotKind::Value(expr.ty.clone()));
             }
             async_slots_expr(scrutinee, slots);
             for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    async_slots_expr(guard, slots);
+                }
                 async_slots_expr(&arm.body, slots);
             }
         }
@@ -11899,6 +11939,33 @@ fn count_scopes_expr(expr: &IrExpr) -> usize {
         IrExprKind::Await { expr } | IrExprKind::Try { expr, .. } | IrExprKind::Cast { expr } => {
             count_scopes_expr(expr)
         }
+        IrExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            count_scopes_expr(cond)
+                + count_async_scopes(then_block)
+                + else_branch
+                    .as_ref()
+                    .map_or(0, |branch| count_scopes_expr(branch))
+        }
+        IrExprKind::Match { scrutinee, arms } => {
+            count_scopes_expr(scrutinee)
+                + arms
+                    .iter()
+                    .map(|arm| {
+                        arm.guard.as_ref().map_or(0, count_scopes_expr)
+                            + count_scopes_expr(&arm.body)
+                    })
+                    .sum::<usize>()
+        }
+        IrExprKind::Block(block) => count_async_scopes(block),
+        IrExprKind::Catch { body, handler, .. } => {
+            count_async_scopes(body) + count_async_scopes(handler)
+        }
+        IrExprKind::Binary { lhs, rhs, .. } => count_scopes_expr(lhs) + count_scopes_expr(rhs),
+        IrExprKind::Unary { expr, .. } => count_scopes_expr(expr),
         _ => 0,
     }
 }
@@ -13392,6 +13459,106 @@ fn main() -> i32 {
                 } else {
                     1
                 }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn matches_with_guards() {
+        let source = r#"
+            module demo;
+            struct Point { x: i32, y: i32 }
+            enum Inner { A(i32), B }
+            enum Outer { Wrap(Inner), Pair(Point), Empty }
+            enum Number { Value(i32) }
+
+            fn classify(number: Number) -> i32 {
+                match number {
+                    Number::Value(value) if value > 10 => 1,
+                    Number::Value(value) if value > 0 && value <= 10 => 2,
+                    Number::Value(_) => 3,
+                }
+            }
+            fn pick(value: i32) -> i32 {
+                match value {
+                    n if n > 10 => 10,
+                    n if n > 0 => 20,
+                    _ => 30,
+                }
+            }
+            fn nested(outer: Outer) -> i32 {
+                match outer {
+                    Outer::Wrap(Inner::A(value)) if value > 10 => 1,
+                    Outer::Wrap(Inner::A(value)) if value > 0 => 2,
+                    Outer::Wrap(Inner::A(_)) => 3,
+                    Outer::Wrap(Inner::B) => 4,
+                    Outer::Pair(Point { x, y }) if x > y => 5,
+                    Outer::Pair(_) => 6,
+                    Outer::Empty => 7,
+                }
+            }
+            fn main() -> i32 {
+                let a = classify(Number::Value(20));
+                let b = classify(Number::Value(5));
+                let c = classify(Number::Value(0));
+                let d = pick(20);
+                let e = pick(5);
+                let f = pick(0);
+                let g = nested(Outer::Wrap(Inner::A(20)));
+                let h = nested(Outer::Wrap(Inner::A(5)));
+                let i = nested(Outer::Wrap(Inner::A(0)));
+                let j = nested(Outer::Wrap(Inner::B));
+                let k = nested(Outer::Pair(Point { x: 3, y: 1 }));
+                let l = nested(Outer::Pair(Point { x: 1, y: 3 }));
+                let m = nested(Outer::Empty);
+                if a == 1 && b == 2 && c == 3
+                    && d == 10 && e == 20 && f == 30
+                    && g == 1 && h == 2 && i == 3 && j == 4 && k == 5 && l == 6 && m == 7
+                {
+                    42
+                } else {
+                    1
+                }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn async_matches_with_guard_await() {
+        let source = r#"
+            module demo;
+            enum Number { Value(i32) }
+            async fn positive(value: i32) -> bool {
+                await yield_now();
+                value > 0
+            }
+            async fn classify(number: Number) -> i32 {
+                match number {
+                    Number::Value(value) if positive(value).await => 1,
+                    Number::Value(_) => 2,
+                }
+            }
+            async fn pick(value: i32) -> i32 {
+                match value {
+                    n if n > 10 => {
+                        await yield_now();
+                        10
+                    },
+                    n if n > 0 => 20,
+                    _ => 30,
+                }
+            }
+            async fn main() -> i32 {
+                let a = classify(Number::Value(5)).await;
+                let b = classify(Number::Value(0)).await;
+                let c = pick(20).await;
+                let d = pick(5).await;
+                let e = pick(0).await;
+                if a == 1 && b == 2 && c == 10 && d == 20 && e == 30 { 42 } else { 1 }
             }
         "#;
         let (code, stdout) = run(source);

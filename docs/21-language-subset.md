@@ -74,6 +74,8 @@ saq run examples/features.sqi
 - Payload patterns recurse: nested enum variants, nested struct patterns,
   integer/bool subpatterns and `..` rest patterns are lowered to tag/field
   checks and bindings.
+- Match arms may use `if guard`; guards are checked after pattern binding and
+  may `await` in async functions.
 - Recursive payloads use `Box<T>` (`box_new`, `box_get`, `box_take`,
   `box_free`); unboxed cycles are rejected with a diagnostic.
 

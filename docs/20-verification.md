@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 793
+total tests: 797
 ```
 
 Coverage includes:
@@ -6581,5 +6581,73 @@ test result: ok. 140 passed
 Negative tests cover a nested struct field that does not exist (`SAQ1007`) and
 a nested variant with the wrong arity (`SAQ1005`).
 
-Limitations: match guards are still rejected in codegen; or-patterns are not
-supported.
+Limitations: or-patterns are not supported; match guards are covered in 4cd.
+
+## 4cd. Match guards, including awaited async guards
+
+Guards were type-checked but rejected by codegen. They are now lowered:
+
+- After `emit_pattern_check` succeeds and `bind_pattern_value` stores the
+  pattern bindings, an arm with `if guard` evaluates the guard.
+- A true guard enters the arm body; a false guard branches to the next arm's
+  test label (or the merge label for the last arm).
+- `catch_all` is only set for wildcard/binding arms **without** a guard, so
+  `n if n > 10 => ..., n if n > 0 => ..., _ => ...` tests all arms.
+- Async matches use `emit_async_expr_value` for guards. Because a guard may
+  `await`, the match scrutinee is stored in a task-state slot
+  (`async_slots_expr` allocates it before the result slot) instead of a poll
+  stack alloca. The slot pointer is emitted before the state switch, so it
+  dominates resume labels and the value survives across polls.
+- Async traversal (`async_await_expr`, `async_slots_expr`,
+  `async_catches_expr`, `count_scopes_expr`) now visits guards as well as arm
+  bodies.
+
+### Evidence
+
+```text
+$ saq build /tmp/guards ...
+build=0
+$ /tmp/guards/app
+run=42
+```
+
+The sync program checks guarded enum payload arms (`Number::Value(value) if
+value > 10`), `&&` guards, wildcard guard chains (`n if n > 10`, `n if n > 0`,
+`_`), nested pattern guards (`Outer::Wrap(Inner::A(value)) if ...`) and
+struct-payload guards (`Outer::Pair(Point { x, y }) if x > y`).
+
+```text
+$ saq build /tmp/guardsasync ...
+build=0
+$ /tmp/guardsasync/app
+run=42
+```
+
+The async program awaits inside a guard (`positive(value).await`) and inside a
+guarded arm body.
+
+```text
+$ cargo test -p saqima-codegen-llvm --quiet with_guard
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-typeck --quiet match_guard
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-typeck --quiet
+running 169 tests
+...
+test result: ok. 169 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+running 142 tests
+...
+test result: ok. 142 passed
+```
+
+The negative type test uses a non-`bool` guard (`SAQ1004`).
+
+Limitations: or-patterns are still unsupported; guards cannot bind new locals.

@@ -67,7 +67,9 @@ Design decisions:
   tuple and struct variants; struct variants are built with
   `Enum::Variant { field: value }` and matched with the same named-field
   syntax (shorthand and `..` are accepted). Field names cross the `.smi`
-  interface, so imported enums keep them.
+  interface, so imported enums keep them. Match arms may add `if guard`
+  expressions, evaluated after the pattern bindings; a false guard falls
+  through to the next arm. Guards may `await` in async functions.
 - **Paths carry generic arguments.** `Vec<T>` is `Path { segments, args }`.
 - **Effects are part of the function signature.** They are stored separately
   from the return type so they can enter the interface hash.

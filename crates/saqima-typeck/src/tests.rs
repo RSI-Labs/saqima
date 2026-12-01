@@ -419,6 +419,55 @@ fn rejects_try_with_a_wrong_error_conversion() {
 }
 
 #[test]
+fn checks_match_guards() {
+    assert_ok(
+        r#"
+        module demo;
+        struct Point { x: i32, y: i32 }
+        enum Inner { A(i32), B }
+        enum Outer { Wrap(Inner), Pair(Point), Empty }
+        fn classify(outer: Outer) -> i32 {
+            match outer {
+                Outer::Wrap(Inner::A(value)) if value > 10 => 1,
+                Outer::Wrap(Inner::A(value)) if value > 0 => 2,
+                Outer::Wrap(Inner::A(_)) => 3,
+                Outer::Wrap(Inner::B) => 4,
+                Outer::Pair(Point { x, y }) if x > y => 5,
+                Outer::Pair(_) => 6,
+                Outer::Empty => 7,
+            }
+        }
+        fn pick(value: i32) -> i32 {
+            match value {
+                n if n > 10 => 10,
+                n if n > 0 => 20,
+                _ => 30,
+            }
+        }
+        fn main() -> i32 {
+            classify(Outer::Empty) + pick(1)
+        }
+        "#,
+    );
+}
+
+#[test]
+fn rejects_non_bool_match_guard() {
+    assert_error(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            match 1 {
+                value if value => 1,
+                _ => 0,
+            }
+        }
+        "#,
+        "SAQ1004",
+    );
+}
+
+#[test]
 fn checks_nested_payload_patterns() {
     assert_ok(
         r#"

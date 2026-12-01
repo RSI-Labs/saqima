@@ -278,6 +278,11 @@ supported v0 surface.
   subpatterns and `..` are lowered to computed GEP offsets; a failed nested
   test branches to the next arm. Top-level struct patterns and `&Struct`
   scrutinees are supported.
+- Match guards are evaluated after the pattern bindings: a true guard enters
+  the arm body, a false guard branches to the next arm's test. A catch-all arm
+  with a guard does not terminate the arm chain. In async functions the match
+  scrutinee lives in a task-state slot, so guards may `await` and the remaining
+  arms still see the scrutinee after a resume.
 - `Box<T>` lowers to `ptr`. `box_new` allocates `sizeof(T)`, stores the value
   and panics through the configured strategy on allocation failure;
   `box_get` loads through a `&Box<T>` slot, `box_take` loads then frees the
