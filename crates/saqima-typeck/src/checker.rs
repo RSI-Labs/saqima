@@ -6733,6 +6733,9 @@ impl TypeChecker {
         for arm in arms {
             self.scopes.push(BTreeMap::new());
             let pattern = self.check_pattern(&arm.pattern, &scrutinee.ty);
+            if !matches!(arm.pattern, Pattern::Or(..)) {
+                self.collect_typed_pattern_bindings(&pattern, arm.span);
+            }
             let guard = arm.guard.as_ref().map(|guard| {
                 let guard = self.check_expr(guard, Some(&Ty::Bool));
                 if !compatible(&Ty::Bool, &guard.ty) {
@@ -6775,6 +6778,15 @@ impl TypeChecker {
     }
 
     fn check_pattern(&mut self, pattern: &Pattern, scrutinee: &Ty) -> TypedPattern {
+        self.check_pattern_with_bindings(pattern, scrutinee, None)
+    }
+
+    fn check_pattern_with_bindings(
+        &mut self,
+        pattern: &Pattern,
+        scrutinee: &Ty,
+        shared: Option<&BTreeMap<String, (LocalId, Ty)>>,
+    ) -> TypedPattern {
         match pattern {
             Pattern::Wildcard(_) => TypedPattern::Wildcard,
             Pattern::Literal(literal) => match &literal.kind {
@@ -6800,13 +6812,9 @@ impl TypeChecker {
             Pattern::Binding {
                 name,
                 mutable,
-                span,
+                span: _,
                 ..
-            } => {
-                let local = self.add_local(&name.name, scrutinee.clone(), *mutable);
-                let _ = span;
-                TypedPattern::Binding(local)
-            }
+            } => self.bind_pattern_local(name, scrutinee, *mutable, shared),
             Pattern::Path(path) => {
                 if path.segments.len() == 2 {
                     let enum_name = &path.segments[0].name;
@@ -6838,8 +6846,7 @@ impl TypeChecker {
                             };
                         }
                     }
-                    let local = self.add_local(&path.segments[0].name, scrutinee.clone(), false);
-                    return TypedPattern::Binding(local);
+                    return self.bind_pattern_local(&path.segments[0], scrutinee, false, shared);
                 }
                 self.error("SAQ1014", "unsupported pattern", path.span);
                 TypedPattern::Wildcard
@@ -6879,7 +6886,7 @@ impl TypeChecker {
                                         .cloned()
                                         .map(|ty| substitute(&ty, &substitution))
                                         .unwrap_or(Ty::Error);
-                                    self.check_pattern(pattern, &ty)
+                                    self.check_pattern_with_bindings(pattern, &ty, shared)
                                 })
                                 .collect();
                             return TypedPattern::EnumVariant {
@@ -6937,7 +6944,11 @@ impl TypeChecker {
                                 if let Some((_, field_pattern)) =
                                     fields.iter().find(|(name, _)| &name.name == field_name)
                                 {
-                                    typed.push(self.check_pattern(field_pattern, &field_ty));
+                                    typed.push(self.check_pattern_with_bindings(
+                                        field_pattern,
+                                        &field_ty,
+                                        shared,
+                                    ));
                                 } else {
                                     typed.push(TypedPattern::Wildcard);
                                 }
@@ -6973,13 +6984,59 @@ impl TypeChecker {
                         continue;
                     };
                     let field_ty = substitute(&field_info.ty, &substitution);
-                    let pattern = self.check_pattern(field_pattern, &field_ty);
+                    let pattern =
+                        self.check_pattern_with_bindings(field_pattern, &field_ty, shared);
                     typed.push((field_name.name.clone(), pattern));
                 }
                 TypedPattern::Struct {
                     name,
                     fields: typed,
                 }
+            }
+            Pattern::Or(alternatives, span) => {
+                if alternatives.is_empty() {
+                    self.error(
+                        "SAQ1014",
+                        "or-pattern needs at least one alternative",
+                        *span,
+                    );
+                    return TypedPattern::Wildcard;
+                }
+                let first = self.check_pattern_with_bindings(&alternatives[0], scrutinee, None);
+                let shared_bindings =
+                    self.collect_typed_pattern_bindings(&first, alternatives[0].span());
+                let mut typed = vec![first];
+                for alternative in &alternatives[1..] {
+                    let checked = self.check_pattern_with_bindings(
+                        alternative,
+                        scrutinee,
+                        Some(&shared_bindings),
+                    );
+                    let bindings =
+                        self.collect_typed_pattern_bindings(&checked, alternative.span());
+                    for name in shared_bindings.keys() {
+                        if !bindings.contains_key(name) {
+                            self.error(
+                                "SAQ1007",
+                                format!("or-pattern alternative does not bind `{name}`"),
+                                alternative.span(),
+                            );
+                        }
+                    }
+                    for name in bindings.keys() {
+                        if !shared_bindings.contains_key(name) {
+                            self.error(
+                                "SAQ1007",
+                                format!(
+                                    "or-pattern alternative binds `{name}`, which other alternatives do not"
+                                ),
+                                alternative.span(),
+                            );
+                        }
+                    }
+                    typed.push(checked);
+                }
+                TypedPattern::Or(typed)
             }
             Pattern::Tuple(_, span) => {
                 self.error("SAQ1014", "tuple patterns are not supported yet", *span);
@@ -6991,6 +7048,91 @@ impl TypeChecker {
     // -----------------------------------------------------------------
     // Helpers
     // -----------------------------------------------------------------
+
+    fn bind_pattern_local(
+        &mut self,
+        name: &Ident,
+        scrutinee: &Ty,
+        mutable: bool,
+        shared: Option<&BTreeMap<String, (LocalId, Ty)>>,
+    ) -> TypedPattern {
+        if let Some(shared) = shared {
+            if let Some((local, shared_ty)) = shared.get(&name.name) {
+                if shared_ty != scrutinee
+                    && !matches!(shared_ty, Ty::Error)
+                    && !matches!(scrutinee, Ty::Error)
+                {
+                    self.error(
+                        "SAQ1004",
+                        format!(
+                            "or-pattern binding `{}` has type `{}` in one alternative and `{}` in another",
+                            name.name,
+                            shared_ty.display(),
+                            scrutinee.display()
+                        ),
+                        name.span,
+                    );
+                }
+                return TypedPattern::Binding(*local);
+            }
+        }
+        let local = self.add_local(&name.name, scrutinee.clone(), mutable);
+        TypedPattern::Binding(local)
+    }
+
+    fn collect_typed_pattern_bindings(
+        &mut self,
+        pattern: &TypedPattern,
+        span: Span,
+    ) -> BTreeMap<String, (LocalId, Ty)> {
+        let mut bindings = BTreeMap::new();
+        let mut duplicates = BTreeSet::new();
+        self.collect_typed_pattern_bindings_into(pattern, &mut bindings, &mut duplicates);
+        for name in duplicates {
+            self.error(
+                "SAQ1007",
+                format!("duplicate binding `{name}` in pattern"),
+                span,
+            );
+        }
+        bindings
+    }
+
+    fn collect_typed_pattern_bindings_into(
+        &self,
+        pattern: &TypedPattern,
+        bindings: &mut BTreeMap<String, (LocalId, Ty)>,
+        duplicates: &mut BTreeSet<String>,
+    ) {
+        match pattern {
+            TypedPattern::Binding(local) => {
+                if let Some(info) = self.locals.get(local.0 as usize) {
+                    if bindings
+                        .insert(info.name.clone(), (*local, info.ty.clone()))
+                        .is_some()
+                    {
+                        duplicates.insert(info.name.clone());
+                    }
+                }
+            }
+            TypedPattern::EnumVariant { fields, .. } => {
+                for field in fields {
+                    self.collect_typed_pattern_bindings_into(field, bindings, duplicates);
+                }
+            }
+            TypedPattern::Struct { fields, .. } => {
+                for (_, field) in fields {
+                    self.collect_typed_pattern_bindings_into(field, bindings, duplicates);
+                }
+            }
+            TypedPattern::Or(alternatives) => {
+                if let Some(first) = alternatives.first() {
+                    self.collect_typed_pattern_bindings_into(first, bindings, duplicates);
+                }
+            }
+            TypedPattern::Wildcard | TypedPattern::Int(_) | TypedPattern::Bool(_) => {}
+        }
+    }
 
     fn current_ret(&self) -> Ty {
         self.current
@@ -7990,6 +8132,11 @@ impl DependencyKeys {
                     self.add_pattern(field);
                 }
             }
+            TypedPattern::Or(alternatives) => {
+                for alternative in alternatives {
+                    self.add_pattern(alternative);
+                }
+            }
             TypedPattern::Wildcard
             | TypedPattern::Int(_)
             | TypedPattern::Bool(_)
@@ -8216,6 +8363,11 @@ fn collect_typed_pattern_locals(pattern: &TypedPattern, out: &mut BTreeSet<Local
                 collect_typed_pattern_locals(field, out);
             }
         }
+        TypedPattern::Or(alternatives) => {
+            for alternative in alternatives {
+                collect_typed_pattern_locals(alternative, out);
+            }
+        }
         TypedPattern::Wildcard | TypedPattern::Int(_) | TypedPattern::Bool(_) => {}
     }
 }
@@ -8392,6 +8544,11 @@ fn remap_typed_pattern(pattern: &mut TypedPattern, mapping: &BTreeMap<LocalId, L
         TypedPattern::Struct { fields, .. } => {
             for (_, field) in fields {
                 remap_typed_pattern(field, mapping);
+            }
+        }
+        TypedPattern::Or(alternatives) => {
+            for alternative in alternatives {
+                remap_typed_pattern(alternative, mapping);
             }
         }
         TypedPattern::Wildcard | TypedPattern::Int(_) | TypedPattern::Bool(_) => {}

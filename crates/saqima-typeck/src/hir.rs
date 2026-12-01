@@ -661,6 +661,7 @@ pub enum TypedPattern {
         name: String,
         fields: Vec<(String, TypedPattern)>,
     },
+    Or(Vec<TypedPattern>),
 }
 
 /// A function signature as seen by callers.

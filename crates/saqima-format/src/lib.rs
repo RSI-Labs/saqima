@@ -1028,6 +1028,11 @@ impl Formatter {
                 out.push_str(" }");
                 out
             }
+            Pattern::Or(alternatives, _) => alternatives
+                .iter()
+                .map(|pattern| self.format_pattern(pattern))
+                .collect::<Vec<_>>()
+                .join(" | "),
         }
     }
 

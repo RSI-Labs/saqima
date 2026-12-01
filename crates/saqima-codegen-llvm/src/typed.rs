@@ -2950,7 +2950,6 @@ entry:
             )?;
             self.out.push_str(&format!("{}:\n", arm_labels[index]));
             self.terminated = false;
-            self.bind_pattern_value(&arm.pattern, &scrutinee_slot, &scrutinee_value.ty)?;
             if let Some(guard) = &arm.guard {
                 let guard_value = self.emit_async_expr_value(guard, ctx)?;
                 let guard_body = self.new_label();
@@ -5261,7 +5260,6 @@ entry:
             )?;
             self.out.push_str(&format!("{}:\n", arm_labels[index]));
             self.terminated = false;
-            self.bind_pattern_value(&arm.pattern, &scrutinee_slot, &scrutinee_value.ty)?;
             if let Some(guard) = &arm.guard {
                 let guard_value = self.gen_expr(guard)?;
                 let guard_body = self.new_label();
@@ -5541,7 +5539,18 @@ entry:
         failure: &str,
     ) -> Result<(), CodegenError> {
         match pattern {
-            IrPattern::Wildcard | IrPattern::Binding(_) => {
+            IrPattern::Wildcard => {
+                self.out.push_str(&format!("  br label %{success}\n"));
+            }
+            IrPattern::Binding(local) => {
+                if let Some((slot, local_ty)) = self.locals.get(local).cloned() {
+                    let llvm_ty = self.llvm_ty(&local_ty)?;
+                    let value = self.new_temp();
+                    self.out
+                        .push_str(&format!("  {value} = load {llvm_ty}, ptr {place}\n"));
+                    self.out
+                        .push_str(&format!("  store {llvm_ty} {value}, ptr {slot}\n"));
+                }
                 self.out.push_str(&format!("  br label %{success}\n"));
             }
             IrPattern::Int(value) => {
@@ -5645,6 +5654,25 @@ entry:
                 }
                 self.emit_nested_pattern_checks(&checks, place, success, failure)?;
             }
+            IrPattern::Or(alternatives) => {
+                if alternatives.is_empty() {
+                    self.out.push_str(&format!("  br label %{failure}\n"));
+                    return Ok(());
+                }
+                for (index, alternative) in alternatives.iter().enumerate() {
+                    let next = if index + 1 < alternatives.len() {
+                        Some(self.new_label())
+                    } else {
+                        None
+                    };
+                    let target = next.clone().unwrap_or_else(|| failure.to_string());
+                    self.emit_pattern_check(alternative, place, ty, success, &target)?;
+                    if let Some(next) = next {
+                        self.out.push_str(&format!("{next}:\n"));
+                        self.terminated = false;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -5675,92 +5703,6 @@ entry:
             if let Some(next) = next {
                 self.out.push_str(&format!("{next}:\n"));
                 self.terminated = false;
-            }
-        }
-        Ok(())
-    }
-
-    fn bind_pattern_value(
-        &mut self,
-        pattern: &IrPattern,
-        place: &str,
-        ty: &Ty,
-    ) -> Result<(), CodegenError> {
-        match pattern {
-            IrPattern::Wildcard | IrPattern::Int(_) | IrPattern::Bool(_) => {}
-            IrPattern::Binding(local) => {
-                let Some((slot, local_ty)) = self.locals.get(local).cloned() else {
-                    return Ok(());
-                };
-                let llvm_ty = self.llvm_ty(&local_ty)?;
-                let value = self.new_temp();
-                self.out
-                    .push_str(&format!("  {value} = load {llvm_ty}, ptr {place}\n"));
-                self.out
-                    .push_str(&format!("  store {llvm_ty} {value}, ptr {slot}\n"));
-            }
-            IrPattern::EnumVariant {
-                variant, fields, ..
-            } => {
-                let Some((enum_name, enum_args)) = enum_parts(ty) else {
-                    return Ok(());
-                };
-                let Some(info) = self.program.enums.get(&enum_name) else {
-                    return Ok(());
-                };
-                let Some(index) = info
-                    .variants
-                    .iter()
-                    .position(|candidate| candidate.name == *variant)
-                else {
-                    return Ok(());
-                };
-                let enum_ty = self.llvm_ty(ty)?;
-                let (_, _, layouts) = enum_payload_layout(self.program, &enum_name, &enum_args)?;
-                let offsets = layouts.get(index).cloned().unwrap_or_default();
-                let payload_base = self.new_temp();
-                self.out.push_str(&format!(
-                    "  {payload_base} = getelementptr inbounds {enum_ty}, ptr {place}, i32 0, i32 2\n"
-                ));
-                for (field_index, field_pattern) in fields.iter().enumerate() {
-                    let Some((field_ty, offset)) = offsets.get(field_index) else {
-                        continue;
-                    };
-                    let field_ptr = self.new_temp();
-                    self.out.push_str(&format!(
-                        "  {field_ptr} = getelementptr inbounds i8, ptr {payload_base}, i64 {offset}\n"
-                    ));
-                    self.bind_pattern_value(field_pattern, &field_ptr, field_ty)?;
-                }
-            }
-            IrPattern::Struct { name, fields } => {
-                let Some(info) = self.program.structs.get(name).cloned() else {
-                    return Ok(());
-                };
-                let args = match ty {
-                    Ty::Generic(generic, args) if generic == name => args.clone(),
-                    _ => Vec::new(),
-                };
-                let field_defs = if info.generic_params.is_empty() {
-                    info.fields.clone()
-                } else {
-                    instantiate_struct_fields(&info, &args)?
-                };
-                let (_, _, offsets) = struct_layout(self.program, name, &args)?;
-                for (index, field) in field_defs.iter().enumerate() {
-                    let Some((_, field_pattern)) = fields
-                        .iter()
-                        .find(|(field_name, _)| field_name == &field.name)
-                    else {
-                        continue;
-                    };
-                    let offset = offsets.get(index).copied().unwrap_or(0);
-                    let field_ptr = self.new_temp();
-                    self.out.push_str(&format!(
-                        "  {field_ptr} = getelementptr inbounds i8, ptr {place}, i64 {offset}\n"
-                    ));
-                    self.bind_pattern_value(field_pattern, &field_ptr, &field.ty)?;
-                }
             }
         }
         Ok(())
@@ -11609,6 +11551,11 @@ fn ir_declared_pattern(pattern: &IrPattern, out: &mut BTreeSet<LocalId>) {
                 ir_declared_pattern(field, out);
             }
         }
+        IrPattern::Or(alternatives) => {
+            for alternative in alternatives {
+                ir_declared_pattern(alternative, out);
+            }
+        }
         IrPattern::Wildcard | IrPattern::Int(_) | IrPattern::Bool(_) => {}
     }
 }
@@ -13455,6 +13402,112 @@ fn main() -> i32 {
                     && e == huge
                     && f == huge
                 {
+                    42
+                } else {
+                    1
+                }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn matches_or_patterns() {
+        let source = r#"
+            module demo;
+            enum Number { Value(i32) }
+            enum Inner { A(i32), B(i32) }
+            enum Outer { Wrap(Inner), Empty }
+            struct Point { x: i32, y: i32 }
+
+            fn classify(number: Number) -> i32 {
+                match number {
+                    Number::Value(0) | Number::Value(1) => 10,
+                    Number::Value(value) if value > 10 => 20,
+                    Number::Value(_) => 30,
+                }
+            }
+            fn pick(value: i32) -> i32 {
+                match value {
+                    0 | 1 | 2 => 1,
+                    n if n > 10 => 2,
+                    _ => 3,
+                }
+            }
+            fn unwrap(outer: Outer) -> i32 {
+                match outer {
+                    Outer::Wrap(Inner::A(value) | Inner::B(value)) => value,
+                    Outer::Empty => -1,
+                }
+            }
+            fn point(point: Point) -> i32 {
+                match point {
+                    Point { x: 0 | 1, y } => y,
+                    Point { x, y } => x + y,
+                }
+            }
+            fn main() -> i32 {
+                let a = classify(Number::Value(1));
+                let b = classify(Number::Value(20));
+                let c = classify(Number::Value(5));
+                let d = pick(2);
+                let e = pick(20);
+                let f = pick(5);
+                let g = unwrap(Outer::Wrap(Inner::A(42)));
+                let h = unwrap(Outer::Wrap(Inner::B(7)));
+                let i = unwrap(Outer::Empty);
+                let j = point(Point { x: 1, y: 40 });
+                let k = point(Point { x: 2, y: 40 });
+                if a == 10 && b == 20 && c == 30 && d == 1 && e == 2 && f == 3
+                    && g == 42 && h == 7 && i == -1 && j == 40 && k == 42
+                {
+                    42
+                } else {
+                    1
+                }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn async_matches_or_patterns_with_bindings() {
+        let source = r#"
+            module demo;
+            enum Number { Value(i32) }
+            enum Inner { A(i32), B(i32) }
+            enum Outer { Wrap(Inner), Empty }
+            async fn classify(number: Number) -> i32 {
+                match number {
+                    Number::Value(0) | Number::Value(1) => {
+                        await yield_now();
+                        10
+                    },
+                    Number::Value(value) if value > 10 => 20,
+                    Number::Value(_) => 30,
+                }
+            }
+            async fn unwrap(outer: Outer) -> i32 {
+                match outer {
+                    Outer::Wrap(Inner::A(value) | Inner::B(value)) if value > 0 => {
+                        await yield_now();
+                        value
+                    },
+                    Outer::Wrap(_) => -2,
+                    Outer::Empty => -1,
+                }
+            }
+            async fn main() -> i32 {
+                let a = classify(Number::Value(1)).await;
+                let b = classify(Number::Value(20)).await;
+                let c = classify(Number::Value(5)).await;
+                let d = unwrap(Outer::Wrap(Inner::A(42))).await;
+                let e = unwrap(Outer::Wrap(Inner::B(7))).await;
+                let f = unwrap(Outer::Wrap(Inner::A(0))).await;
+                let g = unwrap(Outer::Empty).await;
+                if a == 10 && b == 20 && c == 30 && d == 42 && e == 7 && f == -2 && g == -1 {
                     42
                 } else {
                     1

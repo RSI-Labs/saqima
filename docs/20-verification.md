@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 797
+total tests: 801
 ```
 
 Coverage includes:
@@ -6650,4 +6650,88 @@ test result: ok. 142 passed
 
 The negative type test uses a non-`bool` guard (`SAQ1004`).
 
-Limitations: or-patterns are still unsupported; guards cannot bind new locals.
+Limitations: guards cannot bind new locals; or-patterns are covered in 4ce.
+
+## 4ce. Or-patterns
+
+Or-patterns are supported at every pattern position:
+
+```sqi
+match value {
+    Number::Value(0) | Number::Value(1) => 10,
+    Outer::Wrap(Inner::A(v) | Inner::B(v)) => v,
+    Point { x: 0 | 1, y } => y,
+    _ => 0,
+}
+```
+
+Parser/AST: `Pattern::Or(Vec<Pattern>, Span)` is parsed by a wrapper around the
+primary pattern parser, so `|` works in match arms, tuple-variant payloads and
+struct fields.
+
+Type checking:
+
+- the first alternative creates the binding locals;
+- every later alternative is checked against the same scrutinee type with the
+  shared binding map, so it reuses those `LocalId`s;
+- alternatives must bind exactly the same names; missing/extra names report
+  `SAQ1007`, same name with a different type reports `SAQ1004`;
+- duplicate names within one pattern are rejected (`SAQ1007`).
+
+Codegen:
+
+- `IrPattern::Or` tests alternatives in order; an alternative match branches to
+  the arm body, failures continue to the next alternative and finally the next
+  arm;
+- pattern binding is performed inside `emit_pattern_check` along the matched
+  path (the separate binding pass was removed), so shared locals receive the
+  values from the alternative that matched;
+- guards run after the check/bind pass and therefore see or-pattern bindings;
+  async guards still work because the scrutinee lives in task state.
+
+### Evidence
+
+```text
+$ saq build /tmp/orpat ...
+build=0
+$ /tmp/orpat/app
+run=42
+
+$ saq build /tmp/orpatasync ...
+build=0
+$ /tmp/orpatasync/app
+run=42
+```
+
+The sync program covers literal alternatives, enum payload alternatives
+sharing a binding, struct-field or-patterns and guards after alternatives. The
+async program adds awaited guards and awaited arm bodies.
+
+```text
+$ cargo test -p saqima-codegen-llvm --quiet or_patterns
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-typeck --quiet or_patterns
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-typeck --quiet
+running 171 tests
+...
+test result: ok. 171 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+running 144 tests
+...
+test result: ok. 144 passed
+```
+
+Negative tests cover mismatched binding names, mismatched binding types and a
+duplicate binding in one pattern.
+
+Limitations: or-patterns do not bind different names per alternative; nested
+`@` subpatterns remain unimplemented (the parser accepts them but typeck only
+binds the outer name).

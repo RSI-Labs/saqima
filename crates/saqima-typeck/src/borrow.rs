@@ -612,7 +612,11 @@ impl<'a> Builder<'a> {
 
     fn collect_bindings(&self, pattern: &TypedPattern, out: &mut Vec<LocalId>) {
         match pattern {
-            TypedPattern::Binding(id) => out.push(*id),
+            TypedPattern::Binding(id) => {
+                if !out.contains(id) {
+                    out.push(*id);
+                }
+            }
             TypedPattern::EnumVariant { fields, .. } => {
                 for field in fields {
                     self.collect_bindings(field, out);
@@ -621,6 +625,11 @@ impl<'a> Builder<'a> {
             TypedPattern::Struct { fields, .. } => {
                 for (_, field) in fields {
                     self.collect_bindings(field, out);
+                }
+            }
+            TypedPattern::Or(alternatives) => {
+                for alternative in alternatives {
+                    self.collect_bindings(alternative, out);
                 }
             }
             TypedPattern::Wildcard | TypedPattern::Int(_) | TypedPattern::Bool(_) => {}

@@ -382,6 +382,11 @@ impl SymbolIndex {
                     self.collect_pattern(pattern, scope);
                 }
             }
+            Pattern::Or(alternatives, _) => {
+                if let Some(first) = alternatives.first() {
+                    self.collect_pattern(first, scope);
+                }
+            }
             Pattern::Wildcard(_) | Pattern::Literal(_) | Pattern::Path(_) => {}
         }
     }

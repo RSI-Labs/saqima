@@ -1952,6 +1952,23 @@ impl Parser {
     }
 
     fn parse_pattern(&mut self) -> Result<Pattern, ParseError> {
+        let first = self.parse_pattern_primary()?;
+        if !self.at(&TokenKind::Pipe) {
+            return Ok(first);
+        }
+        let start = first.span().start;
+        let mut alternatives = vec![first];
+        while self.eat(&TokenKind::Pipe) {
+            alternatives.push(self.parse_pattern_primary()?);
+        }
+        let end = alternatives
+            .last()
+            .map(|pattern| pattern.span().end)
+            .unwrap_or(start);
+        Ok(Pattern::Or(alternatives, Span::new(start, end)))
+    }
+
+    fn parse_pattern_primary(&mut self) -> Result<Pattern, ParseError> {
         match self.peek_kind() {
             TokenKind::Ident(name) if name == "_" => {
                 let token = self.bump();

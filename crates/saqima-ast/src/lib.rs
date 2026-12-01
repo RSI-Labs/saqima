@@ -614,6 +614,7 @@ pub enum Pattern {
         rest: bool,
         span: Span,
     },
+    Or(Vec<Pattern>, Span),
 }
 
 impl Pattern {
@@ -623,6 +624,7 @@ impl Pattern {
             | Pattern::Tuple(_, span)
             | Pattern::TupleStruct { span, .. }
             | Pattern::Struct { span, .. }
+            | Pattern::Or(_, span)
             | Pattern::Binding { span, .. } => *span,
             Pattern::Literal(literal) => literal.span,
             Pattern::Path(path) => path.span,

@@ -257,6 +257,7 @@ pub enum IrPattern {
         name: String,
         fields: Vec<(String, IrPattern)>,
     },
+    Or(Vec<IrPattern>),
 }
 
 impl From<&TypedProgram> for IrProgram {
@@ -605,6 +606,9 @@ impl From<&TypedPattern> for IrPattern {
                     .map(|(field, pattern)| (field.clone(), IrPattern::from(pattern)))
                     .collect(),
             },
+            TypedPattern::Or(alternatives) => {
+                IrPattern::Or(alternatives.iter().map(IrPattern::from).collect())
+            }
         }
     }
 }

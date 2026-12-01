@@ -694,6 +694,11 @@ fn pattern_text(pattern: &TypedPattern) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        TypedPattern::Or(alternatives) => alternatives
+            .iter()
+            .map(pattern_text)
+            .collect::<Vec<_>>()
+            .join(" | "),
     }
 }
 

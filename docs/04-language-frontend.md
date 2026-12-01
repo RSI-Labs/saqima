@@ -69,7 +69,9 @@ Design decisions:
   syntax (shorthand and `..` are accepted). Field names cross the `.smi`
   interface, so imported enums keep them. Match arms may add `if guard`
   expressions, evaluated after the pattern bindings; a false guard falls
-  through to the next arm. Guards may `await` in async functions.
+  through to the next arm. Guards may `await` in async functions. Alternatives
+  are written with `|` (`A(x) | B(x)`); every alternative must bind the same
+  names with the same types.
 - **Paths carry generic arguments.** `Vec<T>` is `Path { segments, args }`.
 - **Effects are part of the function signature.** They are stored separately
   from the return type so they can enter the interface hash.

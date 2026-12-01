@@ -278,6 +278,10 @@ supported v0 surface.
   subpatterns and `..` are lowered to computed GEP offsets; a failed nested
   test branches to the next arm. Top-level struct patterns and `&Struct`
   scrutinees are supported.
+- Or-patterns (`A | B`) test alternatives in order and branch to the arm body
+  on the first match or to the next arm when all fail. Pattern checks bind
+  while they run, so the matched alternative's bindings are stored along its
+  success path; alternatives share the same locals.
 - Match guards are evaluated after the pattern bindings: a true guard enters
   the arm body, a false guard branches to the next arm's test. A catch-all arm
   with a guard does not terminate the arm chain. In async functions the match

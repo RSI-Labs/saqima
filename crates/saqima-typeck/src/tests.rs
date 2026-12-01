@@ -419,6 +419,81 @@ fn rejects_try_with_a_wrong_error_conversion() {
 }
 
 #[test]
+fn checks_or_patterns() {
+    assert_ok(
+        r#"
+        module demo;
+        enum Number { Value(i32) }
+        enum Inner { A(i32), B(i32) }
+        enum Outer { Wrap(Inner), Empty }
+        struct Point { x: i32, y: i32 }
+        fn classify(number: Number) -> i32 {
+            match number {
+                Number::Value(0) | Number::Value(1) => 10,
+                Number::Value(value) if value > 10 => 20,
+                Number::Value(_) => 30,
+            }
+        }
+        fn unwrap(outer: Outer) -> i32 {
+            match outer {
+                Outer::Wrap(Inner::A(value) | Inner::B(value)) => value,
+                Outer::Empty => -1,
+            }
+        }
+        fn point(point: Point) -> i32 {
+            match point {
+                Point { x: 0 | 1, y } => y,
+                Point { x, y } => x + y,
+            }
+        }
+        fn main() -> i32 {
+            classify(Number::Value(1)) + unwrap(Outer::Empty) + point(Point { x: 1, y: 2 })
+        }
+        "#,
+    );
+}
+
+#[test]
+fn rejects_bad_or_patterns() {
+    assert_error(
+        r#"
+        module demo;
+        enum Inner { A(i32), B(i32) }
+        fn main() -> i32 {
+            match Inner::A(1) {
+                Inner::A(x) | Inner::B(y) => x + y,
+            }
+        }
+        "#,
+        "SAQ1007",
+    );
+    assert_error(
+        r#"
+        module demo;
+        enum Mixed { A(i32), B(i64) }
+        fn main() -> i32 {
+            match Mixed::A(1) {
+                Mixed::A(x) | Mixed::B(x) => x as i32,
+            }
+        }
+        "#,
+        "SAQ1004",
+    );
+    assert_error(
+        r#"
+        module demo;
+        enum Pair { P(i32, i32) }
+        fn main() -> i32 {
+            match Pair::P(1, 2) {
+                Pair::P(x, x) => x,
+            }
+        }
+        "#,
+        "SAQ1007",
+    );
+}
+
+#[test]
 fn checks_match_guards() {
     assert_ok(
         r#"
