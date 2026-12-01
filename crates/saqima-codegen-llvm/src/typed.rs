@@ -543,6 +543,13 @@ struct EnumInstance {
 struct AsyncCatchPlan {
     state: LocalId,
     handler: String,
+    resumable: bool,
+}
+
+#[derive(Clone)]
+struct AsyncCatchInfo {
+    state: LocalId,
+    resumable: bool,
 }
 
 /// One type's destruction work: an optional custom `Drop` method followed by
@@ -1460,7 +1467,8 @@ entry:
         self.out.push_str(&format!(
             "  %tagp = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 0\n  store i32 0, ptr %tagp\n"
         ));
-        for (state, _) in async_catches(&function.body) {
+        for info in async_catches(&function.body) {
+            let state = info.state;
             let field = 1 + state.0;
             self.out.push_str(&format!(
                 "  %catchstate{field} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {field}\n  store i32 0, ptr %catchstate{field}\n"
@@ -2045,9 +2053,10 @@ entry:
         let catch_ids = async_catches(&function.body);
         let catch_plans: Vec<AsyncCatchPlan> = catch_ids
             .iter()
-            .map(|(state, _)| AsyncCatchPlan {
-                state: *state,
+            .map(|info| AsyncCatchPlan {
+                state: info.state,
                 handler: self.new_label(),
+                resumable: info.resumable,
             })
             .collect();
         if !catch_plans.is_empty() {
@@ -2198,15 +2207,18 @@ entry:
                 state,
                 result,
                 handler,
-                resumable,
-            } => {
-                if *resumable {
-                    return Err(CodegenError::Unsupported(
-                        "resumable catches in async functions".into(),
-                    ));
-                }
-                self.emit_async_catch(body, *param, *state, *result, handler, &expr.ty, ctx)
-            }
+                resume_state,
+                ..
+            } => self.emit_async_catch(
+                body,
+                *param,
+                *state,
+                *result,
+                handler,
+                &expr.ty,
+                *resume_state,
+                ctx,
+            ),
             _ => self.gen_expr(expr),
         }
     }
@@ -2512,6 +2524,7 @@ entry:
         result: LocalId,
         handler: &IrBlock,
         result_ty: &Ty,
+        resume_state: Option<LocalId>,
         ctx: &mut AsyncCtx,
     ) -> Result<Value, CodegenError> {
         let index = ctx.next_catch;
@@ -2521,6 +2534,20 @@ entry:
             .get(index)
             .cloned()
             .ok_or_else(|| CodegenError::Unsupported("missing async catch plan".into()))?;
+        if plan.resumable {
+            return self.emit_async_resumable_catch(
+                body,
+                param,
+                state,
+                result,
+                handler,
+                result_ty,
+                resume_state,
+                ctx,
+                index,
+                &plan,
+            );
+        }
         let state_slot = self
             .locals
             .get(&state)
@@ -2607,6 +2634,122 @@ entry:
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn emit_async_resumable_catch(
+        &mut self,
+        body: &IrBlock,
+        param: LocalId,
+        state: LocalId,
+        _result: LocalId,
+        handler: &IrBlock,
+        _result_ty: &Ty,
+        resume_state: Option<LocalId>,
+        ctx: &mut AsyncCtx,
+        index: usize,
+        plan: &AsyncCatchPlan,
+    ) -> Result<Value, CodegenError> {
+        let resume_slot = resume_state
+            .and_then(|local| self.locals.get(&local).map(|(slot, _)| slot.clone()))
+            .ok_or_else(|| CodegenError::Unsupported("missing catch resume state local".into()))?;
+        let state_slot = self
+            .locals
+            .get(&state)
+            .map(|(slot, _)| slot.clone())
+            .ok_or_else(|| CodegenError::Unsupported("missing catch state local".into()))?;
+        let param_slot = self
+            .locals
+            .get(&param)
+            .map(|(slot, _)| slot.clone())
+            .ok_or_else(|| CodegenError::Unsupported("missing catch message local".into()))?;
+        let count = body.stmts.len();
+        let stmt_labels: Vec<String> = body.stmts.iter().map(|_| self.new_label()).collect();
+        let tail_label = body.tail.as_ref().map(|_| self.new_label());
+        let body_entry = self.new_label();
+        let dispatch = self.new_label();
+        let done = self.new_label();
+        let resume_reentry = self.new_label();
+        let merge = format!("merge_{index}");
+        let buffer = self.new_temp();
+        let status = self.new_temp();
+        let panicked = self.new_temp();
+        self.out.push_str(&format!(
+            "  store i32 1, ptr {state_slot}\n  store i32 100, ptr {resume_slot}\n  {buffer} = alloca [512 x i8], align 16\n  {status} = call i32 @setjmp(ptr {buffer})\n  {panicked} = icmp ne i32 {status}, 0\n  br i1 {panicked}, label %{}, label %{body_entry}\n{body_entry}:\n  call void @saq_panic_push_frame(ptr {buffer})\n  br label %{dispatch}\n",
+            plan.handler
+        ));
+        let phase = self.new_temp();
+        self.out.push_str(&format!(
+            "{dispatch}:\n  {phase} = load i32, ptr {resume_slot}\n  switch i32 {phase}, label %{done} [\n"
+        ));
+        for (offset, label) in stmt_labels.iter().enumerate() {
+            self.out
+                .push_str(&format!("    i32 {}, label %{label}\n", 100 + offset));
+        }
+        if let Some(tail_label) = &tail_label {
+            self.out
+                .push_str(&format!("    i32 {}, label %{tail_label}\n", 100 + count));
+        }
+        self.out.push_str("  ]\n");
+
+        self.async_catch_depth += 1;
+        for (offset, stmt) in body.stmts.iter().enumerate() {
+            self.out.push_str(&format!(
+                "{}:\n  store i32 {}, ptr {resume_slot}\n",
+                stmt_labels[offset],
+                101 + offset
+            ));
+            self.terminated = false;
+            self.emit_async_stmt(stmt, ctx)?;
+            if !self.terminated {
+                self.out.push_str(&format!("  br label %{dispatch}\n"));
+            }
+        }
+        if let (Some(tail), Some(tail_label)) = (&body.tail, &tail_label) {
+            self.out.push_str(&format!(
+                "{tail_label}:\n  store i32 3, ptr {state_slot}\n  store i32 {}, ptr {resume_slot}\n",
+                101 + count
+            ));
+            self.terminated = false;
+            let _ = self.emit_async_expr_value(tail, ctx)?;
+            if !self.terminated {
+                self.out.push_str(&format!("  br label %{done}\n"));
+            }
+        }
+        self.async_catch_depth -= 1;
+
+        self.out.push_str(&format!(
+            "{done}:\n  call void @saq_panic_pop_frame()\n  store i32 3, ptr {state_slot}\n  br label %{merge}\n"
+        ));
+        self.out.push_str(&format!(
+            "{}:\n  call void @saq_panic_pop_frame()\n  store i32 2, ptr {state_slot}\n",
+            plan.handler
+        ));
+        let message = self.new_temp();
+        self.out.push_str(&format!(
+            "  {message} = call ptr @saq_panic_message()\n  store ptr {message}, ptr {param_slot}\n"
+        ));
+        self.terminated = false;
+        let saved_target = self.catch_resume_target.clone();
+        self.catch_resume_target = Some(resume_reentry.clone());
+        let _ = self.emit_async_block_value(handler, ctx)?;
+        self.catch_resume_target = saved_target;
+        if !self.terminated {
+            self.out.push_str(&format!(
+                "  store i32 3, ptr {state_slot}\n  br label %{merge}\n"
+            ));
+        }
+        let reentry_buffer = self.new_temp();
+        let reentry_status = self.new_temp();
+        let reentry_panicked = self.new_temp();
+        let reentry_push = self.new_label();
+        self.out.push_str(&format!(
+            "{resume_reentry}:\n  store i32 1, ptr {state_slot}\n  {reentry_buffer} = alloca [512 x i8], align 16\n  {reentry_status} = call i32 @setjmp(ptr {reentry_buffer})\n  {reentry_panicked} = icmp ne i32 {reentry_status}, 0\n  br i1 {reentry_panicked}, label %{}, label %{reentry_push}\n{reentry_push}:\n  call void @saq_panic_push_frame(ptr {reentry_buffer})\n  br label %{dispatch}\n",
+            plan.handler
+        ));
+        self.out.push_str(&format!("{merge}:\n"));
+        self.terminated = false;
+        Ok(Value::unit())
+    }
+
     fn emit_async_scope(
         &mut self,
         block: &IrBlock,
@@ -2638,6 +2781,100 @@ entry:
         Ok(value.unwrap_or_else(Value::unit))
     }
 
+    fn emit_async_stmt(&mut self, stmt: &IrStmt, ctx: &mut AsyncCtx) -> Result<(), CodegenError> {
+        match stmt {
+            IrStmt::Let { local, init, .. } => {
+                if let Some(init) = init {
+                    let value = self.emit_async_expr_value(init, ctx)?;
+                    if value.ty != Ty::Unit {
+                        if let Some((slot, ty)) = self.locals.get(local).cloned() {
+                            let llvm_ty = self.llvm_ty(&ty)?;
+                            self.out.push_str(&format!(
+                                "  store {llvm_ty} {}, ptr {slot}\n",
+                                value.operand
+                            ));
+                            if let Some(bit) = ctx.drop_bits.get(local).copied() {
+                                self.async_set_flag(&ctx.flags, bit, true);
+                            }
+                        }
+                    }
+                }
+            }
+            IrStmt::Expr(expr) => {
+                if let IrExprKind::Assign { target, value } = &expr.kind {
+                    if let IrExprKind::Local(id) = &target.kind {
+                        let same_local =
+                            matches!(&value.kind, IrExprKind::Local(source) if source == id);
+                        if !same_local {
+                            if let (Some(bit), Some((slot, ty))) =
+                                (ctx.drop_bits.get(id).copied(), self.locals.get(id).cloned())
+                            {
+                                let mask = self.new_temp();
+                                self.out
+                                    .push_str(&format!("  {mask} = load i32, ptr {}\n", ctx.flags));
+                                self.emit_drop_plan(&slot, &ty, &ctx.flags, &mask, bit)?;
+                            }
+                        }
+                    }
+                }
+                self.emit_async_expr_value(expr, ctx)?;
+                if let IrExprKind::Assign { target, .. } = &expr.kind {
+                    if let IrExprKind::Local(id) = &target.kind {
+                        if let Some(bit) = ctx.drop_bits.get(id).copied() {
+                            self.async_set_flag(&ctx.flags, bit, true);
+                        }
+                    }
+                }
+            }
+            IrStmt::While { cond, body, .. } => {
+                self.emit_async_while(cond, body, ctx)?;
+            }
+            IrStmt::Loop { body } => self.emit_async_loop(body, ctx)?,
+            IrStmt::For {
+                local, iter, body, ..
+            } => self.emit_async_for(*local, iter, body, ctx)?,
+            IrStmt::Return(value) => {
+                let value = match value {
+                    Some(value) => Some(self.emit_async_expr_value(value, ctx)?),
+                    None => None,
+                };
+                if let (Some(result_ptr), Some(value)) = (&ctx.result_ptr, value) {
+                    let llvm_ty = self.llvm_ty(&value.ty)?;
+                    self.out.push_str(&format!(
+                        "  store {llvm_ty} {}, ptr {result_ptr}\n",
+                        value.operand
+                    ));
+                    if let Some(bit) = ctx.result_bit {
+                        self.async_set_flag(&ctx.flags, bit, true);
+                    }
+                }
+                self.close_process_scopes();
+                self.finish_async_poll(ctx);
+            }
+            IrStmt::Break => {
+                if let Some((target, _)) = self.break_targets.last() {
+                    self.out.push_str(&self.loop_catch_pop_code());
+                    self.out.push_str(&format!("  br label %{target}\n"));
+                    self.terminated = true;
+                } else {
+                    return Err(CodegenError::Unsupported("break outside of a loop".into()));
+                }
+            }
+            IrStmt::Continue => {
+                if let Some((_, target)) = self.break_targets.last() {
+                    self.out.push_str(&self.loop_catch_pop_code());
+                    self.out.push_str(&format!("  br label %{target}\n"));
+                    self.terminated = true;
+                } else {
+                    return Err(CodegenError::Unsupported(
+                        "continue outside of a loop".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn emit_async_block_value(
         &mut self,
         block: &IrBlock,
@@ -2649,98 +2886,7 @@ entry:
             }
             let debug_start = self.out.len();
             let debug_line = self.next_async_statement_line();
-            match stmt {
-                IrStmt::Let { local, init, .. } => {
-                    if let Some(init) = init {
-                        let value = self.emit_async_expr_value(init, ctx)?;
-                        if value.ty != Ty::Unit {
-                            if let Some((slot, ty)) = self.locals.get(local).cloned() {
-                                let llvm_ty = self.llvm_ty(&ty)?;
-                                self.out.push_str(&format!(
-                                    "  store {llvm_ty} {}, ptr {slot}\n",
-                                    value.operand
-                                ));
-                                if let Some(bit) = ctx.drop_bits.get(local).copied() {
-                                    self.async_set_flag(&ctx.flags, bit, true);
-                                }
-                            }
-                        }
-                    }
-                }
-                IrStmt::Expr(expr) => {
-                    if let IrExprKind::Assign { target, value } = &expr.kind {
-                        if let IrExprKind::Local(id) = &target.kind {
-                            let same_local =
-                                matches!(&value.kind, IrExprKind::Local(source) if source == id);
-                            if !same_local {
-                                if let (Some(bit), Some((slot, ty))) =
-                                    (ctx.drop_bits.get(id).copied(), self.locals.get(id).cloned())
-                                {
-                                    let mask = self.new_temp();
-                                    self.out.push_str(&format!(
-                                        "  {mask} = load i32, ptr {}\n",
-                                        ctx.flags
-                                    ));
-                                    self.emit_drop_plan(&slot, &ty, &ctx.flags, &mask, bit)?;
-                                }
-                            }
-                        }
-                    }
-                    self.emit_async_expr_value(expr, ctx)?;
-                    if let IrExprKind::Assign { target, .. } = &expr.kind {
-                        if let IrExprKind::Local(id) = &target.kind {
-                            if let Some(bit) = ctx.drop_bits.get(id).copied() {
-                                self.async_set_flag(&ctx.flags, bit, true);
-                            }
-                        }
-                    }
-                }
-                IrStmt::While { cond, body, .. } => {
-                    self.emit_async_while(cond, body, ctx)?;
-                }
-                IrStmt::Loop { body } => self.emit_async_loop(body, ctx)?,
-                IrStmt::For {
-                    local, iter, body, ..
-                } => self.emit_async_for(*local, iter, body, ctx)?,
-                IrStmt::Return(value) => {
-                    let value = match value {
-                        Some(value) => Some(self.emit_async_expr_value(value, ctx)?),
-                        None => None,
-                    };
-                    if let (Some(result_ptr), Some(value)) = (&ctx.result_ptr, value) {
-                        let llvm_ty = self.llvm_ty(&value.ty)?;
-                        self.out.push_str(&format!(
-                            "  store {llvm_ty} {}, ptr {result_ptr}\n",
-                            value.operand
-                        ));
-                        if let Some(bit) = ctx.result_bit {
-                            self.async_set_flag(&ctx.flags, bit, true);
-                        }
-                    }
-                    self.close_process_scopes();
-                    self.finish_async_poll(ctx);
-                }
-                IrStmt::Break => {
-                    if let Some((target, _)) = self.break_targets.last() {
-                        self.out.push_str(&self.loop_catch_pop_code());
-                        self.out.push_str(&format!("  br label %{target}\n"));
-                        self.terminated = true;
-                    } else {
-                        return Err(CodegenError::Unsupported("break outside of a loop".into()));
-                    }
-                }
-                IrStmt::Continue => {
-                    if let Some((_, target)) = self.break_targets.last() {
-                        self.out.push_str(&self.loop_catch_pop_code());
-                        self.out.push_str(&format!("  br label %{target}\n"));
-                        self.terminated = true;
-                    } else {
-                        return Err(CodegenError::Unsupported(
-                            "continue outside of a loop".into(),
-                        ));
-                    }
-                }
-            }
+            self.emit_async_stmt(stmt, ctx)?;
             self.attach_statement_debug(debug_start, debug_line);
         }
         if self.terminated {
@@ -11850,13 +11996,13 @@ fn async_await_expr(expr: &IrExpr, kinds: &mut Vec<bool>) {
     }
 }
 
-fn async_catches(block: &IrBlock) -> Vec<(LocalId, LocalId)> {
+fn async_catches(block: &IrBlock) -> Vec<AsyncCatchInfo> {
     let mut catches = Vec::new();
     async_catches_block(block, &mut catches);
     catches
 }
 
-fn async_catches_block(block: &IrBlock, catches: &mut Vec<(LocalId, LocalId)>) {
+fn async_catches_block(block: &IrBlock, catches: &mut Vec<AsyncCatchInfo>) {
     for stmt in &block.stmts {
         match stmt {
             IrStmt::Let {
@@ -11879,7 +12025,7 @@ fn async_catches_block(block: &IrBlock, catches: &mut Vec<(LocalId, LocalId)>) {
     }
 }
 
-fn async_catches_expr(expr: &IrExpr, catches: &mut Vec<(LocalId, LocalId)>) {
+fn async_catches_expr(expr: &IrExpr, catches: &mut Vec<AsyncCatchInfo>) {
     match &expr.kind {
         IrExprKind::If {
             then_block,
@@ -11907,11 +12053,14 @@ fn async_catches_expr(expr: &IrExpr, catches: &mut Vec<(LocalId, LocalId)>) {
         IrExprKind::Catch {
             body,
             state,
-            result,
             handler,
+            resumable,
             ..
         } => {
-            catches.push((*state, *result));
+            catches.push(AsyncCatchInfo {
+                state: *state,
+                resumable: *resumable,
+            });
             async_catches_block(body, catches);
             async_catches_block(handler, catches);
         }
@@ -14059,6 +14208,53 @@ fn main() -> i32 {
                 } else {
                     1
                 }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn resumable_async_catch_continues_across_awaits() {
+        let source = r#"
+            module demo;
+            async fn recover() -> i32 {
+                var total = 0;
+                let _ = catch {
+                    total = total + 1;
+                    await yield_now();
+                    if total == 1 {
+                        panic("async-resume-boom");
+                    }
+                    total = total + 2;
+                    await yield_now();
+                    total = total + 4;
+                } with message {
+                    await yield_now();
+                    total = total + 10;
+                    resume();
+                };
+                total
+            }
+            fn fail() {
+                panic("async-tail-boom");
+            }
+            async fn tail_recover() -> i32 {
+                var total = 0;
+                let _ = catch {
+                    total = total + 1;
+                    await yield_now();
+                    fail()
+                } with message {
+                    total = total + 10;
+                    resume();
+                };
+                total + 2
+            }
+            async fn main() -> i32 {
+                let value = recover().await;
+                let tail = tail_recover().await;
+                if value == 17 && tail == 13 { 42 } else { 1 }
             }
         "#;
         let (code, stdout) = run(source);

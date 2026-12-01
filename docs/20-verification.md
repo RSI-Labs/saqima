@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 814
+total tests: 816
 ```
 
 Coverage includes:
@@ -5635,7 +5635,9 @@ The O2 test verifies the `returns_twice` setjmp declaration survives release
 optimization.
 
 Limitations: the body stack unwinds; the handler cannot resume at the panic
-site, only continue after the catch expression. Catch is synchronous only.
+site, only continue after the catch expression. Catch is available in both
+synchronous and async functions; statement-granularity resume is covered in
+4ch and 4ci.
 
 ## 4bp. Non-blocking awaited `timer_sleep_ms`
 
@@ -6979,8 +6981,8 @@ Semantics and lowering:
   (`SAQ1028`); only outer `var`s may be updated. This keeps the resumed frame
   well-defined: all locals are allocated in the function entry block and any
   statement containing a declaration is rejected up front.
-- `panic` resume is synchronous only; an async catch handler with `resume()`
-  reports `SAQ1028`.
+- The synchronous lowering described here was extended to async catches in
+  4ci; async bodies and handlers may suspend around the panic.
 - Codegen lowers a resumable catch body to a small state machine inside the
   existing `setjmp` frame:
   - `state` starts at 0 and is set to `i + 1` before top-level statement `i`;
@@ -7025,10 +7027,9 @@ Error[SAQ1028]: a resumable catch body cannot declare locals; ...
 
 $ saq build /tmp/catchresume-neg2 ...
 Error[SAQ1005]: panic `resume` takes no arguments, found 1
-
-$ saq build /tmp/catchresume-async ...
-Error[SAQ1028]: panic `resume` is not supported in async catches yet
 ```
+
+The async variant is covered in 4ci; the earlier rejection was removed.
 
 The old non-resumable behavior is unchanged:
 
@@ -7062,7 +7063,108 @@ running 146 tests
 test result: ok. 146 passed
 ```
 
-Limitations: resumption is synchronous and statement-granularity; a panicking
-top-level statement is not re-entered, its result is unavailable, and a body
-that declares locals cannot be resumed. Async resumption needs a task-state
-state machine and remains pending.
+Limitations: resumption is statement-granularity; a panicking top-level
+statement is not re-entered, its result is unavailable, and a body that declares
+locals cannot be resumed. Async resumption is covered in 4ci.
+
+## 4ci. Async catch `resume()` across polls
+
+The statement-level panic resume from 4ch now works in async functions, including
+awaits before and after the panic:
+
+```sqi
+async fn recover() -> i32 {
+    var total = 0;
+    let _ = catch {
+        total = total + 1;
+        await yield_now();
+        if total == 1 { panic("boom"); }
+        total = total + 2;
+        await yield_now();
+        total = total + 4;
+    } with message {
+        await yield_now();
+        total = total + 10;
+        resume();
+    };
+    total              // 17
+}
+```
+
+Task-state lowering:
+
+- `AsyncCatchInfo`/`AsyncCatchPlan` now carry the catch's `resumable` flag.
+- Resumable catches allocate a `resume_state: i32` task-state local. The
+  existing catch `state` local remains the phase: `1` = body, `2` = handler,
+  `3` = done. The prologue `catch_check` tests `state == 1` on every poll and
+  re-creates the `setjmp` buffer and panic frame before dispatching to the
+  saved poll/await state.
+- `resume_state` is `100 + statement index`. Each top-level body statement
+  stores the next index before running. A panic longjmps to the handler; the
+  handler runs (and may await); `resume()` branches to `resume_reentry`, which
+  restores `state = 1`, allocates a fresh `setjmp` buffer (the previous poll's
+  stack buffer may be gone), pushes the frame and dispatches on `resume_state`.
+- A body that suspends again after resume is protected because `state` is `1`
+  when the next poll starts, so `catch_check` re-establishes the frame.
+- Panic in the body tail stores `101 + count` before running; resumption then
+  skips the tail and finishes the catch, matching the sync lowering.
+- A handler that returns without `resume()` keeps the existing async behavior:
+  its value becomes the catch result and the body stops at the panic.
+
+### Evidence
+
+```text
+$ saq build /tmp/acatch1 ...
+build=0
+$ /tmp/acatch1/app
+13
+run=42          # no awaits, handler resume
+
+$ saq build /tmp/acatch2 ...
+build=0
+$ /tmp/acatch2/app
+113
+run=42          # body await before panic, handler await before resume
+
+$ saq build /tmp/acatch3 ...
+build=0
+$ /tmp/acatch3/app
+17
+run=42          # awaits before/after panic and in the handler
+
+$ saq build /tmp/acatch-tail ...
+build=0
+$ /tmp/acatch-tail/app
+13
+run=42          # panic in the body tail; resume skips the tail
+```
+
+```text
+$ cargo test -p saqima-codegen-llvm --quiet resumable_async
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-typeck --quiet resumable
+running 3 tests
+...
+test result: ok. 3 passed
+
+$ cargo test -p saqima-typeck --quiet
+running 179 tests
+...
+test result: ok. 179 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+running 147 tests
+...
+test result: ok. 147 passed
+```
+
+Negative tests still cover a resumable body declaring locals (`SAQ1028`),
+`resume` with arguments (`SAQ1005`), and the async body-local case (`SAQ1028`).
+
+Limitations: resumption remains statement-granularity (the interrupted
+top-level statement is abandoned and its value is unavailable), resumable bodies
+cannot declare locals, and a panic raised in the handler itself is not
+re-caught by the same catch.

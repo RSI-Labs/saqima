@@ -321,7 +321,8 @@ fn rejects_bad_resumable_catch() {
         async fn main() -> i32 {
             var total = 0;
             let _ = catch {
-                total = total + 1;
+                let local = 1;
+                total = total + local;
                 panic("boom");
             } with message {
                 resume();
@@ -330,6 +331,34 @@ fn rejects_bad_resumable_catch() {
         }
         "#,
         "SAQ1028",
+    );
+}
+
+#[test]
+fn checks_resumable_async_catch() {
+    assert_ok(
+        r#"
+        module demo;
+        async fn recover() -> i32 {
+            var total = 0;
+            let _ = catch {
+                total = total + 1;
+                await yield_now();
+                panic("boom");
+                total = total + 2;
+                await yield_now();
+                total = total + 4;
+            } with message {
+                await yield_now();
+                total = total + 10;
+                resume();
+            };
+            total
+        }
+        async fn main() -> i32 {
+            recover().await
+        }
+        "#,
     );
 }
 

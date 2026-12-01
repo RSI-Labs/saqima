@@ -3599,13 +3599,6 @@ impl TypeChecker {
                 self.saw_panic_resume = saved_resume;
                 self.scopes.pop();
                 let ty = if resumable {
-                    if self.current_is_async() {
-                        self.error(
-                            "SAQ1028",
-                            "panic `resume` is not supported in async catches yet",
-                            *span,
-                        );
-                    }
                     if body_local_count > 0 {
                         self.error(
                             "SAQ1028",
@@ -3643,6 +3636,13 @@ impl TypeChecker {
                 let state = self.add_local(&format!("__catch_state_{}", span.start), Ty::I32, true);
                 let result =
                     self.add_local(&format!("__catch_result_{}", span.start), ty.clone(), true);
+                let resume_state = resumable.then(|| {
+                    self.add_local(
+                        &format!("__catch_resume_state_{}", span.start),
+                        Ty::I32,
+                        true,
+                    )
+                });
                 TypedExpr::new(
                     TypedExprKind::Catch {
                         body,
@@ -3651,6 +3651,7 @@ impl TypeChecker {
                         result,
                         handler,
                         resumable,
+                        resume_state,
                     },
                     ty,
                     *span,

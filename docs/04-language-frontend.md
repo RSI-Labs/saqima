@@ -204,8 +204,10 @@ let value = catch {
   handler's own value is unused on that path. This is statement-granularity
   resumption, not a continuation of the interrupted expression.
 - A resumable catch body must have type `()` and cannot declare locals
-  (`SAQ1028`); assign to an outer `var` instead. Panic resumption is currently
-  synchronous only; `resume()` in an async catch handler is `SAQ1028`.
+  (`SAQ1028`); assign to an outer `var` instead. Resumption works in sync and
+  async functions; async bodies/handlers may `await` before or after the
+  panic, and the task-state catch machine re-establishes the panic frame on
+  every poll.
 - `catch` is not intercepted in `--panic abort` mode; SIGABRT still terminates.
 - `catch` works in `async fn`: the body and handler may `await`. The state
   machine re-establishes a panic frame at the start of every poll and pops it

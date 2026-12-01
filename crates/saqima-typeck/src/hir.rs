@@ -559,6 +559,8 @@ pub enum TypedExprKind {
         handler: TypedBlock,
         #[serde(default, skip_serializing_if = "is_false")]
         resumable: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_state: Option<LocalId>,
     },
     Builtin {
         name: String,
