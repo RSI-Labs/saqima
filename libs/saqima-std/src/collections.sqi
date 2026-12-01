@@ -1,5 +1,7 @@
 module collections;
 
+import core;
+
 /// A growable vector of `i32` values.
 pub struct I32Vec {
     ptr: u64,
@@ -218,5 +220,126 @@ impl<T> Vec<T> {
     /// Release the backing buffer. The value is consumed.
     pub fn free(self) {
         vec_free(self.ptr);
+    }
+}
+
+/// A common single-pass iterator over `Item` values.
+pub trait Iterator {
+    type Item;
+    fn next(&mut self) -> Option<Self::Item>;
+}
+
+/// A non-owning index iterator over `Vec<T>`.
+pub struct VecIter<T> {
+    ptr: u64,
+    len: i32,
+    index: i32,
+}
+
+impl<T> Vec<T> {
+    pub fn iter(&self) -> VecIter<T> {
+        VecIter { ptr: self.ptr, len: vec_len(self.ptr) as i32, index: 0 }
+    }
+}
+
+impl<T> Iterator for VecIter<T> {
+    type Item = T;
+
+    pub fn next(&mut self) -> Option<Self::Item> {
+        if self.index >= self.len {
+            return Option::None;
+        }
+        let value: T = vec_get(self.ptr, self.index);
+        self.index = self.index + 1;
+        Option::Some(value)
+    }
+}
+
+/// A growable FIFO queue of arbitrary `T` values.
+pub struct Queue<T> {
+    items: Vec<T>,
+    head: i32,
+}
+
+/// Create a one-element queue; `sample` supplies the element type.
+pub fn queue_of<T>(sample: T) -> Queue<T> {
+    let items: Vec<T> = vec_new();
+    let mut queue = Queue { items: items, head: 0 };
+    let _ = queue.push(sample);
+    queue
+}
+
+impl<T> Queue<T> {
+    pub fn len(&self) -> i32 {
+        (vec_len(self.items.ptr) as i32) - self.head
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.head >= (vec_len(self.items.ptr) as i32)
+    }
+
+    pub fn push(&mut self, value: T) -> bool {
+        self.items.push(value)
+    }
+
+    pub fn front(&self) -> Option<T> {
+        if self.head >= (vec_len(self.items.ptr) as i32) {
+            return Option::None;
+        }
+        Option::Some(self.items.get(self.head))
+    }
+
+    pub fn try_pop(&mut self) -> Option<T> {
+        if self.head >= (vec_len(self.items.ptr) as i32) {
+            return Option::None;
+        }
+        let value: T = self.items.get(self.head);
+        self.head = self.head + 1;
+        Option::Some(value)
+    }
+
+    pub fn iter(&self) -> QueueIter<T> {
+        QueueIter {
+            ptr: self.items.ptr,
+            index: self.head,
+            len: vec_len(self.items.ptr) as i32,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.head = 0;
+    }
+
+    pub fn free(self) {
+        self.items.free();
+    }
+}
+
+impl<T> Iterator for Queue<T> {
+    type Item = T;
+
+    pub fn next(&mut self) -> Option<Self::Item> {
+        self.try_pop()
+    }
+}
+
+/// A non-owning index iterator over the live range of a `Queue<T>`.
+pub struct QueueIter<T> {
+    ptr: u64,
+    index: i32,
+    len: i32,
+}
+
+impl<T> Iterator for QueueIter<T> {
+    type Item = T;
+
+    pub fn next(&mut self) -> Option<Self::Item> {
+        if self.index >= self.len {
+            return Option::None;
+        }
+        let value: T = vec_get(self.ptr, self.index);
+        self.index = self.index + 1;
+        Option::Some(value)
     }
 }

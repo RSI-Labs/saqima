@@ -1153,9 +1153,21 @@ fn fill_codegen_closure(modules: &mut [ProjectModuleCheck]) {
         .filter_map(|module| module.program.as_ref())
         .flat_map(|program| program.ffi_functions.clone())
         .collect();
+    let all_structs: std::collections::BTreeMap<_, _> = modules
+        .iter()
+        .filter_map(|module| module.program.as_ref())
+        .flat_map(|program| program.structs.clone())
+        .collect();
+    let all_enums: std::collections::BTreeMap<_, _> = modules
+        .iter()
+        .filter_map(|module| module.program.as_ref())
+        .flat_map(|program| program.enums.clone())
+        .collect();
     for module in modules.iter_mut() {
         if let Some(program) = &mut module.program {
             program.ffi_functions.extend(all_ffi.clone());
+            program.structs.extend(all_structs.clone());
+            program.enums.extend(all_enums.clone());
             let local_prefix = format!("{}::", program.module);
             program.external_function_bodies = all_functions
                 .iter()

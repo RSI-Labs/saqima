@@ -135,6 +135,9 @@ fn builds_and_runs_std_collections_module() {
     let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../libs/saqima-std/src/collections.sqi");
     std::fs::copy(library, dir.path().join("collections.sqi")).unwrap();
+    let core =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../libs/saqima-std/src/core.sqi");
+    std::fs::copy(core, dir.path().join("core.sqi")).unwrap();
     std::fs::write(
         dir.path().join("main.sqi"),
         r#"
@@ -203,6 +206,9 @@ fn builds_and_runs_std_generic_vec_module() {
     let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../libs/saqima-std/src/collections.sqi");
     std::fs::copy(library, dir.path().join("collections.sqi")).unwrap();
+    let core =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../libs/saqima-std/src/core.sqi");
+    std::fs::copy(core, dir.path().join("core.sqi")).unwrap();
     std::fs::write(
         dir.path().join("main.sqi"),
         r#"
@@ -236,6 +242,82 @@ fn builds_and_runs_std_generic_vec_module() {
 
             if len_ok && get_ok && set_ok && set_read && pop_ok
                 && iter_ok && clear_ok && live_free
+            {
+                42
+            } else {
+                1
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let project = Project::load(dir.path()).unwrap();
+    let output = dir.path().join("app");
+    let mut options = options();
+    options.allocator.mode = AllocatorMode::Tracking;
+    let checked = project.build(&output, &options).unwrap();
+    assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+    let result = Command::new(&output).output().unwrap();
+    assert_eq!(result.status.code(), Some(42));
+    assert!(result.stderr.is_empty(), "{:?}", result.stderr);
+}
+
+#[test]
+fn builds_and_runs_std_queue_iterator_module() {
+    let dir = tempfile::tempdir().unwrap();
+    for file in ["collections.sqi", "core.sqi"] {
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-std/src")
+            .join(file);
+        std::fs::copy(library, dir.path().join(file)).unwrap();
+    }
+    std::fs::write(
+        dir.path().join("main.sqi"),
+        r#"
+        module app.main;
+        import core;
+        import collections;
+
+        fn main() -> i32 {
+            let mut queue = queue_of(1);
+            let _ = queue.push(2);
+            let _ = queue.push(3);
+            let mut iter = queue.iter();
+            let a = iter.next();
+            let b = iter.next();
+            let c = iter.next();
+            let d = iter.next();
+            let a_ok = a.unwrap_or(-1) == 1;
+            let b_ok = b.unwrap_or(-1) == 2;
+            let c_ok = c.unwrap_or(-1) == 3;
+            let d_ok = d.is_none();
+            queue.free();
+
+            let mut drained = queue_of(10);
+            let _ = drained.push(11);
+            let x = drained.next();
+            let y = drained.next();
+            let z = drained.next();
+            let x_ok = x.unwrap_or(-1) == 10;
+            let y_ok = y.unwrap_or(-1) == 11;
+            let z_ok = z.is_none();
+            drained.free();
+
+            let mut values: Vec<i32> = vec_new();
+            let _ = values.push(7);
+            let _ = values.push(8);
+            let mut viter = values.iter();
+            let v1 = viter.next();
+            let v2 = viter.next();
+            let v3 = viter.next();
+            let v_ok = v1.unwrap_or(-1) == 7
+                && v2.unwrap_or(-1) == 8
+                && v3.is_none();
+            values.free();
+
+            if a_ok && b_ok && c_ok && d_ok
+                && x_ok && y_ok && z_ok && v_ok
+                && allocator_live_count() == 0
             {
                 42
             } else {

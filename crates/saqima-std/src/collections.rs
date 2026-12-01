@@ -274,3 +274,123 @@ mod generic_vec_tests {
         assert_eq!(collected, std::vec!["a", "b"]);
     }
 }
+
+/// A growable FIFO queue of arbitrary `T` values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Queue<T> {
+    items: VecDeque<T>,
+}
+
+impl<T> Default for Queue<T> {
+    fn default() -> Self {
+        Self {
+            items: VecDeque::new(),
+        }
+    }
+}
+
+impl<T> Queue<T> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create a one-element queue; `sample` supplies the element type.
+    pub fn of(sample: T) -> Self {
+        let mut queue = Self::new();
+        queue.push(sample);
+        queue
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.items.capacity()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn push(&mut self, value: T) {
+        self.items.push_back(value);
+    }
+
+    pub fn front(&self) -> Option<&T> {
+        self.items.front()
+    }
+
+    pub fn try_pop(&mut self) -> Option<T> {
+        self.items.pop_front()
+    }
+
+    pub fn iter(&self) -> std::collections::vec_deque::Iter<'_, T> {
+        self.items.iter()
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+}
+
+impl<T> Iterator for Queue<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        self.try_pop()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a Queue<T> {
+    type Item = &'a T;
+    type IntoIter = std::collections::vec_deque::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.iter()
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::{Queue, Vec};
+
+    #[test]
+    fn queue_iterators_preserve_fifo_order() {
+        let mut queue = Queue::of(1);
+        queue.push(2);
+        queue.push(3);
+        let seen: std::vec::Vec<i32> = queue.iter().copied().collect();
+        assert_eq!(seen, std::vec![1, 2, 3]);
+        assert_eq!(queue.len(), 3);
+        assert_eq!(queue.front(), Some(&1));
+        assert_eq!(queue.next(), Some(1));
+        assert_eq!(queue.next(), Some(2));
+        assert_eq!(queue.next(), Some(3));
+        assert_eq!(queue.next(), None);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn queue_can_be_drained_by_iteration() {
+        let mut queue = Queue::of(10);
+        queue.push(11);
+        let mut sum = 0;
+        for value in queue.by_ref() {
+            sum += value;
+        }
+        assert_eq!(sum, 21);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn vec_iterator_reports_none_after_the_end() {
+        let mut values: Vec<i32> = Vec::new();
+        values.push(7);
+        values.push(8);
+        let mut iter = values.iter();
+        assert_eq!(iter.next(), Some(&7));
+        assert_eq!(iter.next(), Some(&8));
+        assert_eq!(iter.next(), None);
+    }
+}

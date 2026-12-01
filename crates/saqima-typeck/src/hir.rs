@@ -272,49 +272,58 @@ impl Externals {
 
     pub fn merge(&mut self, other: &Externals) -> Result<(), String> {
         for (name, info) in &other.structs {
-            if self.structs.insert(name.clone(), info.clone()).is_some() {
-                return Err(format!("duplicate imported type `{name}`"));
+            if let Some(existing) = self.structs.get(name) {
+                if existing != info {
+                    return Err(format!("duplicate imported type `{name}`"));
+                }
+            } else {
+                self.structs.insert(name.clone(), info.clone());
             }
         }
         for (name, info) in &other.enums {
-            if self.enums.insert(name.clone(), info.clone()).is_some() {
-                return Err(format!("duplicate imported type `{name}`"));
+            if let Some(existing) = self.enums.get(name) {
+                if existing != info {
+                    return Err(format!("duplicate imported type `{name}`"));
+                }
+            } else {
+                self.enums.insert(name.clone(), info.clone());
             }
         }
         for (name, signature) in &other.functions {
-            if self
-                .functions
-                .insert(name.clone(), signature.clone())
-                .is_some()
-            {
-                return Err(format!("duplicate imported function `{name}`"));
+            if let Some(existing) = self.functions.get(name) {
+                if existing != signature {
+                    return Err(format!("duplicate imported function `{name}`"));
+                }
+            } else {
+                self.functions.insert(name.clone(), signature.clone());
             }
         }
         for (name, signature) in &other.methods {
-            if self
-                .methods
-                .insert(name.clone(), signature.clone())
-                .is_some()
-            {
-                return Err(format!("duplicate imported method `{name}`"));
+            if let Some(existing) = self.methods.get(name) {
+                if existing != signature {
+                    return Err(format!("duplicate imported method `{name}`"));
+                }
+            } else {
+                self.methods.insert(name.clone(), signature.clone());
             }
         }
         for (name, function) in &other.generic_functions {
-            if self
-                .generic_functions
-                .insert(name.clone(), function.clone())
-                .is_some()
-            {
-                return Err(format!("duplicate imported generic function `{name}`"));
+            if let Some(existing) = self.generic_functions.get(name) {
+                if existing != function {
+                    return Err(format!("duplicate imported generic function `{name}`"));
+                }
+            } else {
+                self.generic_functions
+                    .insert(name.clone(), function.clone());
             }
         }
         for (name, function) in &other.generic_methods {
-            if self
-                .generic_methods
-                .insert(name.clone(), function.clone())
-                .is_some()
-            {
-                return Err(format!("duplicate imported generic method `{name}`"));
+            if let Some(existing) = self.generic_methods.get(name) {
+                if existing != function {
+                    return Err(format!("duplicate imported generic method `{name}`"));
+                }
+            } else {
+                self.generic_methods.insert(name.clone(), function.clone());
             }
         }
         for effect in &other.effects {

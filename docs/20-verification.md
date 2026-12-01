@@ -5759,3 +5759,69 @@ Limitations: storage is a byte copy, so element `Drop` glue is not run on
 `Vec<T>` is synchronous only; the handle wrapper has no `Drop` impl (call
 `free`).
 
+## 4br. Generic `Queue<T>` and the `Iterator` trait
+
+`std.collections` now has:
+
+```text
+trait Iterator {
+    type Item;
+    fn next(&mut self) -> Option<Self::Item>;
+}
+```
+
+- `VecIter<T>` and `QueueIter<T>` are non-owning index iterators over the
+  backing `saq_vec` handle.
+- `Queue<T>` wraps `Vec<T>` plus a head index; `push`, `front`, `try_pop`,
+  `iter`, `clear`, `free`; `impl<T> Iterator for Queue<T>` drains FIFO.
+- `queue_of(sample)` supplies the element type.
+
+Two cross-module fixes were needed:
+
+1. `Externals::merge` is now idempotent for identical entries, so importing
+   `core` directly and transitively through `collections` no longer reports
+   `duplicate imported type Option`.
+2. The project codegen closure copies all struct/enum definitions into every
+   module, so a module that only declares an imported function returning
+   `I32Queue` still emits `%struct.I32Queue`.
+
+### Evidence
+
+```text
+$ saq build /tmp/queuedemo --allocator tracking ...
+build=0
+$ /tmp/queuedemo/app
+run=42
+```
+
+The compiled test exercises `QueueIter::next` for 1/2/3 then `None`, drains a
+`Queue<T>` through its own `Iterator` impl, iterates `VecIter<T>`, and checks
+`allocator_live_count() == 0` after freeing.
+
+```text
+$ cargo test -p saqima-driver --test std_modules --quiet
+running 6 tests
+......
+test result: ok. 6 passed
+
+$ cargo test -p saqima-std --quiet
+running 15 tests
+...............
+test result: ok. 15 passed
+
+$ cargo test -p saqima-typeck --quiet
+running 152 tests
+...
+test result: ok. 152 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+running 123 tests
+...
+test result: ok. 123 passed
+```
+
+Limitations: `VecIter`/`QueueIter` carry a raw handle rather than a borrow, so
+freeing the container during iteration is unchecked; iterators are
+index-based and have no `map`/`filter` adapters; queue storage is not compacted
+during pops.
+

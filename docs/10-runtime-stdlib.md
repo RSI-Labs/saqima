@@ -333,8 +333,16 @@ body and `catch` inside async functions so frames cannot be skipped.
   `len`, `capacity`, `is_empty`, `push`, `get`, `set`, `pop`, `clear` and
   `free`. `for value in &vec` iterates in index order without consuming the
   vector. The Rust surface provides `Vec<T>` with `IntoIterator` for owned,
-  shared and mutable references. Storage is byte-copy; element destructors and
-  async iteration are not implemented yet.
+  shared and mutable references. Storage is byte-copy and element destructors
+  are not implemented yet. Async iteration is supported: an `await` in a
+  `Vec<T>` loop body persists the vector handle and index in task state.
+- `collections::Iterator` is a common single-pass trait with an associated
+  `Item` type and `next(&mut self) -> Option<Self::Item>`.
+  `VecIter<T>`/`QueueIter<T>` are non-owning index iterators; `Queue<T>` is a
+  growable FIFO built on `Vec<T>` and also implements `Iterator` destructively.
+  `Queue` exposes `queue_of`, `len`, `is_empty`, `push`, `front`, `try_pop`,
+  `iter`, `clear` and `free`. The Rust surface provides `Queue<T>` with
+  `Iterator` and borrowed `IntoIterator`.
 - `math`: `crates/saqima-std/src/math.rs` and
   `libs/saqima-std/src/math.sqi` provide `gcd`, `lcm`, `is_prime`, `clamp`
   and `abs`.
@@ -385,11 +393,12 @@ suspended inside the scope, the runtime cancels the remaining children and reaps
 them. `Send` checking rejects spawn arguments that would move non-thread-safe
 values across the executor.
 
-`await` is also lowered inside `if`/`match` branches and `for` loops over arrays
-and numeric ranges. Branch result slots and loop array/range/index state are
-persisted in task state. Limitations: there is no general `Iterator` protocol,
-so user-defined/streaming async iterables are not supported; built-in iteration
-covers arrays and i32/i64 ranges (`a..b`, `a..=b`).
+`await` is also lowered inside `if`/`match` branches and `for` loops over arrays,
+`Vec<T>` and numeric ranges. Branch result slots and loop array/vector/range/
+index state are persisted in task state. Limitations: there is no general
+`Iterator` protocol, so user-defined/streaming async iterables are not
+supported; built-in iteration covers arrays, `collections::Vec<T>` and i32/i64
+ranges (`a..b`, `a..=b`).
 `Send` for user-defined negative impls is not implemented. Process scopes are
 thread-local: a child spawned inside a task that migrates to another worker
 thread is not attached to the lexical process scope.
