@@ -4288,7 +4288,12 @@ done:
         Ok(())
     }
 
-    fn emit_struct_invariants(&mut self, name: &str, slot: &str) -> Result<(), CodegenError> {
+    fn emit_struct_invariants(
+        &mut self,
+        name: &str,
+        slot: &str,
+        type_args: &[Ty],
+    ) -> Result<(), CodegenError> {
         let Some(info) = self.program.structs.get(name).cloned() else {
             return Ok(());
         };
@@ -4298,13 +4303,30 @@ done:
         if info.invariants.is_empty() {
             return Ok(());
         }
-        let previous = self
-            .locals
-            .insert(self_local, (slot.to_string(), Ty::Struct(name.to_string())));
+        if info.generic_params.len() != type_args.len() {
+            return Err(CodegenError::Unsupported(format!(
+                "struct invariant `{name}` expects {} type argument(s), found {}",
+                info.generic_params.len(),
+                type_args.len()
+            )));
+        }
+        let substitution: BTreeMap<String, Ty> = info
+            .generic_params
+            .iter()
+            .cloned()
+            .zip(type_args.iter().cloned())
+            .collect();
+        let self_ty = if type_args.is_empty() {
+            Ty::Struct(name.to_string())
+        } else {
+            Ty::Generic(name.to_string(), type_args.to_vec())
+        };
+        let previous = self.locals.insert(self_local, (slot.to_string(), self_ty));
         let previous_bit = self.sync_drop_bits.remove(&self_local);
         let mut result = Ok(());
         for invariant in &info.invariants {
-            let ir = IrExpr::from(invariant);
+            let mut ir = IrExpr::from(invariant);
+            substitute_expr(&mut ir, &substitution);
             if let Err(error) =
                 self.emit_contract_assertions(std::slice::from_ref(&ir), "invariant", name)
             {
@@ -4330,16 +4352,16 @@ done:
         &mut self,
         target: &IrExpr,
         stored_place: &str,
-    ) -> Result<Option<(String, String)>, CodegenError> {
+    ) -> Result<Option<(String, String, Vec<Ty>)>, CodegenError> {
         match &target.kind {
             IrExprKind::Local(_) => {
-                let Some(name) = struct_name_of_ty(&target.ty) else {
+                let Some((name, args)) = struct_name_args(&target.ty) else {
                     return Ok(None);
                 };
-                Ok(Some((name, stored_place.to_string())))
+                Ok(Some((name, stored_place.to_string(), args)))
             }
             IrExprKind::Field { base, .. } => {
-                let Some(name) = struct_name_of_ty(&base.ty) else {
+                let Some((name, args)) = struct_name_args(&base.ty) else {
                     return Ok(None);
                 };
                 let pointer = match &base.ty {
@@ -4347,16 +4369,16 @@ done:
                     Ty::Ref { .. } | Ty::Ptr { .. } => self.gen_expr(base)?.operand,
                     _ => return Ok(None),
                 };
-                Ok(Some((name, pointer)))
+                Ok(Some((name, pointer, args)))
             }
             IrExprKind::Index { .. }
             | IrExprKind::Unary {
                 op: UnOp::Deref, ..
             } => {
-                let Some(name) = struct_name_of_ty(&target.ty) else {
+                let Some((name, args)) = struct_name_args(&target.ty) else {
                     return Ok(None);
                 };
-                Ok(Some((name, stored_place.to_string())))
+                Ok(Some((name, stored_place.to_string(), args)))
             }
             _ => Ok(None),
         }
@@ -5535,8 +5557,8 @@ done:
                 if let Some(id) = target_local {
                     self.sync_set_flag(id, true);
                 }
-                if let Some((name, pointer)) = self.invariant_place(target, &place)? {
-                    self.emit_struct_invariants(&name, &pointer)?;
+                if let Some((name, pointer, type_args)) = self.invariant_place(target, &place)? {
+                    self.emit_struct_invariants(&name, &pointer, &type_args)?;
                 }
                 Ok(Value::unit())
             }
@@ -5621,7 +5643,7 @@ done:
                         value.operand
                     ));
                 }
-                self.emit_struct_invariants(name, &slot)?;
+                self.emit_struct_invariants(name, &slot, type_args)?;
                 let temp = self.new_temp();
                 self.out
                     .push_str(&format!("  {temp} = load {struct_ty}, ptr {slot}\n"));
@@ -12269,10 +12291,11 @@ fn ty_tag(ty: &Ty) -> String {
     }
 }
 
-fn struct_name_of_ty(ty: &Ty) -> Option<String> {
+fn struct_name_args(ty: &Ty) -> Option<(String, Vec<Ty>)> {
     match ty {
-        Ty::Struct(name) | Ty::Generic(name, _) => Some(name.clone()),
-        Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => struct_name_of_ty(inner),
+        Ty::Struct(name) => Some((name.clone(), Vec::new())),
+        Ty::Generic(name, args) => Some((name.clone(), args.clone())),
+        Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => struct_name_args(inner),
         _ => None,
     }
 }
@@ -15088,6 +15111,38 @@ fn main() -> i32 {
         "#;
         let (code, stdout) = run(source);
         assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn compiles_generic_struct_invariants() {
+        let source = r#"
+            module demo;
+            struct Tagged<T> {
+                tag: T,
+                value: i32,
+                invariant { self.value >= 0 }
+            }
+            fn main() -> i32 {
+                let a = Tagged { tag: 1, value: 2 };
+                let b = Tagged { tag: 3 as i64, value: 4 };
+                let bad_construct = catch {
+                    let bad = Tagged { tag: 5, value: -1 };
+                    bad.value
+                } with message { 7 };
+                var c = Tagged { tag: 6, value: 8 };
+                let bad_assign = catch {
+                    c = Tagged { tag: 7, value: -2 };
+                    0
+                } with message { 9 };
+                let bad_field = catch {
+                    c.value = -3;
+                    0
+                } with message { 11 };
+                a.value + b.value + bad_construct + bad_assign + bad_field
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 33, "stdout={stdout}");
     }
 
     #[test]

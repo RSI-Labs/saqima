@@ -8178,18 +8178,21 @@ impl TypeChecker {
         let Some(info) = self.structs.get(&definition.name.name).cloned() else {
             return;
         };
-        if !info.generic_params.is_empty() {
-            self.error(
-                "SAQ1028",
-                "struct invariants on generic structs are not supported yet".to_string(),
-                definition.span,
-            );
-            return;
-        }
+        let self_ty = if info.generic_params.is_empty() {
+            Ty::Struct(info.name.clone())
+        } else {
+            Ty::Generic(
+                info.name.clone(),
+                info.generic_params
+                    .iter()
+                    .map(|param| Ty::Param(param.clone()))
+                    .collect(),
+            )
+        };
         let locals_before = self.locals.len();
         let scopes_before = self.scopes.len();
         self.scopes.push(BTreeMap::new());
-        let self_local = self.add_local("self", Ty::Struct(info.name.clone()), false);
+        let self_local = self.add_local("self", self_ty, false);
         let mut invariants = Vec::new();
         for block in &definition.invariants {
             let checked = self.check_block(block, Some(&Ty::Bool));

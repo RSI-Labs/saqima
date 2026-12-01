@@ -1097,7 +1097,10 @@ executor_shutdown()  explicit shutdown, returns dropped states
   requires a single `bool` expression with no statements/locals
   (`SAQ1028`/`SAQ1038`), and stores the typed invariants on `StructInfo`.
   Codegen evaluates them after construction and after direct assignments to the
-  struct or its fields. Generic and tuple structs are rejected for now.
+  struct or its fields. For generic structs `self` is typed as
+  `Generic(Name, Param...)` and the stored invariants are substituted with the
+  construction's concrete type arguments before evaluation; tuple structs are
+  still rejected.
 - Contracts: `requires`/`ensures` expressions are checked in the function's
   parameter scope (`ensures` additionally binds `result` to the return type) and
   must be `bool` (`SAQ1038`). The clauses are carried on `TypedFunction`/IR so

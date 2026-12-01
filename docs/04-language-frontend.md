@@ -475,7 +475,8 @@ and FFI trade-offs; this is an open decision.
   checked after construction, whole-struct assignment, and direct field/index
   assignment; a failure uses the normal panic path and is catchable with
   `catch`. Invariants are implementation detail and not part of `.smi`.
-  Generic structs, tuple structs and mutations performed through method calls
+  Invariants on generic structs are substituted per concrete instantiation
+  before checking; tuple structs and mutations performed through method calls
   are not supported yet.
 - `assert` / `debug_assert` are library macros/functions.
 - `unsafe` blocks are explicit (`unsafe { ... }`); the checker requires them

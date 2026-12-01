@@ -316,7 +316,8 @@ supported v0 surface.
 - Struct invariants are emitted as runtime boolean checks after the struct
   fields are stored and after direct assignments; `self` is mapped to the
   constructed/assigned struct slot and a failed check calls the normal panic
-  handler.
+  handler. For generic structs the invariant expression is substituted with the
+  concrete `type_args` at each construction/assignment site before lowering.
 - Async contracts: `requires` is emitted in the poll's initial-state block
   (before the first body statement), so it runs once per task; `ensures` is
   emitted at the async return path and after the function tail, using the same

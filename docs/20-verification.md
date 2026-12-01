@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 866
+total tests: 869
 ```
 
 Coverage includes:
@@ -8665,3 +8665,90 @@ borrow/effect-analyzed, body-less declarations with contracts are still
 rejected, and there is no compile-time verification. Async contracts on
 function values use the same generated body/state machine and are covered by
 the body path, not a separate test.
+
+## 4cw. Generic struct invariants
+
+Struct invariants now work on generic structs:
+
+```sqi
+struct Tagged<T> {
+    tag: T,
+    value: i32,
+    invariant { self.value >= 0 }
+}
+```
+
+Type checking:
+
+- The generic-struct rejection was removed.
+- `self` is bound as `Ty::Generic(Name, [Param...])`, so field access and
+  expression checking use the declared generic parameters.
+- The invariants are stored once on `StructInfo`; the `self` local id remains
+  symbolic and is bound to the concrete struct slot during codegen.
+- Tuple structs are still rejected (`SAQ1028`); generic invariants that would
+  require operations on a bare type parameter still need a concrete field or
+  an applicable trait bound.
+
+Codegen:
+
+- `emit_struct_invariants(name, slot, type_args)` builds a substitution
+  `generic_param -> concrete type` from the construction's `type_args`.
+- Each invariant expression is cloned and passed through `substitute_expr`
+  before evaluation, and `self` is mapped to `Ty::Generic(Name, type_args)`.
+- Construction uses the `StructInit.type_args` chosen by inference
+  (`Tagged<i32>`, `Tagged<i64>`, ...).
+- Assignment uses the concrete type arguments recovered from the target local
+  or the containing struct of a field/index/deref place.
+- Generic function bodies are monomorphized before emission, so constructions
+  inside them receive the concrete type arguments and run the substituted
+  invariant.
+
+### Evidence
+
+```text
+$ saq build /tmp/ginvariant1 ...
+build=0
+$ /tmp/ginvariant1/app
+run=33
+```
+
+Covers two instantiations (`Tagged<i32>`, `Tagged<i64>`), a failing
+construction (7), a failing whole-struct assignment (9), and a failing field
+assignment (11); the successful values contribute `2 + 4`, so the result is
+`2 + 4 + 7 + 9 + 11 = 33`.
+
+```text
+$ saq build /tmp/ginvariant-import ...
+build=0
+$ /tmp/ginvariant-import/app
+run=57
+```
+
+`lib::make<T>` returns `Tagged<T>` and the importing module also constructs
+`Tagged` directly; both run the defining invariant after monomorphization.
+Failures return 7 and 8, with the good `value == 42` contributing 42.
+
+```text
+$ cargo test -p saqima-typeck --quiet generic_struct_invariants
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet generic_struct_invariants
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-driver --test struct_invariants --quiet
+running 2 tests
+..
+test result: ok. 2 passed
+```
+
+Limitations: tuple struct invariants remain unsupported. Generic invariants
+must be expressible without requiring unconstrained operations on type
+parameters, and they are still not borrow/effect-analyzed or verified at
+compile time. Checks remain limited to construction and direct assignments
+(no `&mut` method-call mutation). The substituted invariant is evaluated by
+cloning the typed expression at runtime-codegen time; this is per construction
+site, not a separate monomorphized function.

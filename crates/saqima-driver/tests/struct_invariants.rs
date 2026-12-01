@@ -70,3 +70,56 @@ fn builds_and_runs_imported_struct_invariants() {
     let result = Command::new(&output).output().unwrap();
     assert_eq!(result.status.code(), Some(42));
 }
+
+#[test]
+fn builds_and_runs_imported_generic_struct_invariants() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("lib.sqi"),
+        r#"
+        module lib;
+
+        pub struct Tagged<T> {
+            pub tag: T,
+            pub value: i32,
+            invariant { self.value >= 0 }
+        }
+
+        pub fn make<T>(tag: T, value: i32) -> Tagged<T> {
+            Tagged { tag: tag, value: value }
+        }
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("main.sqi"),
+        r#"
+        module app.main;
+        import lib;
+
+        fn main() -> i32 {
+            let good = make(1, 42);
+            let bad_lib = catch {
+                let bad = make(2, -1);
+                bad.value
+            } with message { 7 };
+            let bad_local = catch {
+                let bad = Tagged { tag: 3, value: -2 };
+                bad.value
+            } with message { 8 };
+            if good.value == 42 && bad_lib == 7 && bad_local == 8 {
+                42
+            } else {
+                1
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let project = Project::load(dir.path()).unwrap();
+    let output = dir.path().join("app");
+    let checked = project.build(&output, &options()).unwrap();
+    assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+    let result = Command::new(&output).output().unwrap();
+    assert_eq!(result.status.code(), Some(42));
+}

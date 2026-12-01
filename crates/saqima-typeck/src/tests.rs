@@ -1135,6 +1135,27 @@ fn checks_struct_invariants() {
 }
 
 #[test]
+fn checks_generic_struct_invariants() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        struct Tagged<T> {
+            tag: T,
+            value: i32,
+            invariant { self.value >= 0 }
+        }
+        fn main() -> i32 {
+            let a = Tagged { tag: 1, value: 2 };
+            let b = Tagged { tag: 3 as i64, value: 4 };
+            a.value + b.value
+        }
+        "#,
+    );
+    assert_eq!(program.structs["Tagged"].invariants.len(), 1);
+    assert!(program.structs["Tagged"].invariant_self.is_some());
+}
+
+#[test]
 fn rejects_bad_struct_invariants() {
     assert_error(
         r#"
@@ -1153,17 +1174,6 @@ fn rejects_bad_struct_invariants() {
         struct Range {
             start: i32,
             invariant { let value = 1; self.start == value }
-        }
-        fn main() -> i32 { 0 }
-        "#,
-        "SAQ1028",
-    );
-    assert_error(
-        r#"
-        module demo;
-        struct Boxed<T> {
-            value: T,
-            invariant { true }
         }
         fn main() -> i32 { 0 }
         "#,
