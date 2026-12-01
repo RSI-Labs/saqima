@@ -2893,23 +2893,25 @@ entry:
                 }
             }
         };
-        let scrutinee_value = self.emit_async_expr_value(scrutinee, ctx)?;
-        let scrutinee_ty = self.llvm_ty(&scrutinee_value.ty)?;
-        let is_enum = match &scrutinee_value.ty {
-            Ty::Enum(_) => true,
-            Ty::Generic(name, _) => self.program.enums.contains_key(name),
-            _ => false,
-        };
-        let enum_slot = if is_enum {
-            let slot = self.new_temp();
+        let mut scrutinee_value = self.emit_async_expr_value(scrutinee, ctx)?;
+        if let Ty::Ref { inner, .. } = &scrutinee_value.ty {
+            let loaded = self.new_temp();
+            let inner_llvm = self.llvm_ty(inner)?;
             self.out.push_str(&format!(
-                "  {slot} = alloca {scrutinee_ty}\n  store {scrutinee_ty} {}, ptr {slot}\n",
+                "  {loaded} = load {inner_llvm}, ptr {}\n",
                 scrutinee_value.operand
             ));
-            Some((slot, scrutinee_ty.clone()))
-        } else {
-            None
-        };
+            scrutinee_value = Value {
+                operand: loaded,
+                ty: (**inner).clone(),
+            };
+        }
+        let scrutinee_ty = self.llvm_ty(&scrutinee_value.ty)?;
+        let scrutinee_slot = self.new_temp();
+        self.out.push_str(&format!(
+            "  {scrutinee_slot} = alloca {scrutinee_ty}\n  store {scrutinee_ty} {}, ptr {scrutinee_slot}\n",
+            scrutinee_value.operand
+        ));
         let merge_label = self.new_label();
         let mut arm_labels = Vec::new();
         let mut test_labels = Vec::new();
@@ -2933,33 +2935,16 @@ entry:
                 self.out.push_str(&format!("{}:\n", test_labels[index]));
                 self.terminated = false;
             }
-            self.emit_pattern_branch(
+            self.emit_pattern_check(
                 &arm.pattern,
-                &scrutinee_value,
-                &scrutinee_ty,
-                enum_slot.as_ref().map(|(slot, _)| slot.as_str()),
+                &scrutinee_slot,
+                &scrutinee_value.ty,
                 &arm_labels[index],
                 &next_label,
             )?;
             self.out.push_str(&format!("{}:\n", arm_labels[index]));
             self.terminated = false;
-            if let IrPattern::Binding(local) = &arm.pattern {
-                if let Some((slot, local_ty)) = self.locals.get(local).cloned() {
-                    let local_llvm_ty = self.llvm_ty(&local_ty)?;
-                    self.out.push_str(&format!(
-                        "  store {local_llvm_ty} {}, ptr {slot}\n",
-                        scrutinee_value.operand
-                    ));
-                }
-            }
-            if let IrPattern::EnumVariant {
-                variant, fields, ..
-            } = &arm.pattern
-            {
-                if let Some((slot, enum_ty)) = &enum_slot {
-                    self.bind_enum_payloads(slot, &scrutinee_value.ty, enum_ty, variant, fields)?;
-                }
-            }
+            self.bind_pattern_value(&arm.pattern, &scrutinee_slot, &scrutinee_value.ty)?;
             let value = self.emit_async_expr_value(&arm.body, ctx)?;
             if !self.terminated {
                 if let Some((slot, llvm_ty)) = &result_slot {
@@ -5205,40 +5190,23 @@ entry:
         }
         let mut scrutinee_value = self.gen_expr(scrutinee)?;
         if let Ty::Ref { inner, .. } = &scrutinee_value.ty {
-            let is_enum = match inner.as_ref() {
-                Ty::Enum(_) => true,
-                Ty::Generic(name, _) => self.program.enums.contains_key(name),
-                _ => false,
-            };
-            if is_enum {
-                let loaded = self.new_temp();
-                let inner_llvm = self.llvm_ty(inner)?;
-                self.out.push_str(&format!(
-                    "  {loaded} = load {inner_llvm}, ptr {}\n",
-                    scrutinee_value.operand
-                ));
-                scrutinee_value = Value {
-                    operand: loaded,
-                    ty: (**inner).clone(),
-                };
-            }
-        }
-        let scrutinee_ty = self.llvm_ty(&scrutinee_value.ty)?;
-        let is_enum = match &scrutinee_value.ty {
-            Ty::Enum(_) => true,
-            Ty::Generic(name, _) => self.program.enums.contains_key(name),
-            _ => false,
-        };
-        let enum_slot = if is_enum {
-            let slot = self.new_temp();
+            let loaded = self.new_temp();
+            let inner_llvm = self.llvm_ty(inner)?;
             self.out.push_str(&format!(
-                "  {slot} = alloca {scrutinee_ty}\n  store {scrutinee_ty} {}, ptr {slot}\n",
+                "  {loaded} = load {inner_llvm}, ptr {}\n",
                 scrutinee_value.operand
             ));
-            Some((slot, scrutinee_ty.clone()))
-        } else {
-            None
-        };
+            scrutinee_value = Value {
+                operand: loaded,
+                ty: (**inner).clone(),
+            };
+        }
+        let scrutinee_ty = self.llvm_ty(&scrutinee_value.ty)?;
+        let scrutinee_slot = self.new_temp();
+        self.out.push_str(&format!(
+            "  {scrutinee_slot} = alloca {scrutinee_ty}\n  store {scrutinee_ty} {}, ptr {scrutinee_slot}\n",
+            scrutinee_value.operand
+        ));
         let result_slot = if *ty == Ty::Unit {
             None
         } else {
@@ -5271,33 +5239,16 @@ entry:
                 self.out.push_str(&format!("{}:\n", test_labels[index]));
                 self.terminated = false;
             }
-            self.emit_pattern_branch(
+            self.emit_pattern_check(
                 &arm.pattern,
-                &scrutinee_value,
-                &scrutinee_ty,
-                enum_slot.as_ref().map(|(slot, _)| slot.as_str()),
+                &scrutinee_slot,
+                &scrutinee_value.ty,
                 &arm_labels[index],
                 &next_label,
             )?;
             self.out.push_str(&format!("{}:\n", arm_labels[index]));
             self.terminated = false;
-            if let IrPattern::Binding(local) = &arm.pattern {
-                if let Some((slot, local_ty)) = self.locals.get(local).cloned() {
-                    let local_llvm_ty = self.llvm_ty(&local_ty)?;
-                    self.out.push_str(&format!(
-                        "  store {local_llvm_ty} {}, ptr {slot}\n",
-                        scrutinee_value.operand
-                    ));
-                }
-            }
-            if let IrPattern::EnumVariant {
-                variant, fields, ..
-            } = &arm.pattern
-            {
-                if let Some((slot, enum_ty)) = &enum_slot {
-                    self.bind_enum_payloads(slot, &scrutinee_value.ty, enum_ty, variant, fields)?;
-                }
-            }
+            self.bind_pattern_value(&arm.pattern, &scrutinee_slot, &scrutinee_value.ty)?;
             let value = self.gen_expr(&arm.body)?;
             if !self.terminated {
                 if let (Some((slot, llvm_ty)), Some(value)) = (&result_slot, Some(value)) {
@@ -5558,141 +5509,234 @@ entry:
         }
     }
 
-    fn emit_pattern_branch(
+    fn emit_pattern_check(
         &mut self,
         pattern: &IrPattern,
-        scrutinee: &Value,
-        scrutinee_ty: &str,
-        enum_slot: Option<&str>,
-        arm_label: &str,
-        next_label: &str,
+        place: &str,
+        ty: &Ty,
+        success: &str,
+        failure: &str,
     ) -> Result<(), CodegenError> {
         match pattern {
             IrPattern::Wildcard | IrPattern::Binding(_) => {
-                self.out.push_str(&format!("  br label %{arm_label}\n"));
-                Ok(())
+                self.out.push_str(&format!("  br label %{success}\n"));
             }
             IrPattern::Int(value) => {
-                let temp = self.new_temp();
+                let llvm_ty = self.llvm_ty(ty)?;
+                let loaded = self.new_temp();
+                self.out
+                    .push_str(&format!("  {loaded} = load {llvm_ty}, ptr {place}\n"));
+                let condition = self.new_temp();
                 self.out.push_str(&format!(
-                    "  {temp} = icmp eq {scrutinee_ty} {}, {value}\n",
-                    scrutinee.operand
+                    "  {condition} = icmp eq {llvm_ty} {loaded}, {value}\n"
                 ));
                 self.out.push_str(&format!(
-                    "  br i1 {temp}, label %{arm_label}, label %{next_label}\n"
+                    "  br i1 {condition}, label %{success}, label %{failure}\n"
                 ));
-                Ok(())
             }
             IrPattern::Bool(value) => {
-                let temp = self.new_temp();
+                let loaded = self.new_temp();
+                self.out
+                    .push_str(&format!("  {loaded} = load i1, ptr {place}\n"));
+                let condition = self.new_temp();
+                self.out
+                    .push_str(&format!("  {condition} = icmp eq i1 {loaded}, {value}\n"));
                 self.out.push_str(&format!(
-                    "  {temp} = icmp eq i1 {}, {value}\n",
-                    scrutinee.operand
+                    "  br i1 {condition}, label %{success}, label %{failure}\n"
                 ));
-                self.out.push_str(&format!(
-                    "  br i1 {temp}, label %{arm_label}, label %{next_label}\n"
-                ));
-                Ok(())
             }
             IrPattern::EnumVariant {
-                enum_name, variant, ..
+                variant, fields, ..
             } => {
+                let Some((enum_name, enum_args)) = enum_parts(ty) else {
+                    return Err(CodegenError::Unsupported(
+                        "enum pattern on a non-enum value".into(),
+                    ));
+                };
                 let info = self
                     .program
                     .enums
-                    .get(enum_name)
+                    .get(&enum_name)
                     .ok_or_else(|| CodegenError::Unsupported("unknown enum".into()))?;
                 let index = info
                     .variants
                     .iter()
                     .position(|candidate| candidate.name == *variant)
                     .ok_or_else(|| CodegenError::Unsupported("unknown variant".into()))?;
-                let tag = if let Some(slot) = enum_slot {
-                    let tag_ptr = self.new_temp();
-                    self.out.push_str(&format!(
-                        "  {tag_ptr} = getelementptr inbounds {scrutinee_ty}, ptr {slot}, i32 0, i32 0\n"
-                    ));
-                    let tag = self.new_temp();
-                    self.out
-                        .push_str(&format!("  {tag} = load i32, ptr {tag_ptr}\n"));
-                    tag
-                } else {
-                    scrutinee.operand.clone()
-                };
-                let temp = self.new_temp();
-                self.out
-                    .push_str(&format!("  {temp} = icmp eq i32 {tag}, {index}\n"));
+                let enum_ty = self.llvm_ty(ty)?;
+                let tag_ptr = self.new_temp();
                 self.out.push_str(&format!(
-                    "  br i1 {temp}, label %{arm_label}, label %{next_label}\n"
+                    "  {tag_ptr} = getelementptr inbounds {enum_ty}, ptr {place}, i32 0, i32 0\n"
                 ));
-                Ok(())
-            }
-            IrPattern::Struct { .. } => Err(CodegenError::Unsupported(
-                "struct patterns in codegen".into(),
-            )),
-        }
-    }
-
-    fn bind_enum_payloads(
-        &mut self,
-        enum_slot: &str,
-        scrutinee_ty: &Ty,
-        enum_ty: &str,
-        variant: &str,
-        fields: &[IrPattern],
-    ) -> Result<(), CodegenError> {
-        let Some((enum_name, enum_args)) = enum_parts(scrutinee_ty) else {
-            return Err(CodegenError::Unsupported(
-                "enum payload binding on a non-enum".into(),
-            ));
-        };
-        let info = self
-            .program
-            .enums
-            .get(&enum_name)
-            .ok_or_else(|| CodegenError::Unsupported("unknown enum".into()))?;
-        let index = info
-            .variants
-            .iter()
-            .position(|candidate| candidate.name == variant)
-            .ok_or_else(|| CodegenError::Unsupported("unknown variant".into()))?;
-        let (_, _, layouts) = enum_payload_layout(self.program, &enum_name, &enum_args)?;
-        let offsets = layouts
-            .get(index)
-            .cloned()
-            .ok_or_else(|| CodegenError::Unsupported("unknown variant".into()))?;
-        let payload_base = self.new_temp();
-        self.out.push_str(&format!(
-            "  {payload_base} = getelementptr inbounds {enum_ty}, ptr {enum_slot}, i32 0, i32 2\n"
-        ));
-        for (field_index, pattern) in fields.iter().enumerate() {
-            match pattern {
-                IrPattern::Wildcard => {}
-                IrPattern::Binding(local) => {
-                    let Some((local_slot, local_ty)) = self.locals.get(local).cloned() else {
+                let tag = self.new_temp();
+                self.out
+                    .push_str(&format!("  {tag} = load i32, ptr {tag_ptr}\n"));
+                let condition = self.new_temp();
+                self.out
+                    .push_str(&format!("  {condition} = icmp eq i32 {tag}, {index}\n"));
+                let matched = self.new_label();
+                self.out.push_str(&format!(
+                    "  br i1 {condition}, label %{matched}, label %{failure}\n{matched}:\n"
+                ));
+                self.terminated = false;
+                let (_, _, layouts) = enum_payload_layout(self.program, &enum_name, &enum_args)?;
+                let offsets = layouts.get(index).cloned().unwrap_or_default();
+                let payload_base = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {payload_base} = getelementptr inbounds {enum_ty}, ptr {place}, i32 0, i32 2\n"
+                ));
+                let mut checks = Vec::new();
+                for (field_index, field_pattern) in fields.iter().enumerate() {
+                    let Some((field_ty, offset)) = offsets.get(field_index) else {
                         continue;
                     };
-                    let offset = offsets
-                        .get(field_index)
-                        .map(|(_, offset)| *offset)
-                        .unwrap_or(0);
-                    let payload_ptr = self.new_temp();
-                    self.out.push_str(&format!(
-                        "  {payload_ptr} = getelementptr inbounds i8, ptr {payload_base}, i64 {offset}\n"
-                    ));
-                    let local_llvm_ty = self.llvm_ty(&local_ty)?;
-                    let value = self.new_temp();
-                    self.out.push_str(&format!(
-                        "  {value} = load {local_llvm_ty}, ptr {payload_ptr}, align 1\n"
-                    ));
-                    self.out.push_str(&format!(
-                        "  store {local_llvm_ty} {value}, ptr {local_slot}\n"
-                    ));
+                    checks.push((field_pattern, field_ty.clone(), *offset));
                 }
-                _ => {
-                    return Err(CodegenError::Unsupported(
-                        "nested enum payload patterns".into(),
+                self.emit_nested_pattern_checks(&checks, &payload_base, success, failure)?;
+            }
+            IrPattern::Struct { name, fields } => {
+                let info =
+                    self.program.structs.get(name).cloned().ok_or_else(|| {
+                        CodegenError::Unsupported(format!("unknown struct `{name}`"))
+                    })?;
+                let args = match ty {
+                    Ty::Generic(generic, args) if generic == name => args.clone(),
+                    _ => Vec::new(),
+                };
+                let field_defs = if info.generic_params.is_empty() {
+                    info.fields.clone()
+                } else {
+                    instantiate_struct_fields(&info, &args)?
+                };
+                let (_, _, offsets) = struct_layout(self.program, name, &args)?;
+                let mut checks = Vec::new();
+                for (index, field) in field_defs.iter().enumerate() {
+                    let Some((_, pattern)) = fields
+                        .iter()
+                        .find(|(field_name, _)| field_name == &field.name)
+                    else {
+                        continue;
+                    };
+                    let offset = offsets.get(index).copied().unwrap_or(0);
+                    checks.push((pattern, field.ty.clone(), offset));
+                }
+                self.emit_nested_pattern_checks(&checks, place, success, failure)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_nested_pattern_checks(
+        &mut self,
+        checks: &[(&IrPattern, Ty, usize)],
+        base: &str,
+        success: &str,
+        failure: &str,
+    ) -> Result<(), CodegenError> {
+        if checks.is_empty() {
+            self.out.push_str(&format!("  br label %{success}\n"));
+            return Ok(());
+        }
+        for (index, (pattern, field_ty, offset)) in checks.iter().enumerate() {
+            let next = if index + 1 < checks.len() {
+                Some(self.new_label())
+            } else {
+                None
+            };
+            let field_ptr = self.new_temp();
+            self.out.push_str(&format!(
+                "  {field_ptr} = getelementptr inbounds i8, ptr {base}, i64 {offset}\n"
+            ));
+            let step = next.clone().unwrap_or_else(|| success.to_string());
+            self.emit_pattern_check(pattern, &field_ptr, field_ty, &step, failure)?;
+            if let Some(next) = next {
+                self.out.push_str(&format!("{next}:\n"));
+                self.terminated = false;
+            }
+        }
+        Ok(())
+    }
+
+    fn bind_pattern_value(
+        &mut self,
+        pattern: &IrPattern,
+        place: &str,
+        ty: &Ty,
+    ) -> Result<(), CodegenError> {
+        match pattern {
+            IrPattern::Wildcard | IrPattern::Int(_) | IrPattern::Bool(_) => {}
+            IrPattern::Binding(local) => {
+                let Some((slot, local_ty)) = self.locals.get(local).cloned() else {
+                    return Ok(());
+                };
+                let llvm_ty = self.llvm_ty(&local_ty)?;
+                let value = self.new_temp();
+                self.out
+                    .push_str(&format!("  {value} = load {llvm_ty}, ptr {place}\n"));
+                self.out
+                    .push_str(&format!("  store {llvm_ty} {value}, ptr {slot}\n"));
+            }
+            IrPattern::EnumVariant {
+                variant, fields, ..
+            } => {
+                let Some((enum_name, enum_args)) = enum_parts(ty) else {
+                    return Ok(());
+                };
+                let Some(info) = self.program.enums.get(&enum_name) else {
+                    return Ok(());
+                };
+                let Some(index) = info
+                    .variants
+                    .iter()
+                    .position(|candidate| candidate.name == *variant)
+                else {
+                    return Ok(());
+                };
+                let enum_ty = self.llvm_ty(ty)?;
+                let (_, _, layouts) = enum_payload_layout(self.program, &enum_name, &enum_args)?;
+                let offsets = layouts.get(index).cloned().unwrap_or_default();
+                let payload_base = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {payload_base} = getelementptr inbounds {enum_ty}, ptr {place}, i32 0, i32 2\n"
+                ));
+                for (field_index, field_pattern) in fields.iter().enumerate() {
+                    let Some((field_ty, offset)) = offsets.get(field_index) else {
+                        continue;
+                    };
+                    let field_ptr = self.new_temp();
+                    self.out.push_str(&format!(
+                        "  {field_ptr} = getelementptr inbounds i8, ptr {payload_base}, i64 {offset}\n"
                     ));
+                    self.bind_pattern_value(field_pattern, &field_ptr, field_ty)?;
+                }
+            }
+            IrPattern::Struct { name, fields } => {
+                let Some(info) = self.program.structs.get(name).cloned() else {
+                    return Ok(());
+                };
+                let args = match ty {
+                    Ty::Generic(generic, args) if generic == name => args.clone(),
+                    _ => Vec::new(),
+                };
+                let field_defs = if info.generic_params.is_empty() {
+                    info.fields.clone()
+                } else {
+                    instantiate_struct_fields(&info, &args)?
+                };
+                let (_, _, offsets) = struct_layout(self.program, name, &args)?;
+                for (index, field) in field_defs.iter().enumerate() {
+                    let Some((_, field_pattern)) = fields
+                        .iter()
+                        .find(|(field_name, _)| field_name == &field.name)
+                    else {
+                        continue;
+                    };
+                    let offset = offsets.get(index).copied().unwrap_or(0);
+                    let field_ptr = self.new_temp();
+                    self.out.push_str(&format!(
+                        "  {field_ptr} = getelementptr inbounds i8, ptr {place}, i64 {offset}\n"
+                    ));
+                    self.bind_pattern_value(field_pattern, &field_ptr, &field.ty)?;
                 }
             }
         }
@@ -13348,6 +13392,100 @@ fn main() -> i32 {
                 } else {
                     1
                 }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn matches_nested_payload_patterns() {
+        let source = r#"
+            module demo;
+            struct Point { x: i32, y: i32 }
+            enum Inner { A(i32), B }
+            enum Outer { Wrap(Inner), Pair(Point), Empty }
+            enum Maybe { Some(Inner), None }
+
+            fn check(outer: Outer) -> i32 {
+                match outer {
+                    Outer::Wrap(Inner::A(value)) => value + 100,
+                    Outer::Wrap(Inner::B) => 200,
+                    Outer::Pair(Point { x, y }) => x + y,
+                    Outer::Empty => 0,
+                }
+            }
+            fn literal(maybe: Maybe) -> i32 {
+                match maybe {
+                    Maybe::Some(Inner::A(0)) => 10,
+                    Maybe::Some(Inner::A(_)) => 20,
+                    Maybe::Some(Inner::B) => 30,
+                    Maybe::None => 40,
+                }
+            }
+            fn point_sum(point: Point) -> i32 {
+                match point {
+                    Point { x, y } => x + y,
+                }
+            }
+            fn borrowed_sum(point: &Point) -> i32 {
+                match point {
+                    Point { x, .. } => x,
+                }
+            }
+            fn main() -> i32 {
+                let a = check(Outer::Wrap(Inner::A(1)));
+                let b = check(Outer::Wrap(Inner::B));
+                let c = check(Outer::Pair(Point { x: 3, y: 4 }));
+                let d = check(Outer::Empty);
+                let e = literal(Maybe::Some(Inner::A(0)));
+                let f = literal(Maybe::Some(Inner::A(5)));
+                let g = literal(Maybe::Some(Inner::B));
+                let h = literal(Maybe::None);
+                let i = point_sum(Point { x: 20, y: 22 });
+                let point = Point { x: 42, y: 0 };
+                let j = borrowed_sum(&point);
+                if a == 101 && b == 200 && c == 7 && d == 0
+                    && e == 10 && f == 20 && g == 30 && h == 40
+                    && i == 42 && j == 42
+                {
+                    42
+                } else {
+                    1
+                }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn async_matches_nested_payload_patterns() {
+        let source = r#"
+            module demo;
+            struct Point { x: i32, y: i32 }
+            enum Inner { A(i32), B }
+            enum Outer { Wrap(Inner), Pair(Point), Empty }
+            async fn check(outer: Outer) -> i32 {
+                match outer {
+                    Outer::Wrap(Inner::A(value)) => {
+                        await yield_now();
+                        value + 100
+                    },
+                    Outer::Wrap(Inner::B) => 200,
+                    Outer::Pair(Point { x, y }) => {
+                        await yield_now();
+                        x + y
+                    },
+                    Outer::Empty => 0,
+                }
+            }
+            async fn main() -> i32 {
+                let a = check(Outer::Wrap(Inner::A(1))).await;
+                let b = check(Outer::Wrap(Inner::B)).await;
+                let c = check(Outer::Pair(Point { x: 3, y: 4 })).await;
+                let d = check(Outer::Empty).await;
+                if a == 101 && b == 200 && c == 7 && d == 0 { 42 } else { 1 }
             }
         "#;
         let (code, stdout) = run(source);

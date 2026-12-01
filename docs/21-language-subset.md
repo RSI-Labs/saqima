@@ -68,12 +68,14 @@ saq run examples/features.sqi
 
 ### Enums
 
-- Scalar/pointer payloads are stored in an `i64` slot array.
-- The tag is a variant index.
-- Payload pattern bindings are supported; nested/struct payload patterns are
-  not yet lowered.
-- This is enough for `Option`- and `Result`-shaped enums, not for arbitrary
-  recursive data.
+- The tag is a variant index; payloads use a byte buffer with natural field
+  alignment (including `i128`).
+- Unit, tuple and struct variants are supported, including generic variants.
+- Payload patterns recurse: nested enum variants, nested struct patterns,
+  integer/bool subpatterns and `..` rest patterns are lowered to tag/field
+  checks and bindings.
+- Recursive payloads use `Box<T>` (`box_new`, `box_get`, `box_take`,
+  `box_free`); unboxed cycles are rejected with a diagnostic.
 
 ### Generics
 

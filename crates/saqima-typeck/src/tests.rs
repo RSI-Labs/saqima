@@ -419,6 +419,68 @@ fn rejects_try_with_a_wrong_error_conversion() {
 }
 
 #[test]
+fn checks_nested_payload_patterns() {
+    assert_ok(
+        r#"
+        module demo;
+        struct Point { x: i32, y: i32 }
+        enum Inner { A(i32), B }
+        enum Outer { Wrap(Inner), Pair(Point), Empty }
+        fn check(outer: Outer) -> i32 {
+            match outer {
+                Outer::Wrap(Inner::A(value)) => value,
+                Outer::Wrap(Inner::B) => 1,
+                Outer::Pair(Point { x, y }) => x + y,
+                Outer::Empty => 0,
+            }
+        }
+        fn point_sum(point: &Point) -> i32 {
+            match point {
+                Point { x, .. } => x,
+            }
+        }
+        fn main() -> i32 {
+            let point = Point { x: 1, y: 2 };
+            check(Outer::Pair(point)) + point_sum(&point)
+        }
+        "#,
+    );
+}
+
+#[test]
+fn rejects_bad_nested_payload_patterns() {
+    assert_error(
+        r#"
+        module demo;
+        struct Point { x: i32, y: i32 }
+        enum Outer { Pair(Point), Empty }
+        fn main() -> i32 {
+            let point = Point { x: 1, y: 2 };
+            match Outer::Pair(point) {
+                Outer::Pair(Point { z }) => z,
+                Outer::Empty => 0,
+            }
+        }
+        "#,
+        "SAQ1007",
+    );
+    assert_error(
+        r#"
+        module demo;
+        enum Inner { A(i32), B }
+        enum Outer { Wrap(Inner), Empty }
+        fn main() -> i32 {
+            match Outer::Wrap(Inner::A(1)) {
+                Outer::Wrap(Inner::A(value, extra)) => value + extra,
+                Outer::Empty => 0,
+            }
+        }
+        "#,
+        "SAQ1005",
+    );
+}
+
+#[test]
 fn checks_boxed_recursive_enums() {
     assert_ok(
         r#"

@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 789
+total tests: 793
 ```
 
 Coverage includes:
@@ -6138,7 +6138,9 @@ test result: ok. 131 passed
 
 Limitations: direct recursive enums (an enum containing itself without an
 indirection) would recurse during layout and are not supported; 128-bit enum
-payloads are still rejected.\n\n## 4bx. `Queue<T>` front compaction and `Vec::truncate`
+payloads are still rejected.
+
+## 4bx. `Queue<T>` front compaction and `Vec::truncate`
 
 `std.collections::Queue<T>` now compacts its consumed front instead of letting
 the backing vector grow forever:
@@ -6192,7 +6194,9 @@ test result: ok. 7 passed   # includes builds_and_runs_std_queue_compaction_modu
 
 Limitations: compaction is O(live) and only fires at the half-consumed
 threshold; the backing allocation itself is not shrunk (capacity remains the
-high-water mark) and `Vec<T>` still has no element `Drop` glue.\n\n## 4by. Function pointers, indirect calls and map/filter pipelines
+high-water mark) and `Vec<T>` still has no element `Drop` glue.
+
+## 4by. Function pointers, indirect calls and map/filter pipelines
 
 First-class function pointers were missing (`first-class function values` codegen
 error); `map`/`filter` needed them. This round adds both.
@@ -6265,7 +6269,9 @@ test result: ok. 132 passed
 
 Limitations: closures and generic/async function values are not supported;
 pipelines hold at most four stages (extra stages are ignored) and map preserves
-the element type; iterator handles still do not carry borrow lifetimes.\n\n## 4bz. Struct-variant enums and generic unit-variant inference
+the element type; iterator handles still do not carry borrow lifetimes.
+
+## 4bz. Struct-variant enums and generic unit-variant inference
 
 Enums now support all three draft variant forms at construction and pattern
 level:
@@ -6344,11 +6350,10 @@ running 133 tests
 test result: ok. 133 passed
 ```
 
-Limitations: struct-variant patterns support only binding and wildcard
-subpatterns (nested payload patterns are still rejected); duplicate field
-checks apply to construction, while patterns with missing fields become
-wildcards; direct recursive enum payloads remain unsupported (128-bit payloads
-are covered in 4ca).\n\n## 4ca. 128-bit enum payloads and multi-arm match lowering
+Limitations: duplicate field checks apply to construction, while patterns with
+missing fields become wildcards; nested payload patterns are covered in 4cc.
+
+## 4ca. 128-bit enum payloads and multi-arm match lowering
 
 `i128`/`u128` are now valid enum payloads:
 
@@ -6415,7 +6420,9 @@ test result: ok. 136 passed
 
 Limitations: integer literals are stored as `i64`, so values outside the i64
 range must be produced with casts/shifts; direct recursive enum payloads now get
-a diagnostic and are supported through `Box<T>` (see 4cb).\n\n## 4cb. `Box<T>` and boxed recursive enums
+a diagnostic and are supported through `Box<T>` (see 4cb).
+
+## 4cb. `Box<T>` and boxed recursive enums
 
 Direct recursive enums previously overflowed the compiler stack during layout.
 This round adds a built-in owning indirection:
@@ -6493,3 +6500,86 @@ Limitations: `Box<T>` has no automatic `Drop`; `box_get` returns a copy whose
 owned fields may alias the original; recursion through raw pointers rather than
 `Box<T>` is not supported.
 
+## 4cc. Recursive nested payload patterns
+
+Match patterns now recurse instead of rejecting nested payload patterns:
+
+```sqi
+struct Point { x: i32, y: i32 }
+enum Inner { A(i32), B }
+enum Outer { Wrap(Inner), Pair(Point), Empty }
+
+match outer {
+    Outer::Wrap(Inner::A(value)) => ...,
+    Outer::Wrap(Inner::B) => ...,
+    Outer::Pair(Point { x, y }) => ...,
+    Outer::Empty => ...,
+}
+```
+
+Implementation:
+
+- `emit_pattern_check` walks a pattern against a memory place and a type.
+  - enum variants load the tag and branch to a nested test block or the next
+    arm; payload fields are addressed through the variant layout offsets;
+  - struct patterns inspect fields by name through `struct_layout`;
+  - integer/bool subpatterns compare and branch to the next arm on mismatch;
+  - binding/wildcard always succeed.
+- `emit_nested_pattern_checks` chains multi-field checks so every field must
+  match before the arm body is entered.
+- `bind_pattern_value` recursively loads nested enum/struct bindings from the
+  computed payload/field offsets.
+- Top-level struct patterns and `&Struct` scrutinees are now lowered (the
+  scrutinee is spilled to an alloca and references are loaded first).
+- The old `emit_pattern_branch`/`bind_enum_payloads` helpers, which only
+  handled one level and rejected `IrPattern::Struct`, were removed.
+
+### Evidence
+
+```text
+$ saq build /tmp/nestedpat ...
+build=0
+$ /tmp/nestedpat/app
+run=42
+```
+
+The program matches nested enum variants, a nested enum with an integer
+subpattern (`Inner::A(0)` vs `Inner::A(_)`), a struct inside an enum payload,
+a top-level struct pattern, and a `&Point` scrutinee.
+
+```text
+$ saq build /tmp/nestedasync ...
+build=0
+$ /tmp/nestedasync/app
+run=42
+```
+
+The async version awaits inside nested-pattern arms.
+
+```text
+$ cargo test -p saqima-codegen-llvm --quiet nested_payload
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-typeck --quiet nested_payload
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-typeck --quiet
+running 167 tests
+...
+test result: ok. 167 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+running 140 tests
+...
+test result: ok. 140 passed
+```
+
+Negative tests cover a nested struct field that does not exist (`SAQ1007`) and
+a nested variant with the wrong arity (`SAQ1005`).
+
+Limitations: match guards are still rejected in codegen; or-patterns are not
+supported.

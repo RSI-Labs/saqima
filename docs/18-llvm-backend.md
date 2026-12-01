@@ -273,7 +273,11 @@ supported v0 surface.
   alignment is at most 4 and at the alignment boundary otherwise.
 - `match` emits a test block for every arm and a separate body block; the
   previous arm's mismatch branch targets the next test block. This keeps 3+
-  variant matches correct in both synchronous and async lowering.
+  variant matches correct in both synchronous and async lowering. Pattern
+  checks and bindings recurse: nested enum tags, struct fields, integer/bool
+  subpatterns and `..` are lowered to computed GEP offsets; a failed nested
+  test branches to the next arm. Top-level struct patterns and `&Struct`
+  scrutinees are supported.
 - `Box<T>` lowers to `ptr`. `box_new` allocates `sizeof(T)`, stores the value
   and panics through the configured strategy on allocation failure;
   `box_get` loads through a `&Box<T>` slot, `box_take` loads then frees the
