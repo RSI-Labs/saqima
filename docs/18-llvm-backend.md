@@ -274,6 +274,13 @@ supported v0 surface.
 - `match` emits a test block for every arm and a separate body block; the
   previous arm's mismatch branch targets the next test block. This keeps 3+
   variant matches correct in both synchronous and async lowering.
+- `Box<T>` lowers to `ptr`. `box_new` allocates `sizeof(T)`, stores the value
+  and panics through the configured strategy on allocation failure;
+  `box_get` loads through a `&Box<T>` slot, `box_take` loads then frees the
+  allocation, and `box_free` frees it. There is no automatic drop glue.
+- Struct and enum layout use an active-key stack; an unboxed cycle fails with
+  `direct recursive <kind> ...; wrap the field in Box<T>` instead of recursing
+  until the compiler stack overflows.
 - `timer_sleep_ms(ms)` is an implicit async suspension; `.await` is accepted
   but not required. Codegen counts bare calls as await sites, creates a timer
   with `saq_timer_after_ns`, stores its handle in the await child slot, calls

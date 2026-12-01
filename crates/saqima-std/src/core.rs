@@ -3,6 +3,7 @@
 //! Rust programs use the standard `Option`/`Result`; the helper functions
 //! mirror the compiled Saqima `core` module's by-value style.
 
+pub use std::boxed::Box;
 pub use std::option::Option;
 pub use std::result::Result;
 
@@ -77,5 +78,48 @@ mod tests {
         assert_eq!(result_ok(bad), None);
         assert_eq!(result_err(good), None);
         assert_eq!(result_err(bad), Some("no"));
+    }
+}
+
+#[cfg(test)]
+mod box_tests {
+    use super::Box;
+
+    enum List {
+        Cons(i32, Box<List>),
+        Nil,
+    }
+
+    impl List {
+        fn build(n: i32) -> Self {
+            if n == 0 {
+                Self::Nil
+            } else {
+                Self::Cons(n, Box::new(Self::build(n - 1)))
+            }
+        }
+
+        fn sum(&self) -> i32 {
+            match self {
+                Self::Cons(head, tail) => head + tail.sum(),
+                Self::Nil => 0,
+            }
+        }
+
+        fn length(&self) -> i32 {
+            match self {
+                Self::Cons(_, tail) => 1 + tail.length(),
+                Self::Nil => 0,
+            }
+        }
+    }
+
+    #[test]
+    fn recursive_boxed_lists_sum_and_measure() {
+        let list = List::build(4);
+        assert_eq!(list.sum(), 10);
+        assert_eq!(list.length(), 4);
+        let nested: Box<Box<i32>> = Box::new(Box::new(42));
+        assert_eq!(**nested, 42);
     }
 }

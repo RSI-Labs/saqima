@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 784
+total tests: 789
 ```
 
 Coverage includes:
@@ -6414,6 +6414,82 @@ test result: ok. 136 passed
 ```
 
 Limitations: integer literals are stored as `i64`, so values outside the i64
-range must be produced with casts/shifts; direct recursive enum payloads remain
-unsupported.
+range must be produced with casts/shifts; direct recursive enum payloads now get
+a diagnostic and are supported through `Box<T>` (see 4cb).\n\n## 4cb. `Box<T>` and boxed recursive enums
+
+Direct recursive enums previously overflowed the compiler stack during layout.
+This round adds a built-in owning indirection:
+
+```text
+box_new(value) -> Box<T>       allocate sizeof(T), store value
+box_get(&Box<T>) -> T          load through the box
+box_take(Box<T>) -> T          load, then free the allocation
+box_free(Box<T>)               free the allocation
+```
+
+- `Ty::Generic("Box", [T])` is recognized by type resolution; `llvm_ty` maps it
+  to `ptr` and `type_size_align` to `(8, 8)`.
+- `collect_instance` queues `T` for layout/debug purposes but does not register
+  a `Box` struct/enum, so recursive instantiations terminate.
+- `box_new` uses `saq_alloc`; allocation failure calls `saq_panic` or
+  `saq_panic_abort` according to the panic strategy.
+- `box_get` expects `&Box<T>` (so the box can be read repeatedly); `box_take`
+  consumes and frees it. There is no automatic drop glue.
+- `struct_layout`/`enum_payload_layout` keep an active-key stack. An unboxed
+  cycle now fails with
+  `direct recursive enum 'Bad'; wrap the field in Box<Bad>` instead of
+  overflowing the compiler stack.
+
+### Evidence
+
+```text
+$ saq build /tmp/boxlist --allocator tracking ...
+build=0
+$ /tmp/boxlist/app
+run=42
+
+$ saq build /tmp/boxtree --allocator tracking ...
+build=0
+$ /tmp/boxtree/app
+run=42
+
+$ saq build /tmp/badrec ...
+build=1
+Error: code generation failed: unsupported code generation:
+direct recursive enum `Bad`; wrap the field in `Box<Bad>`
+```
+
+`/tmp/boxlist` builds a 4-node `List` with `Cons(i32, Box<List>)`, measures it
+through a `&List` using `box_get`, then sums it with `box_take`; tracking mode
+reports zero live allocations. `/tmp/boxtree` does the same for a struct-variant
+`Tree` with two `Box<Tree>` children.
+
+```text
+$ cargo test -p saqima-codegen-llvm --quiet boxed_recursive
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet rejects_direct_recursive
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-typeck --quiet box
+running 2 tests
+..
+test result: ok. 2 passed
+
+$ cargo test -p saqima-std --quiet
+running 19 tests
+...................
+test result: ok. 19 passed
+```
+
+The Rust surface re-exports `std::boxed::Box` and tests a recursive
+`List { Cons(i32, Box<List>), Nil }` plus nested `Box<Box<i32>>`.
+
+Limitations: `Box<T>` has no automatic `Drop`; `box_get` returns a copy whose
+owned fields may alias the original; recursion through raw pointers rather than
+`Box<T>` is not supported.
 

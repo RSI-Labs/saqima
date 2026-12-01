@@ -1177,6 +1177,9 @@ entry:
                 for arg in args {
                     queue.push(arg.clone());
                 }
+                if name == "Box" {
+                    return Ok(());
+                }
                 let key = generic_type_key(name, args);
                 if let Some(info) = self.program.structs.get(name) {
                     if let std::collections::btree_map::Entry::Vacant(entry) =
@@ -6002,6 +6005,97 @@ entry:
             .map(|arg| self.gen_expr(arg))
             .collect::<Result<Vec<_>, _>>()?;
         match name {
+            "box_new" => {
+                let value = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing box value".into()))?;
+                let value_ty = self.llvm_ty(&value.ty)?;
+                let size_ptr = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {size_ptr} = getelementptr {value_ty}, ptr null, i32 1\n"
+                ));
+                let size = self.new_temp();
+                self.out
+                    .push_str(&format!("  {size} = ptrtoint ptr {size_ptr} to i64\n"));
+                let pointer = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {pointer} = call ptr @saq_alloc(i64 {size})\n"
+                ));
+                let is_null = self.new_temp();
+                self.out
+                    .push_str(&format!("  {is_null} = icmp eq ptr {pointer}, null\n"));
+                let failed = self.new_label();
+                let ready = self.new_label();
+                self.out.push_str(&format!(
+                    "  br i1 {is_null}, label %{failed}, label %{ready}\n{failed}:\n"
+                ));
+                let message = self.string_literal("Box allocation failed");
+                let symbol = if self.options.panic_abort {
+                    "saq_panic_abort"
+                } else {
+                    "saq_panic"
+                };
+                self.out.push_str(&format!(
+                    "  call void @{symbol}(ptr {message})\n  unreachable\n{ready}:\n"
+                ));
+                self.terminated = false;
+                self.out.push_str(&format!(
+                    "  store {value_ty} {}, ptr {pointer}\n",
+                    value.operand
+                ));
+                Ok(Value {
+                    operand: pointer,
+                    ty: result_ty.clone(),
+                })
+            }
+            "box_get" => {
+                let argument = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing box reference".into()))?;
+                let pointer = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {pointer} = load ptr, ptr {}\n",
+                    argument.operand
+                ));
+                let llvm_ty = self.llvm_ty(result_ty)?;
+                let value = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {value} = load {llvm_ty}, ptr {pointer}\n"
+                ));
+                Ok(Value {
+                    operand: value,
+                    ty: result_ty.clone(),
+                })
+            }
+            "box_take" => {
+                let argument = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing box value".into()))?;
+                let llvm_ty = self.llvm_ty(result_ty)?;
+                let value = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {value} = load {llvm_ty}, ptr {}\n",
+                    argument.operand
+                ));
+                self.out.push_str(&format!(
+                    "  call void @saq_dealloc(ptr {})\n",
+                    argument.operand
+                ));
+                Ok(Value {
+                    operand: value,
+                    ty: result_ty.clone(),
+                })
+            }
+            "box_free" => {
+                let argument = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing box value".into()))?;
+                self.out.push_str(&format!(
+                    "  call void @saq_dealloc(ptr {})\n",
+                    argument.operand
+                ));
+                Ok(Value::unit())
+            }
             "vec_new" => {
                 let Ty::Generic(type_name, type_args) = result_ty else {
                     return Err(CodegenError::Unsupported(
@@ -9871,6 +9965,9 @@ entry:
             Ty::Struct(name) => format!("%struct.{}", sanitize(name)),
             Ty::Enum(name) => format!("%enum.{}", sanitize(name)),
             Ty::Generic(name, args) => {
+                if name == "Box" {
+                    return Ok("ptr".to_string());
+                }
                 let key = generic_type_key(name, args);
                 if self.program.structs.contains_key(name) {
                     format!("%struct.{key}")
@@ -10570,7 +10667,9 @@ fn type_size_align(program: &IrProgram, ty: &Ty) -> Result<(usize, usize), Codeg
             (size, align)
         }
         Ty::Generic(name, args) => {
-            if program.structs.contains_key(name) {
+            if name == "Box" {
+                (8, 8)
+            } else if program.structs.contains_key(name) {
                 let (size, align, _) = struct_layout(program, name, args)?;
                 (size, align)
             } else if program.enums.contains_key(name) {
@@ -10603,11 +10702,52 @@ fn type_size_align(program: &IrProgram, ty: &Ty) -> Result<(usize, usize), Codeg
     })
 }
 
+thread_local! {
+    static TYPE_LAYOUT_STACK: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct TypeLayoutGuard {
+    key: String,
+}
+
+impl Drop for TypeLayoutGuard {
+    fn drop(&mut self) {
+        TYPE_LAYOUT_STACK.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            if let Some(position) = stack.iter().rposition(|key| key == &self.key) {
+                stack.truncate(position);
+            }
+        });
+    }
+}
+
+fn enter_type_layout(kind: &str, name: &str, args: &[Ty]) -> Result<TypeLayoutGuard, CodegenError> {
+    let rendered = args.iter().map(Ty::display).collect::<Vec<_>>().join(",");
+    let key = format!("{kind}:{name}<{rendered}>");
+    let entered = TYPE_LAYOUT_STACK.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        if stack.iter().any(|existing| existing == &key) {
+            false
+        } else {
+            stack.push(key.clone());
+            true
+        }
+    });
+    if !entered {
+        return Err(CodegenError::Unsupported(format!(
+            "direct recursive {kind} `{name}`; wrap the field in `Box<{name}>`"
+        )));
+    }
+    Ok(TypeLayoutGuard { key })
+}
+
 fn struct_layout(
     program: &IrProgram,
     name: &str,
     args: &[Ty],
 ) -> Result<(usize, usize, Vec<usize>), CodegenError> {
+    let _guard = enter_type_layout("struct", name, args)?;
     let info = program
         .structs
         .get(name)
@@ -10637,6 +10777,7 @@ fn enum_payload_layout(
     name: &str,
     args: &[Ty],
 ) -> Result<EnumPayloadLayout, CodegenError> {
+    let _guard = enter_type_layout("enum", name, args)?;
     let info = program
         .enums
         .get(name)
@@ -13080,6 +13221,77 @@ fn main() -> i32 {
         "#;
         let (code, stdout) = run(source);
         assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn compiles_boxed_recursive_enums() {
+        let source = r#"
+            module demo;
+            enum List { Cons(i32, Box<List>), Nil }
+            enum Tree {
+                Node { value: i32, left: Box<Tree>, right: Box<Tree> },
+                Leaf,
+            }
+            fn build_list(n: i32) -> List {
+                if n == 0 { return List::Nil; }
+                List::Cons(n, box_new(build_list(n - 1)))
+            }
+            fn length(list: &List) -> i32 {
+                match list {
+                    List::Cons(_, tail) => {
+                        let inner = box_get(&tail);
+                        1 + length(&inner)
+                    },
+                    List::Nil => 0,
+                }
+            }
+            fn sum_list(list: List) -> i32 {
+                match list {
+                    List::Cons(head, tail) => head + sum_list(box_take(tail)),
+                    List::Nil => 0,
+                }
+            }
+            fn leaf() -> Tree { Tree::Leaf }
+            fn node(value: i32, left: Tree, right: Tree) -> Tree {
+                Tree::Node { value: value, left: box_new(left), right: box_new(right) }
+            }
+            fn sum_tree(tree: Tree) -> i32 {
+                match tree {
+                    Tree::Node { value, left, right } => {
+                        value + sum_tree(box_take(left)) + sum_tree(box_take(right))
+                    },
+                    Tree::Leaf => 0,
+                }
+            }
+            fn main() -> i32 {
+                let list = build_list(4);
+                let len = length(&list);
+                let list_sum = sum_list(list);
+                let tree = node(1, node(2, leaf(), leaf()), node(3, leaf(), leaf()));
+                let tree_sum = sum_tree(tree);
+                let live = allocator_live_count();
+                if len == 4 && list_sum == 10 && tree_sum == 6 && live == 0 {
+                    42
+                } else {
+                    1
+                }
+            }
+        "#;
+        let mut options = options();
+        options.allocator.mode = AllocatorMode::Tracking;
+        let (code, stdout) = run_with_options(source, &options);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn rejects_direct_recursive_enums_without_box() {
+        let program = typed("module demo; enum Bad { Cons(Bad), Nil } fn main() -> i32 { 0 }");
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("bad");
+        let error = compile_to_executable(&program, &options(), &output).unwrap_err();
+        let message = format!("{error:?}");
+        assert!(message.contains("direct recursive enum"), "{message}");
+        assert!(message.contains("Box"), "{message}");
     }
 
     #[test]

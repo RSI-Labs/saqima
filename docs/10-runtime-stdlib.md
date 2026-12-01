@@ -84,7 +84,10 @@ EffectContext
 - Custom allocators register through the runtime ABI hook table:
   `saq_allocator_set_hooks(alloc, free, realloc)`. Language allocation
   builtins route through these hooks.
-- `Box`, `Rc`, `Arc`, `Weak`, `Cell`, `Mutex`, `RwLock` are library types.
+- `Box<T>` is a built-in owning pointer with `box_new`, `box_get(&Box<T>)`,
+  `box_take` (load and free), `box_free`; it allocates through the configured
+  language allocator and enables recursive enums. `Rc`, `Arc`, `Weak`, `Cell`,
+  `Mutex`, `RwLock` are library types.
 - Stack allocation, heap allocation, arena allocation and explicit
   deallocation are all available.
 - Cross-module allocation follows the ABI rule: allocate and free through the

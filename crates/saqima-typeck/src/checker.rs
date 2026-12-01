@@ -1878,6 +1878,17 @@ impl TypeChecker {
                     }
                     return Ty::Generic(name, args);
                 }
+                if name == "Box" {
+                    if args.len() != 1 {
+                        self.error(
+                            "SAQ1004",
+                            format!("`Box` expects 1 type argument, found {}", args.len()),
+                            path.span,
+                        );
+                        return Ty::Error;
+                    }
+                    return Ty::Generic(name, args);
+                }
                 if let Some(projection) = self.resolve_projection(&name, &args, generics, path.span)
                 {
                     return projection;
@@ -4189,6 +4200,9 @@ impl TypeChecker {
                 if let Some(expr) = self.check_vec_builtin(&name, args, span, expected) {
                     return expr;
                 }
+                if let Some(expr) = self.check_box_builtin(&name, args, span) {
+                    return expr;
+                }
                 if name == "timer_sleep_ms" && !self.current_is_async() {
                     self.error(
                         "SAQ1033",
@@ -4942,6 +4956,91 @@ impl TypeChecker {
             signature.ret,
             span,
         )
+    }
+
+    fn check_box_builtin(&mut self, name: &str, args: &[Expr], span: Span) -> Option<TypedExpr> {
+        let arity = match name {
+            "box_new" | "box_get" | "box_take" | "box_free" => 1,
+            _ => return None,
+        };
+        if args.len() != arity {
+            self.error(
+                "SAQ1005",
+                format!("`{name}` expects {arity} argument(s), found {}", args.len()),
+                span,
+            );
+            return Some(TypedExpr::error(span));
+        }
+        let value = self.check_expr(&args[0], None);
+        let boxed = |ty: &Ty| -> Option<Ty> {
+            match ty {
+                Ty::Generic(type_name, type_args) if type_name == "Box" && type_args.len() == 1 => {
+                    Some(type_args[0].clone())
+                }
+                _ => None,
+            }
+        };
+        let (arg_ty, result_ty) = match name {
+            "box_new" => (
+                value.ty.clone(),
+                Ty::Generic("Box".to_string(), vec![value.ty.clone()]),
+            ),
+            "box_get" => match &value.ty {
+                Ty::Ref { inner, .. } => match boxed(inner) {
+                    Some(inner_ty) => (value.ty.clone(), inner_ty),
+                    None => {
+                        self.error(
+                            "SAQ1004",
+                            format!(
+                                "`box_get` expects `&Box<T>`, found `{}`",
+                                value.ty.display()
+                            ),
+                            value.span,
+                        );
+                        (value.ty.clone(), Ty::Error)
+                    }
+                },
+                _ => {
+                    self.error(
+                        "SAQ1004",
+                        format!(
+                            "`box_get` expects `&Box<T>`, found `{}`",
+                            value.ty.display()
+                        ),
+                        value.span,
+                    );
+                    (value.ty.clone(), Ty::Error)
+                }
+            },
+            "box_take" | "box_free" => match boxed(&value.ty) {
+                Some(inner_ty) => (
+                    value.ty.clone(),
+                    if name == "box_take" {
+                        inner_ty
+                    } else {
+                        Ty::Unit
+                    },
+                ),
+                None => {
+                    self.error(
+                        "SAQ1004",
+                        format!("`{name}` expects `Box<T>`, found `{}`", value.ty.display()),
+                        value.span,
+                    );
+                    (value.ty.clone(), Ty::Error)
+                }
+            },
+            _ => unreachable!(),
+        };
+        let _ = arg_ty;
+        Some(TypedExpr::new(
+            TypedExprKind::Builtin {
+                name: name.to_string(),
+                args: vec![value],
+            },
+            result_ty,
+            span,
+        ))
     }
 
     fn check_vec_builtin(

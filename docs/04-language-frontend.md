@@ -106,6 +106,11 @@ leak into `.smi`.
   `str`, `byte`, `()`, `!`.
 - Structs, enums, tuples, arrays, slices, references, raw pointers, function
   types, trait objects.
+- `Box<T>` is a built-in owning indirection (an 8-byte pointer). Builtins:
+  `box_new(value) -> Box<T>`, `box_get(&Box<T>) -> T`,
+  `box_take(Box<T>) -> T` (load and free) and `box_free(Box<T>)`. It is the
+  supported way to build recursive enums/structs; automatic `Drop` is not
+  implemented, so non-`box_take` ownership must be freed explicitly.
 - Type inference for local expressions and generic arguments.
 - No implicit numeric coercions except explicitly defined literals.
 
@@ -387,7 +392,7 @@ and FFI trade-offs; this is an open decision.
 ## Not implemented yet
 
 - closures and non-function first-class callables (plain function pointers and
-  indirect calls are implemented); direct recursive enum payloads;
+  indirect calls are implemented); direct recursive payloads without `Box<T>`;
 - explicit lifetime parameters, higher-ranked lifetimes and two-phase borrows;
 - specialization;
 - async cancellation, task spawn and a threaded executor;

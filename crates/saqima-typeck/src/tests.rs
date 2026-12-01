@@ -419,6 +419,65 @@ fn rejects_try_with_a_wrong_error_conversion() {
 }
 
 #[test]
+fn checks_boxed_recursive_enums() {
+    assert_ok(
+        r#"
+        module demo;
+        enum List { Cons(i32, Box<List>), Nil }
+        fn build(n: i32) -> List {
+            if n == 0 { return List::Nil; }
+            List::Cons(n, box_new(build(n - 1)))
+        }
+        fn sum(list: List) -> i32 {
+            match list {
+                List::Cons(head, tail) => head + sum(box_take(tail)),
+                List::Nil => 0,
+            }
+        }
+        fn main() -> i32 {
+            let list = build(4);
+            sum(list)
+        }
+        "#,
+    );
+}
+
+#[test]
+fn rejects_bad_box_usage() {
+    assert_error(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            let boxed: Box = box_new(1);
+            0
+        }
+        "#,
+        "SAQ1004",
+    );
+    assert_error(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            let value = box_get(1);
+            0
+        }
+        "#,
+        "SAQ1004",
+    );
+    assert_error(
+        r#"
+        module demo;
+        fn main() -> i32 {
+            let boxed: Box<i32> = box_new(1);
+            let value: i32 = box_take(&boxed);
+            0
+        }
+        "#,
+        "SAQ1004",
+    );
+}
+
+#[test]
 fn checks_128_bit_enum_payloads() {
     assert_ok(
         r#"

@@ -129,8 +129,9 @@ layout: every field is aligned to its natural alignment and the variant size
 is the maximum payload size. Struct payloads, nested enum payloads, multi-field
 variants and 128-bit fields are stored with typed `store`/`load` at the
 computed byte offsets. The emitted payload field uses an `i8`, `i64` or `i128`
-chunk array to preserve the required alignment. Direct recursive enum payloads
-are still rejected.
+chunk array to preserve the required alignment. Direct (unboxed) recursive
+payloads are rejected at layout time with a diagnostic that suggests
+`Box<T>`; boxed recursion is supported.
 
 ### Code generation and linking
 
@@ -217,7 +218,8 @@ All errors carry the module/path context; the CLI exits non-zero.
 1. Imports are flattened by module path, not by an explicit item list.
 2. `std.*` imports are not type-checked against a stdlib.
 3. Enum payloads use a byte buffer: struct, nested enum, generic and 128-bit
-   payloads are supported; direct recursive payloads are rejected.
+   payloads are supported; direct recursive payloads are rejected (use
+   `Box<T>`).
 4. Generic type arguments must be inferable from annotations, constructor
    arguments or receivers. Trait bounds are checked and propagate through
    generic signatures. Associated types, GAT projection and
