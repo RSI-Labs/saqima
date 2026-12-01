@@ -4716,11 +4716,9 @@ impl TypeChecker {
                 })
                 .collect();
             return TypedExpr::new(
-                TypedExprKind::Call {
-                    module: self.module_name.clone(),
-                    function: "<indirect>".to_string(),
+                TypedExprKind::IndirectCall {
+                    callee: Box::new(callee),
                     args,
-                    type_args: Vec::new(),
                 },
                 *ret,
                 span,
@@ -7464,6 +7462,12 @@ impl DependencyKeys {
                     self.add_expr(arg, checker);
                 }
             }
+            TypedExprKind::IndirectCall { callee, args } => {
+                self.add_expr(callee, checker);
+                for arg in args {
+                    self.add_expr(arg, checker);
+                }
+            }
             TypedExprKind::DynamicCall {
                 trait_name,
                 receiver,
@@ -7875,6 +7879,12 @@ fn collect_typed_expr_locals(expr: &TypedExpr, out: &mut BTreeSet<LocalId>) {
                 collect_typed_expr_locals(arg, out);
             }
         }
+        TypedExprKind::IndirectCall { callee, args } => {
+            collect_typed_expr_locals(callee, out);
+            for arg in args {
+                collect_typed_expr_locals(arg, out);
+            }
+        }
         TypedExprKind::DynamicCall { receiver, args, .. } => {
             collect_typed_expr_locals(receiver, out);
             for arg in args {
@@ -8045,6 +8055,12 @@ fn remap_typed_expr(expr: &mut TypedExpr, mapping: &BTreeMap<LocalId, LocalId>) 
                 remap_typed_expr(arg, mapping);
             }
         }
+        TypedExprKind::IndirectCall { callee, args } => {
+            remap_typed_expr(callee, mapping);
+            for arg in args {
+                remap_typed_expr(arg, mapping);
+            }
+        }
         TypedExprKind::DynamicCall { receiver, args, .. } => {
             remap_typed_expr(receiver, mapping);
             for arg in args {
@@ -8173,6 +8189,9 @@ fn typed_expr_has_return(expr: &TypedExpr) -> bool {
         TypedExprKind::Call { args, .. }
         | TypedExprKind::Builtin { args, .. }
         | TypedExprKind::EffectCall { args, .. } => args.iter().any(typed_expr_has_return),
+        TypedExprKind::IndirectCall { callee, args } => {
+            typed_expr_has_return(callee) || args.iter().any(typed_expr_has_return)
+        }
         TypedExprKind::DynamicCall { receiver, args, .. } => {
             typed_expr_has_return(receiver) || args.iter().any(typed_expr_has_return)
         }

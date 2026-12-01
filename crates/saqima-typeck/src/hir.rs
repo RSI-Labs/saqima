@@ -521,6 +521,10 @@ pub enum TypedExprKind {
         args: Vec<TypedExpr>,
         type_args: Vec<Ty>,
     },
+    IndirectCall {
+        callee: Box<TypedExpr>,
+        args: Vec<TypedExpr>,
+    },
     DynamicCall {
         trait_name: String,
         method: String,
@@ -744,6 +748,12 @@ fn shift_expr(expr: &mut TypedExpr, delta: isize) {
         TypedExprKind::Call { args, .. }
         | TypedExprKind::Builtin { args, .. }
         | TypedExprKind::EffectCall { args, .. } => {
+            for arg in args {
+                shift_expr(arg, delta);
+            }
+        }
+        TypedExprKind::IndirectCall { callee, args } => {
+            shift_expr(callee, delta);
             for arg in args {
                 shift_expr(arg, delta);
             }

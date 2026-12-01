@@ -323,6 +323,12 @@ fn visit_expr(
                 visit_expr(arg, offset, program, best);
             }
         }
+        TypedExprKind::IndirectCall { callee, args } => {
+            visit_expr(callee, offset, program, best);
+            for arg in args {
+                visit_expr(arg, offset, program, best);
+            }
+        }
         TypedExprKind::DynamicCall { receiver, args, .. } => {
             visit_expr(receiver, offset, program, best);
             for arg in args {

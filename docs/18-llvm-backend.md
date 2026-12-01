@@ -112,6 +112,22 @@ directly into the CAS; the worker publishes the object after hashing.
 6. Lower panics/traps according to the panic strategy.
 7. Attach debug locations.
 
+### Function values and indirect calls
+
+Plain function pointers are supported end to end:
+
+- `fn(T) -> U` lowers to LLVM `ptr`;
+- a function name in value position (`Expr::Path` resolving to a function)
+  becomes an LLVM function constant (`@symbol`);
+- calls whose callee is not a named function are typed as `IndirectCall` in HIR
+  and IR, evaluated to a `ptr` value and lowered as
+  `call <ret> <callee>(<args>)`;
+- fields and struct payloads may hold function pointers (including generic
+  structs such as `collections::Pipeline<T>`).
+
+Generic or async function values are rejected: they need monomorphization or a
+state-machine wrapper. Closures are not implemented.
+
 ### Example
 
 Source:

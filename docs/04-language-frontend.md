@@ -382,8 +382,9 @@ and FFI trade-offs; this is an open decision.
 
 ## Not implemented yet
 
-- nested enum payloads, associated types, multi-trait `dyn A + B` and trait
-  upcasting;
+- closures and non-function first-class callables (plain function pointers and
+  indirect calls are implemented); direct recursive enum payloads and 128-bit
+  enum payloads;
 - explicit lifetime parameters, higher-ranked lifetimes and two-phase borrows;
 - specialization;
 - async cancellation, task spawn and a threaded executor;

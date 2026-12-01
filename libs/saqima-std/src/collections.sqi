@@ -252,6 +252,154 @@ impl<T> Vec<T> {
     }
 }
 
+/// One stage in a lazy map/filter pipeline.
+pub enum Stage<T> {
+    Empty,
+    Map(fn(&T) -> T),
+    Filter(fn(&T) -> bool),
+}
+
+/// A lazy map/filter pipeline over a `VecIter<T>` cursor.
+///
+/// Pipelines hold at most four stages inline and never allocate. `map`
+/// preserves the element type; use a new vector to change types.
+pub struct Pipeline<T> {
+    cursor: VecIter<T>,
+    stage0: Stage<T>,
+    stage1: Stage<T>,
+    stage2: Stage<T>,
+    stage3: Stage<T>,
+    count: i32,
+}
+
+fn pipeline_start<T>(cursor: VecIter<T>) -> Pipeline<T> {
+    let stage0: Stage<T> = Stage::Empty;
+    let stage1: Stage<T> = Stage::Empty;
+    let stage2: Stage<T> = Stage::Empty;
+    let stage3: Stage<T> = Stage::Empty;
+    Pipeline {
+        cursor: cursor,
+        stage0: stage0,
+        stage1: stage1,
+        stage2: stage2,
+        stage3: stage3,
+        count: 0,
+    }
+}
+
+impl<T> Pipeline<T> {
+    fn push_stage(self, stage: Stage<T>) -> Pipeline<T> {
+        var pipeline = self;
+        if pipeline.count == 0 {
+            pipeline.stage0 = stage;
+            pipeline.count = 1;
+        } else if pipeline.count == 1 {
+            pipeline.stage1 = stage;
+            pipeline.count = 2;
+        } else if pipeline.count == 2 {
+            pipeline.stage2 = stage;
+            pipeline.count = 3;
+        } else if pipeline.count == 3 {
+            pipeline.stage3 = stage;
+            pipeline.count = 4;
+        }
+        pipeline
+    }
+
+    /// Append a same-type mapping stage.
+    pub fn map(self, f: fn(&T) -> T) -> Pipeline<T> {
+        self.push_stage(Stage::Map(f))
+    }
+
+    /// Append a predicate stage.
+    pub fn filter(self, f: fn(&T) -> bool) -> Pipeline<T> {
+        self.push_stage(Stage::Filter(f))
+    }
+}
+
+impl<T> VecIter<T> {
+    /// Lazily transform each element.
+    pub fn map(self, f: fn(&T) -> T) -> Pipeline<T> {
+        pipeline_start(self).map(f)
+    }
+
+    /// Lazily keep elements accepted by `f`.
+    pub fn filter(self, f: fn(&T) -> bool) -> Pipeline<T> {
+        pipeline_start(self).filter(f)
+    }
+}
+
+impl<T> Iterator for Pipeline<T> {
+    type Item = T;
+
+    pub fn next(&mut self) -> Option<T> {
+        var running = true;
+        while running {
+            match self.cursor.next() {
+                Option::Some(value) => {
+                    var current: T = value;
+                    var keep = true;
+                    if self.count > 0 {
+                        match self.stage0 {
+                            Stage::Map(f) => {
+                                let mapped: T = f(&current);
+                                current = mapped;
+                            },
+                            Stage::Filter(p) => {
+                                if !p(&current) { keep = false; }
+                            },
+                            Stage::Empty => {},
+                        }
+                    }
+                    if self.count > 1 && keep {
+                        match self.stage1 {
+                            Stage::Map(f) => {
+                                let mapped: T = f(&current);
+                                current = mapped;
+                            },
+                            Stage::Filter(p) => {
+                                if !p(&current) { keep = false; }
+                            },
+                            Stage::Empty => {},
+                        }
+                    }
+                    if self.count > 2 && keep {
+                        match self.stage2 {
+                            Stage::Map(f) => {
+                                let mapped: T = f(&current);
+                                current = mapped;
+                            },
+                            Stage::Filter(p) => {
+                                if !p(&current) { keep = false; }
+                            },
+                            Stage::Empty => {},
+                        }
+                    }
+                    if self.count > 3 && keep {
+                        match self.stage3 {
+                            Stage::Map(f) => {
+                                let mapped: T = f(&current);
+                                current = mapped;
+                            },
+                            Stage::Filter(p) => {
+                                if !p(&current) { keep = false; }
+                            },
+                            Stage::Empty => {},
+                        }
+                    }
+                    if keep {
+                        return Option::Some(current);
+                    }
+                },
+                Option::None => {
+                    running = false;
+                },
+            }
+        }
+        Option::None
+    }
+}
+
 impl<T> Iterator for VecIter<T> {
     type Item = T;
 
@@ -340,9 +488,11 @@ impl<T> Queue<T> {
 
     pub fn iter(&self) -> QueueIter<T> {
         QueueIter {
-            ptr: self.items.ptr,
-            index: self.head,
-            len: vec_len(self.items.ptr) as i32,
+            inner: VecIter {
+                ptr: self.items.ptr,
+                index: self.head,
+                len: vec_len(self.items.ptr) as i32,
+            },
         }
     }
 
@@ -366,20 +516,25 @@ impl<T> Iterator for Queue<T> {
 
 /// A non-owning index iterator over the live range of a `Queue<T>`.
 pub struct QueueIter<T> {
-    ptr: u64,
-    index: i32,
-    len: i32,
+    inner: VecIter<T>,
+}
+
+impl<T> QueueIter<T> {
+    /// Lazily transform each element.
+    pub fn map(self, f: fn(&T) -> T) -> Pipeline<T> {
+        pipeline_start(self.inner).map(f)
+    }
+
+    /// Lazily keep elements accepted by `f`.
+    pub fn filter(self, f: fn(&T) -> bool) -> Pipeline<T> {
+        pipeline_start(self.inner).filter(f)
+    }
 }
 
 impl<T> Iterator for QueueIter<T> {
     type Item = T;
 
     pub fn next(&mut self) -> Option<Self::Item> {
-        if self.index >= self.len {
-            return Option::None;
-        }
-        let value: T = vec_get(self.ptr, self.index);
-        self.index = self.index + 1;
-        Option::Some(value)
+        self.inner.next()
     }
 }

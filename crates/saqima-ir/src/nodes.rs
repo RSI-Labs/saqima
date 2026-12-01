@@ -123,6 +123,10 @@ pub enum IrExprKind {
         args: Vec<IrExpr>,
         type_args: Vec<Ty>,
     },
+    IndirectCall {
+        callee: Box<IrExpr>,
+        args: Vec<IrExpr>,
+    },
     DynamicCall {
         trait_name: String,
         method: String,
@@ -409,6 +413,10 @@ impl From<&TypedExprKind> for IrExprKind {
                 function: function.clone(),
                 args: args.iter().map(IrExpr::from).collect(),
                 type_args: type_args.clone(),
+            },
+            TypedExprKind::IndirectCall { callee, args } => IrExprKind::IndirectCall {
+                callee: Box::new(IrExpr::from(callee.as_ref())),
+                args: args.iter().map(IrExpr::from).collect(),
             },
             TypedExprKind::DynamicCall {
                 trait_name,

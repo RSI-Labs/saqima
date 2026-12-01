@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 770
+total tests: 775
 ```
 
 Coverage includes:
@@ -6192,5 +6192,78 @@ test result: ok. 7 passed   # includes builds_and_runs_std_queue_compaction_modu
 
 Limitations: compaction is O(live) and only fires at the half-consumed
 threshold; the backing allocation itself is not shrunk (capacity remains the
-high-water mark) and `Vec<T>` still has no element `Drop` glue.
+high-water mark) and `Vec<T>` still has no element `Drop` glue.\n\n## 4by. Function pointers, indirect calls and map/filter pipelines
+
+First-class function pointers were missing (`first-class function values` codegen
+error); `map`/`filter` needed them. This round adds both.
+
+Compiler:
+
+- `TypedExprKind::IndirectCall` / `IrExprKind::IndirectCall { callee, args }`
+  represent calls through a value; the type checker creates them when the
+  callee has type `fn(...) -> ...`.
+- `IrExprKind::Function(name)` lowers to the LLVM function constant
+  `@symbol` (module resolved through the resolved-function/external tables).
+  Generic and async function values are rejected.
+- indirect calls evaluate the callee to `ptr` and emit
+  `call <ret> <callee>(<args>)`.
+- name resolution, dependency collection, borrow checking, drop/local traversal,
+  LSP hover and IR printing recurse into the callee and arguments.
+
+`std.collections`:
+
+```text
+VecIter<T>::map(fn(&T) -> T)    -> Pipeline<T>
+VecIter<T>::filter(fn(&T)->bool) -> Pipeline<T>
+QueueIter<T>::map/filter        -> Pipeline<T>
+Pipeline<T>::map/filter         -> Pipeline<T>
+```
+
+`Pipeline<T>` stores a cursor plus four inline `Stage<T>` slots
+(`Empty`/`Map`/`Filter`); no heap allocation and no `Drop` needed. Stages run in
+order; a failed filter skips the remaining stages and pulls the next element.
+`map` preserves the element type and takes `&T`; closures are still absent.
+
+Rust mirrors the behavior with native `Iterator::map`/`filter` over
+`collections::Vec<T>::iter()` and `Queue<T>::iter()`.
+
+### Evidence
+
+```text
+$ saq build /tmp/adapters --optimization debug --allocator tracking ...
+build=0
+$ /tmp/adapters/app
+run=42
+```
+
+The compiled test checks map sum 30, filter sum 6, filter→map sum 18, a
+four-stage filter→map→filter→map sum 14, direct `next()` values 2/4, queue map
+sum 20, queue filter sum 6, and `allocator_live_count() == 0` after freeing the
+containers (pipelines allocate nothing).
+
+```text
+$ cargo test -p saqima-std --quiet
+running 18 tests
+..................
+test result: ok. 18 passed
+
+$ cargo test -p saqima-driver --test std_modules --quiet
+running 8 tests
+........
+test result: ok. 8 passed
+
+$ cargo test -p saqima-typeck --quiet
+running 159 tests
+...
+test result: ok. 159 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet
+running 132 tests
+...
+test result: ok. 132 passed
+```
+
+Limitations: closures and generic/async function values are not supported;
+pipelines hold at most four stages (extra stages are ignored) and map preserves
+the element type; iterator handles still do not carry borrow lifetimes.
 

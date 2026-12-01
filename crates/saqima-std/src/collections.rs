@@ -416,6 +416,46 @@ mod queue_tests {
     }
 
     #[test]
+    fn iterators_map_and_filter_like_the_compiled_pipeline() {
+        let mut values: Vec<i32> = Vec::new();
+        for value in 1..=5 {
+            values.push(value);
+        }
+        let mapped: i32 = values.iter().map(|value| value * 2).sum();
+        assert_eq!(mapped, 30);
+        let filtered: i32 = values.iter().filter(|value| **value % 2 == 0).sum();
+        assert_eq!(filtered, 6);
+        let chained: i32 = values
+            .iter()
+            .filter(|value| **value % 2 == 1)
+            .map(|value| value * 2)
+            .sum();
+        assert_eq!(chained, 18);
+        let four_stage: i32 = values
+            .iter()
+            .filter(|value| **value % 2 == 0)
+            .map(|value| value * 2)
+            .filter(|value| *value < 10)
+            .map(|value| value + 1)
+            .sum();
+        assert_eq!(four_stage, 14);
+        let direct: std::vec::Vec<i32> = values.iter().map(|value| value * 2).take(2).collect();
+        assert_eq!(direct, std::vec![2, 4]);
+    }
+
+    #[test]
+    fn queue_iterators_map_and_filter() {
+        let mut queue = Queue::of(1);
+        queue.push(2);
+        queue.push(3);
+        queue.push(4);
+        let mapped: i32 = queue.iter().map(|value| value * 2).sum();
+        assert_eq!(mapped, 20);
+        let filtered: i32 = queue.iter().filter(|value| **value % 2 == 0).sum();
+        assert_eq!(filtered, 6);
+    }
+
+    #[test]
     fn queue_compacts_the_consumed_front() {
         let mut queue = Queue::of(0);
         for value in 1..64 {

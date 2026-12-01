@@ -487,6 +487,11 @@ fn expr_text(expr: &TypedExpr) -> String {
                 args.iter().map(expr_text).collect::<Vec<_>>().join(", ")
             )
         }
+        TypedExprKind::IndirectCall { callee, args } => format!(
+            "({})({})",
+            expr_text(callee),
+            args.iter().map(expr_text).collect::<Vec<_>>().join(", ")
+        ),
         TypedExprKind::DynamicCall {
             trait_name,
             method,

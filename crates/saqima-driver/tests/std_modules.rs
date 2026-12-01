@@ -414,6 +414,101 @@ fn builds_and_runs_std_queue_compaction_module() {
 }
 
 #[test]
+fn builds_and_runs_std_map_filter_adapters() {
+    let dir = tempfile::tempdir().unwrap();
+    for file in ["collections.sqi", "core.sqi"] {
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-std/src")
+            .join(file);
+        std::fs::copy(library, dir.path().join(file)).unwrap();
+    }
+    std::fs::write(
+        dir.path().join("main.sqi"),
+        r#"
+        module app.main;
+        import core;
+        import collections;
+
+        fn double(value: &i32) -> i32 { *value * 2 }
+        fn increment(value: &i32) -> i32 { *value + 1 }
+        fn is_even(value: &i32) -> bool { *value % 2 == 0 }
+        fn is_odd(value: &i32) -> bool { *value % 2 == 1 }
+        fn is_small(value: &i32) -> bool { *value < 10 }
+
+        fn main() -> i32 {
+            let mut values: Vec<i32> = vec_new();
+            let _ = values.push(1);
+            let _ = values.push(2);
+            let _ = values.push(3);
+            let _ = values.push(4);
+            let _ = values.push(5);
+
+            var mapped_sum = 0;
+            for value in values.iter().map(double) {
+                mapped_sum = mapped_sum + value;
+            }
+
+            var filtered_sum = 0;
+            for value in values.iter().filter(is_even) {
+                filtered_sum = filtered_sum + value;
+            }
+
+            var chained = 0;
+            for value in values.iter().filter(is_odd).map(double) {
+                chained = chained + value;
+            }
+
+            var four_stage = 0;
+            for value in values.iter().filter(is_even).map(double).filter(is_small).map(increment) {
+                four_stage = four_stage + value;
+            }
+
+            let direct = values.iter().map(double);
+            let first = direct.next();
+            let second = direct.next();
+            let direct_ok = first.unwrap_or(-1) == 2 && second.unwrap_or(-1) == 4;
+
+            values.free();
+
+            let mut queue = queue_of(1);
+            let _ = queue.push(2);
+            let _ = queue.push(3);
+            let _ = queue.push(4);
+            var queue_mapped = 0;
+            for value in queue.iter().map(double) {
+                queue_mapped = queue_mapped + value;
+            }
+            var queue_filtered = 0;
+            for value in queue.iter().filter(is_even) {
+                queue_filtered = queue_filtered + value;
+            }
+            queue.free();
+
+            let live = allocator_live_count();
+            if mapped_sum == 30 && filtered_sum == 6 && chained == 18
+                && four_stage == 14 && direct_ok
+                && queue_mapped == 20 && queue_filtered == 6 && live == 0
+            {
+                42
+            } else {
+                1
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let project = Project::load(dir.path()).unwrap();
+    let output = dir.path().join("app");
+    let mut options = options();
+    options.allocator.mode = AllocatorMode::Tracking;
+    let checked = project.build(&output, &options).unwrap();
+    assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+    let result = Command::new(&output).output().unwrap();
+    assert_eq!(result.status.code(), Some(42));
+    assert!(result.stderr.is_empty(), "{:?}", result.stderr);
+}
+
+#[test]
 fn builds_and_runs_std_io_module() {
     let dir = tempfile::tempdir().unwrap();
     let library =

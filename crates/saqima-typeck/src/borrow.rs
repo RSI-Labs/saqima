@@ -356,6 +356,12 @@ impl<'a> Builder<'a> {
                     self.emit_value(arg);
                 }
             }
+            TypedExprKind::IndirectCall { callee, args } => {
+                self.emit_value(callee);
+                for arg in args {
+                    self.emit_value(arg);
+                }
+            }
             TypedExprKind::DynamicCall { receiver, args, .. } => {
                 self.emit_value(receiver);
                 for arg in args {

@@ -366,6 +366,15 @@ inside the loop being exited.
   backing length bounded. `Vec<T>` exposes `truncate(len)` for the same
   operation. The Rust surface provides `Queue<T>` with the same
   head/compaction algorithm plus `Iterator` and borrowed `IntoIterator`.
+- `VecIter<T>`/`QueueIter<T>` expose lazy `map`/`filter` adapters returning a
+  `Pipeline<T>`. A pipeline stores up to four stages inline (no heap), applies
+  them per element in order, and implements `Iterator`, so
+  `for value in values.iter().filter(p).map(f)` works. `map` takes
+  `fn(&T) -> T` and preserves the element type; `filter` takes
+  `fn(&T) -> bool`. Function pointers are first-class values (functions can be
+  stored in structs/fields and called indirectly), but closures are not
+  implemented. The Rust surface uses the native `Iterator::map`/`filter`
+  adapters, tested with the same element sequences.
 - `math`: `crates/saqima-std/src/math.rs` and
   `libs/saqima-std/src/math.sqi` provide `gcd`, `lcm`, `is_prime`, `clamp`
   and `abs`.

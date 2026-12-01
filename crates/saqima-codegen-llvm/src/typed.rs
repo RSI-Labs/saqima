@@ -4565,9 +4565,31 @@ entry:
                 }
                 Ok(Value { operand: temp, ty })
             }
-            IrExprKind::Function(_) => Err(CodegenError::Unsupported(
-                "first-class function values".into(),
-            )),
+            IrExprKind::Function(name) => {
+                let (module, ty) = if let Some(definition) = self.resolved.get(name) {
+                    if !definition.generic_params.is_empty() {
+                        return Err(CodegenError::Unsupported(
+                            "generic function values are not supported".into(),
+                        ));
+                    }
+                    (definition.module.clone(), expr.ty.clone())
+                } else if let Some(signature) = self.program.externals.get(name) {
+                    if signature.is_async || !signature.generic_params.is_empty() {
+                        return Err(CodegenError::Unsupported(
+                            "async or generic function values are not supported".into(),
+                        ));
+                    }
+                    (signature.module.clone(), expr.ty.clone())
+                } else {
+                    return Err(CodegenError::Unsupported(format!(
+                        "unknown function value `{name}`"
+                    )));
+                };
+                Ok(Value {
+                    operand: format!("@{}", symbol(&module, name)),
+                    ty,
+                })
+            }
             IrExprKind::Call {
                 module,
                 function,
@@ -4605,6 +4627,36 @@ entry:
                     self.out
                         .push_str(&format!("  {temp} = call {ret_ty} @{symbol}({operands})\n"));
                     let _ = ret;
+                    Ok(Value {
+                        operand: temp,
+                        ty: expr.ty.clone(),
+                    })
+                }
+            }
+            IrExprKind::IndirectCall { callee, args } => {
+                let callee_value = self.gen_expr(callee)?;
+                let values = args
+                    .iter()
+                    .map(|arg| self.gen_expr(arg))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let operands = values
+                    .iter()
+                    .map(|value| self.typed_operand(value))
+                    .collect::<Result<Vec<_>, _>>()?
+                    .join(", ");
+                let ret_ty = self.llvm_ty(&expr.ty)?;
+                if expr.ty == Ty::Unit {
+                    self.out.push_str(&format!(
+                        "  call void {}({operands})\n",
+                        callee_value.operand
+                    ));
+                    Ok(Value::unit())
+                } else {
+                    let temp = self.new_temp();
+                    self.out.push_str(&format!(
+                        "  {temp} = call {ret_ty} {}({operands})\n",
+                        callee_value.operand
+                    ));
                     Ok(Value {
                         operand: temp,
                         ty: expr.ty.clone(),
@@ -10214,6 +10266,12 @@ fn rewrite_block(block: &mut IrBlock, resolver: &mut FunctionResolver) -> Result
 
 fn rewrite_expr(expr: &mut IrExpr, resolver: &mut FunctionResolver) -> Result<(), CodegenError> {
     match &mut expr.kind {
+        IrExprKind::IndirectCall { callee, args } => {
+            rewrite_expr(callee, resolver)?;
+            for arg in args {
+                rewrite_expr(arg, resolver)?;
+            }
+        }
         IrExprKind::Call {
             module,
             function,
@@ -13000,6 +13058,25 @@ fn main() -> i32 {
                     Outer::Wrap(value) => inner_value(value),
                     Outer::Empty => 1,
                 }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn compiles_function_pointers_and_indirect_calls() {
+        let source = r#"
+            module demo;
+            fn double(value: i32) -> i32 { value * 2 }
+            fn add_one(value: i32) -> i32 { value + 1 }
+            struct Mapper { f: fn(i32) -> i32 }
+            fn apply(f: fn(i32) -> i32, value: i32) -> i32 { f(value) }
+            fn main() -> i32 {
+                let mapper = Mapper { f: double };
+                let a = (mapper.f)(21);
+                let b = apply(add_one, 41);
+                if a == 42 && b == 42 { 42 } else { 1 }
             }
         "#;
         let (code, stdout) = run(source);

@@ -419,6 +419,25 @@ fn rejects_try_with_a_wrong_error_conversion() {
 }
 
 #[test]
+fn checks_function_pointer_values_and_indirect_calls() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        fn double(value: i32) -> i32 { value * 2 }
+        struct Mapper { f: fn(i32) -> i32 }
+        fn apply(f: fn(i32) -> i32, value: i32) -> i32 { f(value) }
+        fn main() -> i32 {
+            let mapper = Mapper { f: double };
+            let a = (mapper.f)(21);
+            let b = apply(double, 21);
+            if a == 42 && b == 42 { 42 } else { 1 }
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}
+
+#[test]
 fn checks_generic_function_inference() {
     let program = assert_ok(
         r#"
