@@ -593,6 +593,46 @@ provides `PluginHost`, `load_plugin` and `LoadedPlugin`. Tests build real C
 shared libraries, load them, call exports, and cover wrong ABI versions,
 missing capabilities, missing exports and failing init hooks.
 
+### Compiler-generated plugin packaging
+
+A Saqima module can become a plugin by annotating one C-exported init function:
+
+```sqi
+#[plugin(
+    name = "demo.plugin",
+    version = "1.2.3",
+    capabilities = "network,effects",
+    shutdown = "plugin_shutdown"
+)]
+#[ffi(C)]
+pub extern "C" fn plugin_init() -> i32 { 0 }
+
+#[ffi(C)]
+pub extern "C" fn plugin_shutdown() { }
+
+#[ffi(C)]
+pub extern "C" fn add(a: i32, b: i32) -> i32 { a + b }
+```
+
+The checker requires `#[ffi(C)]`, `pub`, a body, no parameters, `i32` return
+and no async/generic/effects. `name` and `version` are required; capabilities
+are normalized/validated; `shutdown` must name a `pub extern "C" fn name()`
+export in the same module. Only one plugin init is allowed per module.
+
+Codegen emits:
+
+- `@saq_plugin_descriptor` with the ABI magic, version, name/version strings,
+  capability array, export table and init/shutdown pointers;
+- `@saq_plugin_capabilities` and `@saq_plugin_exports` constant arrays;
+- an init wrapper with the stable `int (*)(const SaqPluginHostV1 *)` signature
+  that calls the Saqima C export;
+- all other `#[ffi(C)]` exports in the plugin export table.
+
+The main wrapper is omitted for plugin modules, so the resulting LLVM module
+can be linked as a shared library and loaded through `saqima-runtime::plugin`.
+The end-to-end codegen test builds such a `.dylib`/`.so` and loads it with the
+stable loader.
+
 ## Compatibility and versioning
 
 Independent versions:

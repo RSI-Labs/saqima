@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 917
+total tests: 920
 ```
 
 Coverage includes:
@@ -87,6 +87,8 @@ Coverage includes:
   named C exports, init/shutdown hooks and runtime load/validation;
 - associated-type/GAT metadata in `.smi` (impl bindings, projections, `dyn`
   bindings) and Windows x64/ARM64 target platform conformance;
+- compiler-generated `#[plugin]` descriptors, capability metadata and shared
+  libraries loadable through the stable runtime loader;
 - LSP hover types and signature help from checked typed HIR;
 - stable LSP semantic tokens for the full document;
 - bounded GAT trait objects with `Output<i32> = i32` bindings and supertrait
@@ -9713,3 +9715,93 @@ Limitations: the interface type parser remains narrower than the frontend for
 arbitrary source type syntax; Windows conformance covers target metadata,
 admission and LLVM IR emission, not Windows SEH/linking/execution. Actual
 Windows host/toolchain runs remain platform-layer work.
+
+## 4dh. Compiler-generated plugin packaging
+
+A Saqima module now becomes a stable plugin through `#[plugin]` on one
+C-exported init function:
+
+```sqi
+#[plugin(
+    name = "demo.plugin",
+    version = "1.2.3",
+    capabilities = "network",
+    shutdown = "plugin_shutdown"
+)]
+#[ffi(C)]
+pub extern "C" fn plugin_init() -> i32 { 0 }
+
+#[ffi(C)]
+pub extern "C" fn plugin_shutdown() { }
+
+#[ffi(C)]
+pub extern "C" fn add(a: i32, b: i32) -> i32 { a + b }
+```
+
+Checker rules (`SAQ1029`):
+
+- `#[plugin]` requires a `#[ffi(C)] pub extern "C"` function with a body;
+- the init function takes no parameters, returns `i32` and is not async,
+  generic or effectful;
+- `name` and `version` are required, length/control-character checked;
+- capabilities are normalized, validated and duplicate-checked;
+- `shutdown` names a `pub extern "C" fn name()` export in the same module;
+- only one plugin init is allowed per module.
+
+Codegen emits:
+
+```text
+define i32 @__saq_plugin_init_wrapper(ptr %host)
+@saq_plugin_capabilities = private unnamed_addr constant [N x ptr] [...]
+@saq_plugin_exports = private unnamed_addr constant [M x { ptr, ptr, i32, i32 }] [...]
+@saq_plugin_descriptor = global { ... } { magic, 1, name, version,
+  capabilities, exports, init wrapper, shutdown }
+```
+
+The export table contains the other C exports and excludes the init/shutdown
+functions. Plugin modules omit the executable `main` wrapper, so the LLVM
+module can be linked as a `.dylib`/`.so`.
+
+### Evidence
+
+Positive/negative checker tests:
+
+```text
+$ cargo test -p saqima-typeck --quiet plugin
+running 2 tests
+..
+test result: ok. 2 passed; 0 failed
+```
+
+End-to-end codegen test:
+
+```text
+$ cargo test -p saqima-codegen-llvm --quiet builds_and_loads_a_saqima_plugin
+running 1 test
+.
+test result: ok. 1 passed
+```
+
+The test:
+
+1. typechecks the `#[plugin]` source;
+2. emits LLVM IR and checks `@saq_plugin_descriptor` / export table;
+3. compiles the IR with `clang -shared -fPIC`;
+4. loads the resulting library with `saqima_runtime::plugin::load_plugin`;
+5. asserts descriptor name/version/capability, export table contains only
+   `add`, and calls `add(40, 2) == 42`;
+6. calls plugin shutdown.
+
+Isolated verification:
+
+```text
+$ ./scripts/check.sh
+check_exit=0
+total_tests=920
+```
+
+Limitations: packaging emits a shared library from the LLVM plugin surface but
+does not add a dedicated `saq plugin build` CLI verb; users can use the codegen
+API or link the emitted IR themselves. Windows plugin execution still depends
+on the Windows SEH/linking work, and plugin export signatures remain untyped C
+symbols.

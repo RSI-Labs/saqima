@@ -842,7 +842,10 @@ impl<'a> Emitter<'a> {
             self.out.push_str(&function);
         }
         self.emit_ffi_exports(&functions)?;
-        self.emit_main_wrapper()?;
+        self.emit_plugin_descriptor(&functions)?;
+        if !functions.iter().any(|function| function.plugin.is_some()) {
+            self.emit_main_wrapper()?;
+        }
         self.emit_globals();
         self.emit_debug_tail();
 
@@ -919,6 +922,111 @@ impl<'a> Emitter<'a> {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn emit_plugin_descriptor(&mut self, functions: &[IrFunction]) -> Result<(), CodegenError> {
+        let plugin_functions: Vec<&IrFunction> = functions
+            .iter()
+            .filter(|function| function.plugin.is_some())
+            .collect();
+        if plugin_functions.is_empty() {
+            return Ok(());
+        }
+        if plugin_functions.len() > 1 {
+            return Err(CodegenError::Unsupported(
+                "only one plugin init function can be emitted per module".into(),
+            ));
+        }
+        let init = plugin_functions[0];
+        let spec = init
+            .plugin
+            .as_ref()
+            .ok_or_else(|| CodegenError::Unsupported("missing plugin metadata".into()))?;
+        if !init.is_ffi_export {
+            return Err(CodegenError::Unsupported(format!(
+                "plugin init `{}` is not a C export",
+                init.name
+            )));
+        }
+
+        let name_literal = self.string_literal(&spec.name);
+        let version_literal = self.string_literal(&spec.version);
+        let capability_literals = spec
+            .capabilities
+            .iter()
+            .map(|capability| self.string_literal(capability))
+            .collect::<Vec<_>>();
+        let capability_pointer = if capability_literals.is_empty() {
+            "ptr null".to_string()
+        } else {
+            self.out.push_str(&format!(
+                "@saq_plugin_capabilities = private unnamed_addr constant [{} x ptr] [{}]\n",
+                capability_literals.len(),
+                capability_literals
+                    .iter()
+                    .map(|literal| format!("ptr {literal}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            "ptr @saq_plugin_capabilities".to_string()
+        };
+
+        let exports = functions
+            .iter()
+            .filter(|function| {
+                function.is_ffi_export
+                    && function.name != init.name
+                    && spec.shutdown.as_deref() != Some(function.name.as_str())
+            })
+            .collect::<Vec<_>>();
+        let export_pointer = if exports.is_empty() {
+            "ptr null".to_string()
+        } else {
+            let entries = exports
+                .iter()
+                .map(|function| {
+                    let name = self.string_literal(&function.name);
+                    let symbol = self.string_literal(&function.name);
+                    format!(
+                        "{{ ptr, ptr, i32, i32 }} {{ ptr {name}, ptr {symbol}, i32 {}, i32 0 }}",
+                        saqima_abi::plugin::PLUGIN_ABI_VERSION
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.out.push_str(&format!(
+                "@saq_plugin_exports = private unnamed_addr constant [{} x {{ ptr, ptr, i32, i32 }}] [{}]\n",
+                exports.len(),
+                entries
+            ));
+            "ptr @saq_plugin_exports".to_string()
+        };
+
+        let init_wrapper = "__saq_plugin_init_wrapper";
+        self.out.push_str(&format!(
+            "define i32 @{init_wrapper}(ptr %host) {{\nentry:\n  %result = call i32 @{}()\n  ret i32 %result\n}}\n\n",
+            init.name
+        ));
+        let shutdown = spec
+            .shutdown
+            .as_ref()
+            .map(|name| format!("ptr @{name}"))
+            .unwrap_or_else(|| "ptr null".to_string());
+        self.out.push_str(&format!(
+            "@saq_plugin_descriptor = global {{ i64, i32, i32, ptr, ptr, ptr, i64, ptr, i64, ptr, ptr }} {{ i64 {}, i32 {}, i32 {}, ptr {}, ptr {}, {}, i64 {}, {}, i64 {}, ptr @{}, {} }}\n\n",
+            saqima_abi::plugin::PLUGIN_DESCRIPTOR_MAGIC,
+            std::mem::size_of::<saqima_abi::plugin::SaqPluginDescriptorV1>(),
+            saqima_abi::plugin::PLUGIN_ABI_VERSION,
+            name_literal,
+            version_literal,
+            capability_pointer,
+            capability_literals.len(),
+            export_pointer,
+            exports.len(),
+            init_wrapper,
+            shutdown
+        ));
         Ok(())
     }
 
@@ -12059,6 +12167,7 @@ fn signature_from_typed(function: &IrFunction) -> saqima_typeck::FnSig {
         is_unsafe: function.is_unsafe,
         variadic: false,
         ffi_contract: function.ffi_contract.clone(),
+        plugin: function.plugin.clone(),
         is_public: function.is_public,
     }
 }
@@ -13840,6 +13949,7 @@ fn main() -> i32 {
                     is_unsafe: false,
                     variadic: false,
                     ffi_contract: None,
+                    plugin: None,
                     is_public: true,
                 },
             );
@@ -16404,6 +16514,69 @@ fn main() -> i32 {
             );
             assert!(ir.contains("define i32 @add(i32 %arg0, i32 %arg1)"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn builds_and_loads_a_saqima_plugin() {
+        let source = r#"
+            module demo.plugin;
+            #[plugin(
+                name = "demo.plugin",
+                version = "1.2.3",
+                capabilities = "network",
+                shutdown = "plugin_shutdown"
+            )]
+            #[ffi(C)]
+            pub extern "C" fn plugin_init() -> i32 { 0 }
+            #[ffi(C)]
+            pub extern "C" fn plugin_shutdown() { }
+            #[ffi(C)]
+            pub extern "C" fn add(a: i32, b: i32) -> i32 { a + b }
+            fn main() -> i32 { 0 }
+        "#;
+        let program = typed(source);
+        let mut codegen = options();
+        codegen.target = "host".to_string();
+        let ir = crate::emit_llvm_ir(&program, &codegen).expect("emit plugin ir");
+        assert!(ir.contains("@saq_plugin_descriptor = global"));
+        assert!(ir.contains("@saq_plugin_exports = private unnamed_addr constant"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let ll = dir.path().join("plugin.ll");
+        std::fs::write(&ll, &ir).unwrap();
+        let extension = if cfg!(target_os = "macos") {
+            "dylib"
+        } else {
+            "so"
+        };
+        let library = dir.path().join(format!("libdemo_plugin.{extension}"));
+        let compiled = Command::new("clang")
+            .arg("-shared")
+            .arg("-fPIC")
+            .arg("-Wno-override-module")
+            .arg(&ll)
+            .arg("-o")
+            .arg(&library)
+            .output()
+            .expect("run clang");
+        assert!(
+            compiled.status.success(),
+            "clang failed: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+
+        let host =
+            saqima_runtime::plugin::PluginHost::new("saqima-test").with_capability("network");
+        let mut plugin = saqima_runtime::plugin::load_plugin(&library, &host).expect("load plugin");
+        assert_eq!(plugin.descriptor().name, "demo.plugin");
+        assert_eq!(plugin.descriptor().version, "1.2.3");
+        assert_eq!(plugin.descriptor().capabilities, ["network"]);
+        assert_eq!(plugin.export_names().collect::<Vec<_>>(), ["add"]);
+        let add: unsafe extern "C" fn(i32, i32) -> i32 =
+            unsafe { std::mem::transmute(plugin.export("add").expect("add export")) };
+        assert_eq!(unsafe { add(40, 2) }, 42);
+        plugin.shutdown();
     }
 
     #[test]

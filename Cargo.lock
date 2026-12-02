@@ -996,10 +996,12 @@ dependencies = [
 name = "saqima-codegen-llvm"
 version = "0.1.0"
 dependencies = [
+ "saqima-abi",
  "saqima-ast",
  "saqima-common",
  "saqima-ir",
  "saqima-parser",
+ "saqima-runtime",
  "saqima-typeck",
  "serde",
  "serde_json",

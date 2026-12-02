@@ -3484,6 +3484,133 @@ fn rejects_missing_or_invalid_c_export_contracts() {
 }
 
 #[test]
+fn accepts_compiler_generated_plugin_metadata() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        #[plugin(
+            name = "demo.plugin",
+            version = "1.2.3",
+            capabilities = "network,effects",
+            shutdown = "plugin_shutdown"
+        )]
+        #[ffi(C)]
+        pub extern "C" fn plugin_init() -> i32 { 0 }
+        #[ffi(C)]
+        pub extern "C" fn plugin_shutdown() { }
+        #[ffi(C)]
+        pub extern "C" fn add(a: i32, b: i32) -> i32 { a + b }
+        fn main() -> i32 { 0 }
+        "#,
+    );
+    let plugin = program.functions["plugin_init"]
+        .plugin
+        .as_ref()
+        .expect("plugin metadata");
+    assert_eq!(plugin.name, "demo.plugin");
+    assert_eq!(plugin.version, "1.2.3");
+    assert_eq!(plugin.capabilities, ["effects", "network"]);
+    assert_eq!(plugin.shutdown.as_deref(), Some("plugin_shutdown"));
+}
+
+#[test]
+fn rejects_invalid_compiler_generated_plugin_metadata() {
+    assert_error(
+        r#"
+        module demo;
+        #[plugin(name = "demo.plugin", version = "1.0.0")]
+        pub fn plugin_init() -> i32 { 0 }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1029",
+    );
+    assert_error(
+        r#"
+        module demo;
+        #[plugin(version = "1.0.0")]
+        #[ffi(C)]
+        pub extern "C" fn plugin_init() -> i32 { 0 }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1029",
+    );
+    assert_error(
+        r#"
+        module demo;
+        #[plugin(name = "demo.plugin")]
+        #[ffi(C)]
+        pub extern "C" fn plugin_init() -> i32 { 0 }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1029",
+    );
+    assert_error(
+        r#"
+        module demo;
+        #[plugin(name = "demo.plugin", version = "1.0.0", capabilities = "network bad")]
+        #[ffi(C)]
+        pub extern "C" fn plugin_init() -> i32 { 0 }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1029",
+    );
+    assert_error(
+        r#"
+        module demo;
+        #[plugin(name = "demo.plugin", version = "1.0.0")]
+        #[ffi(C)]
+        pub extern "C" fn plugin_init(value: i32) -> i32 { value }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1029",
+    );
+    assert_error(
+        r#"
+        module demo;
+        #[plugin(name = "demo.plugin", version = "1.0.0")]
+        #[ffi(C)]
+        pub extern "C" fn plugin_init() -> () { }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1029",
+    );
+    assert_error(
+        r#"
+        module demo;
+        #[plugin(name = "demo.plugin", version = "1.0.0", shutdown = "missing")]
+        #[ffi(C)]
+        pub extern "C" fn plugin_init() -> i32 { 0 }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1029",
+    );
+    assert_error(
+        r#"
+        module demo;
+        #[plugin(name = "demo.plugin", version = "1.0.0", shutdown = "plugin_shutdown")]
+        #[ffi(C)]
+        pub extern "C" fn plugin_init() -> i32 { 0 }
+        pub fn plugin_shutdown() { }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1029",
+    );
+    assert_error(
+        r#"
+        module demo;
+        #[plugin(name = "demo.plugin", version = "1.0.0")]
+        #[ffi(C)]
+        pub extern "C" fn first_init() -> i32 { 0 }
+        #[plugin(name = "other.plugin", version = "1.0.0")]
+        #[ffi(C)]
+        pub extern "C" fn second_init() -> i32 { 0 }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1029",
+    );
+}
+
+#[test]
 fn checks_c_ffi_callback_signatures() {
     let program = assert_ok(
         r#"

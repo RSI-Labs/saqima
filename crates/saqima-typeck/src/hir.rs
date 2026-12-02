@@ -5,6 +5,7 @@ use saqima_common::{ContentHash, Span};
 use serde::{Deserialize, Serialize};
 
 use crate::ffi_contract::FfiContract;
+use crate::plugin::PluginSpec;
 use crate::Ty;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -109,6 +110,8 @@ pub struct TypedFunction {
     pub is_ffi_export: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ffi_contract: Option<FfiContract>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<PluginSpec>,
     pub is_public: bool,
     pub locals: Vec<LocalInfo>,
     pub body: TypedBlock,
@@ -728,6 +731,8 @@ pub struct FnSig {
     pub variadic: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ffi_contract: Option<FfiContract>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<PluginSpec>,
     pub is_public: bool,
 }
 

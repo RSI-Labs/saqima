@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+saqima-abi = { path = "../saqima-abi" }
 saqima-ast = { path = "../saqima-ast" }
 saqima-common = { path = "../saqima-common" }
 saqima-ir = { path = "../saqima-ir" }
@@ -15,4 +16,5 @@ thiserror.workspace = true
 
 [dev-dependencies]
 saqima-parser = { path = "../saqima-parser" }
+saqima-runtime = { path = "../saqima-runtime" }
 tempfile.workspace = true

@@ -65,6 +65,8 @@ pub struct IrFunction {
     pub is_ffi_export: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ffi_contract: Option<saqima_typeck::FfiContract>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<saqima_typeck::PluginSpec>,
     pub is_public: bool,
     pub locals: Vec<LocalInfo>,
     pub body: IrBlock,
@@ -359,6 +361,7 @@ impl From<&TypedFunction> for IrFunction {
             is_unsafe: function.is_unsafe,
             is_ffi_export: function.is_ffi_export,
             ffi_contract: function.ffi_contract.clone(),
+            plugin: function.plugin.clone(),
             is_public: function.is_public,
             locals: function.locals.clone(),
             body: IrBlock::from(&function.body),

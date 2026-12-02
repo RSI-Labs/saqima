@@ -144,6 +144,7 @@ pub fn exports_from_program(program: &TypedProgram) -> Externals {
                 is_unsafe: function.is_unsafe,
                 variadic: false,
                 ffi_contract: function.ffi_contract.clone(),
+                plugin: function.plugin.clone(),
                 is_public: true,
             },
         );
@@ -181,6 +182,7 @@ pub fn exports_from_program(program: &TypedProgram) -> Externals {
                 is_unsafe: function.is_unsafe,
                 variadic: false,
                 ffi_contract: None,
+                plugin: None,
                 is_public: true,
             },
         );
@@ -315,6 +317,7 @@ impl TypeChecker {
                     is_unsafe: function.is_unsafe,
                     variadic: false,
                     ffi_contract: None,
+                    plugin: None,
                     is_public: true,
                 },
             );
@@ -688,6 +691,7 @@ impl TypeChecker {
                         is_unsafe: method.is_unsafe,
                         variadic: false,
                         ffi_contract: None,
+                        plugin: None,
                         is_public: true,
                     },
                 );
@@ -738,6 +742,7 @@ impl TypeChecker {
                         is_unsafe: method.is_unsafe,
                         variadic: false,
                         ffi_contract: None,
+                        plugin: None,
                         is_public: true,
                     },
                 );
@@ -1063,6 +1068,7 @@ impl TypeChecker {
                 is_unsafe: function.is_unsafe,
                 variadic: function.variadic,
                 ffi_contract: None,
+                plugin: None,
                 is_public: function.vis == Visibility::Public,
             };
             for (name, bounds) in where_clause_bounds(&function.where_clause) {
@@ -1207,6 +1213,10 @@ impl TypeChecker {
                 Ok(contract) => signature.ffi_contract = contract,
                 Err(message) => self.error("SAQ1029", message, function.span),
             }
+            match crate::plugin::parse_plugin_spec(function, &signature) {
+                Ok(plugin) => signature.plugin = plugin,
+                Err(message) => self.error("SAQ1029", message, function.span),
+            }
 
             if function.variadic {
                 self.error(
@@ -1228,6 +1238,75 @@ impl TypeChecker {
             }
             self.fn_defs
                 .insert(function.name.name.clone(), function.clone());
+        }
+        self.validate_plugin_packaging();
+    }
+
+    fn validate_plugin_packaging(&mut self) {
+        let plugins: Vec<(String, crate::PluginSpec)> = self
+            .functions
+            .iter()
+            .filter_map(|(name, signature)| {
+                signature
+                    .plugin
+                    .clone()
+                    .map(|plugin| (name.clone(), plugin))
+            })
+            .collect();
+        if plugins.len() > 1 {
+            for (name, _) in &plugins {
+                if let Some(function) = self.fn_defs.get(name) {
+                    self.error(
+                        "SAQ1029",
+                        "only one `#[plugin]` init function is allowed per module",
+                        function.span,
+                    );
+                }
+            }
+            return;
+        }
+        let Some((init_name, spec)) = plugins.first() else {
+            return;
+        };
+        let Some(shutdown) = &spec.shutdown else {
+            return;
+        };
+        let Some(shutdown_def) = self.fn_defs.get(shutdown).cloned() else {
+            if let Some(function) = self.fn_defs.get(init_name) {
+                self.error(
+                    "SAQ1029",
+                    format!("plugin shutdown export `{shutdown}` is not defined"),
+                    function.span,
+                );
+            }
+            return;
+        };
+        let span = shutdown_def.span;
+        let signature = self.functions.get(shutdown).cloned();
+        let valid = shutdown_def.abi.as_deref() == Some("C")
+            && shutdown_def.body.is_some()
+            && shutdown_def.vis == Visibility::Public
+            && shutdown_def.params.is_empty()
+            && shutdown_def.ret.is_none()
+            && !shutdown_def.is_async
+            && shutdown_def.generics.is_empty()
+            && shutdown_def.effects.is_empty()
+            && signature
+                .as_ref()
+                .is_some_and(|signature| signature.ret == Ty::Unit && signature.params.is_empty());
+        if !valid {
+            self.error(
+                "SAQ1029",
+                format!("plugin shutdown `{shutdown}` must be `pub extern \"C\" fn name() -> ()`"),
+                span,
+            );
+        }
+        if signature.is_some_and(|signature| signature.plugin.is_some()) {
+            self.error(
+                "SAQ1029",
+                "the plugin shutdown export cannot also be a plugin init function",
+                span,
+            );
         }
     }
 
@@ -1515,6 +1594,7 @@ impl TypeChecker {
                     is_unsafe: function.is_unsafe,
                     variadic: false,
                     ffi_contract: None,
+                    plugin: None,
                     is_public: is_trait_impl || function.vis == Visibility::Public,
                 };
                 if self
@@ -2656,6 +2736,7 @@ impl TypeChecker {
             && typed.ret == signature.ret
             && typed.is_async == signature.is_async
             && typed.ffi_contract == signature.ffi_contract
+            && typed.plugin == signature.plugin
             && typed.is_public == signature.is_public
             && typed.generic_params == signature.generic_params
             && typed.generic_bounds == signature.generic_bounds
@@ -2949,6 +3030,7 @@ impl TypeChecker {
             is_unsafe: signature.is_unsafe,
             is_ffi_export: function.abi.as_deref() == Some("C") && function.body.is_some(),
             ffi_contract: signature.ffi_contract.clone(),
+            plugin: signature.plugin.clone(),
             is_public: signature.is_public,
             locals: self.locals.clone(),
             body,
@@ -5942,6 +6024,7 @@ impl TypeChecker {
             is_unsafe: false,
             is_ffi_export: false,
             ffi_contract: None,
+            plugin: None,
             is_public: false,
             locals,
             body,
@@ -6191,6 +6274,7 @@ impl TypeChecker {
             is_unsafe: false,
             is_ffi_export: false,
             ffi_contract: None,
+            plugin: None,
             is_public: false,
             locals,
             body: body_block,
@@ -10728,6 +10812,7 @@ fn builtin_signature(name: &str) -> Option<FnSig> {
         is_unsafe: false,
         variadic: false,
         ffi_contract: None,
+        plugin: None,
         is_public: true,
     })
 }

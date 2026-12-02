@@ -1086,6 +1086,7 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                     is_async: *is_async,
                     variadic: interface_signature_is_variadic(function_signature),
                     ffi_contract: None,
+                    plugin: None,
                     is_public: true,
                 };
                 let (_, attributes) = split_signature_attributes(function_signature);
@@ -1533,6 +1534,7 @@ fn parse_interface_signature(
             is_unsafe,
             variadic: false,
             ffi_contract: None,
+            plugin: None,
             is_public: true,
         },
     ))
