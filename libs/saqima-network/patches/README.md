@@ -287,15 +287,59 @@ scope-body `await` lowering and mid-suspension cancellation, are already present
 in the current `HEAD`; if a snapshot no longer applies, treat the current source
 as authoritative. No additional incremental patch is needed for the scope-await,
 scope-body `if`/`match`/`for` lowering, byte-oriented socket/file/process I/O or
-the runtime timer queue or waker-driven task parking; the current runtime
-helpers, FFI declarations, implementation and regression tests are in the
-working tree/`HEAD`.
+the runtime timer queue, waker-driven task parking, poll(2) reactor, task-backed
+Future wrapper, waker/`Context`-aware user `Future` await lowering with `Pin`
+and generic future timeout, async-block lowering with captures, inferred value
+returns and nested early `return`, non-Copy/custom-`Drop` branch select with
+`future_task` lowering, moved-local reinitialization and eager task-state
+destruction, runtime builder/block_on for tasks, futures and async calls,
+static method calls, capacity-controlled `spawn_blocking` pool, i32/String
+task-local storage,
+numeric range and streaming `AsyncIterator` `for` lowering, waker-driven
+`poll_next` and basic stream combinators, repeatable `Interval` ticks, async
+`Vec<T>`/`collections::Iterator` iteration or child
+PTY/signal/resize/process-group support; the current runtime helpers, FFI
+declarations, implementation and regression tests are in the working tree/`HEAD`.
 
 ## Verified
 
 ```text
 test network::join_handle_method_works ... ok
 test network::join_task_works ... ok
+test network::future_handle_joins ... ok
+test network::future_handle_timeout_expires ... ok
+test network::user_future_polls_until_ready ... ok
+test network::user_future_inside_async_block ... ok
+test network::user_future_timeout_completes ... ok
+test network::user_future_timeout_expires ... ok
+test network::pinned_future_manual_poll ... ok
+test network::waker_future_external_wake ... ok
+test network::timeout_any_future_parks_worker ... ok
+test network::async_block_spawns_and_runs ... ok
+test network::async_block_timeout_cancels ... ok
+test network::async_block_timeout_completes ... ok
+test network::async_block_captures_copy_value ... ok
+test network::async_block_captures_string ... ok
+test network::async_block_mutates_captured_local ... ok
+test network::async_block_nested_capture ... ok
+test network::async_block_value_future_timeout ... ok
+test network::async_block_awaits_inline ... ok
+test network::async_block_returns_after_await ... ok
+test network::async_block_returns_value ... ok
+test network::async_fn_returns_inside_control_flow ... ok
+test network::async_iterator_for_loop ... ok
+test network::async_iterator_break_continue ... ok
+test network::async_iterator_manual_next ... ok
+test network::async_iterator_inside_async_block ... ok
+test network::stream_poll_next_waker_drives ... ok
+test network::stream_map_filter_take_combinators ... ok
+test network::stream_poll_combinators_context ... ok
+test network::range_for_sums_exclusive_and_inclusive ... ok
+test network::range_for_awaits_preserve_state ... ok
+test network::range_for_break_continue ... ok
+test network::range_for_i64 ... ok
+test network::range_for_captures_iteration_value ... ok
+test network::scope_cancels_child_inside_range_for ... ok
 test network::mpsc_i32_concurrent ... ok
 test network::mpsc_i32_timeout ... ok
 test network::mpsc_generic_i32 ... ok
@@ -353,6 +397,13 @@ test network::process_cat_stdin_line ... ok
 test network::process_byte_stdio_roundtrip ... ok
 test network::process_byte_stderr_read ... ok
 test network::process_missing_program ... ok
+test network::process_pty_line_roundtrip ... ok
+test network::process_pty_argv_output ... ok
+test network::process_signal_translates_to_status ... ok
+test network::process_wait_timeout_expires ... ok
+test network::process_pty_window_size ... ok
+test network::process_group_signal_reaches_descendants ... ok
+test network::process_pty_size_rejects_non_pty ... ok
 test network::owned_mpsc_drop_on_free ... ok
 test network::owned_mpsc_recv_noncopy ... ok
 test network::owned_mpsc_closed_send_drops ... ok
@@ -377,6 +428,7 @@ test network::scope_await_joins_spawned_tasks ... ok
 test network::scope_await_if_match_for ... ok
 test network::scope_cancels_child_on_parent_cancel ... ok
 test network::scope_cancels_child_inside_if ... ok
+test network::scope_cancel_during_teardown_single_worker ... ok
 test network::scope_cancels_child_inside_for ... ok
 test network::scope_cancels_child_while_parent_suspended ... ok
 test network::select2_recv_i32_picks_ready ... ok
@@ -387,6 +439,14 @@ test network::select3_join_i32_picks_first ... ok
 test network::select_bang_variadic ... ok
 test network::select_bang_generic_struct ... ok
 test network::select_bang_generic_i32_out ... ok
+test network::select_branch_body_runs_winner ... ok
+test network::select_branch_body_can_await ... ok
+test network::select_branch_generic_binds_winner ... ok
+test network::select_branch_generic_can_await ... ok
+test network::select_branch_noncopy_string ... ok
+test network::select_branch_user_future ... ok
+test network::select_branch_custom_drop_payload ... ok
+test network::select_branch_user_future_custom_drop ... ok
 test network::join_set_i32_variadic ... ok
 test network::select_set_i32_variadic ... ok
 test network::join_set_i32_empty ... ok
@@ -399,10 +459,37 @@ test network::sleep_ms_waits ... ok
 test network::sleep_uses_timer_queue ... ok
 test network::timer_queue_expires_and_cancels ... ok
 test network::timer_wait_parks_spawned_task ... ok
+test network::interval_ticks_on_schedule ... ok
+test network::interval_at_delays_first_tick ... ok
+test network::interval_reset_is_immediate ... ok
 test network::sleep_wakes_parked_task_from_timer_thread ... ok
 test network::cancel_wakes_parked_timer_task ... ok
+test network::tcp_timeout_wakes_from_reactor ... ok
+test network::tcp_timeout_reactor_deadline_wakes ... ok
+test network::mpsc_timeout_wakes_from_reactor ... ok
+test network::tcp_normal_read_wakes_from_reactor ... ok
+test network::udp_normal_read_wakes_from_reactor ... ok
+test network::unix_normal_read_wakes_from_reactor ... ok
+test network::mpsc_normal_recv_wakes_from_reactor ... ok
+test network::process_normal_stdout_wakes_from_reactor ... ok
+test network::process_normal_stderr_wakes_from_reactor ... ok
 ...
-test result: ok. 143 passed; 0 failed; 0 cached
+test network::runtime_builder_configures_workers ... ok
+test network::runtime_builder_rejects_invalid_workers ... ok
+test network::block_on_joins_task ... ok
+test network::runtime_block_on_joins_task ... ok
+test network::block_on_user_future ... ok
+test network::block_on_future_function ... ok
+test network::runtime_block_on_user_future ... ok
+test network::block_on_direct_async_call ... ok
+test network::spawn_blocking_runs_closure ... ok
+test network::spawn_blocking_uses_os_thread ... ok
+test network::blocking_pool_configures_workers ... ok
+test network::spawn_blocking_does_not_block_single_worker ... ok
+test network::task_local_i32_isolated ... ok
+test network::task_local_scope_restores ... ok
+test network::task_local_string_value ... ok
+test result: ok. 220 passed; 0 failed; 0 cached
 ```
 
 Cross-module driver tests:
@@ -441,6 +528,30 @@ test project::tests::builds_and_runs_cross_module_byte_io ... ok
 test project::tests::builds_and_runs_cross_module_file_process_byte_io ... ok
 test project::tests::builds_and_runs_cross_module_timer_queue ... ok
 test project::tests::builds_and_runs_cross_module_waker_timer ... ok
+test project::tests::builds_and_runs_cross_module_reactor_timeouts ... ok
+test project::tests::builds_and_runs_cross_module_normal_reactor_waits ... ok
+test project::tests::builds_and_runs_cross_module_process_reactor ... ok
+test project::tests::builds_and_runs_cross_module_process_pty_signal ... ok
+test project::tests::builds_and_runs_cross_module_pty_resize_group_signal ... ok
+test project::tests::builds_and_runs_cross_module_select_branch_bodies ... ok
+test project::tests::builds_and_runs_cross_module_generic_select_branch_binding ... ok
+test project::tests::builds_and_runs_cross_module_noncopy_select ... ok
+test project::tests::builds_and_runs_cross_module_select_custom_drop ... ok
+test project::tests::builds_and_runs_cross_module_runtime_builder_block_on ... ok
+test project::tests::builds_and_runs_cross_module_async_iterator ... ok
+test project::tests::builds_and_runs_cross_module_block_on_future ... ok
+test project::tests::builds_and_runs_cross_module_spawn_blocking_task_local ... ok
+test project::tests::builds_and_runs_cross_module_stream_poll_combinators ... ok
+test project::tests::builds_and_runs_cross_module_interval ... ok
+test project::tests::builds_and_runs_cross_module_future_handle ... ok
+test project::tests::builds_and_runs_cross_module_async_block_future ... ok
+test project::tests::builds_and_runs_cross_module_user_future ... ok
+test project::tests::builds_and_runs_cross_module_user_future_timeout ... ok
+test project::tests::builds_and_runs_cross_module_waker_future ... ok
+test project::tests::builds_and_runs_cross_module_pinned_future ... ok
+test project::tests::builds_and_runs_cross_module_async_block_capture ... ok
+test project::tests::builds_and_runs_cross_module_async_return ... ok
+test project::tests::builds_and_runs_cross_module_range_for ... ok
 test project::tests::builds_and_runs_cross_module_scope_await_cancel ... ok
 ```
 
@@ -453,6 +564,17 @@ round-trips and TCP/Unix half-close; the file/process byte-I/O driver test
 covers raw file bytes plus child stdin/stdout/stderr; the timer driver test
 covers runtime timer creation, expiry, cancellation and `sleep_ms` integration;
 the waker-timer driver test verifies a spawned task parks and is woken by the
-timer thread;
+timer thread; the reactor-timeout driver test verifies TCP and mpsc timeout waits park and are
+woken by fd/channel events; the normal-reactor driver test verifies normal TCP
+and mpsc receives use the same reactor path; the process-reactor driver test
+verifies delayed child stdout/stderr waits park and wake through the reactor; the
+branch-select driver test verifies the parser expansion runs the winning i32
+task's branch body; the generic branch-select driver test verifies winner binding
+through a generic Copy out slot; the future-handle driver test verifies task-backed
+join/timeout across modules; the async-block driver tests verify block
+lowering, spawn, Unit timeout, by-value captures/value results and early value
+`return`; the user future driver test verifies a poll-based `Future` implementation awaited across
+yield points; the range driver test verifies exclusive/inclusive loops, await
+persistence and async block capture of the iteration value;
 the FS driver test exercises cross-module open/write/read/remove; the
 task-timeout driver test covers both completion and expiry.

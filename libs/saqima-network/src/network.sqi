@@ -86,7 +86,29 @@ extern "C" fn saq_timer_park_count() -> i64;
 #[ffi(C)]
 extern "C" fn saq_timer_wake_count() -> i64;
 #[ffi(C)]
+extern "C" fn saq_io_park_count() -> i64;
+#[ffi(C)]
+extern "C" fn saq_io_wake_count() -> i64;
+#[ffi(C)]
+extern "C" fn saq_joinset_i32_try_select_index_into(ptr: u64, value: &mut i32, index: &mut i32) -> i32;
+#[ffi(C)]
 extern "C" fn saq_timer_next_ns() -> i64;
+#[ffi(C)]
+extern "C" fn saq_monotonic_now_ns() -> i64;
+#[ffi(C)]
+extern "C" fn saq_current_thread_id() -> u64;
+#[ffi(C)]
+extern "C" fn saq_task_local_new_key() -> u64;
+#[ffi(C)]
+extern "C" fn saq_task_local_set_u64(key: u64, value: u64) -> i32;
+#[ffi(C)]
+extern "C" fn saq_task_local_get_u64(key: u64, fallback: u64, found: &mut i32) -> u64;
+#[ffi(C)]
+extern "C" fn saq_task_local_remove_u64(key: u64);
+#[ffi(C)]
+extern "C" fn saq_task_local_set_string(key: u64, value: &String) -> i32;
+#[ffi(C)]
+extern "C" fn saq_task_local_get_string(key: u64, out: &mut String, found: &mut i32) -> i32;
 
 /// A reusable, growable byte buffer for binary payloads.
 pub struct ByteBuf {
@@ -170,7 +192,86 @@ pub struct Runtime {
  workers: i32,
 }
 
+/// Builder for the process-wide global executor.
+///
+/// The executor is lazy: worker configuration applies only before the first
+/// executor operation (spawn, `Runtime::new`, `runtime()` or `stats()`).
+pub struct RuntimeBuilder {
+ workers: i32,
+ blocking: i32,
+}
+
+impl RuntimeBuilder {
+ /// Create a builder with the default worker count.
+ pub fn new() -> RuntimeBuilder {
+  RuntimeBuilder { workers: 0, blocking: 0 }
+ }
+
+ /// Create a builder with an explicit worker count.
+ pub fn with_workers(workers: i32) -> RuntimeBuilder {
+  RuntimeBuilder { workers, blocking: 0 }
+ }
+
+ /// Set the worker count. Returns false for a non-positive count.
+ pub fn worker_threads(&mut self, workers: i32) -> bool {
+  if workers < 1 {
+   return false;
+  }
+  self.workers = workers;
+  true
+ }
+
+ /// Configure the dedicated blocking-pool thread count.
+ pub fn blocking_threads(&mut self, workers: i32) -> bool {
+  if workers < 1 {
+   return false;
+  }
+  self.blocking = workers;
+  true
+ }
+
+ /// Apply the configuration and create a runtime view.
+ ///
+ /// Returns the actual configured worker count. If the executor already
+ /// started, configuration is ignored and the existing pool is returned.
+ pub fn build(&self) -> Runtime {
+  if self.workers > 0 {
+   let _ = executor_configure_workers(self.workers);
+  }
+  if self.blocking > 0 {
+   let _ = blocking_pool_configure(self.blocking);
+  }
+  Runtime { workers: executor_workers() }
+ }
+}
+
 impl Runtime {
+ /// Create a runtime view and start the global executor if needed.
+ pub fn new() -> Runtime {
+  Runtime { workers: executor_workers() }
+ }
+
+ /// Create an executor configuration builder.
+ pub fn builder() -> RuntimeBuilder {
+  RuntimeBuilder { workers: 0, blocking: 0 }
+ }
+
+ /// Block the current thread until a task or future completes.
+ ///
+ /// Calls with a `Task<T>`, a user-defined `Future`, or a direct async call are
+ /// lowered by the compiler. This method is only valid in synchronous entry
+ /// points.
+ pub fn block_on<T>(&self, task: Task<T>) -> T {
+  task.await
+ }
+
+ /// Block the current thread until an arbitrary user-defined [`Future`]
+ /// completes. This is a compiler intrinsic signature carrier.
+ pub fn block_on_future<T: Future + Send>(&self, future: T) -> T::Output {
+  let _ = future;
+  panic("block_on_future is a compiler intrinsic")
+ }
+
  /// Number of worker threads in the global work-stealing executor.
  pub fn workers(&self) -> i32 {
   self.workers
@@ -207,9 +308,215 @@ pub fn runtime() -> Runtime {
  Runtime { workers: executor_workers() }
 }
 
+/// Block the current thread until a task or future completes.
+///
+/// The compiler lowers `block_on(Task<T>)` to a direct join and
+/// `block_on(future_or_async_call)` to a spawned concrete async block followed
+/// by a blocking join. It is intended for synchronous entry points (`fn main`,
+/// tests); calls inside a running async task are rejected.
+pub fn block_on<T>(task: Task<T>) -> T {
+ task.await
+}
+
+/// Block the current thread until an arbitrary user-defined [`Future`] completes.
+///
+/// This is a compiler intrinsic; calls are lowered to a spawned concrete async
+/// block plus a blocking join. The generic body is only a signature carrier.
+pub fn block_on_future<T: Future + Send>(future: T) -> T::Output {
+ let _ = future;
+ panic("block_on_future is a compiler intrinsic")
+}
+
 /// Read the executor counters once.
 pub fn stats() -> Stats {
  Stats { workers: executor_workers(), pending: executor_pending(), dropped: executor_dropped() }
+}
+
+/// Identifier of the current OS thread.
+pub fn current_thread_id() -> u64 {
+ saq_current_thread_id()
+}
+
+/// Number of threads in the dedicated blocking pool.
+pub fn blocking_workers() -> i32 {
+ blocking_pool_workers()
+}
+
+/// Configure the blocking pool before its first job.
+pub fn configure_blocking_workers(workers: i32) -> bool {
+ blocking_pool_configure(workers) == 1
+}
+
+/// Task-local `i32` slot. The key is shared by copies of this value.
+pub struct TaskLocalI32 {
+ key: u64,
+}
+
+/// Create an independent task-local `i32` key.
+pub fn task_local_i32() -> TaskLocalI32 {
+ TaskLocalI32 { key: saq_task_local_new_key() }
+}
+
+impl TaskLocalI32 {
+ /// Read the current task's value, or `fallback` when unset.
+ pub fn get(&self, fallback: i32) -> i32 {
+  var found = 0;
+  saq_task_local_get_u64(self.key, fallback as u64, &mut found) as i32
+ }
+
+ /// Set the current task's value.
+ pub fn set(&self, value: i32) -> bool {
+  saq_task_local_set_u64(self.key, value as u64) == 1
+ }
+
+ /// Remove the current task's value.
+ pub fn remove(&self) {
+  saq_task_local_remove_u64(self.key);
+ }
+
+ /// Whether the current task has a value.
+ pub fn is_set(&self) -> bool {
+  var found = 0;
+  let _ = saq_task_local_get_u64(self.key, 0, &mut found);
+  found == 1
+ }
+
+ /// Set a value for the guard's lifetime, restoring the previous value on drop.
+ pub fn enter(&self, value: i32) -> TaskLocalI32Guard {
+  var found = 0;
+  let previous = saq_task_local_get_u64(self.key, 0, &mut found) as i32;
+  let _ = self.set(value);
+  TaskLocalI32Guard { key: self.key, previous, had_previous: found == 1, active: true }
+ }
+}
+
+/// Scope guard returned by [`TaskLocalI32::enter`].
+pub struct TaskLocalI32Guard {
+ key: u64,
+ previous: i32,
+ had_previous: bool,
+ active: bool,
+}
+
+impl TaskLocalI32Guard {
+ /// Restore the previous value immediately.
+ pub fn restore(&mut self) {
+  if self.active {
+   if self.had_previous {
+    let _ = saq_task_local_set_u64(self.key, self.previous as u64);
+   } else {
+    saq_task_local_remove_u64(self.key);
+   }
+   self.active = false;
+  }
+ }
+}
+
+impl Drop for TaskLocalI32Guard {
+ fn drop(&mut self) {
+  if self.active {
+   if self.had_previous {
+    let _ = saq_task_local_set_u64(self.key, self.previous as u64);
+   } else {
+    saq_task_local_remove_u64(self.key);
+   }
+   self.active = false;
+  }
+ }
+}
+
+/// Task-local `String` slot. Values are pointer-like and are not cloned.
+pub struct TaskLocalString {
+ key: u64,
+}
+
+/// Create an independent task-local `String` key.
+pub fn task_local_string() -> TaskLocalString {
+ TaskLocalString { key: saq_task_local_new_key() }
+}
+
+impl TaskLocalString {
+ /// Read the current task's value, or `fallback` when unset.
+ pub fn get(&self, fallback: String) -> String {
+  var out = fallback;
+  var found = 0;
+  let _ = saq_task_local_get_string(self.key, &mut out, &mut found);
+  out
+ }
+
+ /// Set the current task's value.
+ pub fn set(&self, value: String) -> bool {
+  saq_task_local_set_string(self.key, &value) == 1
+ }
+
+ /// Remove the current task's value.
+ pub fn remove(&self) {
+  saq_task_local_remove_u64(self.key);
+ }
+
+ /// Whether the current task has a value.
+ pub fn is_set(&self) -> bool {
+  var out = "";
+  var found = 0;
+  let _ = saq_task_local_get_string(self.key, &mut out, &mut found);
+  found == 1
+ }
+
+ /// Set a value for the guard's lifetime, restoring the previous value on drop.
+ pub fn enter(&self, value: String) -> TaskLocalStringGuard {
+  var previous = "";
+  var found = 0;
+  let _ = saq_task_local_get_string(self.key, &mut previous, &mut found);
+  let _ = self.set(value);
+  TaskLocalStringGuard { key: self.key, previous, had_previous: found == 1, active: true }
+ }
+}
+
+/// Scope guard returned by [`TaskLocalString::enter`].
+pub struct TaskLocalStringGuard {
+ key: u64,
+ previous: String,
+ had_previous: bool,
+ active: bool,
+}
+
+impl TaskLocalStringGuard {
+ /// Restore the previous value immediately.
+ pub fn restore(&mut self) {
+  if self.active {
+   if self.had_previous {
+    let _ = saq_task_local_set_string(self.key, &self.previous);
+   } else {
+    saq_task_local_remove_u64(self.key);
+   }
+   self.active = false;
+  }
+ }
+}
+
+impl Drop for TaskLocalStringGuard {
+ fn drop(&mut self) {
+  if self.active {
+   if self.had_previous {
+    let _ = saq_task_local_set_string(self.key, &self.previous);
+   } else {
+    saq_task_local_remove_u64(self.key);
+   }
+   self.active = false;
+  }
+ }
+}
+
+/// Spawn a closure on a dedicated OS thread and return a task handle.
+///
+/// The call is lowered by the compiler to `join_handle(spawn(async {
+/// run_blocking(closure) }))`. The worker that polls the wrapper blocks until
+/// the OS thread finishes; other executor workers remain available. The
+/// closure must take no arguments. Captures are byte-copied into the blocking
+/// context, so capturing types with custom `Drop` are not fully tracked yet.
+pub fn spawn_blocking<T>(f: fn() -> T) -> JoinHandle<T> {
+ let _ = f;
+ panic("spawn_blocking is a compiler intrinsic")
 }
 
 /// Yield once to the executor.
@@ -320,9 +627,95 @@ pub fn timer_wake_count() -> i64 {
  saq_timer_wake_count()
 }
 
+/// Total task parks on reactor fd/channel waits.
+pub fn io_park_count() -> i64 {
+ saq_io_park_count()
+}
+
+/// Total reactor wakeups from fd readiness, mpsc wake pipes or deadlines.
+pub fn io_wake_count() -> i64 {
+ saq_io_wake_count()
+}
+
 /// Nanoseconds until the earliest active timer, or -1 when the heap is empty.
 pub fn timer_next_ns() -> i64 {
  saq_timer_next_ns()
+}
+
+/// Read the runtime's monotonic clock in nanoseconds.
+pub fn monotonic_now_ns() -> i64 {
+ saq_monotonic_now_ns()
+}
+
+/// A repeatable timer that yields ticks on a fixed schedule.
+///
+/// `interval(period_ms)` returns immediately from the first `tick()` and then
+/// ticks every `period_ms`. Missed ticks are delivered as a burst (the schedule
+/// is not reset when a tick is late). The interval owns no timer between ticks,
+/// so it is lightweight to keep in task state.
+pub struct Interval {
+ period_ns: i64,
+ next_ns: i64,
+ ticks: i64,
+ period_value: i32,
+}
+
+/// Create an interval with an immediate first tick and a `period_ms` schedule.
+/// Non-positive periods are clamped to 1 ms.
+pub fn interval(period_ms: i32) -> Interval {
+ let period = if period_ms < 1 { 1 } else { period_ms };
+ Interval {
+  period_ns: (period as i64) * 1000000,
+  next_ns: saq_monotonic_now_ns(),
+  ticks: 0,
+  period_value: period,
+ }
+}
+
+/// Create an interval whose first tick is delayed by `start_ms`.
+pub fn interval_at(start_ms: i32, period_ms: i32) -> Interval {
+ let mut value = interval(period_ms);
+ let start = if start_ms < 0 { 0 } else { start_ms };
+ value.next_ns = saq_monotonic_now_ns() + (start as i64) * 1000000;
+ value
+}
+
+impl Interval {
+ /// Wait for the next tick and return the number of completed ticks.
+ pub async fn tick(&mut self) -> i64 {
+  let now = saq_monotonic_now_ns();
+  if self.next_ns == 0 {
+   self.next_ns = now;
+  }
+  let delay = self.next_ns - now;
+  if delay > 0 {
+   let timer = timer_after_ns(delay);
+   timer.wait().await;
+  }
+  self.ticks = self.ticks + 1;
+  self.next_ns = self.next_ns + self.period_ns;
+  self.ticks
+ }
+
+ /// Reset the schedule so the next tick is immediate.
+ pub fn reset(&mut self) {
+  self.next_ns = saq_monotonic_now_ns();
+ }
+
+ /// Configured period in milliseconds.
+ pub fn period_ms(&self) -> i32 {
+  self.period_value
+ }
+
+ /// Number of ticks completed so far.
+ pub fn tick_count(&self) -> i64 {
+  self.ticks
+ }
+
+ /// Monotonic deadline of the next tick in nanoseconds.
+ pub fn next_deadline_ns(&self) -> i64 {
+  self.next_ns
+ }
 }
 
 /// Sleep for `ns` nanoseconds using the runtime timer queue (non-negative).
@@ -337,6 +730,279 @@ pub async fn sleep_ns(ns: i64) {
 /// Sleep for `ms` milliseconds (non-negative).
 pub async fn sleep_ms(ms: i32) {
  await sleep_ns((ms as i64) * 1000000);
+}
+
+/// One step of an asynchronous iterator.
+pub enum AsyncNext<T> {
+ /// The iterator produced another item.
+ Item(T),
+ /// The iterator is exhausted.
+ Done,
+}
+
+/// Poll result for a waker-driven stream step.
+pub enum PollNext<T> {
+ /// The stream produced another item.
+ Item(T),
+ /// No item is ready; poll again after the waker fires.
+ Pending,
+ /// The stream is exhausted.
+ Done,
+}
+
+/// Decision returned by a stream filter step.
+pub enum FilterStep<T> {
+ /// Keep this item.
+ Keep(T),
+ /// Discard this item.
+ Skip,
+}
+
+/// Streaming asynchronous iterator.
+///
+/// `next` is an async method; each step may suspend. `poll_next` is the
+/// waker-driven form used by stream combinators. A `for value in stream` loop
+/// awaits `next()` repeatedly until `AsyncNext::Done`, and branch bodies may
+/// await as usual.
+pub trait AsyncIterator {
+ type Item;
+ async fn next(&mut self) -> AsyncNext<Self::Item>;
+ fn poll_next(&mut self, cx: &mut Context) -> PollNext<Self::Item>;
+}
+
+/// Poll one item from a stream with a task waker.
+pub async fn stream_next<S: AsyncIterator>(stream: &mut S) -> AsyncNext<S::Item> {
+ let waker = waker_current();
+ var cx = Context { waker };
+ loop {
+  match stream.poll_next(&mut cx) {
+   PollNext::Item(value) => {
+    return AsyncNext::Item(value);
+   },
+   PollNext::Done => {
+    return AsyncNext::Done;
+   },
+   PollNext::Pending => {
+    if cx.waker.is_valid() {
+     await task_park();
+    } else {
+     await yield_now();
+    }
+   },
+  }
+ }
+}
+
+/// Map one async step through `f`.
+pub async fn stream_map_next<S: AsyncIterator>(stream: &mut S, f: fn(S::Item) -> S::Item) -> AsyncNext<S::Item> {
+ match stream.next().await {
+  AsyncNext::Item(value) => {
+   AsyncNext::Item(f(value))
+  },
+  AsyncNext::Done => {
+   AsyncNext::Done
+  },
+ }
+}
+
+/// Map one waker-driven stream step through `f`.
+pub fn stream_poll_map<S: AsyncIterator>(stream: &mut S, cx: &mut Context, f: fn(S::Item) -> S::Item) -> PollNext<S::Item> {
+ match stream.poll_next(cx) {
+  PollNext::Item(value) => {
+   PollNext::Item(f(value))
+  },
+  PollNext::Pending => {
+   PollNext::Pending
+  },
+  PollNext::Done => {
+   PollNext::Done
+  },
+ }
+}
+
+/// Return the next item whose filter step returns `FilterStep::Keep`.
+pub async fn stream_filter_next<S: AsyncIterator>(stream: &mut S, filter: fn(S::Item) -> FilterStep<S::Item>) -> AsyncNext<S::Item> {
+ loop {
+  match stream.next().await {
+   AsyncNext::Item(value) => {
+    match filter(value) {
+     FilterStep::Keep(value) => {
+      return AsyncNext::Item(value);
+     },
+     FilterStep::Skip => {},
+    }
+   },
+   AsyncNext::Done => {
+    return AsyncNext::Done;
+   },
+  }
+ }
+}
+
+/// Waker-driven filter step returning the next kept item.
+pub fn stream_poll_filter<S: AsyncIterator>(stream: &mut S, cx: &mut Context, filter: fn(S::Item) -> FilterStep<S::Item>) -> PollNext<S::Item> {
+ loop {
+  match stream.poll_next(cx) {
+   PollNext::Item(value) => {
+    match filter(value) {
+     FilterStep::Keep(value) => {
+      return PollNext::Item(value);
+     },
+     FilterStep::Skip => {},
+    }
+   },
+   PollNext::Pending => {
+    return PollNext::Pending;
+   },
+   PollNext::Done => {
+    return PollNext::Done;
+   },
+  }
+ }
+}
+
+/// Take the next item while `remaining` is positive.
+pub async fn stream_take_next<S: AsyncIterator>(stream: &mut S, remaining: &mut i32) -> AsyncNext<S::Item> {
+ if *remaining <= 0 {
+  return AsyncNext::Done;
+ }
+ match stream.next().await {
+  AsyncNext::Item(value) => {
+   *remaining = *remaining - 1;
+   AsyncNext::Item(value)
+  },
+  AsyncNext::Done => {
+   AsyncNext::Done
+  },
+ }
+}
+
+/// Waker-driven take step while `remaining` is positive.
+pub fn stream_poll_take<S: AsyncIterator>(stream: &mut S, cx: &mut Context, remaining: &mut i32) -> PollNext<S::Item> {
+ if *remaining <= 0 {
+  return PollNext::Done;
+ }
+ match stream.poll_next(cx) {
+  PollNext::Item(value) => {
+   *remaining = *remaining - 1;
+   PollNext::Item(value)
+  },
+  PollNext::Pending => {
+   PollNext::Pending
+  },
+  PollNext::Done => {
+   PollNext::Done
+  },
+ }
+}
+
+/// Result of polling a user-defined [`Future`].
+pub enum Poll<T> {
+ /// The future finished with a value.
+ Ready(T),
+ /// The future is not ready; the waiting task should yield.
+ Pending,
+}
+
+/// A task wake handle passed to user Future poll methods.
+pub struct Waker {
+ ptr: u64,
+}
+
+impl Waker {
+ pub fn is_valid(&self) -> bool {
+  self.ptr != 0
+ }
+
+ /// Wake the task waiting on this waker.
+ pub fn wake(&self) {
+  waker_wake_handle(self.ptr);
+ }
+
+ /// Clone the waker, retaining its task reference.
+ pub fn clone(&self) -> Waker {
+  Waker { ptr: waker_retain_handle(self.ptr) }
+ }
+}
+
+impl Drop for Waker {
+ fn drop(&mut self) {
+  if self.ptr != 0 {
+   waker_release_handle(self.ptr);
+   self.ptr = 0 as u64;
+  }
+ }
+}
+
+/// An empty waker that does nothing.
+pub fn empty_waker() -> Waker {
+ Waker { ptr: 0 }
+}
+
+/// Create a waker for the current task, or an empty waker outside a task.
+pub fn waker_current() -> Waker {
+ Waker { ptr: waker_current_handle() }
+}
+
+/// Poll context passed to [`Future::poll`].
+pub struct Context {
+ pub waker: Waker,
+}
+
+/// Create a context for the current task.
+pub fn context_current() -> Context {
+ Context { waker: waker_current() }
+}
+
+/// Number of cooperative parks performed by waker-aware await loops.
+pub fn task_park_count() -> i64 {
+ waker_park_count()
+}
+
+/// Number of waker wake calls observed by the runtime.
+pub fn task_wake_count() -> i64 {
+ waker_wake_count()
+}
+
+/// Poll-based future trait.
+///
+/// `future.await` lowers to repeated `poll(&mut self, &mut Context)` calls.
+/// While the result is `Poll::Pending`, the current task parks until the
+/// supplied waker (or a timeout registration) wakes it.
+pub trait Future {
+ type Output;
+ fn poll(&mut self, cx: &mut Context) -> Poll<Self::Output>;
+}
+
+/// A future pinned in place for polling.
+///
+/// `Pin<T>` owns the future and exposes no safe accessor that could move the
+/// value out again. The await lowering stores the pin in a fixed async task-state
+/// slot and uses an internal borrow for polling, so the future address is stable
+/// across polls.
+pub struct Pin<T> {
+ value: T,
+}
+
+
+/// Pin a future for polling.
+pub fn pin_future<T: Future>(value: T) -> Pin<T> {
+ Pin { value }
+}
+
+/// Await an arbitrary user-defined [`Future`] directly.
+pub async fn await_future<T: Future + Send>(future: T) -> T::Output {
+ future.await
+}
+
+/// Adapt an arbitrary user-defined [`Future`] into a task-backed handle.
+///
+/// The compiler lowers `future_task(future)` to
+/// `join_handle(spawn(async { future.await }))`, creating a concrete async
+/// block so non-generic future types can be selected. The handle can be used
+/// with `select!`, `JoinSet<T>` and the other task combinators.
+pub fn future_task<T: Future + Send>(future: T) -> JoinHandle<T::Output> {
+ join_handle(spawn(await_future(future)))
 }
 
 /// A Tokio-style handle to a spawned task.
@@ -376,12 +1042,109 @@ impl<T> JoinHandle<T> {
  }
 }
 
+/// Poll a user-defined [`Future`] until it completes or `ms` expires.
+///
+/// Copies the completed output into `out` and returns true. On timeout it
+/// returns false and leaves `out` unchanged. Polling is cooperative: pending
+/// futures yield with `yield_now()`.
+pub async fn timeout_any_future<F: Future>(future: F, ms: i32, out: &mut F::Output) -> bool {
+ let timer = timer_after_ms(ms);
+ let waker = waker_current();
+ var cx = Context { waker };
+ var value = future;
+ var completed = false;
+ var done = false;
+ while !done {
+  match value.poll(&mut cx) {
+   Poll::Ready(result) => {
+    *out = result;
+    completed = true;
+    done = true;
+   },
+   Poll::Pending => {
+    if timer.is_ready() {
+     done = true;
+    } else if cx.waker.is_valid() {
+     await timer_park(timer.ptr);
+    } else {
+     await yield_now();
+    }
+   },
+  }
+ }
+ timer.free();
+ completed
+}
+
 /// Wrap a `Task<T>` in a `JoinHandle<T>`.
 pub fn join_handle<T>(task: Task<T>) -> JoinHandle<T> {
  JoinHandle { task }
 }
 
-/// Join a `JoinHandle<T>` without naming the handle method.
+/// Task-backed future handle returned by `future(spawn(call))`.
+///
+/// This wrapper is distinct from the poll-based [`Future`] trait below.
+pub struct SpawnedFuture<T> {
+ task: Task<T>,
+}
+
+/// Wrap a spawned task as a Tokio-style future handle.
+pub fn future<T>(task: Task<T>) -> SpawnedFuture<T> {
+ SpawnedFuture { task }
+}
+
+impl<T> SpawnedFuture<T> {
+ /// Await the future and return its result.
+ pub async fn join(self) -> T {
+  self.task.await
+ }
+
+ /// Request cooperative cancellation and destroy the task state.
+ pub fn abort(self) {
+  cancel(self.task);
+ }
+
+ /// Whether the task has finished.
+ pub fn is_finished(&self) -> bool {
+  task_is_done(self.task)
+ }
+
+ /// Copy a finished result into `out` without consuming the future.
+ pub fn try_result_into(&self, out: &mut T) -> bool {
+  let ready = self.is_finished();
+  if ready {
+   task_result_into(&self.task, out);
+  }
+  ready
+ }
+}
+
+/// Await a task-backed future.
+pub async fn join_future<T>(future: SpawnedFuture<T>) -> T {
+ future.join().await
+}
+
+/// Abort a task-backed future.
+pub fn abort_future<T>(future: SpawnedFuture<T>) {
+ future.abort();
+}
+
+/// Timeout a task-backed future, copying its result into `out`.
+pub async fn timeout_future<T>(future: SpawnedFuture<T>, ms: i32, out: &mut T) -> bool {
+ timeout_into(join_handle(future.task), ms, out).await
+}
+
+/// Timeout a task-backed Unit future.
+pub async fn timeout_future_unit(future: SpawnedFuture<()> , ms: i32) -> bool {
+ let timer = timer_after_ms(ms);
+ timer_cancel_task(timer.ptr, task_handle_u64(&future.task));
+ future.join().await;
+ let timed_out = timer.is_ready();
+ timer.free();
+ !timed_out
+}
+
+/// Join a `JoinHandle<T>` without naming the handle method./// Join a `JoinHandle<T>` without naming the handle method.
 pub async fn join_task<T>(h: JoinHandle<T>) -> T {
  h.task.await
 }
@@ -501,6 +1264,28 @@ impl JoinSetI32 {
   joinset_i32_try_select_into(self.ptr, out) == 1
  }
 
+ /// Copy the first finished result and its index.
+ pub fn try_select_index_into(&self, value: &mut i32, index: &mut i32) -> bool {
+  saq_joinset_i32_try_select_index_into(self.ptr, value, index) == 1
+ }
+
+ /// Cooperatively wait for the first finished result and its index.
+ pub async fn select_index_into(&self, value: &mut i32, index: &mut i32) -> bool {
+  var ready = false;
+  var done = false;
+  while !done {
+   if self.try_select_index_into(value, index) {
+    ready = true;
+    done = true;
+   } else if self.len() == 0 {
+    done = true;
+   } else {
+    await yield_now();
+   }
+  }
+  ready
+ }
+
  /// Cooperatively wait for the first finished task and abort the others.
  pub async fn select_first(&self) -> i32 {
   var value = -1;
@@ -529,6 +1314,11 @@ pub async fn join_set_sum(set: JoinSetI32) -> i32 {
 /// Free-function variadic select for cross-module use.
 pub async fn join_set_select(set: JoinSetI32) -> i32 {
  set.select_first().await
+}
+
+/// Free-function select-index helper used by branch-body `select!`.
+pub async fn join_set_select_index_into(set: JoinSetI32, value: &mut i32, index: &mut i32) -> bool {
+ set.select_index_into(value, index).await
 }
 
 /// Free-function push used by the `select!` expansion.
@@ -610,6 +1400,38 @@ impl<T> JoinSet<T> {
   ready
  }
 
+ /// Copy the first finished result and its index.
+ pub fn try_select_index_into(&self, out: &mut T, index: &mut i32) -> bool {
+  let raw = joinset_generic_select_index_done(self.ptr, index);
+  var ready = false;
+  if raw != (0 as u64) {
+   task_handle_result_into(raw, out);
+   task_handle_destroy(raw);
+   ready = true;
+  }
+  ready
+ }
+
+ /// Cooperatively wait for the first finished result and its index.
+ pub async fn select_index_into(&self, out: &mut T, index: &mut i32) -> bool {
+  var ready = false;
+  var done = false;
+  while !done {
+   let raw = joinset_generic_select_index_done(self.ptr, index);
+   if raw != (0 as u64) {
+    task_handle_result_into(raw, out);
+    task_handle_destroy(raw);
+    ready = true;
+    done = true;
+   } else if self.len() == 0 {
+    done = true;
+   } else {
+    await yield_now();
+   }
+  }
+  ready
+ }
+
  /// Cooperatively wait for the first finished task and abort the others.
  pub async fn select_first_into(&self, out: &mut T) -> bool {
   var ready = false;
@@ -643,6 +1465,13 @@ pub async fn join_set_next<T>(set: JoinSet<T>, out: &mut T) -> bool {
 /// Free-function generic select-first for cross-module use.
 pub async fn join_set_select_first<T>(set: JoinSet<T>, out: &mut T) -> bool {
  set.select_first_into(out).await
+}
+
+/// Free-function generic select-index for branch-body `select!`.
+pub async fn join_set_select_index_value<T>(set: JoinSet<T>, out: &mut T, index: &mut i32) -> bool {
+ let ready = set.select_index_into(out, index).await;
+ set.free();
+ ready
 }
 
 /// Free-function generic push used by the generic `select!` expansion.
@@ -821,7 +1650,7 @@ pub async fn mpsc_recv(rx: ReceiverI32) -> i32 {
   } else if r.status == 2 {
    done = true;
   } else {
-   await yield_now();
+   await wait_io(5, rx.ptr, -1 as i64);
   }
  }
  result
@@ -2499,7 +3328,7 @@ impl TcpListener {
    while !stream.is_valid() {
     stream = self.try_accept();
     if !stream.is_valid() {
-     await yield_now();
+     await wait_io(6, self.ptr, -1 as i64);
     }
    }
   }
@@ -2524,7 +3353,7 @@ pub async fn tcp_connect(host: String, port: i32) -> TcpStream {
   stream = TcpStream { ptr };
   var status = tcp_connect_status(ptr);
   while status == 0 {
-   await yield_now();
+   await wait_io(2, ptr, -1 as i64);
    status = tcp_connect_status(ptr);
   }
   if status < 0 {
@@ -2603,7 +3432,7 @@ impl TcpStream {
     result = TcpLine { status: 2, line: "" };
     done = true;
    } else {
-    await yield_now();
+    await wait_io(1, self.ptr, -1 as i64);
    }
   }
   result
@@ -2630,7 +3459,7 @@ impl TcpStream {
     } else if status == -1 {
      done = true;
     } else {
-     await yield_now();
+     await wait_io(2, self.ptr, -1 as i64);
     }
    }
   }
@@ -2717,7 +3546,7 @@ impl TcpStream {
     result = -1;
     done = true;
    } else {
-    await yield_now();
+    await wait_io(1, self.ptr, -1 as i64);
    }
   }
   result
@@ -2750,7 +3579,7 @@ impl TcpStream {
     } else if status == -1 {
      done = true;
     } else {
-     await yield_now();
+     await wait_io(2, self.ptr, -1 as i64);
     }
    }
   }
@@ -2891,7 +3720,7 @@ impl UdpSocket {
     packet = UdpPacket { status: 2, line: "", host: "", port: 0 };
     done = true;
    } else {
-    await yield_now();
+    await wait_io(3, self.ptr, -1 as i64);
    }
   }
   packet
@@ -2948,7 +3777,7 @@ impl UdpSocket {
     } else if status == -1 {
      done = true;
     } else {
-     await yield_now();
+     await wait_io(4, self.ptr, -1 as i64);
     }
    }
   }
@@ -3007,7 +3836,7 @@ impl UdpSocket {
     result = -1;
     done = true;
    } else {
-    await yield_now();
+    await wait_io(3, self.ptr, -1 as i64);
    }
   }
   result
@@ -3040,7 +3869,7 @@ impl UdpSocket {
     } else if status == -1 {
      done = true;
     } else {
-     await yield_now();
+     await wait_io(4, self.ptr, -1 as i64);
     }
    }
   }
@@ -3144,7 +3973,7 @@ impl File {
     result = FileLine { status: 2, line: "" };
     done = true;
    } else {
-    await yield_now();
+    await wait_io(7, self.ptr, -1 as i64);
    }
   }
   result
@@ -3171,7 +4000,7 @@ impl File {
     } else if status == -1 {
      done = true;
     } else {
-     await yield_now();
+     await wait_io(8, self.ptr, -1 as i64);
     }
    }
   }
@@ -3201,7 +4030,7 @@ impl File {
     result = -1;
     done = true;
    } else {
-    await yield_now();
+    await wait_io(7, self.ptr, -1 as i64);
    }
   }
   result
@@ -3234,7 +4063,7 @@ impl File {
     } else if status == -1 {
      done = true;
     } else {
-     await yield_now();
+     await wait_io(8, self.ptr, -1 as i64);
     }
    }
   }
@@ -3335,7 +4164,7 @@ impl UnixListener {
    while !stream.is_valid() {
     stream = self.try_accept();
     if !stream.is_valid() {
-     await yield_now();
+     await wait_io(6, self.ptr, -1 as i64);
     }
    }
   }
@@ -3360,7 +4189,7 @@ pub async fn unix_connect(path: String) -> UnixStream {
   stream = UnixStream { ptr };
   var status = unix_connect_status(ptr);
   while status == 0 {
-   await yield_now();
+   await wait_io(2, ptr, -1 as i64);
    status = unix_connect_status(ptr);
   }
   if status < 0 {
@@ -3438,7 +4267,7 @@ impl UnixStream {
     result = UnixLine { status: 2, line: "" };
     done = true;
    } else {
-    await yield_now();
+    await wait_io(1, self.ptr, -1 as i64);
    }
   }
   result
@@ -3490,7 +4319,7 @@ impl UnixStream {
     } else if status == -1 {
      done = true;
     } else {
-     await yield_now();
+     await wait_io(2, self.ptr, -1 as i64);
     }
    }
   }
@@ -3552,7 +4381,7 @@ impl UnixStream {
     result = -1;
     done = true;
    } else {
-    await yield_now();
+    await wait_io(1, self.ptr, -1 as i64);
    }
   }
   result
@@ -3585,7 +4414,7 @@ impl UnixStream {
     } else if status == -1 {
      done = true;
     } else {
-     await yield_now();
+     await wait_io(2, self.ptr, -1 as i64);
     }
    }
   }
@@ -3708,9 +4537,90 @@ pub fn spawn_process_argv(program: String, args: String, cwd: String, env: Strin
  Child { ptr: process_spawn_argv(program, args, cwd, env) }
 }
 
+/// Spawn a child attached to a pseudo-terminal with raw terminal settings.
+///
+/// Arguments are whitespace-separated. The PTY merges stdout and stderr onto
+/// the terminal; use stdout line/byte reads for terminal output.
+pub fn spawn_process_pty(program: String, args: String) -> Child !{Process} {
+ Child { ptr: process_spawn_pty(program, args) }
+}
+
+/// Spawn a PTY child with exact argv lines, working directory and environment.
+pub fn spawn_process_pty_argv(program: String, args: String, cwd: String, env: String) -> Child !{Process} {
+ Child { ptr: process_spawn_pty_argv(program, args, cwd, env) }
+}
+
+/// Result of waiting for a child with a timeout.
+pub struct ProcessStatus {
+ /// Exit code, or 128 + signal when signaled; -1 for timeout/error.
+ pub status: i32,
+ /// Terminating signal, 0 for a normal exit.
+ pub signal: i32,
+ /// Whether the wait deadline expired before the child exited.
+ pub timed_out: bool,
+ /// Whether the child exited normally (not via a signal).
+ pub exited: bool,
+}
+
+impl ProcessStatus {
+ pub fn is_exited(&self) -> bool {
+  self.exited
+ }
+
+ pub fn is_signaled(&self) -> bool {
+  !self.exited && self.signal > 0
+ }
+
+ pub fn is_timeout(&self) -> bool {
+  self.timed_out
+ }
+}
+
+/// Terminal window size of a PTY child.
+pub struct PtySize {
+ pub rows: i32,
+ pub cols: i32,
+ pub valid: bool,
+}
+
+impl PtySize {
+ pub fn is_valid(&self) -> bool {
+  self.valid
+ }
+}
+
 impl Child {
  pub fn is_valid(&self) -> bool {
   self.ptr != (0 as u64)
+ }
+
+ /// Whether this child is attached to a pseudo-terminal.
+ pub fn is_pty(&self) -> bool !{Process} {
+  process_is_pty(self.ptr)
+ }
+
+ /// Send an arbitrary POSIX signal to the child process.
+ /// Returns false when the child is already reaped or the signal is invalid.
+ pub fn signal(&self, sig: i32) -> bool !{Process} {
+  process_signal(self.ptr, sig) == 1
+ }
+
+ /// Send a signal to the child's process group (the child and descendants).
+ /// Children are placed in their own process group at spawn time.
+ pub fn signal_group(&self, sig: i32) -> bool !{Process} {
+  process_signal_group(self.ptr, sig) == 1
+ }
+
+ /// Set the PTY window size and notify the child with SIGWINCH.
+ pub fn set_pty_size(&self, rows: i32, cols: i32) -> bool !{Process} {
+  process_set_pty_size(self.ptr, rows, cols) == 1
+ }
+
+ /// Read the current PTY window size.
+ pub fn pty_size(&self) -> PtySize !{Process} {
+  let rows = process_pty_rows(self.ptr);
+  let cols = process_pty_cols(self.ptr);
+  PtySize { rows, cols, valid: rows >= 0 && cols >= 0 }
  }
 
  pub fn pid(&self) -> i32 !{Process} {
@@ -3742,7 +4652,7 @@ impl Child {
     result = ProcessLine { status: 2, line: "" };
     done = true;
    } else {
-    await yield_now();
+    await wait_io(9, self.ptr, -1 as i64);
    }
   }
   result
@@ -3769,7 +4679,7 @@ impl Child {
     } else if status == -1 {
      done = true;
     } else {
-     await yield_now();
+     await wait_io(11, self.ptr, -1 as i64);
     }
    }
   }
@@ -3799,7 +4709,7 @@ impl Child {
     result = -1;
     done = true;
    } else {
-    await yield_now();
+    await wait_io(9, self.ptr, -1 as i64);
    }
   }
   result
@@ -3828,7 +4738,7 @@ impl Child {
     result = -1;
     done = true;
    } else {
-    await yield_now();
+    await wait_io(10, self.ptr, -1 as i64);
    }
   }
   result
@@ -3861,7 +4771,7 @@ impl Child {
     } else if status == -1 {
      done = true;
     } else {
-     await yield_now();
+     await wait_io(11, self.ptr, -1 as i64);
     }
    }
   }
@@ -3902,7 +4812,7 @@ impl Child {
     result = ProcessLine { status: 2, line: "" };
     done = true;
    } else {
-    await yield_now();
+    await wait_io(10, self.ptr, -1 as i64);
    }
   }
   result
@@ -3923,6 +4833,44 @@ impl Child {
    }
   }
   status
+ }
+
+ /// Wait up to `ms` for the child and capture its exit status/signal.
+ ///
+ /// Child exit is polled cooperatively; there is no pidfd reactor yet.
+ /// Negative `ms` uses an immediate deadline, matching the other timeout APIs.
+ pub async fn wait_timeout(&self, ms: i32) -> ProcessStatus !{Process} {
+  let timer = timer_after_ms(ms);
+  var result = ProcessStatus { status: -1, signal: 0, timed_out: true, exited: false };
+  var done = false;
+  while !done {
+   var status = 0;
+   let ready = process_try_wait_into(self.ptr, &mut status);
+   if ready == 1 {
+    let signal = process_termination_signal(self.ptr);
+    let exited = process_exit_code(self.ptr) >= 0;
+    result = ProcessStatus { status, signal, timed_out: false, exited };
+    done = true;
+   } else if ready == -1 {
+    result = ProcessStatus { status: -1, signal: 0, timed_out: false, exited: false };
+    done = true;
+   } else if timer.is_ready() {
+    done = true;
+   } else {
+    await yield_now();
+   }
+  }
+  timer.free();
+  result
+ }
+
+ /// Send `sig` and wait up to `ms` for the resulting exit status.
+ pub async fn signal_and_wait(&self, sig: i32, ms: i32) -> ProcessStatus !{Process} {
+  var result = ProcessStatus { status: -1, signal: 0, timed_out: false, exited: false };
+  if self.signal(sig) {
+   result = self.wait_timeout(ms).await;
+  }
+  result
  }
 
  /// Send SIGTERM, wait up to `grace_ms`, then SIGKILL. Returns the final
@@ -3970,6 +4918,41 @@ pub async fn process_write_line(child: Child, line: String) -> bool !{Process} {
 /// Free-function async process wait for cross-module use.
 pub async fn process_wait(child: Child) -> i32 !{Process} {
  child.wait().await
+}
+
+/// Free-function signal send for cross-module use.
+pub fn process_send_signal(child: Child, sig: i32) -> bool !{Process} {
+ child.signal(sig)
+}
+
+/// Free-function process-group signal send for cross-module use.
+pub fn process_send_signal_group(child: Child, sig: i32) -> bool !{Process} {
+ child.signal_group(sig)
+}
+
+/// Free-function PTY resize for cross-module use.
+pub fn process_pty_resize(child: Child, rows: i32, cols: i32) -> bool !{Process} {
+ child.set_pty_size(rows, cols)
+}
+
+/// Free-function PTY size query for cross-module use.
+pub fn process_pty_size(child: Child) -> PtySize !{Process} {
+ child.pty_size()
+}
+
+/// Free-function timeout wait for cross-module use.
+pub async fn process_wait_timeout(child: Child, ms: i32) -> ProcessStatus !{Process} {
+ child.wait_timeout(ms).await
+}
+
+/// Free-function signal-and-wait for cross-module use.
+pub async fn process_signal_and_wait(child: Child, sig: i32, ms: i32) -> ProcessStatus !{Process} {
+ child.signal_and_wait(sig, ms).await
+}
+
+/// Free-function PTY check for cross-module use.
+pub fn process_has_pty(child: Child) -> bool !{Process} {
+ child.is_pty()
 }
 
 /// Free-function async stderr read for cross-module use.
@@ -4057,6 +5040,180 @@ async fn effect_task(value: i32) -> i32 {
  handle Gate with Fixed { value: value } {
   Gate.open()
  }
+}
+
+#[test]
+fn runtime_builder_configures_workers() {
+ let mut builder = RuntimeBuilder::new();
+ assert(builder.worker_threads(2));
+ let rt = builder.build();
+ assert_eq_i32(rt.workers(), 2);
+ let runtime_again = Runtime::new();
+ assert_eq_i32(runtime_again.workers(), 2);
+}
+
+#[test]
+fn runtime_builder_rejects_invalid_workers() {
+ let mut builder = RuntimeBuilder::new();
+ assert(!builder.worker_threads(0));
+ assert(!builder.worker_threads(-1));
+ let builder2 = RuntimeBuilder::with_workers(2);
+ let rt = builder2.build();
+ assert_eq_i32(rt.workers(), 2);
+}
+
+#[test]
+fn block_on_joins_task() {
+ let value = block_on(spawn(slow(42, 1)));
+ assert_eq_i32(value, 42);
+ let text = block_on(spawn(async {
+  "hello"
+ }));
+ assert(string_eq(text, "hello"));
+}
+
+#[test]
+fn runtime_block_on_joins_task() {
+ let rt = Runtime::new();
+ let value = rt.block_on(spawn(slow(42, 1)));
+ assert_eq_i32(value, 42);
+}
+
+#[test]
+fn block_on_user_future() {
+ let value = block_on(DelayedValue { value: 42, polls: 0 });
+ assert_eq_i32(value, 42);
+ let text = block_on(SelectTextFuture { text: "hello", ready: true });
+ assert(string_eq(text, "hello"));
+}
+
+#[test]
+fn block_on_future_function() {
+ let value = block_on_future(DelayedValue { value: 42, polls: 0 });
+ assert_eq_i32(value, 42);
+ let text = block_on_future(SelectTextFuture { text: "hello", ready: true });
+ assert(string_eq(text, "hello"));
+}
+
+#[test]
+fn runtime_block_on_user_future() {
+ let rt = Runtime::new();
+ let value = rt.block_on(DelayedValue { value: 42, polls: 0 });
+ assert_eq_i32(value, 42);
+ let text = rt.block_on_future(SelectTextFuture { text: "hello", ready: true });
+ assert(string_eq(text, "hello"));
+}
+
+#[test]
+fn block_on_direct_async_call() {
+ let value = block_on(slow(42, 1));
+ assert_eq_i32(value, 42);
+}
+
+#[test]
+async fn spawn_blocking_runs_closure() {
+ let base = 40;
+ let task = spawn_blocking(|| -> i32 { base + 2 });
+ let value = task.join().await;
+ assert_eq_i32(value, 42);
+ let text = "hello";
+ let text_task = spawn_blocking(|| -> String { text });
+ let output = text_task.join().await;
+ assert(string_eq(output, "hello"));
+}
+
+#[test]
+async fn blocking_pool_configures_workers() {
+ let mut builder = RuntimeBuilder::new();
+ assert(builder.blocking_threads(2));
+ let _rt = builder.build();
+ assert_eq_i32(blocking_workers(), 2);
+ let task = spawn_blocking(|| -> i32 { 42 });
+ assert_eq_i32(task.join().await, 42);
+}
+
+#[test]
+async fn spawn_blocking_does_not_block_single_worker() {
+ let mut builder = RuntimeBuilder::new();
+ assert(builder.worker_threads(1));
+ let _rt = builder.build();
+ let flag = mutex_i32(0);
+ let waiter = spawn_blocking(|| -> i32 {
+  var spins = 0;
+  while flag.get() == 0 {
+   spins = spins + 1;
+  }
+  spins
+ });
+ let setter = spawn(async {
+  sleep_ms(1).await;
+  flag.set(1);
+ });
+ let spins = waiter.join().await;
+ let _ = setter.await;
+ assert(spins >= 0);
+ flag.free();
+}
+
+#[test]
+async fn spawn_blocking_uses_os_thread() {
+ let main_thread = current_thread_id();
+ let task = spawn_blocking(|| -> i32 {
+  if current_thread_id() != main_thread { 1 } else { 0 }
+ });
+ assert_eq_i32(task.join().await, 1);
+}
+
+async fn task_local_worker(local: TaskLocalI32, first: i32, second: i32) -> i32 {
+ local.set(first);
+ sleep_ms(1).await;
+ let before = local.get(-1);
+ local.set(second);
+ sleep_ms(1).await;
+ before * 100 + local.get(-1)
+}
+
+#[test]
+async fn task_local_i32_isolated() {
+ let local = task_local_i32();
+ let first = spawn(task_local_worker(local, 10, 20));
+ let second = spawn(task_local_worker(local, 30, 40));
+ var a = -1;
+ while a < 0 {
+  a = task_try_result_i32(&first) as i32;
+ }
+ var b = -1;
+ while b < 0 {
+  b = task_try_result_i32(&second) as i32;
+ }
+ assert_eq_i32(a, 1020);
+ assert_eq_i32(b, 3040);
+}
+
+#[test]
+async fn task_local_scope_restores() {
+ let local = task_local_i32();
+ local.set(1);
+ {
+  let mut guard = local.enter(2);
+  assert_eq_i32(local.get(-1), 2);
+  guard.restore();
+ }
+ assert_eq_i32(local.get(-1), 1);
+ local.remove();
+ assert_eq_i32(local.get(5), 5);
+}
+
+#[test]
+async fn task_local_string_value() {
+ let local = task_local_string();
+ assert(local.set("hello"));
+ sleep_ms(1).await;
+ let value = local.get("none");
+ assert(string_eq(value, "hello"));
+ local.remove();
+ let fallback = local.get("fallback");
+ assert(string_eq(fallback, "fallback"));
 }
 
 #[test]
@@ -4230,6 +5387,205 @@ fn cancel_wakes_parked_timer_task() {
  flag.free();
 }
 
+async fn normal_tcp_reader(stream: TcpStream) -> i32 {
+ let line = stream.read_line().await;
+ let line_ok = line.is_line();
+ let text_ok = string_eq(line.line, "normal");
+ stream.free();
+ if line_ok && text_ok { 42 } else { 1 }
+}
+
+#[test]
+async fn tcp_normal_read_wakes_from_reactor() {
+ let listener = tcp_listen("127.0.0.1", 0);
+ let port = listener.port();
+ let client = tcp_connect("127.0.0.1", port).await;
+ let server = tcp_accept(listener).await;
+ let before = io_park_count();
+ let task = spawn(normal_tcp_reader(server));
+ while io_park_count() <= before {
+ }
+ assert(client.write_line("normal").await);
+ var value = -1;
+ while value < 0 {
+  value = task_try_result_i32(&task) as i32;
+ }
+ assert_eq_i32(value, 42);
+ client.free();
+ listener.free();
+}
+
+async fn normal_udp_receiver(socket: UdpSocket) -> i32 {
+ let packet = socket.recv_from().await;
+ let packet_ok = packet.is_packet();
+ let text_ok = string_eq(packet.line, "normal-udp");
+ socket.free();
+ if packet_ok && text_ok { 42 } else { 1 }
+}
+
+#[test]
+async fn udp_normal_read_wakes_from_reactor() {
+ let a = udp_bind("127.0.0.1", 0);
+ let b = udp_bind("127.0.0.1", 0);
+ let b_port = b.port();
+ let before = io_park_count();
+ let task = spawn(normal_udp_receiver(b));
+ while io_park_count() <= before {
+ }
+ assert(a.send_to("127.0.0.1", b_port, "normal-udp").await);
+ var value = -1;
+ while value < 0 {
+  value = task_try_result_i32(&task) as i32;
+ }
+ assert_eq_i32(value, 42);
+ a.free();
+}
+
+async fn normal_unix_reader(stream: UnixStream) -> i32 {
+ let line = stream.read_line().await;
+ let line_ok = line.is_line();
+ let text_ok = string_eq(line.line, "normal-unix");
+ stream.free();
+ if line_ok && text_ok { 42 } else { 1 }
+}
+
+#[test]
+async fn unix_normal_read_wakes_from_reactor() {
+ let _ = remove_file("/tmp/saqima-network-unix-reactor-normal.sock");
+ let listener = unix_listen("/tmp/saqima-network-unix-reactor-normal.sock");
+ let client = unix_connect("/tmp/saqima-network-unix-reactor-normal.sock").await;
+ let server = unix_accept(listener).await;
+ let before = io_park_count();
+ let task = spawn(normal_unix_reader(server));
+ while io_park_count() <= before {
+ }
+ assert(client.write_line("normal-unix").await);
+ var value = -1;
+ while value < 0 {
+  value = task_try_result_i32(&task) as i32;
+ }
+ assert_eq_i32(value, 42);
+ client.free();
+ listener.free();
+ let _ = remove_file("/tmp/saqima-network-unix-reactor-normal.sock");
+}
+
+async fn normal_mpsc_receiver(rx: ReceiverI32) -> i32 {
+ mpsc_recv(rx).await
+}
+
+#[test]
+async fn mpsc_normal_recv_wakes_from_reactor() {
+ let channel = channel_i32();
+ let tx = channel.sender();
+ let rx = channel.receiver();
+ let before = io_park_count();
+ let task = spawn(normal_mpsc_receiver(rx));
+ while io_park_count() <= before {
+ }
+ tx.send(42);
+ var value = -1;
+ while value < 0 {
+  value = task_try_result_i32(&task) as i32;
+ }
+ assert_eq_i32(value, 42);
+ channel.free();
+}
+
+async fn reactor_tcp_reader(stream: TcpStream) -> i32 {
+ let line = stream.read_line_timeout(1000).await;
+ let line_ok = line.is_line();
+ let text_ok = string_eq(line.line, "reactor");
+ stream.free();
+ if line_ok && text_ok { 42 } else { 1 }
+}
+
+async fn reactor_tcp_writer(stream: TcpStream) -> i32 {
+ let ok = stream.write_line("reactor").await;
+ stream.free();
+ if ok { 0 } else { 1 }
+}
+
+#[test]
+async fn tcp_timeout_wakes_from_reactor() {
+ let listener = tcp_listen("127.0.0.1", 0);
+ let port = listener.port();
+ let client = tcp_connect("127.0.0.1", port).await;
+ let server = tcp_accept(listener).await;
+ let parks_before = io_park_count();
+ let wakes_before = io_wake_count();
+ let reader = spawn(reactor_tcp_reader(server));
+ while io_park_count() <= parks_before {
+ }
+ let writer = spawn(reactor_tcp_writer(client));
+ var read_value = -1;
+ while read_value < 0 {
+  read_value = task_try_result_i32(&reader) as i32;
+ }
+ var write_value = -1;
+ while write_value < 0 {
+  write_value = task_try_result_i32(&writer) as i32;
+ }
+ assert_eq_i32(read_value, 42);
+ assert_eq_i32(write_value, 0);
+ assert(io_park_count() >= parks_before + 1);
+ assert(io_wake_count() >= wakes_before + 1);
+ listener.free();
+}
+
+async fn reactor_timeout_reader(stream: TcpStream) -> i32 {
+ let line = stream.read_line_timeout(20).await;
+ let timed_out = line.is_timeout();
+ stream.free();
+ if timed_out { 42 } else { 1 }
+}
+
+#[test]
+async fn tcp_timeout_reactor_deadline_wakes() {
+ let listener = tcp_listen("127.0.0.1", 0);
+ let port = listener.port();
+ let client = tcp_connect("127.0.0.1", port).await;
+ let server = tcp_accept(listener).await;
+ let parks_before = io_park_count();
+ let wakes_before = io_wake_count();
+ let task = spawn(reactor_timeout_reader(server));
+ var value = -1;
+ while value < 0 {
+  value = task_try_result_i32(&task) as i32;
+ }
+ assert_eq_i32(value, 42);
+ assert(io_park_count() >= parks_before + 1);
+ assert(io_wake_count() >= wakes_before + 1);
+ client.free();
+ listener.free();
+}
+
+async fn reactor_mpsc_receiver(rx: ReceiverI32) -> i32 {
+ let result = mpsc_recv_timeout(rx, 1000).await;
+ if result.is_value() { result.value } else { -1 }
+}
+
+#[test]
+async fn mpsc_timeout_wakes_from_reactor() {
+ let channel = channel_i32();
+ let tx = channel.sender();
+ let rx = channel.receiver();
+ let parks_before = io_park_count();
+ let wakes_before = io_wake_count();
+ let task = spawn(reactor_mpsc_receiver(rx));
+ while io_park_count() <= parks_before {
+ }
+ tx.send(42);
+ var value = -1;
+ while value < 0 {
+  value = task_try_result_i32(&task) as i32;
+ }
+ assert_eq_i32(value, 42);
+ assert(io_park_count() >= parks_before + 1);
+ assert(io_wake_count() >= wakes_before + 1);
+ channel.free();
+}
+
 #[test]
 async fn sleep_uses_timer_queue() {
  let active_before = timer_active_count();
@@ -4332,6 +5688,44 @@ async fn task_is_finished_eventually() {
   }
  }
  assert_eq_i32(h.join().await, 7);
+}
+
+#[test]
+async fn interval_ticks_on_schedule() {
+ let start = monotonic_now_ns();
+ var value = interval(10);
+ assert_eq_i32(value.period_ms(), 10);
+ let first = value.tick().await;
+ let second = value.tick().await;
+ let third = value.tick().await;
+ let elapsed = monotonic_now_ns() - start;
+ assert(first == 1);
+ assert(second == 2);
+ assert(third == 3);
+ assert(value.tick_count() == 3);
+ assert(elapsed >= 15000000);
+}
+
+#[test]
+async fn interval_at_delays_first_tick() {
+ let start = monotonic_now_ns();
+ var value = interval_at(15, 5);
+ assert(value.next_deadline_ns() >= start + 10000000);
+ let tick = value.tick().await;
+ let elapsed = monotonic_now_ns() - start;
+ assert(tick == 1);
+ assert(elapsed >= 10000000);
+ assert_eq_i32(value.period_ms(), 5);
+}
+
+#[test]
+async fn interval_reset_is_immediate() {
+ var value = interval_at(1000, 10);
+ value.reset();
+ assert(value.next_deadline_ns() <= monotonic_now_ns());
+ let tick = value.tick().await;
+ assert(tick == 1);
+ assert(value.tick_count() == 1);
 }
 
 #[test]
@@ -5126,6 +6520,50 @@ async fn process_cat_stdin_line() !{Process} {
  child.free();
 }
 
+async fn delayed_process_stdout_reader(child: Child) -> i32 !{Process} {
+ let line = child.read_line().await;
+ let line_ok = line.is_line();
+ let text_ok = string_eq(line.line, "process");
+ child.free();
+ if line_ok && text_ok { 42 } else { 1 }
+}
+
+#[test]
+fn process_normal_stdout_wakes_from_reactor() !{Process} {
+ let before = io_park_count();
+ let child = spawn_process_argv("/bin/sh", "-c
+sleep 0.05; printf process", "", "");
+ let task = spawn(delayed_process_stdout_reader(child));
+ var value = -1;
+ while value < 0 {
+  value = task_try_result_i32(&task) as i32;
+ }
+ assert_eq_i32(value, 42);
+ assert(io_park_count() >= before + 1);
+}
+
+async fn delayed_process_stderr_reader(child: Child) -> i32 !{Process} {
+ let line = child.read_stderr_line().await;
+ let line_ok = line.is_line();
+ let text_ok = string_eq(line.line, "process-error");
+ child.free();
+ if line_ok && text_ok { 42 } else { 1 }
+}
+
+#[test]
+fn process_normal_stderr_wakes_from_reactor() !{Process} {
+ let before = io_park_count();
+ let child = spawn_process_argv("/bin/sh", "-c
+sleep 0.05; printf process-error >&2", "", "");
+ let task = spawn(delayed_process_stderr_reader(child));
+ var value = -1;
+ while value < 0 {
+  value = task_try_result_i32(&task) as i32;
+ }
+ assert_eq_i32(value, 42);
+ assert(io_park_count() >= before + 1);
+}
+
 #[test]
 async fn process_byte_stdio_roundtrip() !{Process} {
  let child = spawn_process("/bin/cat", "");
@@ -5170,6 +6608,136 @@ async fn process_missing_program() !{Process} {
  let line = child.read_line().await;
  assert(line.is_closed());
  assert_eq_i32(child.wait().await, 127);
+ child.free();
+}
+
+#[test]
+async fn process_pty_line_roundtrip() !{Process} {
+ let child = spawn_process_pty("/bin/cat", "");
+ assert(child.is_valid());
+ assert(child.is_pty());
+ assert(child.write_line("pty-hello").await);
+ let line = child.read_line().await;
+ let line_ok = line.is_line();
+ let text_ok = string_eq(line.line, "pty-hello");
+ assert(line_ok);
+ assert(text_ok);
+ let status = child.signal_and_wait(15, 1000).await;
+ assert(!status.is_timeout());
+ assert(status.is_signaled());
+ assert_eq_i32(status.signal, 15);
+ child.free();
+}
+
+#[test]
+async fn process_pty_argv_output() !{Process} {
+ let child = spawn_process_pty_argv("/bin/sh", "-c\necho pty-out", "", "");
+ assert(child.is_valid());
+ assert(child.is_pty());
+ let line = child.read_line().await;
+ let line_ok = line.is_line();
+ let text_ok = string_eq(line.line, "pty-out");
+ assert(line_ok);
+ assert(text_ok);
+ let status = child.wait_timeout(1000).await;
+ assert(status.is_exited());
+ assert_eq_i32(status.status, 0);
+ assert_eq_i32(status.signal, 0);
+ child.free();
+}
+
+#[test]
+async fn process_signal_translates_to_status() !{Process} {
+ let child = spawn_process("/bin/sleep", "30");
+ assert(child.is_valid());
+ assert(child.signal(15));
+ let status = child.wait_timeout(1000).await;
+ assert(!status.is_timeout());
+ assert(status.is_signaled());
+ assert_eq_i32(status.signal, 15);
+ assert_eq_i32(status.status, 143);
+ child.free();
+}
+
+#[test]
+async fn process_wait_timeout_expires() !{Process} {
+ let child = spawn_process("/bin/sleep", "30");
+ let started = now_ns();
+ let status = child.wait_timeout(5).await;
+ let elapsed = now_ns() - started;
+ assert(status.is_timeout());
+ assert(!status.is_signaled());
+ assert(elapsed >= 4000000);
+ assert(child.is_running());
+ let _ = child.kill();
+ child.free();
+}
+
+#[test]
+async fn process_pty_window_size() !{Process} {
+ let child = spawn_process_pty_argv("/bin/sh", "-c\nsleep 0.1; stty size", "", "");
+ assert(child.is_valid());
+ assert(child.set_pty_size(24, 80));
+ let size = child.pty_size();
+ assert(size.is_valid());
+ assert_eq_i32(size.rows, 24);
+ assert_eq_i32(size.cols, 80);
+ let line = child.read_line().await;
+ let line_ok = line.is_line();
+ let text_ok = string_eq(line.line, "24 80");
+ assert(line_ok);
+ assert(text_ok);
+ let status = child.wait_timeout(1000).await;
+ assert(status.is_exited());
+ child.free();
+}
+
+#[test]
+async fn process_group_signal_reaches_descendants() !{Process} {
+ let child = spawn_process_argv("/bin/sh", "-c\ntrap 'echo shell-term' TERM; sleep 30; echo code=$?", "", "");
+ assert(child.is_valid());
+ sleep_ms(100).await;
+ assert(child.signal_group(15));
+ var first = ProcessLine { status: 0, line: "" };
+ var attempts = 0;
+ while first.status == 0 && attempts < 1000 {
+  first = child.try_read_line();
+  if first.status == 0 {
+   sleep_ms(1).await;
+  }
+  attempts = attempts + 1;
+ }
+ let first_ok = first.is_line();
+ let first_text_ok = string_eq(first.line, "shell-term");
+ assert(first_ok);
+ assert(first_text_ok);
+ var second = ProcessLine { status: 0, line: "" };
+ attempts = 0;
+ while second.status == 0 && attempts < 1000 {
+  second = child.try_read_line();
+  if second.status == 0 {
+   sleep_ms(1).await;
+  }
+  attempts = attempts + 1;
+ }
+ let second_ok = second.is_line();
+ let second_text_ok = string_eq(second.line, "code=143");
+ assert(second_ok);
+ assert(second_text_ok);
+ let status = child.wait_timeout(1000).await;
+ assert(status.is_exited());
+ assert_eq_i32(status.status, 0);
+ child.free();
+}
+
+#[test]
+async fn process_pty_size_rejects_non_pty() !{Process} {
+ let child = spawn_process("/bin/true", "");
+ assert(child.is_valid());
+ assert(!child.set_pty_size(24, 80));
+ let size = child.pty_size();
+ assert(!size.is_valid());
+ let _ = child.wait_timeout(1000).await;
  child.free();
 }
 
@@ -5771,6 +7339,70 @@ async fn scope_branch_work() -> i32 {
 }
 
 #[test]
+async fn range_for_sums_exclusive_and_inclusive() {
+ var exclusive = 0;
+ for i in 0..5 {
+  exclusive = exclusive + i;
+ }
+ var inclusive = 0;
+ for i in 0..=5 {
+  inclusive = inclusive + i;
+ }
+ assert_eq_i32(exclusive, 10);
+ assert_eq_i32(inclusive, 15);
+}
+
+#[test]
+async fn range_for_awaits_preserve_state() {
+ var total = 0;
+ for i in 0..4 {
+  sleep_ms(1).await;
+  total = total + i;
+ }
+ assert_eq_i32(total, 6);
+}
+
+#[test]
+async fn range_for_break_continue() {
+ var total = 0;
+ for i in 0..10 {
+  if i == 2 {
+   continue;
+  }
+  if i == 5 {
+   break;
+  }
+  total = total + i;
+ }
+ assert_eq_i32(total, 8);
+}
+
+#[test]
+async fn range_for_i64() {
+ var total = 0 as i64;
+ for i in 0 as i64..4 as i64 {
+  total = total + i;
+ }
+ assert(total == 6 as i64);
+}
+
+#[test]
+async fn range_for_captures_iteration_value() {
+ var total = 0;
+ for i in 0..3 {
+  let task = spawn(async {
+   i + 1
+  });
+  var value = -1;
+  while value < 0 {
+   value = task_try_result_i32(&task) as i32;
+  }
+  total = total + value;
+ }
+ assert_eq_i32(total, 6);
+}
+
+#[test]
 fn scope_await_if_match_for() {
  let task = spawn(scope_branch_work());
  var value = -1;
@@ -5778,6 +7410,36 @@ fn scope_await_if_match_for() {
   value = task_try_result_i32(&task) as i32;
  }
  assert_eq_i32(value, 9);
+}
+
+async fn scope_blocked_child(rx: ReceiverI32) {
+ let _ = mpsc_recv(rx).await;
+}
+
+async fn scope_single_worker_parent(ready: MutexI32, rx: ReceiverI32) -> i32 {
+ scope {
+  let _task = spawn(scope_blocked_child(rx));
+  ready.set(1);
+  0
+ }
+}
+
+#[test]
+fn scope_cancel_during_teardown_single_worker() {
+ let mut builder = RuntimeBuilder::new();
+ assert(builder.worker_threads(1));
+ let _rt = builder.build();
+ let ready = mutex_i32(0);
+ let ch = channel_i32();
+ let rx = ch.receiver();
+ let parent = spawn(scope_single_worker_parent(ready, rx));
+ while ready.get() == 0 {
+ }
+ sleep_ms(5);
+ cancel(parent);
+ assert_eq_i32(ready.get(), 1);
+ ready.free();
+ ch.free();
 }
 
 async fn scope_branch_child(flag: MutexI32, rx: ReceiverI32) {
@@ -5833,6 +7495,35 @@ fn scope_cancels_child_inside_for() {
  let ch = channel_i32();
  let rx = ch.receiver();
  let parent = spawn(scope_for_parent(ready, flag, rx));
+ while ready.get() == 0 {
+ }
+ while flag.get() == 0 {
+ }
+ cancel(parent);
+ assert_eq_i32(flag.get(), 1);
+ flag.free();
+ ready.free();
+ ch.free();
+}
+
+async fn scope_range_for_parent(ready: MutexI32, flag: MutexI32, rx: ReceiverI32) -> i32 {
+ scope {
+  let _task = spawn(scope_branch_child(flag, rx));
+  ready.set(1);
+  for i in 0..3 {
+   await yield_now();
+  }
+  0
+ }
+}
+
+#[test]
+fn scope_cancels_child_inside_range_for() {
+ let ready = mutex_i32(0);
+ let flag = mutex_i32(0);
+ let ch = channel_i32();
+ let rx = ch.receiver();
+ let parent = spawn(scope_range_for_parent(ready, flag, rx));
  while ready.get() == 0 {
  }
  while flag.get() == 0 {
@@ -6035,6 +7726,211 @@ async fn join_set_i32_variadic() {
 }
 
 #[test]
+async fn select_branch_body_runs_winner() {
+ let flag = mutex_i32(0);
+ select!(
+  join_handle(spawn(slow(1, 1))) => {
+   flag.set(1);
+  },
+  join_handle(spawn(slow(2, 30))) => {
+   flag.set(2);
+  }
+ );
+ assert_eq_i32(flag.get(), 1);
+ flag.free();
+}
+
+#[test]
+async fn select_branch_body_can_await() {
+ let flag = mutex_i32(0);
+ select!(
+  join_handle(spawn(slow(1, 1))) => {
+   sleep_ms(1).await;
+   flag.set(11);
+  },
+  join_handle(spawn(slow(2, 30))) => {
+   flag.set(22);
+  }
+ );
+ assert_eq_i32(flag.get(), 11);
+ flag.free();
+}
+
+#[test]
+async fn select_branch_generic_binds_winner() {
+ var msg = Msg { a: 0, b: 0 };
+ select!(
+  join_handle(spawn(slow_msg_pair(7, 0, 30))) => |value| {
+   msg = value;
+  },
+  join_handle(spawn(slow_msg_pair(20, 22, 1))) => |value| {
+   msg = value;
+  },
+  &mut msg
+ );
+ assert_eq_i32(msg.a + msg.b, 42);
+}
+
+#[test]
+async fn select_branch_generic_can_await() {
+ var msg = Msg { a: 0, b: 0 };
+ select!(
+  join_handle(spawn(slow_msg_pair(7, 0, 30))) => |value| {
+   msg = value;
+  },
+  join_handle(spawn(slow_msg_pair(20, 22, 1))) => |value| {
+   sleep_ms(1).await;
+   msg = value;
+  },
+  &mut msg
+ );
+ assert_eq_i32(msg.a + msg.b, 42);
+}
+
+async fn select_text_task(text: String, ms: i32) -> String {
+ sleep_ms(ms).await;
+ text
+}
+
+struct SelectTextFuture {
+ text: String,
+ ready: bool,
+}
+
+impl Future for SelectTextFuture {
+ type Output = String;
+
+ fn poll(&mut self, _cx: &mut Context) -> Poll<String> {
+  if !self.ready {
+   return Poll::Pending;
+  }
+  Poll::Ready(self.text)
+ }
+}
+
+#[test]
+async fn select_branch_noncopy_string() {
+ var out = "none";
+ select!(
+  join_handle(spawn(select_text_task("fast", 0))) => |value| {
+   out = value;
+  },
+  join_handle(spawn(select_text_task("late", 50))) => |value| {
+   out = value;
+  },
+  &mut out
+ );
+ assert(string_eq(out, "fast"));
+}
+
+#[test]
+async fn select_branch_user_future() {
+ var out = "none";
+ select!(
+  future_task(SelectTextFuture { text: "user-fast", ready: true }) => |value| {
+   out = value;
+  },
+  future_task(SelectTextFuture { text: "user-late", ready: false }) => |value| {
+   out = value;
+  },
+  &mut out
+ );
+ assert(string_eq(out, "user-fast"));
+}
+
+struct SelectDropPayload {
+ value: i32,
+ path: String,
+}
+
+impl Drop for SelectDropPayload {
+ fn drop(&mut self) {
+  if self.value != 0 {
+   let file = open_file(self.path, "a");
+   let _ = file.try_write_line("dropped");
+   file.free();
+  }
+ }
+}
+
+fn select_drop_lines(path: String) -> i32 {
+ let file = open_file(path, "r");
+ if !file.is_valid() {
+  return 0;
+ }
+ var count = 0;
+ var done = false;
+ while !done {
+  let line = file.try_read_line();
+  if line.is_line() {
+   count = count + 1;
+  } else {
+   done = true;
+  }
+ }
+ file.free();
+ count
+}
+
+struct SelectDropFuture {
+ payload: SelectDropPayload,
+ out_value: i32,
+ polls: i32,
+}
+
+impl Future for SelectDropFuture {
+ type Output = SelectDropPayload;
+
+ fn poll(&mut self, cx: &mut Context) -> Poll<SelectDropPayload> {
+  self.polls = self.polls + 1;
+  if self.polls < 2 {
+   cx.waker.wake();
+   return Poll::Pending;
+  }
+  Poll::Ready(SelectDropPayload {
+   value: self.out_value,
+   path: "/tmp/saqima-network-select-drop-future.txt",
+  })
+ }
+}
+
+#[test]
+async fn select_branch_custom_drop_payload() {
+ let _ = remove_file("/tmp/saqima-network-select-drop-direct.txt");
+ var out = SelectDropPayload { value: 0, path: "/tmp/saqima-network-select-drop-direct.txt" };
+ select!(
+  join_handle(spawn(async {
+   SelectDropPayload { value: 1, path: "/tmp/saqima-network-select-drop-direct.txt" }
+  })) => |value| {
+   out = value;
+  },
+  &mut out
+ );
+ out = SelectDropPayload { value: 0, path: "/tmp/saqima-network-select-drop-direct.txt" };
+ assert_eq_i32(select_drop_lines("/tmp/saqima-network-select-drop-direct.txt"), 1);
+ let _ = remove_file("/tmp/saqima-network-select-drop-direct.txt");
+}
+
+#[test]
+async fn select_branch_user_future_custom_drop() {
+ let _ = remove_file("/tmp/saqima-network-select-drop-future.txt");
+ var out = SelectDropPayload { value: 0, path: "/tmp/saqima-network-select-drop-future.txt" };
+ select!(
+  future_task(SelectDropFuture {
+   payload: SelectDropPayload { value: 2, path: "/tmp/saqima-network-select-drop-future.txt" },
+   out_value: 1,
+   polls: 0,
+  }) => |value| {
+   out = value;
+  },
+  &mut out
+ );
+ out = SelectDropPayload { value: 0, path: "/tmp/saqima-network-select-drop-future.txt" };
+ assert_eq_i32(select_drop_lines("/tmp/saqima-network-select-drop-future.txt"), 2);
+ let _ = remove_file("/tmp/saqima-network-select-drop-future.txt");
+}
+
+#[test]
 async fn select_set_i32_variadic() {
  let set = join_set_i32();
  set.push(join_handle(spawn(slow(7, 30))));
@@ -6085,6 +7981,627 @@ async fn join_handle_method_works() {
 async fn join_task_works() {
  let h = join_handle(spawn(double(21)));
  assert_eq_i32(join_task(h).await, 42);
+}
+
+struct DelayedValue {
+ value: i32,
+ polls: i32,
+}
+
+impl Future for DelayedValue {
+ type Output = i32;
+
+ fn poll(&mut self, cx: &mut Context) -> Poll<i32> {
+  self.polls = self.polls + 1;
+  if self.polls < 3 {
+   cx.waker.wake();
+   return Poll::Pending;
+  }
+  Poll::Ready(self.value)
+ }
+}
+
+struct NeverReady {
+ polls: i32,
+}
+
+impl Future for NeverReady {
+ type Output = i32;
+
+ fn poll(&mut self, _cx: &mut Context) -> Poll<i32> {
+  self.polls = self.polls + 1;
+  Poll::Pending
+ }
+}
+
+struct ExternalWakerFuture {
+ flag: MutexI32,
+ waker: Waker,
+ polls: i32,
+}
+
+impl Future for ExternalWakerFuture {
+ type Output = i32;
+
+ fn poll(&mut self, cx: &mut Context) -> Poll<i32> {
+  self.polls = self.polls + 1;
+  if self.flag.get() == 1 {
+   return Poll::Ready(42);
+  }
+  if !self.waker.is_valid() {
+   self.waker = cx.waker.clone();
+   let waker = self.waker.clone();
+   let flag = self.flag;
+   let _task = spawn(async {
+    sleep_ms(5).await;
+    flag.set(1);
+    waker.wake();
+   });
+  }
+  Poll::Pending
+ }
+}
+
+async fn external_waker_task(future_value: ExternalWakerFuture) -> i32 {
+ future_value.await
+}
+
+#[test]
+fn waker_future_external_wake() {
+ let parks_before = task_park_count();
+ let wakes_before = task_wake_count();
+ let flag = mutex_i32(0);
+ let future_value = ExternalWakerFuture { flag, waker: empty_waker(), polls: 0 };
+ let task = spawn(external_waker_task(future_value));
+ var value = -1;
+ while value < 0 {
+  value = task_try_result_i32(&task) as i32;
+ }
+ assert_eq_i32(value, 42);
+ assert(task_park_count() >= parks_before + 1);
+ assert(task_wake_count() >= wakes_before + 1);
+ flag.free();
+}
+
+async fn timeout_any_task(future_value: NeverReady, ms: i32) -> i32 {
+ var out = 0;
+ let completed = timeout_any_future(future_value, ms, &mut out).await;
+ if completed { 1 } else { 0 }
+}
+
+#[test]
+fn timeout_any_future_parks_worker() {
+ let task = spawn(timeout_any_task(NeverReady { polls: 0 }, 5));
+ var value = -1;
+ while value < 0 {
+  value = task_try_result_i32(&task) as i32;
+ }
+ assert_eq_i32(value, 0);
+}
+
+#[test]
+async fn user_future_timeout_completes() {
+ let future_value = DelayedValue { value: 42, polls: 0 };
+ var out = 0;
+ let completed = timeout_any_future(future_value, 100, &mut out).await;
+ assert(completed);
+ assert_eq_i32(out, 42);
+}
+
+#[test]
+async fn user_future_timeout_expires() {
+ let future_value = NeverReady { polls: 0 };
+ var out = 7;
+ let completed = timeout_any_future(future_value, 5, &mut out).await;
+ assert(!completed);
+ assert_eq_i32(out, 7);
+}
+
+#[test]
+async fn pinned_future_manual_poll() {
+ let mut pinned = pin_future(DelayedValue { value: 42, polls: 0 });
+ let waker = waker_current();
+ var cx = Context { waker };
+ var pending = 0;
+ var value = -1;
+ while value < 0 {
+  match pin_as_mut(&mut pinned).poll(&mut cx) {
+   Poll::Ready(result) => {
+    value = result;
+   },
+   Poll::Pending => {
+    pending = pending + 1;
+    await task_park();
+   },
+  }
+ }
+ assert_eq_i32(value, 42);
+ assert_eq_i32(pending, 2);
+}
+
+#[test]
+async fn user_future_polls_until_ready() {
+ let delayed = DelayedValue { value: 42, polls: 0 };
+ let value = delayed.await;
+ assert_eq_i32(value, 42);
+}
+
+#[test]
+async fn user_future_inside_async_block() {
+ let task = spawn(async {
+  let delayed = DelayedValue { value: 40, polls: 0 };
+  delayed.await + 2
+ });
+ var value = -1;
+ while value < 0 {
+  value = task_try_result_i32(&task) as i32;
+ }
+ assert_eq_i32(value, 42);
+}
+
+#[test]
+async fn future_handle_joins() {
+ let f = future(spawn(slow(42, 1)));
+ assert_eq_i32(join_future(f).await, 42);
+}
+
+#[test]
+async fn async_block_spawns_and_runs() {
+ let _ = remove_file("/tmp/saqima-network-async-block.txt");
+ let _task = spawn(async {
+  sleep_ms(1).await;
+  let file = open_file("/tmp/saqima-network-async-block.txt", "w");
+  let _ = file.try_write_line("done");
+  file.free();
+ });
+ var i = 0;
+ while i < 10000000 && !file_exists("/tmp/saqima-network-async-block.txt") {
+  i = i + 1;
+ }
+ assert(file_exists("/tmp/saqima-network-async-block.txt"));
+ let _ = remove_file("/tmp/saqima-network-async-block.txt");
+}
+
+#[test]
+async fn async_block_timeout_cancels() {
+ let _ = remove_file("/tmp/saqima-network-async-block-timeout.txt");
+ let future_value = future(spawn(async {
+  sleep_ms(100).await;
+  let file = open_file("/tmp/saqima-network-async-block-timeout.txt", "w");
+  let _ = file.try_write_line("late");
+  file.free();
+ }));
+ let completed = timeout_future_unit(future_value, 5).await;
+ assert(!completed);
+ assert(!file_exists("/tmp/saqima-network-async-block-timeout.txt"));
+}
+
+#[test]
+async fn async_block_timeout_completes() {
+ let _ = remove_file("/tmp/saqima-network-async-block-complete.txt");
+ let future_value = future(spawn(async {
+  sleep_ms(1).await;
+  let file = open_file("/tmp/saqima-network-async-block-complete.txt", "w");
+  let _ = file.try_write_line("done");
+  file.free();
+ }));
+ let completed = timeout_future_unit(future_value, 100).await;
+ assert(completed);
+ assert(file_exists("/tmp/saqima-network-async-block-complete.txt"));
+ let _ = remove_file("/tmp/saqima-network-async-block-complete.txt");
+}
+
+async fn async_returns_control_flow(flag: bool) -> i32 {
+ if flag {
+  sleep_ms(1).await;
+  return 40;
+ }
+ for i in 0..10 {
+  sleep_ms(1).await;
+  if i == 2 {
+   return 2;
+  }
+ }
+ 1
+}
+
+async fn async_returns_match(value: i32) -> i32 {
+ match value {
+  1 => {
+   sleep_ms(1).await;
+   return 30;
+  },
+  _ => {
+   12
+  },
+ }
+}
+
+async fn async_returns_loop() -> i32 {
+ var i = 0;
+ loop {
+  if i == 4 {
+   return 7;
+  }
+  i = i + 1;
+ }
+ 0
+}
+
+#[test]
+async fn async_fn_returns_inside_control_flow() {
+ let a = spawn(async_returns_control_flow(true));
+ var first = -1;
+ while first < 0 {
+  first = task_try_result_i32(&a) as i32;
+ }
+ let b = spawn(async_returns_control_flow(false));
+ var second = -1;
+ while second < 0 {
+  second = task_try_result_i32(&b) as i32;
+ }
+ let c = spawn(async_returns_match(1));
+ var third = -1;
+ while third < 0 {
+  third = task_try_result_i32(&c) as i32;
+ }
+ let d = spawn(async_returns_loop());
+ var fourth = -1;
+ while fourth < 0 {
+  fourth = task_try_result_i32(&d) as i32;
+ }
+ assert_eq_i32(first, 40);
+ assert_eq_i32(second, 2);
+ assert_eq_i32(third, 30);
+ assert_eq_i32(fourth, 7);
+}
+
+#[test]
+async fn async_block_returns_value() {
+ let base = 40;
+ let task = spawn(async {
+  if base == 40 {
+   return 2;
+  }
+  1
+ });
+ var value = -1;
+ while value < 0 {
+  value = task_try_result_i32(&task) as i32;
+ }
+ assert_eq_i32(value, 2);
+}
+
+#[test]
+async fn async_block_returns_after_await() {
+ let task = spawn(async {
+  sleep_ms(1).await;
+  if 1 == 1 {
+   sleep_ms(1).await;
+   return 9;
+  }
+  1
+ });
+ var value = -1;
+ while value < 0 {
+  value = task_try_result_i32(&task) as i32;
+ }
+ assert_eq_i32(value, 9);
+}
+
+struct AsyncRange {
+ current: i32,
+ end: i32,
+}
+
+impl AsyncIterator for AsyncRange {
+ type Item = i32;
+
+ async fn next(&mut self) -> AsyncNext<i32> {
+  if self.current >= self.end {
+   return AsyncNext::Done;
+  }
+  sleep_ms(1).await;
+  self.current = self.current + 1;
+  AsyncNext::Item(self.current)
+ }
+
+ fn poll_next(&mut self, _cx: &mut Context) -> PollNext<i32> {
+  if self.current >= self.end {
+   return PollNext::Done;
+  }
+  self.current = self.current + 1;
+  PollNext::Item(self.current)
+ }
+}
+
+#[test]
+async fn async_iterator_for_loop() {
+ var sum = 0;
+ let mut range = AsyncRange { current: 0, end: 4 };
+ for value in range {
+  await yield_now();
+  sum = sum + value;
+ }
+ assert_eq_i32(sum, 10);
+}
+
+#[test]
+async fn async_iterator_break_continue() {
+ var sum = 0;
+ let mut range = AsyncRange { current: 0, end: 6 };
+ for value in range {
+  if value == 2 {
+   continue;
+  }
+  if value == 5 {
+   break;
+  }
+  sum = sum + value;
+ }
+ assert_eq_i32(sum, 8);
+}
+
+#[test]
+async fn async_iterator_manual_next() {
+ var iter = AsyncRange { current: 0, end: 4 };
+ var sum = 0;
+ var done = false;
+ while !done {
+  match iter.next().await {
+   AsyncNext::Item(value) => {
+    sum = sum + value;
+   },
+   AsyncNext::Done => {
+    done = true;
+   },
+  }
+ }
+ assert_eq_i32(sum, 10);
+}
+
+struct WakerRange {
+ current: i32,
+ end: i32,
+ flag: MutexI32,
+ waker: Waker,
+ started: bool,
+}
+
+impl AsyncIterator for WakerRange {
+ type Item = i32;
+
+ async fn next(&mut self) -> AsyncNext<i32> {
+  stream_next(self).await
+ }
+
+ fn poll_next(&mut self, cx: &mut Context) -> PollNext<i32> {
+  if self.current >= self.end {
+   return PollNext::Done;
+  }
+  if !self.started {
+   self.started = true;
+   self.waker = cx.waker.clone();
+   let waker = self.waker.clone();
+   let flag = self.flag;
+   let _task = spawn(async {
+    sleep_ms(1).await;
+    flag.set(1);
+    waker.wake();
+   });
+   return PollNext::Pending;
+  }
+  if self.flag.get() == 0 {
+   return PollNext::Pending;
+  }
+  self.current = self.current + 1;
+  PollNext::Item(self.current)
+ }
+}
+
+fn stream_double(value: i32) -> i32 {
+ value * 2
+}
+
+fn stream_keep_large(value: i32) -> FilterStep<i32> {
+ if value > 5 {
+  return FilterStep::Keep(value);
+ }
+ FilterStep::Skip
+}
+
+#[test]
+async fn stream_poll_next_waker_drives() {
+ let flag = mutex_i32(0);
+ var stream = WakerRange {
+  current: 0,
+  end: 3,
+  flag,
+  waker: empty_waker(),
+  started: false,
+ };
+ var sum = 0;
+ loop {
+  match stream_next(&mut stream).await {
+   AsyncNext::Item(value) => {
+    sum = sum + value;
+   },
+   AsyncNext::Done => {
+    break;
+   },
+  }
+ }
+ assert_eq_i32(sum, 6);
+ flag.free();
+}
+
+#[test]
+async fn stream_map_filter_take_combinators() {
+ var range = AsyncRange { current: 0, end: 5 };
+ let mapped = stream_map_next(&mut range, stream_double).await;
+ let mapped_ok = match mapped {
+  AsyncNext::Item(value) => value == 2,
+  AsyncNext::Done => false,
+ };
+ var range2 = AsyncRange { current: 0, end: 6 };
+ var filtered = 0;
+ loop {
+  match stream_filter_next(&mut range2, stream_keep_large).await {
+   AsyncNext::Item(value) => {
+    filtered = value;
+    break;
+   },
+   AsyncNext::Done => {
+    break;
+   },
+  }
+ }
+ var range3 = AsyncRange { current: 0, end: 5 };
+ var remaining = 2;
+ let first = stream_take_next(&mut range3, &mut remaining).await;
+ let second = stream_take_next(&mut range3, &mut remaining).await;
+ let third = stream_take_next(&mut range3, &mut remaining).await;
+ let take_ok = match first { AsyncNext::Item(1) => true, _ => false }
+  && match second { AsyncNext::Item(2) => true, _ => false }
+  && match third { AsyncNext::Done => true, _ => false };
+ assert(mapped_ok);
+ assert_eq_i32(filtered, 6);
+ assert(take_ok);
+}
+
+#[test]
+async fn stream_poll_combinators_context() {
+ let waker = waker_current();
+ var cx = Context { waker };
+ var range = AsyncRange { current: 0, end: 5 };
+ let mapped = stream_poll_map(&mut range, &mut cx, stream_double);
+ let mapped_ok = match mapped { PollNext::Item(2) => true, _ => false };
+ var range2 = AsyncRange { current: 0, end: 6 };
+ let filtered = stream_poll_filter(&mut range2, &mut cx, stream_keep_large);
+ let filtered_ok = match filtered { PollNext::Item(6) => true, _ => false };
+ var range3 = AsyncRange { current: 0, end: 5 };
+ var remaining = 1;
+ let first = stream_poll_take(&mut range3, &mut cx, &mut remaining);
+ let second = stream_poll_take(&mut range3, &mut cx, &mut remaining);
+ let take_ok = match first { PollNext::Item(1) => true, _ => false }
+  && match second { PollNext::Done => true, _ => false };
+ assert(mapped_ok);
+ assert(filtered_ok);
+ assert(take_ok);
+}
+
+#[test]
+async fn async_iterator_inside_async_block() {
+ let task = spawn(async {
+  var sum = 0;
+  let mut range = AsyncRange { current: 0, end: 4 };
+  for value in range {
+   sum = sum + value;
+  }
+  sum
+ });
+ var value = -1;
+ while value < 0 {
+  value = task_try_result_i32(&task) as i32;
+ }
+ assert_eq_i32(value, 10);
+}
+
+#[test]
+async fn async_block_captures_copy_value() {
+ let base = 40;
+ let task = spawn(async {
+  sleep_ms(1).await;
+  base + 2
+ });
+ var value = -1;
+ while value < 0 {
+  value = task_try_result_i32(&task) as i32;
+ }
+ assert_eq_i32(value, 42);
+}
+
+#[test]
+async fn async_block_captures_string() {
+ let text = "hello";
+ let task = spawn(async {
+  let ok = string_eq(text, "hello");
+  if ok { 1 } else { 0 }
+ });
+ var value = -1;
+ while value < 0 {
+  value = task_try_result_i32(&task) as i32;
+ }
+ assert_eq_i32(value, 1);
+}
+
+#[test]
+async fn async_block_mutates_captured_local() {
+ var total = 1;
+ let task = spawn(async {
+  total = total + 41;
+  total
+ });
+ var value = -1;
+ while value < 0 {
+  value = task_try_result_i32(&task) as i32;
+ }
+ assert_eq_i32(value, 42);
+}
+
+#[test]
+async fn async_block_nested_capture() {
+ let base = 40;
+ let task = spawn(async {
+  let inner = 2;
+  let sub = spawn(async {
+   base + inner
+  });
+  var value = -1;
+  while value < 0 {
+   value = task_try_result_i32(&sub) as i32;
+  }
+  value
+ });
+ var value = -1;
+ while value < 0 {
+  value = task_try_result_i32(&task) as i32;
+ }
+ assert_eq_i32(value, 42);
+}
+
+#[test]
+async fn async_block_awaits_inline() {
+ let base = 40;
+ let value = (async {
+  base + 2
+ }).await;
+ assert_eq_i32(value, 42);
+}
+
+#[test]
+async fn async_block_value_future_timeout() {
+ var out = 0;
+ let canceled = future(spawn(async {
+  sleep_ms(50).await;
+  7
+ }));
+ assert(!timeout_future(canceled, 5, &mut out).await);
+ let completed = future(spawn(async {
+  sleep_ms(1).await;
+  42
+ }));
+ assert(timeout_future(completed, 100, &mut out).await);
+ assert_eq_i32(out, 42);
+}
+
+#[test]
+async fn future_handle_timeout_expires() {
+ let f = future(spawn(slow(42, 50)));
+ var out = 0;
+ let completed = timeout_future(f, 5, &mut out).await;
+ assert(!completed);
+ assert_eq_i32(out, 0);
 }
 
 #[test]

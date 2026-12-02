@@ -4679,3 +4679,405 @@ fn rejects_drop_with_wrong_return_type() {
         "SAQ1033",
     );
 }
+
+#[test]
+fn lowers_for_over_iterator_trait() {
+    let program = assert_ok(
+        r#"
+        module demo;
+
+        enum Option<T> {
+            None,
+            Some(T),
+        }
+
+        trait Iterator {
+            type Item;
+            fn next(&mut self) -> Option<Self::Item>;
+        }
+
+        struct Countdown {
+            value: i32,
+        }
+
+        impl Iterator for Countdown {
+            type Item = i32;
+
+            fn next(&mut self) -> Option<i32> {
+                if self.value <= 0 {
+                    return Option::None;
+                }
+                self.value = self.value - 1;
+                Option::Some(self.value + 1)
+            }
+        }
+
+        fn sum() -> i32 {
+            var counter = Countdown { value: 3 };
+            var total = 0;
+            for value in counter {
+                total = total + value;
+            }
+            total
+        }
+        "#,
+    );
+    assert_eq!(program.functions["sum"].body.ty, Ty::I32);
+}
+
+#[test]
+fn lowers_await_over_user_future() {
+    let program = assert_ok(
+        r#"
+        module demo;
+
+        enum Poll<T> {
+            Ready(T),
+            Pending,
+        }
+
+        struct Waker {
+            ptr: u64,
+        }
+
+        struct Context {
+            waker: Waker,
+        }
+
+        fn context_current() -> Context {
+            Context { waker: Waker { ptr: 0 } }
+        }
+
+        trait Future {
+            type Output;
+            fn poll(&mut self, cx: &mut Context) -> Poll<Self::Output>;
+        }
+
+        struct Pin<T> {
+            value: T,
+        }
+
+        fn pin_future<T: Future>(value: T) -> Pin<T> {
+            Pin { value }
+        }
+
+        struct Delayed {
+            value: i32,
+            polls: i32,
+        }
+
+        impl Future for Delayed {
+            type Output = i32;
+
+            fn poll(&mut self, _cx: &mut Context) -> Poll<i32> {
+                self.polls = self.polls + 1;
+                if self.polls < 3 {
+                    return Poll::Pending;
+                }
+                Poll::Ready(self.value)
+            }
+        }
+
+        async fn main() -> i32 {
+            let delayed = Delayed { value: 42, polls: 0 };
+            delayed.await
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].ret, Ty::I32);
+}
+
+#[test]
+fn infers_async_block_return_values() {
+    let program = assert_ok(
+        r#"
+        module demo;
+
+        async fn main() -> i32 {
+            let task = spawn(async {
+                if 1 == 1 {
+                    return 40;
+                }
+                2
+            });
+            0
+        }
+        "#,
+    );
+    let block = program
+        .functions
+        .values()
+        .find(|function| function.name.starts_with("__saq_async_block_"))
+        .expect("synthetic async block");
+    assert_eq!(block.ret, Ty::I32);
+}
+
+#[test]
+fn rejects_async_block_fallthrough_without_value() {
+    assert_error(
+        r#"
+        module demo;
+
+        async fn main() -> i32 {
+            let task = spawn(async {
+                if 1 == 1 {
+                    return 40;
+                }
+            });
+            0
+        }
+        "#,
+        "SAQ1004",
+    );
+}
+
+#[test]
+fn allows_reinitializing_moved_local() {
+    assert_ok(
+        r#"
+        module demo;
+
+        fn main() -> i32 {
+            var value = "hello";
+            let moved = value;
+            value = moved;
+            if value == "hello" { 0 } else { 1 }
+        }
+        "#,
+    );
+}
+
+#[test]
+fn rejects_using_moved_local_without_reinitializing() {
+    assert_error(
+        r#"
+        module demo;
+
+        fn main() -> i32 {
+            let value = "hello";
+            let moved = value;
+            let again = value;
+            0
+        }
+        "#,
+        "SAQ1013",
+    );
+}
+
+#[test]
+fn supports_static_method_calls() {
+    let program = assert_ok(
+        r#"
+        module demo;
+
+        struct Counter {
+            value: i32,
+        }
+
+        impl Counter {
+            fn new(value: i32) -> Counter {
+                Counter { value }
+            }
+
+            fn get(&self) -> i32 {
+                self.value
+            }
+        }
+
+        fn main() -> i32 {
+            let counter = Counter::new(42);
+            counter.get()
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}
+
+#[test]
+fn lowers_for_over_async_iterator() {
+    let program = assert_ok(
+        r#"
+        module demo;
+
+        enum AsyncNext<T> {
+            Item(T),
+            Done,
+        }
+
+        enum PollNext<T> {
+            Item(T),
+            Pending,
+            Done,
+        }
+
+        struct Context {
+            value: i32,
+        }
+
+        trait AsyncIterator {
+            type Item;
+            async fn next(&mut self) -> AsyncNext<Self::Item>;
+            fn poll_next(&mut self, cx: &mut Context) -> PollNext<Self::Item>;
+        }
+
+        struct Counter {
+            current: i32,
+            limit: i32,
+        }
+
+        impl AsyncIterator for Counter {
+            type Item = i32;
+
+            async fn next(&mut self) -> AsyncNext<i32> {
+                if self.current >= self.limit {
+                    return AsyncNext::Done;
+                }
+                self.current = self.current + 1;
+                AsyncNext::Item(self.current)
+            }
+
+            fn poll_next(&mut self, _cx: &mut Context) -> PollNext<i32> {
+                PollNext::Done
+            }
+
+        }
+
+        async fn main() -> i32 {
+            var total = 0;
+            var counter = Counter { current: 0, limit: 3 };
+            for value in counter {
+                total = total + value;
+            }
+            total
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}
+
+#[test]
+fn rejects_async_iterator_for_in_sync_fn() {
+    assert_error(
+        r#"
+        module demo;
+
+        enum AsyncNext<T> {
+            Item(T),
+            Done,
+        }
+
+        enum PollNext<T> {
+            Item(T),
+            Pending,
+            Done,
+        }
+
+        struct Context {
+            value: i32,
+        }
+
+        trait AsyncIterator {
+            type Item;
+            async fn next(&mut self) -> AsyncNext<Self::Item>;
+            fn poll_next(&mut self, cx: &mut Context) -> PollNext<Self::Item>;
+        }
+
+        struct Counter {
+            value: i32,
+        }
+
+        impl AsyncIterator for Counter {
+            type Item = i32;
+
+            async fn next(&mut self) -> AsyncNext<i32> {
+                AsyncNext::Done
+            }
+
+            fn poll_next(&mut self, _cx: &mut Context) -> PollNext<i32> {
+                PollNext::Done
+            }
+
+        }
+
+        fn main() -> i32 {
+            var counter = Counter { value: 0 };
+            for value in counter {
+            }
+            0
+        }
+        "#,
+        "SAQ1016",
+    );
+}
+
+#[test]
+fn lowers_block_on_over_user_future() {
+    let program = assert_ok(
+        r#"
+        module demo;
+
+        enum Poll<T> {
+            Ready(T),
+            Pending,
+        }
+
+        struct Waker { ptr: u64 }
+        struct Context { waker: Waker }
+
+        fn context_current() -> Context {
+            Context { waker: Waker { ptr: 0 } }
+        }
+
+        trait Future {
+            type Output;
+            fn poll(&mut self, cx: &mut Context) -> Poll<Self::Output>;
+        }
+
+        struct Pin<T> { value: T }
+
+        fn pin_future<T: Future>(value: T) -> Pin<T> {
+            Pin { value }
+        }
+
+        struct Delayed {
+            value: i32,
+            polls: i32,
+        }
+
+        impl Future for Delayed {
+            type Output = i32;
+
+            fn poll(&mut self, _cx: &mut Context) -> Poll<i32> {
+                self.polls = self.polls + 1;
+                if self.polls < 2 {
+                    return Poll::Pending;
+                }
+                Poll::Ready(self.value)
+            }
+        }
+
+        fn main() -> i32 {
+            block_on(Delayed { value: 42, polls: 0 })
+        }
+        "#,
+    );
+    assert_eq!(program.functions["main"].body.ty, Ty::I32);
+}
+
+#[test]
+fn rejects_block_on_inside_async_fn() {
+    assert_error(
+        r#"
+        module demo;
+
+        async fn work() -> i32 {
+            42
+        }
+
+        async fn main() -> i32 {
+            block_on(spawn(work()))
+        }
+        "#,
+        "SAQ1033",
+    );
+}

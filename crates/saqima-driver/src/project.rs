@@ -2908,6 +2908,158 @@ mod tests {
     }
 
     #[test]
+    fn builds_and_runs_cross_module_normal_reactor_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn tcp_reader(stream: TcpStream) -> i32 {
+                let line = tcp_read_line(stream).await;
+                let line_ok = line.is_line();
+                let text_ok = string_eq(line.line, "normal");
+                if line_ok && text_ok { 42 } else { 1 }
+            }
+
+            async fn mpsc_reader(rx: ReceiverI32) -> i32 {
+                mpsc_recv(rx).await
+            }
+
+            async fn main() -> i32 {
+                let parks_before = io_park_count();
+                let listener = tcp_listen("127.0.0.1", 0);
+                let port = listener.port();
+                let client = tcp_connect("127.0.0.1", port).await;
+                let server = tcp_accept(listener).await;
+                let reader = spawn(tcp_reader(server));
+                while io_park_count() <= parks_before {
+                }
+                let written = tcp_write_line(client, "normal").await;
+                var read_value = -1;
+                while read_value < 0 {
+                    read_value = task_try_result_i32(&reader) as i32;
+                }
+                listener.free();
+
+                let channel = channel_i32();
+                let tx = channel.sender();
+                let rx = channel.receiver();
+                let receiver = spawn(mpsc_reader(rx));
+                while io_park_count() <= parks_before + 1 {
+                }
+                tx.send(42);
+                var channel_value = -1;
+                while channel_value < 0 {
+                    channel_value = task_try_result_i32(&receiver) as i32;
+                }
+                channel.free();
+
+                let ok = written
+                    && read_value == 42
+                    && channel_value == 42
+                    && io_park_count() >= parks_before + 2;
+                if ok { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_reactor_timeouts() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn tcp_reader(stream: TcpStream) -> i32 {
+                let line = tcp_read_line_timeout(stream, 1000).await;
+                let line_ok = line.is_line();
+                let text_ok = string_eq(line.line, "reactor");
+                stream.free();
+                if line_ok && text_ok { 42 } else { 1 }
+            }
+
+            async fn tcp_writer(stream: TcpStream) -> i32 {
+                let ok = tcp_write_line(stream, "reactor").await;
+                stream.free();
+                if ok { 0 } else { 1 }
+            }
+
+            async fn mpsc_reader(rx: ReceiverI32) -> i32 {
+                let result = mpsc_recv_timeout(rx, 1000).await;
+                if result.is_value() { result.value } else { -1 }
+            }
+
+            async fn main() -> i32 {
+                let parks_before = io_park_count();
+                let wakes_before = io_wake_count();
+                let listener = tcp_listen("127.0.0.1", 0);
+                let port = listener.port();
+                let client = tcp_connect("127.0.0.1", port).await;
+                let server = tcp_accept(listener).await;
+                let reader = spawn(tcp_reader(server));
+                while io_park_count() <= parks_before {
+                }
+                let writer = spawn(tcp_writer(client));
+                var read_value = -1;
+                while read_value < 0 {
+                    read_value = task_try_result_i32(&reader) as i32;
+                }
+                var write_value = -1;
+                while write_value < 0 {
+                    write_value = task_try_result_i32(&writer) as i32;
+                }
+                listener.free();
+
+                let channel = channel_i32();
+                let tx = channel.sender();
+                let rx = channel.receiver();
+                let receiver = spawn(mpsc_reader(rx));
+                while io_park_count() <= parks_before + 1 {
+                }
+                tx.send(42);
+                var channel_value = -1;
+                while channel_value < 0 {
+                    channel_value = task_try_result_i32(&receiver) as i32;
+                }
+                channel.free();
+
+                let ok = read_value == 42
+                    && write_value == 0
+                    && channel_value == 42
+                    && io_park_count() >= parks_before + 2
+                    && io_wake_count() >= wakes_before + 2;
+                if ok { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
     fn builds_and_runs_cross_module_waker_timer() {
         let dir = tempfile::tempdir().unwrap();
         let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2987,6 +3139,1403 @@ mod tests {
                 let sleep_ok = timer_created_count() >= sleep_before + 1;
                 let created_ok = timer_created_count() >= created_before + 2;
                 if active_ok && pending_ok && expired_ok && active_after && sleep_ok && created_ok {
+                    42
+                } else {
+                    1
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_range_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn main() -> i32 {
+                var total = 0;
+                for i in 0..4 {
+                    sleep_ms(1).await;
+                    total = total + i;
+                }
+                var inclusive = 0;
+                for i in 0..=4 {
+                    inclusive = inclusive + i;
+                }
+                var captured = 0;
+                for i in 0..3 {
+                    let task = spawn(async {
+                        i + 1
+                    });
+                    var value = -1;
+                    while value < 0 {
+                        value = task_try_result_i32(&task) as i32;
+                    }
+                    captured = captured + value;
+                }
+                if total == 6 && inclusive == 10 && captured == 6 {
+                    42
+                } else {
+                    1
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_async_return() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn choose(flag: bool) -> i32 {
+                if flag {
+                    sleep_ms(1).await;
+                    return 40;
+                }
+                for i in 0..10 {
+                    sleep_ms(1).await;
+                    if i == 2 {
+                        return 2;
+                    }
+                }
+                1
+            }
+
+            async fn main() -> i32 {
+                let first = choose(true).await;
+                let second = choose(false).await;
+                let task = spawn(async {
+                    sleep_ms(1).await;
+                    if 1 == 1 {
+                        return 21;
+                    }
+                    0
+                });
+                var third = -1;
+                while third < 0 {
+                    third = task_try_result_i32(&task) as i32;
+                }
+                if first == 40 && second == 2 && third == 21 {
+                    42
+                } else {
+                    1
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_async_block_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn main() -> i32 {
+                let base = 40;
+                let text = "hello";
+                let task = spawn(async {
+                    sleep_ms(1).await;
+                    let ok = string_eq(text, "hello");
+                    if ok { base + 2 } else { 1 }
+                });
+                var value = -1;
+                while value < 0 {
+                    value = task_try_result_i32(&task) as i32;
+                }
+                var total = 1;
+                let adder = spawn(async {
+                    total = total + 41;
+                    total
+                });
+                var sum = -1;
+                while sum < 0 {
+                    sum = task_try_result_i32(&adder) as i32;
+                }
+                if value == 42 && sum == 42 { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_pinned_future() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            struct Delayed {
+                value: i32,
+                polls: i32,
+            }
+
+            impl Future for Delayed {
+                type Output = i32;
+
+                fn poll(&mut self, cx: &mut Context) -> Poll<i32> {
+                    self.polls = self.polls + 1;
+                    if self.polls < 3 {
+                        cx.waker.wake();
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(self.value)
+                }
+            }
+
+            async fn main() -> i32 {
+                let mut pinned = pin_future(Delayed { value: 42, polls: 0 });
+                let waker = waker_current();
+                var cx = Context { waker };
+                var pending = 0;
+                var value = -1;
+                while value < 0 {
+                    match pin_as_mut(&mut pinned).poll(&mut cx) {
+                        Poll::Ready(result) => {
+                            value = result;
+                        },
+                        Poll::Pending => {
+                            pending = pending + 1;
+                            await task_park();
+                        },
+                    }
+                }
+                if value == 42 && pending == 2 { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_waker_future() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            struct WakerFuture {
+                flag: MutexI32,
+                waker: Waker,
+                polls: i32,
+            }
+
+            impl Future for WakerFuture {
+                type Output = i32;
+
+                fn poll(&mut self, cx: &mut Context) -> Poll<i32> {
+                    self.polls = self.polls + 1;
+                    if self.flag.get() == 1 {
+                        return Poll::Ready(42);
+                    }
+                    if !self.waker.is_valid() {
+                        self.waker = cx.waker.clone();
+                        let waker = self.waker.clone();
+                        let flag = self.flag;
+                        let _task = spawn(async {
+                            sleep_ms(5).await;
+                            flag.set(1);
+                            waker.wake();
+                        });
+                    }
+                    Poll::Pending
+                }
+            }
+
+            async fn waker_task(future_value: WakerFuture) -> i32 {
+                future_value.await
+            }
+
+            fn main() -> i32 {
+                let parks_before = task_park_count();
+                let wakes_before = task_wake_count();
+                let flag = mutex_i32(0);
+                let future_value = WakerFuture { flag, waker: empty_waker(), polls: 0 };
+                let task = spawn(waker_task(future_value));
+                var value = -1;
+                while value < 0 {
+                    value = task_try_result_i32(&task) as i32;
+                }
+                let ok = value == 42
+                    && task_park_count() >= parks_before + 1
+                    && task_wake_count() >= wakes_before + 1;
+                flag.free();
+                if ok { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_user_future_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            struct Delayed {
+                value: i32,
+                polls: i32,
+            }
+
+            impl Future for Delayed {
+                type Output = i32;
+
+                fn poll(&mut self, cx: &mut Context) -> Poll<i32> {
+                    self.polls = self.polls + 1;
+                    if self.polls < 3 {
+                        cx.waker.wake();
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(self.value)
+                }
+            }
+
+            struct Never {
+                polls: i32,
+            }
+
+            impl Future for Never {
+                type Output = i32;
+
+                fn poll(&mut self, _cx: &mut Context) -> Poll<i32> {
+                    self.polls = self.polls + 1;
+                    Poll::Pending
+                }
+            }
+
+            async fn main() -> i32 {
+                var out = 0;
+                let delayed = Delayed { value: 42, polls: 0 };
+                let completed = timeout_any_future(delayed, 100, &mut out).await;
+                var never_out = 7;
+                let never = Never { polls: 0 };
+                let expired = timeout_any_future(never, 5, &mut never_out).await;
+                if completed && out == 42 && !expired && never_out == 7 {
+                    42
+                } else {
+                    1
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_user_future() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            struct Delayed {
+                value: i32,
+                polls: i32,
+            }
+
+            impl Future for Delayed {
+                type Output = i32;
+
+                fn poll(&mut self, cx: &mut Context) -> Poll<i32> {
+                    self.polls = self.polls + 1;
+                    if self.polls < 3 {
+                        cx.waker.wake();
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(self.value)
+                }
+            }
+
+            async fn main() -> i32 {
+                let delayed = Delayed { value: 40, polls: 0 };
+                let value = delayed.await + 2;
+                if value == 42 { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_async_block_future() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn main() -> i32 {
+                let _ = remove_file("/tmp/saqima-network-driver-async-block.txt");
+                let completed = future(spawn(async {
+                    sleep_ms(1).await;
+                    let file = open_file("/tmp/saqima-network-driver-async-block.txt", "w");
+                    let _ = file.try_write_line("done");
+                    file.free();
+                }));
+                let ok_completed = timeout_future_unit(completed, 100).await;
+                let complete_file = file_exists("/tmp/saqima-network-driver-async-block.txt");
+
+                let _ = remove_file("/tmp/saqima-network-driver-async-block-cancel.txt");
+                let canceled = future(spawn(async {
+                    sleep_ms(100).await;
+                    let file = open_file("/tmp/saqima-network-driver-async-block-cancel.txt", "w");
+                    let _ = file.try_write_line("late");
+                    file.free();
+                }));
+                let completed_after_timeout = timeout_future_unit(canceled, 5).await;
+                let cancel_file = file_exists("/tmp/saqima-network-driver-async-block-cancel.txt");
+                let _ = remove_file("/tmp/saqima-network-driver-async-block.txt");
+                let _ = remove_file("/tmp/saqima-network-driver-async-block-cancel.txt");
+                if ok_completed && complete_file && !completed_after_timeout && !cancel_file {
+                    42
+                } else {
+                    1
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_future_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn fast() -> i32 {
+                sleep_ms(1).await;
+                42
+            }
+
+            async fn slow() -> i32 {
+                sleep_ms(50).await;
+                42
+            }
+
+            async fn main() -> i32 {
+                let joined = future(spawn(fast()));
+                let value = join_future(joined).await;
+                var out = 0;
+                let timed = timeout_future(future(spawn(slow())), 5, &mut out).await;
+                if value == 42 && !timed { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_generic_select_branch_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn fast_msg() -> Msg {
+                Msg { a: 20, b: 22 }
+            }
+
+            async fn slow_msg() -> Msg {
+                sleep_ms(30).await;
+                Msg { a: 1, b: 1 }
+            }
+
+            async fn main() -> i32 {
+                var msg = Msg { a: 0, b: 0 };
+                select!(
+                    join_handle(spawn(fast_msg())) => |value| {
+                        msg = value;
+                    },
+                    join_handle(spawn(slow_msg())) => |value| {
+                        msg = value;
+                    },
+                    &mut msg
+                );
+                if msg.a + msg.b == 42 { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_noncopy_select() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn text_task(text: String, ms: i32) -> String {
+                sleep_ms(ms).await;
+                text
+            }
+
+            struct TextFuture {
+                text: String,
+                ready: bool,
+            }
+
+            impl Future for TextFuture {
+                type Output = String;
+
+                fn poll(&mut self, _cx: &mut Context) -> Poll<String> {
+                    if !self.ready {
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(self.text)
+                }
+            }
+
+            async fn main() -> i32 {
+                var direct = "none";
+                select!(
+                    join_handle(spawn(text_task("fast", 0))) => |value| {
+                        direct = value;
+                    },
+                    join_handle(spawn(text_task("late", 50))) => |value| {
+                        direct = value;
+                    },
+                    &mut direct
+                );
+                let direct_ok = string_eq(direct, "fast");
+
+                var user = "none";
+                select!(
+                    future_task(TextFuture { text: "user-fast", ready: true }) => |value| {
+                        user = value;
+                    },
+                    future_task(TextFuture { text: "user-late", ready: false }) => |value| {
+                        user = value;
+                    },
+                    &mut user
+                );
+                let user_ok = string_eq(user, "user-fast");
+
+                if direct_ok && user_ok { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn main() -> i32 {
+                let start = monotonic_now_ns();
+                var ticks = interval(2);
+                let first = ticks.tick().await;
+                let second = ticks.tick().await;
+                let third = ticks.tick().await;
+                let elapsed = monotonic_now_ns() - start;
+
+                var delayed = interval_at(10, 5);
+                let delayed_first = delayed.tick().await;
+
+                if first == 1 && second == 2 && third == 3
+                    && ticks.tick_count() == 3
+                    && elapsed >= 3000000
+                    && delayed_first == 1
+                {
+                    42
+                } else {
+                    1
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_stream_poll_combinators() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            struct AppRange {
+                current: i32,
+                end: i32,
+            }
+
+            impl AsyncIterator for AppRange {
+                type Item = i32;
+
+                async fn next(&mut self) -> AsyncNext<i32> {
+                    if self.current >= self.end {
+                        return AsyncNext::Done;
+                    }
+                    self.current = self.current + 1;
+                    AsyncNext::Item(self.current)
+                }
+
+                fn poll_next(&mut self, _cx: &mut Context) -> PollNext<i32> {
+                    if self.current >= self.end {
+                        return PollNext::Done;
+                    }
+                    self.current = self.current + 1;
+                    PollNext::Item(self.current)
+                }
+            }
+
+            struct AppWakerRange {
+                current: i32,
+                end: i32,
+                flag: MutexI32,
+                waker: Waker,
+                started: bool,
+            }
+
+            impl AsyncIterator for AppWakerRange {
+                type Item = i32;
+
+                async fn next(&mut self) -> AsyncNext<i32> {
+                    stream_next(self).await
+                }
+
+                fn poll_next(&mut self, cx: &mut Context) -> PollNext<i32> {
+                    if self.current >= self.end {
+                        return PollNext::Done;
+                    }
+                    if !self.started {
+                        self.started = true;
+                        self.waker = cx.waker.clone();
+                        let waker = self.waker.clone();
+                        let flag = self.flag;
+                        let _task = spawn(async {
+                            sleep_ms(1).await;
+                            flag.set(1);
+                            waker.wake();
+                        });
+                        return PollNext::Pending;
+                    }
+                    if self.flag.get() == 0 {
+                        return PollNext::Pending;
+                    }
+                    self.current = self.current + 1;
+                    PollNext::Item(self.current)
+                }
+            }
+
+            fn driver_double(value: i32) -> i32 {
+                value * 2
+            }
+
+            fn driver_keep(value: i32) -> FilterStep<i32> {
+                if value > 5 {
+                    return FilterStep::Keep(value);
+                }
+                FilterStep::Skip
+            }
+
+            async fn main() -> i32 {
+                var mapped_range = AppRange { current: 0, end: 5 };
+                let mapped = stream_map_next(&mut mapped_range, driver_double).await;
+                let mapped_ok = match mapped {
+                    AsyncNext::Item(2) => true,
+                    _ => false,
+                };
+
+                var filtered_range = AppRange { current: 0, end: 6 };
+                var filtered = 0;
+                loop {
+                    match stream_filter_next(&mut filtered_range, driver_keep).await {
+                        AsyncNext::Item(value) => { filtered = value; break; },
+                        AsyncNext::Done => { break; },
+                    }
+                }
+
+                var taken_range = AppRange { current: 0, end: 5 };
+                var remaining = 2;
+                let first = stream_take_next(&mut taken_range, &mut remaining).await;
+                let second = stream_take_next(&mut taken_range, &mut remaining).await;
+                let third = stream_take_next(&mut taken_range, &mut remaining).await;
+                let take_ok = match first { AsyncNext::Item(1) => true, _ => false }
+                    && match second { AsyncNext::Item(2) => true, _ => false }
+                    && match third { AsyncNext::Done => true, _ => false };
+
+                let waker = waker_current();
+                var cx = Context { waker };
+                var polled_range = AppRange { current: 0, end: 2 };
+                let polled = stream_poll_map(&mut polled_range, &mut cx, driver_double);
+                let poll_ok = match polled { PollNext::Item(2) => true, _ => false };
+
+                let flag = mutex_i32(0);
+                var waker_range = AppWakerRange {
+                    current: 0,
+                    end: 3,
+                    flag,
+                    waker: empty_waker(),
+                    started: false,
+                };
+                var waker_sum = 0;
+                loop {
+                    match stream_next(&mut waker_range).await {
+                        AsyncNext::Item(value) => { waker_sum = waker_sum + value; },
+                        AsyncNext::Done => { break; },
+                    }
+                }
+                flag.free();
+
+                if mapped_ok && filtered == 6 && take_ok && poll_ok && waker_sum == 6 {
+                    42
+                } else {
+                    1
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_spawn_blocking_task_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn local_worker(local: TaskLocalI32, value: i32) -> i32 {
+                local.set(value);
+                sleep_ms(1).await;
+                local.get(-1)
+            }
+
+            async fn main() -> i32 {
+                let mut builder = RuntimeBuilder::new();
+                let workers_ok = builder.worker_threads(1);
+                let blocking_ok = builder.blocking_threads(2);
+                let _rt = builder.build();
+                let pool_ok = blocking_workers() == 2;
+                let main_thread = current_thread_id();
+                let blocking = spawn_blocking(|| -> i32 {
+                    if current_thread_id() != main_thread { 1 } else { 0 }
+                });
+                let thread_ok = blocking.join().await == 1;
+
+                let local = task_local_i32();
+                let first = spawn(local_worker(local, 20));
+                let second = spawn(local_worker(local, 22));
+                var a = -1;
+                while a < 0 { a = task_try_result_i32(&first) as i32; }
+                var b = -1;
+                while b < 0 { b = task_try_result_i32(&second) as i32; }
+
+                let text = task_local_string();
+                text.set("driver");
+                sleep_ms(1).await;
+                let text_ok = string_eq(text.get("none"), "driver");
+
+                if workers_ok && blocking_ok && pool_ok && thread_ok
+                    && a == 20 && b == 22 && text_ok
+                {
+                    42
+                } else {
+                    1
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_block_on_future() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            struct TextFuture {
+                text: String,
+                ready: bool,
+            }
+
+            impl Future for TextFuture {
+                type Output = String;
+
+                fn poll(&mut self, _cx: &mut Context) -> Poll<String> {
+                    if !self.ready {
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(self.text)
+                }
+            }
+
+            async fn delayed(value: i32) -> i32 {
+                sleep_ticks(1).await;
+                value
+            }
+
+            fn main() -> i32 {
+                let a = block_on(TextFuture { text: "a", ready: true });
+                let b = block_on_future(TextFuture { text: "b", ready: true });
+                let rt = Runtime::new();
+                let c = rt.block_on(TextFuture { text: "c", ready: true });
+                let d = rt.block_on_future(TextFuture { text: "d", ready: true });
+                let e = block_on(delayed(40));
+                if string_eq(a, "a")
+                    && string_eq(b, "b")
+                    && string_eq(c, "c")
+                    && string_eq(d, "d")
+                    && e == 40
+                {
+                    42
+                } else {
+                    1
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_async_iterator() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            struct AppAsyncRange {
+                current: i32,
+                end: i32,
+            }
+
+            impl AsyncIterator for AppAsyncRange {
+                type Item = i32;
+
+                async fn next(&mut self) -> AsyncNext<i32> {
+                    if self.current >= self.end {
+                        return AsyncNext::Done;
+                    }
+                    sleep_ms(1).await;
+                    self.current = self.current + 1;
+                    AsyncNext::Item(self.current)
+                }
+
+                fn poll_next(&mut self, _cx: &mut Context) -> PollNext<i32> {
+                    if self.current >= self.end {
+                        return PollNext::Done;
+                    }
+                    self.current = self.current + 1;
+                    PollNext::Item(self.current)
+                }
+            }
+
+            async fn main() -> i32 {
+                var stream_sum = 0;
+                var range = AppAsyncRange { current: 0, end: 6 };
+                for value in range {
+                    if value == 2 { continue; }
+                    if value == 5 { break; }
+                    stream_sum = stream_sum + value;
+                }
+
+                var manual_sum = 0;
+                var manual = AppAsyncRange { current: 0, end: 3 };
+                var done = false;
+                while !done {
+                    match manual.next().await {
+                        AsyncNext::Item(value) => {
+                            manual_sum = manual_sum + value;
+                        },
+                        AsyncNext::Done => {
+                            done = true;
+                        },
+                    }
+                }
+
+                let task = spawn(async {
+                    var sum = 0;
+                    var nested = AppAsyncRange { current: 0, end: 4 };
+                    for value in nested {
+                        sum = sum + value;
+                    }
+                    sum
+                });
+                var task_sum = -1;
+                while task_sum < 0 {
+                    task_sum = task_try_result_i32(&task) as i32;
+                }
+
+                if stream_sum == 8 && manual_sum == 6 && task_sum == 10 {
+                    42
+                } else {
+                    1
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_runtime_builder_block_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn pick(value: i32) -> i32 {
+                sleep_ticks(1).await;
+                value
+            }
+
+            async fn text_value() -> String {
+                sleep_ticks(1).await;
+                "hello"
+            }
+
+            fn main() -> i32 {
+                let mut builder = RuntimeBuilder::new();
+                let configured = builder.worker_threads(2);
+                let rt = builder.build();
+                let from_method = rt.block_on(spawn(pick(40)));
+                let from_free = block_on(spawn(pick(2)));
+                let text = block_on(spawn(text_value()));
+                let text_ok = string_eq(text, "hello");
+                let rt2 = Runtime::new();
+                if configured
+                    && rt.workers() == 2
+                    && rt2.workers() == 2
+                    && from_method + from_free == 42
+                    && text_ok
+                {
+                    42
+                } else {
+                    1
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_select_custom_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            struct Payload {
+                value: i32,
+                path: String,
+            }
+
+            impl Drop for Payload {
+                fn drop(&mut self) {
+                    if self.value != 0 {
+                        let file = open_file(self.path, "a");
+                        let _ = file.try_write_line("dropped");
+                        file.free();
+                    }
+                }
+            }
+
+            struct PayloadFuture {
+                payload: Payload,
+                out_value: i32,
+                polls: i32,
+            }
+
+            impl Future for PayloadFuture {
+                type Output = Payload;
+
+                fn poll(&mut self, cx: &mut Context) -> Poll<Payload> {
+                    self.polls = self.polls + 1;
+                    if self.polls < 2 {
+                        cx.waker.wake();
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Payload {
+                        value: self.out_value,
+                        path: "/tmp/saqima-driver-select-drop-future.txt",
+                    })
+                }
+            }
+
+            fn count_lines(path: String) -> i32 {
+                let file = open_file(path, "r");
+                if !file.is_valid() { return 0; }
+                var count = 0;
+                var done = false;
+                while !done {
+                    let line = file.try_read_line();
+                    if line.is_line() { count = count + 1; } else { done = true; }
+                }
+                file.free();
+                count
+            }
+
+            async fn main() -> i32 {
+                let _ = remove_file("/tmp/saqima-driver-select-drop-direct.txt");
+                var direct = Payload { value: 0, path: "/tmp/saqima-driver-select-drop-direct.txt" };
+                select!(
+                    join_handle(spawn(async {
+                        Payload { value: 1, path: "/tmp/saqima-driver-select-drop-direct.txt" }
+                    })) => |value| {
+                        direct = value;
+                    },
+                    &mut direct
+                );
+                direct = Payload { value: 0, path: "/tmp/saqima-driver-select-drop-direct.txt" };
+                let direct_drops = count_lines("/tmp/saqima-driver-select-drop-direct.txt");
+
+                let _ = remove_file("/tmp/saqima-driver-select-drop-future.txt");
+                var user = Payload { value: 0, path: "/tmp/saqima-driver-select-drop-future.txt" };
+                select!(
+                    future_task(PayloadFuture {
+                        payload: Payload { value: 2, path: "/tmp/saqima-driver-select-drop-future.txt" },
+                        out_value: 1,
+                        polls: 0,
+                    }) => |value| {
+                        user = value;
+                    },
+                    &mut user
+                );
+                user = Payload { value: 0, path: "/tmp/saqima-driver-select-drop-future.txt" };
+                let user_drops = count_lines("/tmp/saqima-driver-select-drop-future.txt");
+
+                if direct_drops == 1 && user_drops == 2 { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_select_branch_bodies() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn fast() -> i32 {
+                1
+            }
+
+            async fn slow() -> i32 {
+                sleep_ms(30).await;
+                2
+            }
+
+            async fn main() -> i32 {
+                let flag = mutex_i32(0);
+                select!(
+                    join_handle(spawn(fast())) => {
+                        flag.set(1);
+                    },
+                    join_handle(spawn(slow())) => {
+                        flag.set(2);
+                    }
+                );
+                let ok = flag.get() == 1;
+                flag.free();
+                if ok { 42 } else { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_pty_resize_group_signal() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn read_line_retry(child: Child) -> ProcessLine !{Process} {
+                var line = ProcessLine { status: 0, line: "" };
+                var attempts = 0;
+                while line.status == 0 && attempts < 1000 {
+                    line = child.try_read_line();
+                    if line.status == 0 {
+                        sleep_ms(1).await;
+                    }
+                    attempts = attempts + 1;
+                }
+                line
+            }
+
+            async fn main() -> i32 !{Process} {
+                let child = spawn_process_pty_argv("/bin/sh", "-c
+sleep 0.1; stty size", "", "");
+                let set_ok = process_pty_resize(child, 30, 100);
+                let size = process_pty_size(child);
+                let size_ok = size.is_valid() && size.rows == 30 && size.cols == 100;
+                let line = read_line_retry(child).await;
+                let line_ok = line.is_line();
+                let text_ok = string_eq(line.line, "30 100");
+                let _ = child.wait_timeout(1000).await;
+                child.free();
+
+                let group = spawn_process_argv("/bin/sh", "-c
+trap 'echo shell-term' TERM; sleep 30; echo code=$?", "", "");
+                sleep_ms(100).await;
+                let sent = process_send_signal_group(group, 15);
+                let first = read_line_retry(group).await;
+                let first_line_ok = first.is_line();
+                let first_ok = first_line_ok && string_eq(first.line, "shell-term");
+                let second = read_line_retry(group).await;
+                let second_line_ok = second.is_line();
+                let second_ok = second_line_ok && string_eq(second.line, "code=143");
+                let status = group.wait_timeout(1000).await;
+                let exited_ok = status.is_exited() && status.status == 0;
+                let _ = group.kill();
+                group.free();
+
+                if set_ok && size_ok && line_ok && text_ok && sent
+                    && first_ok && second_ok && exited_ok
+                {
+                    42
+                } else {
+                    1
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_process_pty_signal() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn main() -> i32 !{Process} {
+                let child = spawn_process_pty("/bin/cat", "");
+                let pty_ok = child.is_valid() && child.is_pty();
+                let sent = process_write_line(child, "driver-pty").await;
+                let line = process_read_line(child).await;
+                let line_ok = line.is_line();
+                let text_ok = string_eq(line.line, "driver-pty");
+                let pty_status = process_signal_and_wait(child, 15, 1000).await;
+                let pty_signal_ok = pty_status.is_signaled() && pty_status.signal == 15;
+                child.free();
+
+                let sleeper = spawn_process("/bin/sleep", "30");
+                let send_ok = process_send_signal(sleeper, 15);
+                let sleep_status = process_wait_timeout(sleeper, 1000).await;
+                let wait_ok = sleep_status.is_signaled() && sleep_status.signal == 15;
+                sleeper.free();
+
+                if pty_ok && sent && line_ok && text_ok && pty_signal_ok && send_ok && wait_ok {
+                    42
+                } else {
+                    1
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        let output = dir.path().join("app");
+        let checked = project.build(&output, &options()).unwrap();
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn builds_and_runs_cross_module_process_reactor() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-network/src/network.sqi");
+        std::fs::copy(library, dir.path().join("network.sqi")).unwrap();
+        std::fs::write(
+            dir.path().join("main.sqi"),
+            r#"
+            module app.main;
+            import network;
+
+            async fn stdout_reader(child: Child) -> i32 !{Process} {
+                let line = process_read_line(child).await;
+                let line_ok = line.is_line();
+                let text_ok = string_eq(line.line, "process");
+                if line_ok && text_ok { 42 } else { 1 }
+            }
+
+            async fn stderr_reader(child: Child) -> i32 !{Process} {
+                let line = process_read_stderr_line(child).await;
+                let line_ok = line.is_line();
+                let text_ok = string_eq(line.line, "process-error");
+                if line_ok && text_ok { 42 } else { 1 }
+            }
+
+            async fn main() -> i32 !{Process} {
+                let before = io_park_count();
+                let out_child = spawn_process_argv("/bin/sh", "-c
+sleep 0.05; printf process", "", "");
+                let out_task = spawn(stdout_reader(out_child));
+                var out_value = -1;
+                while out_value < 0 {
+                    out_value = task_try_result_i32(&out_task) as i32;
+                }
+
+                let err_child = spawn_process_argv("/bin/sh", "-c
+sleep 0.05; printf process-error >&2", "", "");
+                let err_task = spawn(stderr_reader(err_child));
+                var err_value = -1;
+                while err_value < 0 {
+                    err_value = task_try_result_i32(&err_task) as i32;
+                }
+
+                if out_value == 42 && err_value == 42 && io_park_count() >= before + 2 {
                     42
                 } else {
                     1

@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 933
+total tests: 986
 ```
 
 Coverage includes:
@@ -10024,3 +10024,45 @@ Limitations: the client timeout is per connect/read/write operation rather
 than a whole-request deadline; very slow large downloads can still extend the
 total transfer time. Symlinked sources are deduplicated by canonical path;
 hard links and bind mounts are still treated as distinct paths.
+
+## 4dl. Compiler conformance suite and checker hardening
+
+A table-driven conformance suite now exercises the compiler at four layers:
+
+- `crates/saqima-driver/tests/syntax_conformance.rs` contains 192 named cases
+  across lexer token groups/errors, parser acceptance/rejection, expression
+  grammar, checker acceptance/diagnostics, and end-to-end build/run programs
+  (including a cross-module project).
+- The lexer cases cover all keyword/operator families, integer bases, floats,
+  strings/chars, lifetimes, comments and malformed-token diagnostics.
+- The parser cases cover modules/imports, functions/generics, structs/enums,
+  traits/impls, effects/handlers, contracts, FFI, async/await, closures,
+  references, arrays, match, `?` and casts, plus 32 rejection cases.
+- The checker cases cover type/effect/ownership acceptance and 27 diagnostic
+  rejections; 13 end-to-end programs are compiled and executed, asserting exit
+  codes and empty stderr.
+
+The suite exposed and this change fixes three checker gaps:
+
+- non-exhaustive enum/bool matches now report `SAQ1037` with the missing
+  variants/values;
+- trait impls that omit a required (body-less) method now report `SAQ1039`;
+- module-level `const` items are checked and resolved from function bodies.
+
+Evidence:
+
+```text
+$ cargo test -p saqima-driver --test syntax_conformance -- --nocapture
+conformance inventory: 192 cases
+test result: ok. 13 passed; 0 failed; 0 ignored
+
+$ cargo test --workspace
+exit=0; 982 passed (three previously ignored gap tests now run)
+$ ./scripts/check.sh
+check_exit=0
+total_tests=986
+```
+
+Limitations: exhaustiveness currently covers enum and bool scrutinees; integer
+matches still require an explicit wildcard rule. Const initializers are
+resolved in source order, so forward references are not yet supported.

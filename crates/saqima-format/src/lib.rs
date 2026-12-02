@@ -208,9 +208,17 @@ impl Formatter {
                 out.push('\n');
             }
         }
-        if !module.items.is_empty() {
+        let visible_items: Vec<&Item> = module
+            .items
+            .iter()
+            .filter(|item| {
+                !matches!(item, Item::Fn(function)
+                    if function.attrs.iter().any(|attr| attr.name == "__async_block"))
+            })
+            .collect();
+        if !visible_items.is_empty() {
             out.push('\n');
-            for (index, item) in module.items.iter().enumerate() {
+            for (index, item) in visible_items.iter().enumerate() {
                 if index > 0 {
                     out.push('\n');
                 }
@@ -1489,6 +1497,16 @@ mod tests {
             "expected example files, found {}",
             files.len()
         );
+    }
+
+    #[test]
+    fn preserves_async_blocks_without_synthetic_functions() {
+        let source =
+            "module demo; async fn main()->i32{let t=spawn(async { sleep_ms(1).await; });0}";
+        let formatted = canonical(source);
+        assert!(formatted.contains("spawn(async {"), "{formatted}");
+        assert!(!formatted.contains("__saq_async_block_"), "{formatted}");
+        assert_eq!(formatted, canonical(&formatted));
     }
 
     #[test]

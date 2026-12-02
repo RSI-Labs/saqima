@@ -33,8 +33,9 @@ v1 targets:
 
 - single-thread executor for tests and simple tools;
 - multi-thread work-stealing executor for servers;
-- custom executor support through a stable runtime interface;
-- no hidden global runtime: the program chooses and initializes one.
+- custom executor support through a stable runtime interface is not implemented;
+- one process-wide, lazily started executor configured through
+  `RuntimeBuilder`.
 
 The executor owns:
 
@@ -46,6 +47,27 @@ The executor owns:
 
 The async ABI (`poll`/`cancel`/`destroy`) lets a task written by one module be
 polled by a compatible executor without sharing compiler layout.
+
+## Blocking bridge and task-local storage
+
+`spawn_blocking(closure)` is compiler-lowered to
+`join_handle(spawn(async { run_blocking(closure).await }))`. `run_blocking`
+submits the zero-argument closure to a dedicated blocking pool, stores the job
+handle in task state, and returns `Pending`. The wrapper task is parked and woken
+by the pool when the job completes, so no executor worker is blocked. Capacity
+comes from `RuntimeBuilder::blocking_threads(n)` /
+`configure_blocking_workers(n)`, then `SAQ_BLOCKING_WORKERS`, then a default of
+4, clamped to 1..64. Configuration applies only before the first blocking job;
+the pool is fixed after that. Captures are byte-copied into the blocking context
+and custom `Drop` ownership tracking is still incomplete.
+
+Task-local slots live in the running `saq_task` and therefore survive task
+migration and await points. Calls outside a task use a thread-local fallback.
+`TaskLocalI32` and `TaskLocalString` provide `get`, `set`, `remove`, `is_set` and
+`enter(value)`. The returned guard restores the previous value on `Drop` in
+synchronous scopes; in async code call `guard.restore()` explicitly before
+leaving the lexical block because async lexical Drop tracking is not
+implemented. There is no generic `TaskLocal<T>` macro yet.
 
 ## Effects and capabilities
 
@@ -225,11 +247,44 @@ explicit executor shutdown. The effect handler stack is
 effects if it installs its own `handle` scopes; spawn rejects functions with
 unhandled exported effects.
 
-The pool size can be overridden with `SAQ_WORKERS` (minimum two, maximum 16).
+The pool size is chosen from, in priority order:
+
+1. `RuntimeBuilder::worker_threads(n)` / `RuntimeBuilder::with_workers(n)`
+   before the executor starts (1 through 16);
+2. the `SAQ_WORKERS` environment variable;
+3. the hardware concurrency, clamped to 2 through 8 by default.
+
+The executor is lazy. `Runtime::new()` and `runtime()` start it; `Runtime::builder()`
+does not. Configuration after the first executor operation is ignored.
+Associated functions are supported, so the Tokio-shaped entry points work:
+
+```rust
+let mut builder = Runtime::builder();
+builder.worker_threads(4);
+let rt = builder.build();
+
+let value = rt.block_on(spawn(work()));
+let other = block_on(spawn(work()));
+let future_value = block_on(DelayedValue { value: 42, polls: 0 });
+let explicit = block_on_future(DelayedValue { value: 7, polls: 0 });
+```
+
+`block_on` / `Runtime::block_on` is compiler-lowered:
+
+- `Task<T>` uses the sync join/result/destroy path;
+- an arbitrary user `Future` or a direct async call is lowered to a concrete
+  spawned async block (`async { value.await }`) followed by a blocking join;
+- `block_on_future` / `Runtime::block_on_future` are explicit signature carriers
+  for the arbitrary-future form.
+
+Calls inside an async function are rejected (`SAQ1033`) because they would block
+a worker thread. Direct async calls in synchronous code also have the implicit
+inline bridge.
 Runtime-only observability builtins used by tests:
 
 ```text
 executor_workers()   -> i32   worker-pool size
+executor_configure_workers(n) -> i32  configure before start; 1 on success
 executor_pending()   -> i32   unfinished task count
 executor_dropped()   -> i32   task state destructors run
 executor_shutdown()  -> i32   stop/cancel/join; returns dropped states
@@ -326,6 +381,11 @@ inside the loop being exited.
   a poll(2) reactor and are woken by fd readiness or a channel wake pipe. File
   and child stdio line/byte waits use the same reactor; non-I/O combinator loops
   still poll cooperatively.
+- `interval(period_ms)` / `interval_at(start_ms, period_ms)` provide a
+  repeatable `Interval` over the same timer queue. `tick().await` waits until
+  the next absolute monotonic deadline and returns the tick ordinal. The first
+  `interval` tick is immediate, `interval_at` delays it, missed ticks are
+  delivered back-to-back (burst), and `reset()` schedules the next tick now.
 - `timer_sleep_ms(millis)` is async-only. A bare call in an async function is
   an implicit await: it inserts a timer-queue entry, parks the current task and
   returns the worker to the executor; the timer thread wakes the task at the
@@ -435,8 +495,11 @@ attach tasks to the innermost lexical scope. `await` inside a scope body is
 lowered by the async state machine and the scope handle is persisted in task
 state across suspension points. If the enclosing task is canceled while
 suspended inside the scope, the runtime cancels the remaining children and reaps
-them. `Send` checking rejects spawn arguments that would move non-thread-safe
-values across the executor.
+them. Scope teardown uses a locked idle/running handshake: if cancellation
+arrives while the parent is already waiting, an idle child is canceled and
+finished directly, so a parked child cannot strand the only worker. `Send`
+checking rejects spawn arguments that would move non-thread-safe values across
+the executor.
 
 User-defined futures use a poll trait: `Poll<T>` is `Ready(T)` or `Pending`, and
 `Future` provides `type Output` plus
@@ -452,14 +515,46 @@ cloneable and releases its task reference on drop. `timeout_any_future(future,
 ms, &mut out)` uses a waker context plus a timer registration, copying the
 output on completion or returning false on expiry. `Unpin`, self-referential
 `unsafe` pin projections and non-Copy output drop tracking are not implemented.
+Branch-body `select!` uses `JoinSet<T>` and an out slot; Copy and non-Copy
+payloads such as `String`, including structs with a custom `Drop` impl, work
+because assignment to a moved local reinitializes it. `future_task(future)`
+lowers an arbitrary user `Future` to
+`join_handle(spawn(async { future.await }))`, so user futures can participate in
+`select!`. The generated async result function clears the result ownership flag
+when a result is taken, and explicit task destroy releases the state eagerly
+even while wakers retain the control block, so the output and residual future
+fields each drop once. Executor shutdown destroys task state after releasing the
+global task-list lock, allowing state destructors that drop wakers to release
+task references without deadlocking.
+Streaming async iteration uses `AsyncIterator`:
+
+```rust
+pub enum AsyncNext<T> { Item(T), Done }
+
+pub trait AsyncIterator {
+    type Item;
+    async fn next(&mut self) -> AsyncNext<Self::Item>;
+    fn poll_next(&mut self, cx: &mut Context) -> PollNext<Self::Item>;
+}
+```
+
+`PollNext` is `Item(T)`, `Pending` or `Done`. `stream_next(&mut stream)` polls
+with the current task waker and parks with `task_park` on `Pending`; the
+async-main bridge falls back to yielding when no worker task owns the poll.
+In an async function, `for value in stream` lowers to repeated
+`stream.next().await` calls and an `AsyncNext::{Item, Done}` match. The stream
+and loop state persist across suspension points, and the body may use `await`,
+`break` and `continue`. Manual `stream.next().await` is also supported.
+Basic step combinators are `stream_map_next`/`stream_poll_map`,
+`stream_filter_next`/`stream_poll_filter` (using `FilterStep::Keep`/`Skip`) and
+`stream_take_next`/`stream_poll_take`. They are step functions rather than a
+full `StreamExt` chain of wrapper types. The async for loop requires an async
+function.
 `await` is also lowered inside `if`/`match` branches and `for` loops over arrays,
 `Vec<T>`, numeric ranges and any type implementing `collections::Iterator`.
 `Iterator` loops lower to repeated `next()` calls and an `Option` match; the
 iterator value and loop state are persisted across suspension points. Branch
 result slots and array/vector/range/index state are persisted in task state.
-Streaming async iterables (`async next`) are not supported yet, but synchronous
-`Iterator` implementors, arrays, `collections::Vec<T>` and i32/i64 ranges
-(`a..b`, `a..=b`) are.
 `Send` for user-defined negative impls is not implemented. Process scopes are
 thread-local: a child spawned inside a task that migrates to another worker
 thread is not attached to the lexical process scope.

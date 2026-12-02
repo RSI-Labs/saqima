@@ -1191,17 +1191,32 @@ entry:
     fn emit_task_runtime(&mut self) {
         self.out.push_str(
             "declare ptr @saq_task_spawn(ptr, ptr, ptr, ptr)\n\
+             declare ptr @saq_blocking_submit(ptr, ptr, ptr)\n\
+             declare i32 @saq_blocking_is_done(ptr)\n\
+             declare void @saq_blocking_set_waiter(ptr)\n\
+             declare ptr @saq_blocking_take_result(ptr)\n\
+             declare void @saq_blocking_result_free(ptr)\n\
+             declare i32 @saq_blocking_configure_workers(i32)\n\
+             declare i32 @saq_blocking_workers()\n\
              declare ptr @saq_task_join(ptr)\n\
              declare ptr @saq_task_result_fn(ptr)\n\
              declare void @saq_task_destroy(ptr)\n\
              declare i32 @saq_task_is_done(ptr)\n\
              declare i64 @saq_task_try_result_i32(ptr)\n\
              declare i32 @saq_executor_workers()\n\
+             declare i32 @saq_executor_configure_workers(i32)\n\
              declare i32 @saq_executor_pending()\n\
              declare i32 @saq_executor_dropped()\n\
              declare i32 @saq_executor_shutdown()\n\
              declare void @saq_timer_sleep_ms(i32)\n\
              declare i32 @saq_task_park_timer(i64)\n\
+             declare i32 @saq_task_park()\n\
+             declare i64 @saq_waker_current_handle()\n\
+             declare i64 @saq_waker_retain_handle(i64)\n\
+             declare void @saq_waker_wake_handle(i64)\n\
+             declare void @saq_waker_release_handle(i64)\n\
+             declare i64 @saq_waker_park_count()\n\
+             declare i64 @saq_waker_wake_count()\n\
              declare i32 @saq_task_wait_io(i32, i64, i64)\n\
              declare void @saq_timer_cancel_task(i64, i64)\n\
              declare void @saq_panic(ptr)\n\
@@ -1212,6 +1227,8 @@ entry:
              declare i32 @saq_panic_guard_async_i32(ptr, ptr, ptr)\n\
              declare i32 @saq_panic_guard_async_void(ptr, ptr)\ndeclare ptr @saq_scope_begin()\ndeclare void @saq_scope_add(ptr, ptr)\ndeclare void @saq_scope_cancel(ptr)\ndeclare void @saq_scope_end(ptr)\ndeclare ptr @saq_process_scope_begin()\ndeclare void @saq_process_scope_add(ptr, i64)\ndeclare void @saq_process_scope_end(ptr)\n\
              declare i64 @saq_process_spawn(ptr, ptr)\n\
+             declare i64 @saq_process_spawn_pty(ptr, ptr)\n\
+             declare i64 @saq_process_spawn_pty_argv(ptr, ptr, ptr, ptr)\n\
              declare i64 @saq_process_spawn_argv(ptr, ptr, ptr, ptr)\n\
              declare i64 @saq_process_spawn_vectors(ptr, i64, ptr, i64)\n\
              declare i64 @saq_process_vector_new()\n\
@@ -1232,6 +1249,12 @@ entry:
              declare i32 @saq_process_exit_code(i64)\n\
              declare i32 @saq_process_termination_signal(i64)\n\
              declare i32 @saq_process_is_running(i64)\n\
+             declare i32 @saq_process_signal(i64, i32)\n\
+             declare i32 @saq_process_signal_group(i64, i32)\n\
+             declare i32 @saq_process_set_pty_size(i64, i32, i32)\n\
+             declare i32 @saq_process_pty_rows(i64)\n\
+             declare i32 @saq_process_pty_cols(i64)\n\
+             declare i32 @saq_process_is_pty(i64)\n\
              declare i64 @saq_unix_listener_new(ptr)\n\
              declare i64 @saq_unix_listener_try_accept(i64)\n\
              declare void @saq_unix_listener_free(i64)\n\
@@ -1273,6 +1296,7 @@ entry:
              declare i32 @saq_joinset_generic_len(i64)\n\
              declare i64 @saq_joinset_generic_take_done(i64)\n\
              declare i64 @saq_joinset_generic_select_done(i64)\n\
+             declare i64 @saq_joinset_generic_select_index_done(i64, ptr)\n\
              declare void @saq_joinset_generic_free(i64)\n\
              declare i64 @saq_joinset_i32_new()\n\
              declare void @saq_joinset_i32_push(i64, i64)\n\
@@ -1665,11 +1689,6 @@ entry:
 
     fn emit_async_function(&mut self, function: &IrFunction) -> Result<(), CodegenError> {
         self.sync_active = false;
-        if async_has_nested_return(&function.body, true) {
-            return Err(CodegenError::Unsupported(
-                "`return` inside async control flow is not supported yet".into(),
-            ));
-        }
         let base = symbol(&function.module, &function.name);
         let state_ty = format!("%async.{base}");
         self.emit_async_create(function, &base, &state_ty)?;
@@ -2827,6 +2846,7 @@ entry:
             ty: result_ty.clone(),
         })
     }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_async_catch(
         &mut self,
@@ -3458,6 +3478,102 @@ entry:
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn emit_async_for_vec(
+        &mut self,
+        value: Value,
+        element: &Ty,
+        local: LocalId,
+        body: &IrBlock,
+        ctx: &mut AsyncCtx,
+        value_slot: &str,
+        index_slot: &str,
+    ) -> Result<(), CodegenError> {
+        let value_ty = self.llvm_ty(&value.ty)?;
+        let element_ty = self.llvm_ty(element)?;
+        let (struct_ty, owned) = match &value.ty {
+            Ty::Ref { inner, .. } => (self.llvm_ty(inner)?, false),
+            _ => (value_ty.clone(), true),
+        };
+        self.out.push_str(&format!(
+            "  store {value_ty} {}, ptr {value_slot}\n  store i64 0, ptr {index_slot}\n",
+            value.operand
+        ));
+        let cond_label = self.new_label();
+        let body_label = self.new_label();
+        let increment_label = self.new_label();
+        let exit_label = self.new_label();
+        self.out.push_str(&format!("  br label %{cond_label}\n"));
+        self.out.push_str(&format!("{cond_label}:\n"));
+        let struct_ptr = if owned {
+            value_slot.to_string()
+        } else {
+            let pointer = self.new_temp();
+            self.out
+                .push_str(&format!("  {pointer} = load ptr, ptr {value_slot}\n"));
+            pointer
+        };
+        let field = self.new_temp();
+        self.out.push_str(&format!(
+            "  {field} = getelementptr inbounds {struct_ty}, ptr {struct_ptr}, i32 0, i32 0\n"
+        ));
+        let handle = self.new_temp();
+        self.out
+            .push_str(&format!("  {handle} = load i64, ptr {field}\n"));
+        let len = self.new_temp();
+        self.out
+            .push_str(&format!("  {len} = call i64 @saq_vec_len(i64 {handle})\n"));
+        let index = self.new_temp();
+        self.out
+            .push_str(&format!("  {index} = load i64, ptr {index_slot}\n"));
+        let condition = self.new_temp();
+        self.out
+            .push_str(&format!("  {condition} = icmp slt i64 {index}, {len}\n"));
+        self.out.push_str(&format!(
+            "  br i1 {condition}, label %{body_label}, label %{exit_label}\n"
+        ));
+        self.out.push_str(&format!("{body_label}:\n"));
+        let item_ptr = self.new_temp();
+        self.out.push_str(&format!(
+            "  {item_ptr} = call ptr @saq_vec_get_ptr(i64 {handle}, i64 {index})\n"
+        ));
+        let item = self.new_temp();
+        self.out
+            .push_str(&format!("  {item} = load {element_ty}, ptr {item_ptr}\n"));
+        if let Some((slot, _)) = self.locals.get(&local).cloned() {
+            self.out
+                .push_str(&format!("  store {element_ty} {item}, ptr {slot}\n"));
+        }
+        if let Some(bit) = ctx.drop_bits.get(&local).copied() {
+            self.async_set_flag(&ctx.flags, bit, true);
+        }
+        self.loop_catch_depths.push(self.total_catch_depth());
+        self.break_targets
+            .push((exit_label.clone(), increment_label.clone()));
+        self.terminated = false;
+        self.emit_async_block_value(body, ctx)?;
+        self.break_targets.pop();
+        self.loop_catch_depths.pop();
+        if !self.terminated {
+            self.out
+                .push_str(&format!("  br label %{increment_label}\n"));
+        }
+        self.out.push_str(&format!("{increment_label}:\n"));
+        self.terminated = false;
+        let current = self.new_temp();
+        self.out
+            .push_str(&format!("  {current} = load i64, ptr {index_slot}\n"));
+        let next = self.new_temp();
+        self.out
+            .push_str(&format!("  {next} = add i64 {current}, 1\n"));
+        self.out
+            .push_str(&format!("  store i64 {next}, ptr {index_slot}\n"));
+        self.out.push_str(&format!("  br label %{cond_label}\n"));
+        self.out.push_str(&format!("{exit_label}:\n"));
+        self.terminated = false;
+        Ok(())
+    }
+
     fn emit_async_for(
         &mut self,
         local: LocalId,
@@ -3466,22 +3582,15 @@ entry:
         ctx: &mut AsyncCtx,
     ) -> Result<(), CodegenError> {
         let value = self.emit_async_expr_value(iter, ctx)?;
-        let Ty::Array(element, len) = &value.ty else {
-            return Err(CodegenError::Unsupported(
-                "`for` over a non-array value".into(),
-            ));
-        };
-        let array_ty = self.llvm_ty(&value.ty)?;
-        let element_ty = self.llvm_ty(element.as_ref())?;
-        let (array_slot, array_kind) = ctx
+        let (value_slot, value_kind) = ctx
             .slots
             .get(ctx.next_slot)
             .cloned()
-            .ok_or_else(|| CodegenError::Unsupported("missing async for array slot".into()))?;
+            .ok_or_else(|| CodegenError::Unsupported("missing async for value slot".into()))?;
         ctx.next_slot += 1;
-        if !matches!(array_kind, AsyncSlotKind::Value(_)) {
+        if !matches!(value_kind, AsyncSlotKind::Value(_)) {
             return Err(CodegenError::Unsupported(
-                "invalid async for array slot".into(),
+                "invalid async for value slot".into(),
             ));
         }
         let (index_slot, index_kind) = ctx
@@ -3495,8 +3604,26 @@ entry:
                 "invalid async for index slot".into(),
             ));
         }
+        if let Some(element) = vec_element_type(&value.ty) {
+            return self.emit_async_for_vec(
+                value,
+                &element,
+                local,
+                body,
+                ctx,
+                &value_slot,
+                &index_slot,
+            );
+        }
+        let Ty::Array(element, len) = &value.ty else {
+            return Err(CodegenError::Unsupported(
+                "`for` over a non-array or Vec value".into(),
+            ));
+        };
+        let array_ty = self.llvm_ty(&value.ty)?;
+        let element_ty = self.llvm_ty(element.as_ref())?;
         self.out.push_str(&format!(
-            "  store {array_ty} {}, ptr {array_slot}\n  store i64 0, ptr {index_slot}\n",
+            "  store {array_ty} {}, ptr {value_slot}\n  store i64 0, ptr {index_slot}\n",
             value.operand
         ));
         let cond_label = self.new_label();
@@ -3517,7 +3644,7 @@ entry:
         self.out.push_str(&format!("{body_label}:\n"));
         let item_ptr = self.new_temp();
         self.out.push_str(&format!(
-            "  {item_ptr} = getelementptr inbounds {array_ty}, ptr {array_slot}, i64 0, i64 {index}\n"
+            "  {item_ptr} = getelementptr inbounds {array_ty}, ptr {value_slot}, i64 0, i64 {index}\n"
         ));
         let item = self.new_temp();
         self.out
@@ -3581,6 +3708,128 @@ entry:
             return Ok(Some(self.gen_join_task(inner, result_ty)?));
         }
         if let IrExprKind::Builtin { name, args } = &inner.kind {
+            if name == "run_blocking" {
+                let site = ctx.next_site + 1;
+                ctx.next_site += 1;
+                let resume = ctx.resume_labels[site - 1].clone();
+                let slot = ctx
+                    .child_ptrs
+                    .get(site - 1)
+                    .cloned()
+                    .ok_or_else(|| CodegenError::Unsupported("missing blocking slot".into()))?;
+                let closure = args
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing blocking closure".into()))?;
+                let closure = self.gen_expr(closure)?;
+                let Ty::Struct(closure_name) = &closure.ty else {
+                    return Err(CodegenError::Unsupported(
+                        "`spawn_blocking` requires a closure value".into(),
+                    ));
+                };
+                let info = self
+                    .program
+                    .structs
+                    .get(closure_name)
+                    .cloned()
+                    .ok_or_else(|| CodegenError::Unsupported("unknown closure struct".into()))?;
+                let closure_ty = self.llvm_ty(&closure.ty)?;
+                let captures: Vec<Ty> = info
+                    .fields
+                    .iter()
+                    .skip(1)
+                    .map(|field| field.ty.clone())
+                    .collect();
+                let result_ty = inner.ty.clone();
+                let is_unit = matches!(result_ty, Ty::Unit | Ty::Never);
+                let llvm_result_ty = if is_unit {
+                    "void".to_string()
+                } else {
+                    self.llvm_ty(&result_ty)?
+                };
+                let id = self.next_continuation;
+                self.next_continuation += 1;
+                let thunk = format!("__saq_blocking_thunk_{id}");
+                let mut text = format!(
+                    "define internal void @{thunk}(ptr %closure, ptr %result) {{\nentry:\n  %code_slot = getelementptr inbounds {closure_ty}, ptr %closure, i32 0, i32 0\n  %code = load ptr, ptr %code_slot\n"
+                );
+                let mut operands = Vec::new();
+                for (index, capture_ty) in captures.iter().enumerate() {
+                    let llvm_ty = self.llvm_ty(capture_ty)?;
+                    text.push_str(&format!(
+                        "  %cap{index}_slot = getelementptr inbounds {closure_ty}, ptr %closure, i32 0, i32 {}\n  %cap{index} = load {llvm_ty}, ptr %cap{index}_slot\n",
+                        index + 1
+                    ));
+                    operands.push(format!("{llvm_ty} %cap{index}"));
+                }
+                let call_args = operands.join(", ");
+                if is_unit {
+                    text.push_str(&format!("  call void %code({call_args})\n"));
+                } else {
+                    text.push_str(&format!(
+                        "  %value = call {llvm_result_ty} %code({call_args})\n  store {llvm_result_ty} %value, ptr %result\n"
+                    ));
+                }
+                text.push_str("  ret void\n}\n\n");
+                self.deferred_functions.push(text);
+
+                let closure_size_ptr = self.new_temp();
+                let closure_size = self.new_temp();
+                let closure_heap = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {closure_size_ptr} = getelementptr {closure_ty}, ptr null, i32 1\n  {closure_size} = ptrtoint ptr {closure_size_ptr} to i64\n  {closure_heap} = call ptr @malloc(i64 {closure_size})\n  store {closure_ty} {}, ptr {closure_heap}\n",
+                    closure.operand
+                ));
+                let result_heap = if is_unit {
+                    "null".to_string()
+                } else {
+                    let result_size_ptr = self.new_temp();
+                    let result_size = self.new_temp();
+                    let result_heap = self.new_temp();
+                    self.out.push_str(&format!(
+                        "  {result_size_ptr} = getelementptr {llvm_result_ty}, ptr null, i32 1\n  {result_size} = ptrtoint ptr {result_size_ptr} to i64\n  {result_heap} = call ptr @malloc(i64 {result_size})\n"
+                    ));
+                    result_heap
+                };
+                let handle = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {handle} = call ptr @saq_blocking_submit(ptr {closure_heap}, ptr {result_heap}, ptr @{thunk})\n  store ptr {handle}, ptr {slot}\n"
+                ));
+                self.out
+                    .push_str(&format!("  br label %{resume}\n{resume}:\n"));
+                let loaded = self.new_temp();
+                let done = self.new_temp();
+                let pending_label = self.new_label();
+                let park_label = self.new_label();
+                let ready_label = self.new_label();
+                self.out.push_str(&format!(
+                    "  {loaded} = load ptr, ptr {slot}\n  {done} = call i32 @saq_blocking_is_done(ptr {loaded})\n  %blocking_done_{id} = icmp ne i32 {done}, 0\n  br i1 %blocking_done_{id}, label %{ready_label}, label %{pending_label}\n{pending_label}:\n  call void @saq_blocking_set_waiter(ptr {loaded})\n"
+                ));
+                let parked = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {parked} = call i32 @saq_task_park()\n  %blocking_parked_{id} = icmp eq i32 {parked}, 1\n  br i1 %blocking_parked_{id}, label %{park_label}, label %{resume}\n{park_label}:\n  store i32 {site}, ptr {}\n{}  ret i32 2\n{ready_label}:\n",
+                    ctx.state_field,
+                    self.async_catch_pop_code()
+                ));
+                let result_ptr = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {result_ptr} = call ptr @saq_blocking_take_result(ptr {loaded})\n"
+                ));
+                if is_unit {
+                    self.out
+                        .push_str(&format!("  call void @free(ptr {result_ptr})\n"));
+                    self.terminated = false;
+                    return Ok(None);
+                }
+                let value = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {value} = load {llvm_result_ty}, ptr {result_ptr}\n  call void @free(ptr {result_ptr})\n"
+                ));
+                self.terminated = false;
+                return Ok(Some(Value {
+                    operand: value,
+                    ty: result_ty,
+                }));
+            }
             if name == "yield_now" {
                 let site = ctx.next_site + 1;
                 ctx.next_site += 1;
@@ -3614,6 +3863,23 @@ entry:
                     "  {parked} = call i32 @saq_task_park_timer(i64 {})\n",
                     value.operand
                 ));
+                let did_park = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {did_park} = icmp eq i32 {parked}, 1\n  br i1 {did_park}, label %{parked_label}, label %{resume}\n{parked_label}:\n  store i32 {site}, ptr {}\n{}  ret i32 2\n{resume}:\n",
+                    ctx.state_field,
+                    self.async_catch_pop_code()
+                ));
+                self.terminated = false;
+                return Ok(None);
+            }
+            if name == "task_park" {
+                let site = ctx.next_site + 1;
+                ctx.next_site += 1;
+                let resume = ctx.resume_labels[site - 1].clone();
+                let parked_label = self.new_label();
+                let parked = self.new_temp();
+                self.out
+                    .push_str(&format!("  {parked} = call i32 @saq_task_park()\n"));
                 let did_park = self.new_temp();
                 self.out.push_str(&format!(
                     "  {did_park} = icmp eq i32 {parked}, 1\n  br i1 {did_park}, label %{parked_label}, label %{resume}\n{parked_label}:\n  store i32 {site}, ptr {}\n{}  ret i32 2\n{resume}:\n",
@@ -7404,6 +7670,145 @@ done:
                     ty: Ty::U64,
                 })
             }
+            "process_spawn_pty" => {
+                let program = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing process program".into()))?;
+                let args = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing process args".into()))?;
+                let handle = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {handle} = call i64 @saq_process_spawn_pty(ptr {}, ptr {})\n",
+                    program.operand, args.operand
+                ));
+                Ok(Value {
+                    operand: handle,
+                    ty: Ty::U64,
+                })
+            }
+            "process_spawn_pty_argv" => {
+                let program = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing process program".into()))?;
+                let args = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing process args".into()))?;
+                let cwd = values
+                    .get(2)
+                    .ok_or_else(|| CodegenError::Unsupported("missing process cwd".into()))?;
+                let env = values
+                    .get(3)
+                    .ok_or_else(|| CodegenError::Unsupported("missing process env".into()))?;
+                let handle = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {handle} = call i64 @saq_process_spawn_pty_argv(ptr {}, ptr {}, ptr {}, ptr {})\n",
+                    program.operand, args.operand, cwd.operand, env.operand
+                ));
+                Ok(Value {
+                    operand: handle,
+                    ty: Ty::U64,
+                })
+            }
+            "process_signal" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing process handle".into()))?;
+                let sig = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing signal number".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_process_signal(i64 {}, i32 {})\n",
+                    handle.operand, sig.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "process_signal_group" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing process handle".into()))?;
+                let sig = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing signal number".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_process_signal_group(i64 {}, i32 {})\n",
+                    handle.operand, sig.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "process_set_pty_size" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing process handle".into()))?;
+                let rows = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing PTY rows".into()))?;
+                let cols = values
+                    .get(2)
+                    .ok_or_else(|| CodegenError::Unsupported("missing PTY cols".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_process_set_pty_size(i64 {}, i32 {}, i32 {})\n",
+                    handle.operand, rows.operand, cols.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "process_pty_rows" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing process handle".into()))?;
+                let rows = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {rows} = call i32 @saq_process_pty_rows(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: rows,
+                    ty: Ty::I32,
+                })
+            }
+            "process_pty_cols" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing process handle".into()))?;
+                let cols = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {cols} = call i32 @saq_process_pty_cols(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: cols,
+                    ty: Ty::I32,
+                })
+            }
+            "process_is_pty" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing process handle".into()))?;
+                let is_pty = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {is_pty} = call i32 @saq_process_is_pty(i64 {})\n",
+                    handle.operand
+                ));
+                let boolean = self.new_temp();
+                self.out
+                    .push_str(&format!("  {boolean} = icmp ne i32 {is_pty}, 0\n"));
+                Ok(Value {
+                    operand: boolean,
+                    ty: Ty::Bool,
+                })
+            }
             "process_spawn_argv" => {
                 let program = values
                     .first()
@@ -8652,6 +9057,23 @@ done:
                     ty: Ty::U64,
                 })
             }
+            "joinset_generic_select_index_done" => {
+                let set = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing joinset".into()))?;
+                let index = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing index slot".into()))?;
+                let value = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {value} = call i64 @saq_joinset_generic_select_index_done(i64 {}, ptr {})\n",
+                    set.operand, index.operand
+                ));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::U64,
+                })
+            }
             "joinset_generic_free" => {
                 let set = values
                     .first()
@@ -8680,12 +9102,96 @@ done:
                 })
             }
             "yield_now" => Ok(Value::unit()),
+            "task_park" => Ok(Value::unit()),
+            "run_blocking" => Err(CodegenError::Unsupported(
+                "`run_blocking` must be awaited inside `spawn_blocking`".into(),
+            )),
+            "pin_as_mut" => {
+                let pin = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing pin value".into()))?;
+                Ok(Value {
+                    operand: pin.operand.clone(),
+                    ty: result_ty.clone(),
+                })
+            }
+            "waker_current_handle" | "waker_retain_handle" => {
+                let value = self.new_temp();
+                if let Some(arg) = values.first() {
+                    self.out.push_str(&format!(
+                        "  {value} = call i64 @saq_{name}(i64 {})\n",
+                        arg.operand
+                    ));
+                } else {
+                    self.out.push_str(&format!("  {value} = call i64 @saq_{name}()\n"));
+                }
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::U64,
+                })
+            }
+            "waker_wake_handle" | "waker_release_handle" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing waker handle".into()))?;
+                self.out.push_str(&format!(
+                    "  call void @saq_{name}(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value::unit())
+            }
+            "waker_park_count" | "waker_wake_count" => {
+                let value = self.new_temp();
+                self.out
+                    .push_str(&format!("  {value} = call i64 @saq_{name}()\n"));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::I64,
+                })
+            }
             "executor_workers" | "executor_pending" | "executor_dropped" | "executor_shutdown" => {
                 let value = self.new_temp();
                 self.out
                     .push_str(&format!("  {value} = call i32 @saq_{name}()\n"));
                 Ok(Value {
                     operand: value,
+                    ty: Ty::I32,
+                })
+            }
+            "executor_configure_workers" => {
+                let workers = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing worker count".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_executor_configure_workers(i32 {})\n",
+                    workers.operand
+                ));
+                Ok(Value {
+                    operand: status,
+                    ty: Ty::I32,
+                })
+            }
+            "blocking_pool_workers" => {
+                let value = self.new_temp();
+                self.out
+                    .push_str(&format!("  {value} = call i32 @saq_blocking_workers()\n"));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::I32,
+                })
+            }
+            "blocking_pool_configure" => {
+                let workers = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing blocking worker count".into()))?;
+                let status = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {status} = call i32 @saq_blocking_configure_workers(i32 {})\n",
+                    workers.operand
+                ));
+                Ok(Value {
+                    operand: status,
                     ty: Ty::I32,
                 })
             }
@@ -13151,8 +13657,14 @@ fn async_slots_expr(expr: &IrExpr, slots: &mut Vec<AsyncSlotKind>) {
                 async_slots_expr(&arm.body, slots);
             }
         }
-        IrExprKind::Scope { block } => slots.extend(async_slots(block)),
-        IrExprKind::Block(block) => slots.extend(async_slots(block)),
+        IrExprKind::Scope { block } | IrExprKind::Block(block) => {
+            slots.extend(async_slots(block));
+        }
+        IrExprKind::Try { expr, .. } => async_slots_expr(expr, slots),
+        IrExprKind::Catch { body, handler, .. } => {
+            slots.extend(async_slots(body));
+            slots.extend(async_slots(handler));
+        }
         _ => {}
     }
 }
@@ -13182,6 +13694,9 @@ fn count_async_scopes(block: &IrBlock) -> usize {
 fn count_scopes_expr(expr: &IrExpr) -> usize {
     match &expr.kind {
         IrExprKind::Scope { block } => 1 + count_async_scopes(block),
+        IrExprKind::Catch { body, handler, .. } => {
+            count_async_scopes(body) + count_async_scopes(handler)
+        }
         IrExprKind::Await { expr } | IrExprKind::Try { expr, .. } | IrExprKind::Cast { expr } => {
             count_scopes_expr(expr)
         }
@@ -13207,17 +13722,25 @@ fn count_scopes_expr(expr: &IrExpr) -> usize {
                     .sum::<usize>()
         }
         IrExprKind::Block(block) => count_async_scopes(block),
-        IrExprKind::Catch { body, handler, .. } => {
-            count_async_scopes(body) + count_async_scopes(handler)
-        }
         IrExprKind::Binary { lhs, rhs, .. } => count_scopes_expr(lhs) + count_scopes_expr(rhs),
         IrExprKind::Unary { expr, .. } => count_scopes_expr(expr),
         _ => 0,
     }
 }
 
+fn vec_element_type(ty: &Ty) -> Option<Ty> {
+    match ty {
+        Ty::Generic(name, args) if name == "Vec" && args.len() == 1 => Some(args[0].clone()),
+        Ty::Ref { inner, .. } => match inner.as_ref() {
+            Ty::Generic(name, args) if name == "Vec" && args.len() == 1 => Some(args[0].clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn is_yield_inner(expr: &IrExpr) -> bool {
-    matches!(&expr.kind, IrExprKind::Builtin { name, .. } if name == "yield_now" || name == "timer_park" || name == "timer_sleep_ms" || name == "wait_io")
+    matches!(&expr.kind, IrExprKind::Builtin { name, .. } if name == "yield_now" || name == "timer_park" || name == "task_park" || name == "timer_sleep_ms" || name == "wait_io" || name == "run_blocking")
 }
 
 fn is_yield_await(function: &IrFunction, index: usize) -> bool {
@@ -13347,40 +13870,6 @@ mod tests {
 
     fn canonical(source: &str) -> CanonicalModule {
         CanonicalModule::from_typed(&typed(source))
-    }
-
-    #[test]
-    fn bare_timer_sleep_does_not_block_a_single_worker() {
-        let source = r#"
-            module demo;
-            async fn sleeper(flag: u64) -> i32 {
-                timer_sleep_ms(200);
-                mutex_i32_set(flag, 1);
-                0
-            }
-            async fn ticker(flag: u64) -> i32 {
-                await yield_now();
-                if mutex_i32_get(flag) == 0 { 1 } else { 0 }
-            }
-            async fn main() -> i32 {
-                let flag = mutex_i32_new(0);
-                let s = spawn(sleeper(flag));
-                let t = spawn(ticker(flag));
-                let early = await t;
-                let _ = await s;
-                if early == 1 && mutex_i32_get(flag) == 1 { 42 } else { 1 }
-            }
-        "#;
-        let program = typed(source);
-        let directory = tempfile::tempdir().unwrap();
-        let output = directory.path().join("timer-single-worker");
-        compile_to_executable(&program, &options(), &output).unwrap();
-        let result = Command::new(&output)
-            .env("SAQ_WORKERS", "1")
-            .output()
-            .unwrap();
-        assert_eq!(result.status.code(), Some(42), "{:?}", result.stderr);
-        assert!(result.stderr.is_empty(), "{:?}", result.stderr);
     }
 
     #[test]
@@ -14460,6 +14949,80 @@ fn main() -> i32 {
     }
 
     #[test]
+    fn try_converts_error_types_through_into_error() {
+        let source = r#"
+            module demo;
+            enum Result<T, E> { Ok(T), Err(E) }
+            struct ParseError { code: i32, empty: bool }
+            struct AppError { code: i32, empty: bool }
+
+            impl ParseError {
+                pub fn into_error(self) -> AppError {
+                    AppError { code: self.code, empty: self.empty }
+                }
+            }
+
+            fn parse_number(value: i32) -> Result<i32, ParseError> {
+                if value < 0 { return Result::Err(ParseError { code: 5, empty: false }); }
+                if value == 0 { return Result::Err(ParseError { code: 0, empty: true }); }
+                Result::Ok(value + 1)
+            }
+
+            fn run(value: i32) -> Result<i32, AppError> {
+                let parsed = parse_number(value)?;
+                Result::Ok(parsed * 2)
+            }
+
+            fn error_code(error: AppError) -> i32 {
+                if error.empty { 7 } else { error.code }
+            }
+
+            fn main() -> i32 {
+                let good = match run(20) { Result::Ok(value) => value, Result::Err(_) => -1 };
+                let empty = match run(0) { Result::Ok(_) => -1, Result::Err(error) => error_code(error) };
+                let bad = match run(-1) { Result::Ok(_) => -1, Result::Err(error) => error_code(error) };
+                if good == 42 && empty == 7 && bad == 5 { 42 } else { 1 }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn bare_timer_sleep_does_not_block_a_single_worker() {
+        let source = r#"
+            module demo;
+            async fn sleeper(flag: u64) -> i32 {
+                timer_sleep_ms(200);
+                mutex_i32_set(flag, 1);
+                0
+            }
+            async fn ticker(flag: u64) -> i32 {
+                await yield_now();
+                if mutex_i32_get(flag) == 0 { 1 } else { 0 }
+            }
+            async fn main() -> i32 {
+                let flag = mutex_i32_new(0);
+                let s = spawn(sleeper(flag));
+                let t = spawn(ticker(flag));
+                let early = await t;
+                let _ = await s;
+                if early == 1 && mutex_i32_get(flag) == 1 { 42 } else { 1 }
+            }
+        "#;
+        let program = typed(source);
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("timer-single-worker");
+        compile_to_executable(&program, &options(), &output).unwrap();
+        let result = Command::new(&output)
+            .env("SAQ_WORKERS", "1")
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(42), "{:?}", result.stderr);
+        assert!(result.stderr.is_empty(), "{:?}", result.stderr);
+    }
+
+    #[test]
     fn async_timer_sleep_does_not_block_workers() {
         let source = r#"
             module demo;
@@ -14497,22 +15060,6 @@ fn main() -> i32 {
             .unwrap();
         assert_eq!(result.status.code(), Some(42), "{:?}", result.stderr);
         assert!(result.stderr.is_empty(), "{:?}", result.stderr);
-    }
-
-    #[test]
-    fn compiles_generic_structs_and_method_receivers() {
-        let (code, _) = run(r#"
-            module demo;
-            struct Pair<T> { first: T, second: T }
-            impl<T> Pair<T> {
-                fn first(&self) -> T { self.first }
-            }
-            fn main() -> i32 {
-                let pair: Pair<i32> = Pair { first: 40, second: 2 };
-                pair.first() + pair.second
-            }
-            "#);
-        assert_eq!(code, 42);
     }
 
     #[test]
@@ -14571,6 +15118,138 @@ fn main() -> i32 {
                     4
                 };
                 if value == 4 { 42 } else { 1 }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn catch_early_exits_pop_panic_frames() {
+        let source = r#"
+            module demo;
+            enum Result<T, E> { Ok(T), Err(E) }
+
+            fn early_return(mode: i32) -> i32 {
+                let value = catch {
+                    if mode == 0 { return 7; }
+                    1
+                } with message { 9 };
+                value
+            }
+
+            fn break_outer_catch() -> i32 {
+                let outer = catch {
+                    var i = 0;
+                    var steps = 0;
+                    while i < 3 {
+                        let _ = catch {
+                            steps = steps + 1;
+                            if steps == 2 { break; }
+                            0
+                        } with message { 0 };
+                        i = i + 1;
+                    }
+                    panic("after-break");
+                    1
+                } with message { 42 };
+                outer
+            }
+
+            fn continue_catch() -> i32 {
+                var count = 0;
+                var i = 0;
+                while i < 4 {
+                    i = i + 1;
+                    let _ = catch {
+                        if i == 2 { continue; }
+                        count = count + 1;
+                        0
+                    } with message { 0 };
+                    count = count + 10;
+                }
+                count
+            }
+
+            fn fail() -> Result<i32, i32> { Result::Err(5) }
+
+            fn try_inside_catch() -> Result<i32, i32> {
+                let value: i32 = catch {
+                    let x = fail()?;
+                    x
+                } with message { 9 };
+                Result::Ok(value)
+            }
+
+            fn main() -> i32 {
+                let early = early_return(0);
+                let broken = break_outer_catch();
+                let continued = continue_catch();
+                let first = try_inside_catch();
+                let second = try_inside_catch();
+                let first_err = match first { Result::Ok(_) => -1, Result::Err(error) => error };
+                let second_err = match second { Result::Ok(_) => -1, Result::Err(error) => error };
+                let recovered = catch { panic("after-try"); 1 } with message { 40 };
+                if early == 7 && broken == 42 && continued == 33
+                    && first_err == 5 && second_err == 5 && recovered == 40
+                { 42 } else { 1 }
+            }
+        "#;
+        let (code, stdout) = run(source);
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn async_catch_early_exits_pop_frames() {
+        let source = r#"
+            module demo;
+            async fn early_return() -> i32 {
+                let value = catch {
+                    return 7;
+                } with message { 9 };
+                value
+            }
+            async fn break_outer_catch() -> i32 {
+                let outer = catch {
+                    var i = 0;
+                    var steps = 0;
+                    while i < 3 {
+                        let _ = catch {
+                            steps = steps + 1;
+                            if steps == 2 { break; }
+                            0
+                        } with message { 0 };
+                        i = i + 1;
+                    }
+                    panic("after-break");
+                    1
+                } with message { 42 };
+                outer
+            }
+            async fn continue_catch() -> i32 {
+                var count = 0;
+                var i = 0;
+                while i < 4 {
+                    i = i + 1;
+                    let _ = catch {
+                        if i == 2 { continue; }
+                        count = count + 1;
+                        0
+                    } with message { 0 };
+                    count = count + 10;
+                }
+                count
+            }
+            async fn main() -> i32 {
+                let early = early_return().await;
+                let broken = break_outer_catch().await;
+                let continued = continue_catch().await;
+                let recovered = catch { panic("after-async"); 1 } with message { 40 };
+                if early == 7 && broken == 42 && continued == 33 && recovered == 40 {
+                    42
+                } else {
+                    1
+                }
             }
         "#;
         let (code, stdout) = run(source);
@@ -16051,6 +16730,22 @@ fn main() -> i32 {
     }
 
     #[test]
+    fn compiles_generic_structs_and_method_receivers() {
+        let (code, _) = run(r#"
+            module demo;
+            struct Pair<T> { first: T, second: T }
+            impl<T> Pair<T> {
+                fn first(&self) -> T { self.first }
+            }
+            fn main() -> i32 {
+                let pair: Pair<i32> = Pair { first: 40, second: 2 };
+                pair.first() + pair.second
+            }
+            "#);
+        assert_eq!(code, 42);
+    }
+
+    #[test]
     fn compiles_generic_enums() {
         let (code, _) = run(r#"
             module demo;
@@ -16147,46 +16842,6 @@ fn main() -> i32 {
             }
             "#);
         assert_eq!(code, 3);
-    }
-
-    #[test]
-    fn try_converts_error_types_through_into_error() {
-        let source = r#"
-            module demo;
-            enum Result<T, E> { Ok(T), Err(E) }
-            struct ParseError { code: i32, empty: bool }
-            struct AppError { code: i32, empty: bool }
-
-            impl ParseError {
-                pub fn into_error(self) -> AppError {
-                    AppError { code: self.code, empty: self.empty }
-                }
-            }
-
-            fn parse_number(value: i32) -> Result<i32, ParseError> {
-                if value < 0 { return Result::Err(ParseError { code: 5, empty: false }); }
-                if value == 0 { return Result::Err(ParseError { code: 0, empty: true }); }
-                Result::Ok(value + 1)
-            }
-
-            fn run(value: i32) -> Result<i32, AppError> {
-                let parsed = parse_number(value)?;
-                Result::Ok(parsed * 2)
-            }
-
-            fn error_code(error: AppError) -> i32 {
-                if error.empty { 7 } else { error.code }
-            }
-
-            fn main() -> i32 {
-                let good = match run(20) { Result::Ok(value) => value, Result::Err(_) => -1 };
-                let empty = match run(0) { Result::Ok(_) => -1, Result::Err(error) => error_code(error) };
-                let bad = match run(-1) { Result::Ok(_) => -1, Result::Err(error) => error_code(error) };
-                if good == 42 && empty == 7 && bad == 5 { 42 } else { 1 }
-            }
-        "#;
-        let (code, stdout) = run(source);
-        assert_eq!(code, 42, "stdout={stdout}");
     }
 
     #[test]
@@ -16360,138 +17015,6 @@ fn main() -> i32 {
             }
             "#);
         assert_eq!(code, 7);
-    }
-
-    #[test]
-    fn catch_early_exits_pop_panic_frames() {
-        let source = r#"
-            module demo;
-            enum Result<T, E> { Ok(T), Err(E) }
-
-            fn early_return(mode: i32) -> i32 {
-                let value = catch {
-                    if mode == 0 { return 7; }
-                    1
-                } with message { 9 };
-                value
-            }
-
-            fn break_outer_catch() -> i32 {
-                let outer = catch {
-                    var i = 0;
-                    var steps = 0;
-                    while i < 3 {
-                        let _ = catch {
-                            steps = steps + 1;
-                            if steps == 2 { break; }
-                            0
-                        } with message { 0 };
-                        i = i + 1;
-                    }
-                    panic("after-break");
-                    1
-                } with message { 42 };
-                outer
-            }
-
-            fn continue_catch() -> i32 {
-                var count = 0;
-                var i = 0;
-                while i < 4 {
-                    i = i + 1;
-                    let _ = catch {
-                        if i == 2 { continue; }
-                        count = count + 1;
-                        0
-                    } with message { 0 };
-                    count = count + 10;
-                }
-                count
-            }
-
-            fn fail() -> Result<i32, i32> { Result::Err(5) }
-
-            fn try_inside_catch() -> Result<i32, i32> {
-                let value: i32 = catch {
-                    let x = fail()?;
-                    x
-                } with message { 9 };
-                Result::Ok(value)
-            }
-
-            fn main() -> i32 {
-                let early = early_return(0);
-                let broken = break_outer_catch();
-                let continued = continue_catch();
-                let first = try_inside_catch();
-                let second = try_inside_catch();
-                let first_err = match first { Result::Ok(_) => -1, Result::Err(error) => error };
-                let second_err = match second { Result::Ok(_) => -1, Result::Err(error) => error };
-                let recovered = catch { panic("after-try"); 1 } with message { 40 };
-                if early == 7 && broken == 42 && continued == 33
-                    && first_err == 5 && second_err == 5 && recovered == 40
-                { 42 } else { 1 }
-            }
-        "#;
-        let (code, stdout) = run(source);
-        assert_eq!(code, 42, "stdout={stdout}");
-    }
-
-    #[test]
-    fn async_catch_early_exits_pop_frames() {
-        let source = r#"
-            module demo;
-            async fn early_return() -> i32 {
-                let value = catch {
-                    return 7;
-                } with message { 9 };
-                value
-            }
-            async fn break_outer_catch() -> i32 {
-                let outer = catch {
-                    var i = 0;
-                    var steps = 0;
-                    while i < 3 {
-                        let _ = catch {
-                            steps = steps + 1;
-                            if steps == 2 { break; }
-                            0
-                        } with message { 0 };
-                        i = i + 1;
-                    }
-                    panic("after-break");
-                    1
-                } with message { 42 };
-                outer
-            }
-            async fn continue_catch() -> i32 {
-                var count = 0;
-                var i = 0;
-                while i < 4 {
-                    i = i + 1;
-                    let _ = catch {
-                        if i == 2 { continue; }
-                        count = count + 1;
-                        0
-                    } with message { 0 };
-                    count = count + 10;
-                }
-                count
-            }
-            async fn main() -> i32 {
-                let early = early_return().await;
-                let broken = break_outer_catch().await;
-                let continued = continue_catch().await;
-                let recovered = catch { panic("after-async"); 1 } with message { 40 };
-                if early == 7 && broken == 42 && continued == 33 && recovered == 40 {
-                    42
-                } else {
-                    1
-                }
-            }
-        "#;
-        let (code, stdout) = run(source);
-        assert_eq!(code, 42, "stdout={stdout}");
     }
 
     #[test]

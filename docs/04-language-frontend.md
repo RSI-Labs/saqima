@@ -29,7 +29,9 @@ The first checker implementation lives in `saqima-typeck` and covers:
 - primitive, struct, generic struct/enum, reference, pointer and function types;
 - local type inference and numeric literal defaults;
 - struct initialization, field access and mutation;
-- inherent methods and static trait-impl methods, including generic receivers;
+- inherent methods, inherent static/associated functions such as
+  `Runtime::new()` / `Type::with_value(...)`, and static trait-impl methods,
+  including generic receivers;
 - generic functions with inference, monomorphization and trait-bound solving;
 - effect propagation with public-signature enforcement;
 - NLL move/borrow checking with liveness, alias classes and storage lifetimes;
@@ -323,21 +325,44 @@ let task = spawn(async { process().await });
 
 // Implicit-await timer sleep parks the task instead of blocking a worker.
 timer_sleep_ms(50);
+// Repeatable interval: first tick immediate, later ticks on the period.
+var ticks = interval(10);
+let tick = ticks.tick().await;
 let value = task.await;
 ```
 
 - `await` suspends the current task and never blocks the OS thread.
 - `spawn` returns a task handle.
-- `async { ... }` blocks capture referenced outer locals by value and use their
-  tail expression as the result type; they can be passed to `spawn`.
+- `async { ... }` blocks capture referenced outer locals by value; their result
+  type is inferred from the tail expression and value `return`s. They support
+  early `return` from nested control flow and after `await`, and can be passed
+  to `spawn`.
+- Branch-body `select!` supports Copy and non-Copy payloads, including structs
+  with a custom `Drop` impl, and `future_task(future)` adapts a user-defined
+  future to a selectable task handle.
 - `for` loops iterate arrays, numeric i32/i64 ranges (`0..n`, `0..=n`) and any
   type implementing `collections::Iterator` (via `next()`/`Option`); `await`
   inside the body is lowered into the async state machine.
+- In async functions, `for value in stream` also accepts `AsyncIterator`
+  implementors. Each iteration awaits `next()` until `AsyncNext::Done`;
+  `break`, `continue` and `await` work in the body. Manual `next().await` and
+  waker-driven `poll_next`/`stream_next` are supported, along with basic
+  map/filter/take step combinators.
+- `spawn_blocking(closure)` runs a zero-argument closure on a capacity-controlled
+  blocking pool and returns a `JoinHandle<T>`; the executor task parks until the
+  pool job completes. Task-local storage is available through
+  `task_local_i32()` / `task_local_string()`.
+- `block_on(value)` and `Runtime::block_on(value)` are synchronous blocking
+  entry points for a `Task<T>`, a user-defined `Future`, or a direct async call;
+  `block_on_future(future)` is the explicit future form. They are rejected
+  inside async functions.
 - User-defined futures implement `Future` with
   `fn poll(&mut self, cx: &mut Context) -> Poll<Output>`; awaiting one creates a
-  task `Context`/`Waker` and parks until woken. `timeout_any_future(future, ms,
-  &mut out)` races such a future against a timer. True `Pin` immovability is
-  not implemented.
+  task `Context`/`Waker`, pins the future with `pin_future`, and parks until
+  woken. `Pin<T>` has no safe accessor to move the value out; polling uses the
+  internal `pin_as_mut` builtin. `timeout_any_future(future, ms, &mut out)`
+  races such a future against a timer. `Unpin` and self-referential `unsafe`
+  pin APIs are not implemented.
 - `process { ... }` is a structured process scope: children spawned by
   `spawn_process`/`process_spawn` inside the block are terminated and reaped
   when the block exits.

@@ -221,6 +221,8 @@ struct CurrentFn {
     generic_params: Vec<String>,
     generic_bounds: BTreeMap<String, Vec<String>>,
     saw_return: bool,
+    infer_return: bool,
+    inferred_return: Option<Ty>,
 }
 
 pub struct TypeChecker {
@@ -231,6 +233,8 @@ pub struct TypeChecker {
     functions: BTreeMap<String, FnSig>,
     fn_defs: BTreeMap<String, FnDef>,
     method_defs: BTreeMap<String, (FnDef, FnSig)>,
+    consts: BTreeMap<String, TypedExpr>,
+    trait_required_methods: BTreeMap<String, BTreeSet<String>>,
     impl_type: Option<Ty>,
     effects: BTreeSet<String>,
     traits: BTreeSet<String>,
@@ -338,6 +342,8 @@ impl TypeChecker {
             functions,
             fn_defs: BTreeMap::new(),
             method_defs: BTreeMap::new(),
+            consts: BTreeMap::new(),
+            trait_required_methods: BTreeMap::new(),
             impl_type: None,
             effects,
             traits,
@@ -427,6 +433,7 @@ impl TypeChecker {
         self.resolve_supertrait_closures();
         self.collect_methods();
         self.collect_functions();
+        self.collect_consts();
         self.validate_supertrait_impls();
         self.world = self.world_fingerprints();
 
@@ -696,6 +703,14 @@ impl TypeChecker {
                     },
                 );
             }
+            let required = definition
+                .methods
+                .iter()
+                .filter(|method| method.body.is_none())
+                .map(|method| method.name.name.clone())
+                .collect();
+            self.trait_required_methods
+                .insert(definition.name.name.clone(), required);
             self.impl_type = None;
             self.current_trait = None;
             self.trait_methods
@@ -1242,6 +1257,40 @@ impl TypeChecker {
         self.validate_plugin_packaging();
     }
 
+    fn collect_consts(&mut self) {
+        let items = self.module.items.clone();
+        for item in &items {
+            let Item::Const(definition) = item else {
+                continue;
+            };
+            let ty = self.resolve_type(&definition.ty, &[]);
+            let value = self.check_expr(&definition.value, Some(&ty));
+            if !compatible(&ty, &value.ty) {
+                self.error(
+                    "SAQ1004",
+                    format!(
+                        "const `{}` has type `{}`, but its initializer has type `{}`",
+                        definition.name.name,
+                        ty.display(),
+                        value.ty.display()
+                    ),
+                    definition.span,
+                );
+            }
+            if self
+                .consts
+                .insert(definition.name.name.clone(), value)
+                .is_some()
+            {
+                self.error(
+                    "SAQ1002",
+                    format!("duplicate const `{}`", definition.name.name),
+                    definition.name.span,
+                );
+            }
+        }
+    }
+
     fn validate_plugin_packaging(&mut self) {
         let plugins: Vec<(String, crate::PluginSpec)> = self
             .functions
@@ -1607,6 +1656,22 @@ impl TypeChecker {
                         format!("duplicate method `{key}`"),
                         function.name.span,
                     );
+                }
+            }
+            if let Some(trait_name) = &impl_trait {
+                if let Some(required) = self.trait_required_methods.get(trait_name).cloned() {
+                    for method in required {
+                        let key = format!("{}::{method}", self_type.display());
+                        if !self.method_defs.contains_key(&key) {
+                            self.error(
+                                "SAQ1039",
+                                format!(
+                                    "impl of trait `{trait_name}` is missing required method `{method}`"
+                                ),
+                                block.span,
+                            );
+                        }
+                    }
                 }
             }
             if let Some(effect_name) = &impl_effect {
@@ -2858,6 +2923,8 @@ impl TypeChecker {
             generic_params: generics.clone(),
             generic_bounds: signature.generic_bounds.clone(),
             saw_return: false,
+            infer_return: false,
+            inferred_return: None,
         });
         self.current_bounds = signature.generic_bounds.clone();
         let mut seen_lifetimes = BTreeSet::new();
@@ -3104,12 +3171,64 @@ impl TypeChecker {
                             *span,
                         );
                     }
-                    let ret = self.current_ret();
+                    let infer = self
+                        .current
+                        .as_ref()
+                        .is_some_and(|current| current.infer_return);
+                    let already = self
+                        .current
+                        .as_ref()
+                        .is_some_and(|current| current.saw_return);
+                    let mut expected = self
+                        .current
+                        .as_ref()
+                        .and_then(|current| current.inferred_return.clone());
+                    if infer && already && expected.is_none() {
+                        expected = Some(Ty::Unit);
+                    }
+                    if !infer {
+                        expected = Some(self.current_ret());
+                    }
+                    let mut inferred_ty = None;
+                    if value.is_none() {
+                        if let Some(expected) = &expected {
+                            if *expected != Ty::Unit {
+                                self.error(
+                                    "SAQ1004",
+                                    format!(
+                                        "return without a value, but the async block returns `{}`",
+                                        expected.display()
+                                    ),
+                                    *span,
+                                );
+                            }
+                        }
+                    }
                     let value = value.as_ref().map(|expr| {
-                        let value = self.check_expr(expr, Some(&ret));
-                        self.coerce_to(value, &ret)
+                        let value = self.check_expr(expr, expected.as_ref());
+                        let value = if let Some(expected) = &expected {
+                            if !compatible(expected, &value.ty) {
+                                self.error(
+                                    "SAQ1004",
+                                    format!(
+                                        "return type `{}` does not match `{}`",
+                                        value.ty.display(),
+                                        expected.display()
+                                    ),
+                                    *span,
+                                );
+                            }
+                            self.coerce_to(value, expected)
+                        } else {
+                            value
+                        };
+                        inferred_ty = Some(value.ty.clone());
+                        value
                     });
                     if let Some(current) = &mut self.current {
+                        if infer && !current.saw_return {
+                            current.inferred_return = inferred_ty;
+                        }
                         current.saw_return = true;
                     }
                     stmts.push(TypedStmt::Return(value, *span));
@@ -3277,6 +3396,9 @@ impl TypeChecker {
                     if self.type_implements_iterator(&iterable_ty) {
                         return self.check_for_iterator(iterable, pattern, body, span);
                     }
+                    if self.type_implements_async_iterator(&iterable_ty) {
+                        return self.check_for_async_iterator(iterable, pattern, body, span);
+                    }
                     self.error(
                         "SAQ1004",
                         format!("cannot iterate over `{}`", iterable_ty.display()),
@@ -3289,6 +3411,9 @@ impl TypeChecker {
             other => {
                 if self.type_implements_iterator(other) {
                     return self.check_for_iterator(iterable, pattern, body, span);
+                }
+                if self.type_implements_async_iterator(other) {
+                    return self.check_for_async_iterator(iterable, pattern, body, span);
                 }
                 self.error(
                     "SAQ1004",
@@ -3328,15 +3453,177 @@ impl TypeChecker {
     fn type_implements_future(&self, ty: &Ty) -> bool {
         match ty {
             Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => self.type_implements_future(inner),
+            Ty::Param(name) => self
+                .current_bounds
+                .get(name)
+                .is_some_and(|bounds| bounds.iter().any(|bound| bound == "Future")),
             Ty::Struct(_) | Ty::Generic(_, _) => self.type_implements_dyn("Future", ty),
             _ => false,
         }
+    }
+
+    fn check_spawn_blocking(&mut self, args: &[Expr], span: Span) -> TypedExpr {
+        if args.len() != 1 {
+            self.error(
+                "SAQ1005",
+                format!("`spawn_blocking` expects 1 argument, found {}", args.len()),
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        let call = Expr::Call {
+            callee: Box::new(Expr::Path(Path {
+                segments: vec![Ident::new("run_blocking", span)],
+                args: Vec::new(),
+                lifetime_args: Vec::new(),
+                span,
+            })),
+            args: vec![args[0].clone()],
+            span,
+        };
+        let block = Block {
+            stmts: vec![Stmt::Expr {
+                expr: Expr::Await {
+                    expr: Box::new(call),
+                    span,
+                },
+                semicolon: false,
+            }],
+            span,
+        };
+        let async_block = Expr::AsyncBlock { block, span };
+        let spawn_call = Expr::Call {
+            callee: Box::new(Expr::Path(Path {
+                segments: vec![Ident::new("spawn", span)],
+                args: Vec::new(),
+                lifetime_args: Vec::new(),
+                span,
+            })),
+            args: vec![async_block],
+            span,
+        };
+        let handle_call = Expr::Call {
+            callee: Box::new(Expr::Path(Path {
+                segments: vec![Ident::new("join_handle", span)],
+                args: Vec::new(),
+                lifetime_args: Vec::new(),
+                span,
+            })),
+            args: vec![spawn_call],
+            span,
+        };
+        self.check_expr(&handle_call, None)
+    }
+
+    fn check_run_blocking(&mut self, args: &[Expr], span: Span) -> TypedExpr {
+        if args.len() != 1 {
+            self.error(
+                "SAQ1005",
+                format!("`run_blocking` expects 1 argument, found {}", args.len()),
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        let closure = self.check_expr(&args[0], None);
+        let ret = match &closure.ty {
+            Ty::Struct(name) => self.closure_types.get(name).and_then(|info| {
+                if info.params.is_empty() {
+                    Some(info.ret.clone())
+                } else {
+                    None
+                }
+            }),
+            Ty::Fn { params, ret } if params.is_empty() => Some(ret.as_ref().clone()),
+            _ => None,
+        };
+        let Some(ret) = ret else {
+            self.error(
+                "SAQ1004",
+                "`spawn_blocking` requires a zero-argument closure returning a value",
+                span,
+            );
+            return TypedExpr::error(span);
+        };
+        TypedExpr::new(
+            TypedExprKind::Builtin {
+                name: "run_blocking".to_string(),
+                args: vec![closure],
+            },
+            ret,
+            span,
+        )
+    }
+
+    fn check_block_on(&mut self, args: &[Expr], span: Span) -> TypedExpr {
+        if args.len() != 1 {
+            self.error(
+                "SAQ1005",
+                format!("`block_on` expects 1 argument, found {}", args.len()),
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        if self.current_is_async() {
+            self.error(
+                "SAQ1033",
+                "`block_on` is only allowed in synchronous entry points",
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        let value = self.check_expr(&args[0], None);
+        if let Ty::Task(result) = &value.ty {
+            let result_ty = result.as_ref().clone();
+            return TypedExpr::new(
+                TypedExprKind::Await {
+                    expr: Box::new(value),
+                },
+                result_ty,
+                span,
+            );
+        }
+        if self.type_implements_future(&value.ty) || self.typed_call_is_async(&value) {
+            let awaited = Expr::Await {
+                expr: Box::new(args[0].clone()),
+                span,
+            };
+            let block = Block {
+                stmts: vec![Stmt::Expr {
+                    expr: awaited,
+                    semicolon: false,
+                }],
+                span,
+            };
+            let task = self.check_spawn(&[Expr::AsyncBlock { block, span }], span);
+            let output = match &task.ty {
+                Ty::Task(inner) => inner.as_ref().clone(),
+                _ => Ty::Error,
+            };
+            return TypedExpr::new(
+                TypedExprKind::Await {
+                    expr: Box::new(task),
+                },
+                output,
+                span,
+            );
+        }
+        self.error(
+            "SAQ1004",
+            format!(
+                "`block_on` requires a Task, a Future, or a direct async call, found `{}`",
+                value.ty.display()
+            ),
+            span,
+        );
+        TypedExpr::error(span)
     }
 
     fn check_await_future(&mut self, future: TypedExpr, span: Span) -> TypedExpr {
         if !self.current_is_async() {
             self.error("SAQ1016", "`await` outside of an async function", span);
         }
+        let future_ty = future.ty.clone();
+        let raw_name = "__saq_future_raw";
         let future_name = "__saq_future";
         let value_name = "__saq_future_value";
         let context_name = "__saq_context";
@@ -3358,15 +3645,46 @@ impl TypeChecker {
             span,
         };
         let context_stmt = self.check_let(&context_let);
-        let future_local = self.add_local(future_name, future.ty.clone(), true);
-        let poll_call = Expr::Call {
-            callee: Box::new(Expr::Field {
-                base: Box::new(Expr::Path(Path {
+        let raw_local = self.add_local(raw_name, future.ty.clone(), true);
+        let pin_call = Expr::Call {
+            callee: Box::new(Expr::Path(Path {
+                segments: vec![Ident::new("pin_future", span)],
+                args: Vec::new(),
+                lifetime_args: Vec::new(),
+                span,
+            })),
+            args: vec![Expr::Path(Path {
+                segments: vec![Ident::new(raw_name, span)],
+                args: Vec::new(),
+                lifetime_args: Vec::new(),
+                span,
+            })],
+            span,
+        };
+        let pinned = self.check_expr(&pin_call, None);
+        let future_local = self.add_local(future_name, pinned.ty.clone(), true);
+        let as_mut_call = Expr::Call {
+            callee: Box::new(Expr::Path(Path {
+                segments: vec![Ident::new("pin_as_mut", span)],
+                args: Vec::new(),
+                lifetime_args: Vec::new(),
+                span,
+            })),
+            args: vec![Expr::Unary {
+                op: UnOp::RefMut,
+                expr: Box::new(Expr::Path(Path {
                     segments: vec![Ident::new(future_name, span)],
                     args: Vec::new(),
                     lifetime_args: Vec::new(),
                     span,
                 })),
+                span,
+            }],
+            span,
+        };
+        let poll_call = Expr::Call {
+            callee: Box::new(Expr::Field {
+                base: Box::new(as_mut_call),
                 field: Ident::new("poll", span),
                 span,
             }),
@@ -3383,15 +3701,13 @@ impl TypeChecker {
             span,
         };
         let poll = self.check_expr(&poll_call, None);
-        let (poll_name, output_ty) = match &poll.ty {
+        let poll_name = match &poll.ty {
             Ty::Generic(name, args)
                 if (name == "Poll" || name.ends_with("::Poll")) && args.len() == 1 =>
             {
-                (name.clone(), args[0].clone())
+                name.clone()
             }
-            Ty::Enum(name) if name == "Poll" || name.ends_with("::Poll") => {
-                (name.clone(), Ty::Unit)
-            }
+            Ty::Enum(name) if name == "Poll" || name.ends_with("::Poll") => name.clone(),
             other => {
                 self.error(
                     "SAQ1004",
@@ -3405,6 +3721,7 @@ impl TypeChecker {
                 return TypedExpr::error(span);
             }
         };
+        let output_ty = self.resolve_assoc_type(future_ty, "Output", &[], span);
         let value_local = self.add_local(value_name, output_ty.clone(), true);
         let ready_local = self.add_local("__saq_future_ready", output_ty.clone(), false);
         let task_park = TypedExpr::new(
@@ -3497,8 +3814,13 @@ impl TypeChecker {
             block_stmts.push(context_stmt);
         }
         block_stmts.push(TypedStmt::Let {
-            local: future_local,
+            local: raw_local,
             init: Some(future),
+            span,
+        });
+        block_stmts.push(TypedStmt::Let {
+            local: future_local,
+            init: Some(pinned),
             span,
         });
         block_stmts.push(TypedStmt::Let {
@@ -3530,6 +3852,163 @@ impl TypeChecker {
             Ty::Struct(_) | Ty::Generic(_, _) => self.type_implements_dyn("Iterator", ty),
             _ => false,
         }
+    }
+
+    fn type_implements_async_iterator(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => {
+                self.type_implements_async_iterator(inner)
+            }
+            Ty::Struct(_) | Ty::Generic(_, _) => self.type_implements_dyn("AsyncIterator", ty),
+            _ => false,
+        }
+    }
+
+    fn check_for_async_iterator(
+        &mut self,
+        iterable: TypedExpr,
+        pattern: &Pattern,
+        body: &Block,
+        span: Span,
+    ) -> Option<TypedStmt> {
+        if !self.current_is_async() {
+            self.error(
+                "SAQ1016",
+                "`for` over an AsyncIterator requires an async function",
+                span,
+            );
+            return None;
+        }
+        let iterator_name = "__saq_async_iterator";
+        self.scopes.push(BTreeMap::new());
+        let iterator_local = self.add_local(iterator_name, iterable.ty.clone(), true);
+        let next_call = Expr::Call {
+            callee: Box::new(Expr::Field {
+                base: Box::new(Expr::Path(Path {
+                    segments: vec![Ident::new(iterator_name, span)],
+                    args: Vec::new(),
+                    lifetime_args: Vec::new(),
+                    span,
+                })),
+                field: Ident::new("next", span),
+                span,
+            }),
+            args: Vec::new(),
+            span,
+        };
+        let next = self.check_expr(
+            &Expr::Await {
+                expr: Box::new(next_call),
+                span,
+            },
+            None,
+        );
+        let (step_name, item_ty) = match &next.ty {
+            Ty::Generic(name, args)
+                if (name == "AsyncNext" || name.ends_with("::AsyncNext")) && args.len() == 1 =>
+            {
+                (name.clone(), args[0].clone())
+            }
+            Ty::Enum(name) if name == "AsyncNext" || name.ends_with("::AsyncNext") => {
+                (name.clone(), Ty::Unit)
+            }
+            other => {
+                self.error(
+                    "SAQ1004",
+                    format!(
+                        "`AsyncIterator::next` must return `AsyncNext<T>`, found `{}`",
+                        other.display()
+                    ),
+                    span,
+                );
+                self.scopes.pop();
+                return None;
+            }
+        };
+        let binding_name = match pattern {
+            Pattern::Path(path) if path.segments.len() == 1 => path.segments[0].name.clone(),
+            Pattern::Binding { name, .. } => name.name.clone(),
+            Pattern::Wildcard(_) => "_".to_string(),
+            other => {
+                self.error(
+                    "SAQ1014",
+                    "`for` patterns must be a binding or `_`",
+                    other.span(),
+                );
+                "_".to_string()
+            }
+        };
+        self.scopes.push(BTreeMap::new());
+        let pattern = if binding_name == "_" {
+            TypedPattern::Wildcard
+        } else {
+            let local = self.add_local(&binding_name, item_ty, false);
+            TypedPattern::Binding(local)
+        };
+        self.loop_depth += 1;
+        let mut body_block = self.check_block(body, None);
+        self.loop_depth = self.loop_depth.saturating_sub(1);
+        self.scopes.pop();
+        if let Some(tail) = body_block.tail.take() {
+            body_block.stmts.push(TypedStmt::Expr(*tail));
+        }
+        body_block.ty = Ty::Unit;
+        let item_arm = TypedArm {
+            pattern: TypedPattern::EnumVariant {
+                enum_name: step_name.clone(),
+                variant: "Item".to_string(),
+                fields: vec![pattern],
+            },
+            guard: None,
+            body: TypedExpr::new(TypedExprKind::Block(body_block), Ty::Unit, body.span),
+            span,
+        };
+        let done_arm = TypedArm {
+            pattern: TypedPattern::EnumVariant {
+                enum_name: step_name,
+                variant: "Done".to_string(),
+                fields: Vec::new(),
+            },
+            guard: None,
+            body: TypedExpr::new(TypedExprKind::Break, Ty::Never, span),
+            span,
+        };
+        let match_expr = TypedExpr::new(
+            TypedExprKind::Match {
+                scrutinee: Box::new(next),
+                arms: vec![item_arm, done_arm],
+            },
+            Ty::Unit,
+            span,
+        );
+        let loop_body = TypedBlock {
+            stmts: vec![TypedStmt::Expr(match_expr)],
+            tail: None,
+            ty: Ty::Unit,
+            span,
+        };
+        let block = TypedBlock {
+            stmts: vec![
+                TypedStmt::Let {
+                    local: iterator_local,
+                    init: Some(iterable),
+                    span,
+                },
+                TypedStmt::Loop {
+                    body: loop_body,
+                    span,
+                },
+            ],
+            tail: None,
+            ty: Ty::Unit,
+            span,
+        };
+        self.scopes.pop();
+        Some(TypedStmt::Expr(TypedExpr::new(
+            TypedExprKind::Block(block),
+            Ty::Unit,
+            span,
+        )))
     }
 
     fn check_for_iterator(
@@ -4477,6 +4956,9 @@ impl TypeChecker {
                 let ty = self.local_ty(local);
                 return TypedExpr::new(TypedExprKind::Local(local), ty, path.span);
             }
+            if let Some(value) = self.consts.get(name).cloned() {
+                return value;
+            }
             if let Some(signature) = self.functions.get(name).cloned() {
                 if signature.variadic {
                     self.error(
@@ -4596,6 +5078,15 @@ impl TypeChecker {
                 if name == "spawn" {
                     return self.check_spawn(args, span);
                 }
+                if name == "block_on" || name == "block_on_future" {
+                    return self.check_block_on(args, span);
+                }
+                if name == "spawn_blocking" {
+                    return self.check_spawn_blocking(args, span);
+                }
+                if name == "run_blocking" {
+                    return self.check_run_blocking(args, span);
+                }
                 if name == "cancel" {
                     return self.check_cancel(args, span);
                 }
@@ -4613,6 +5104,9 @@ impl TypeChecker {
                 }
                 if name == "task_handle_result_into" {
                     return self.check_task_handle_result_into(args, span);
+                }
+                if name == "pin_as_mut" {
+                    return self.check_pin_as_mut(args, span);
                 }
                 if name == "joinset_i32_try_sum_into" {
                     return self.check_generic_recv_into("joinset_i32_try_sum_into", args, span);
@@ -4729,6 +5223,27 @@ impl TypeChecker {
                     args,
                     span,
                 );
+            }
+            if path.segments.len() == 2 {
+                let type_name = path.segments[0].name.clone();
+                let method_name = path.segments[1].name.clone();
+                let key = format!("{type_name}::{method_name}");
+                if let Some((definition, signature)) = self.method_defs.get(&key).cloned() {
+                    if !definition.params.iter().any(|param| param.is_self)
+                        && signature.generic_params.is_empty()
+                    {
+                        return self.check_user_call(&key, signature, &path.args, args, span);
+                    }
+                }
+                if let Some(signature) = self.external_methods.get(&key).cloned() {
+                    let static_method = signature
+                        .params
+                        .first()
+                        .is_none_or(|param| !matches!(param, Ty::Ref { .. }));
+                    if static_method && signature.generic_params.is_empty() {
+                        return self.check_user_call(&key, signature, &path.args, args, span);
+                    }
+                }
             }
             if path.segments.len() == 2 {
                 let enum_name = path.segments[0].name.clone();
@@ -4861,6 +5376,11 @@ impl TypeChecker {
                 }
             }
             let receiver = self.check_expr(base, None);
+            if (field.name == "block_on" || field.name == "block_on_future")
+                && struct_name_of(&receiver.ty).as_deref() == Some("Runtime")
+            {
+                return self.check_block_on(args, span);
+            }
             if let Ty::Ref { inner, mutable, .. } = receiver.ty.clone() {
                 if let Ty::Dyn { traits, bindings } = inner.as_ref() {
                     let expanded = self.expanded_traits(traits);
@@ -4978,12 +5498,12 @@ impl TypeChecker {
                     );
                 }
             }
-            if let Ty::Param(param_name) = receiver.ty.clone() {
+            if let Ty::Param(param_name) = strip_receiver(&receiver.ty).clone() {
                 if let Some((bound, signature)) =
                     self.trait_method_signature(&param_name, &field.name)
                 {
                     let mut substitution = BTreeMap::new();
-                    substitution.insert("Self".to_string(), receiver.ty.clone());
+                    substitution.insert("Self".to_string(), strip_receiver(&receiver.ty).clone());
                     let self_ty = signature.params.first().cloned().unwrap_or(Ty::Error);
                     let expected_receiver = substitute(&self_ty, &substitution);
                     let receiver = match (&expected_receiver, &receiver.ty) {
@@ -5942,7 +6462,7 @@ impl TypeChecker {
             declared_effects.insert("Process".to_string());
         }
         self.current = Some(CurrentFn {
-            ret: Ty::Unit,
+            ret: Ty::Param("__async_block_return".to_string()),
             declared_effects,
             inferred_effects: BTreeSet::new(),
             is_public: false,
@@ -5950,14 +6470,22 @@ impl TypeChecker {
             generic_params: Vec::new(),
             generic_bounds: BTreeMap::new(),
             saw_return: false,
+            infer_return: true,
+            inferred_return: None,
         });
         self.process_effect_reported = false;
         let checked = self.check_block(block, None);
-        let synthetic_effects = self
+        let (synthetic_effects, inferred_return, saw_return) = self
             .current
             .as_ref()
-            .map(|current| current.inferred_effects.clone())
-            .unwrap_or_default();
+            .map(|current| {
+                (
+                    current.inferred_effects.clone(),
+                    current.inferred_return.clone(),
+                    current.saw_return,
+                )
+            })
+            .unwrap_or((BTreeSet::new(), None, false));
         self.current = saved_current;
         self.handled_effects = saved_handled;
         self.process_effect_reported = saved_process_reported;
@@ -5997,7 +6525,20 @@ impl TypeChecker {
         }
         let mut body = checked;
         remap_typed_block(&mut body, &mapping);
-        let ret = body.ty.clone();
+        let mut ret = body.ty.clone();
+        if saw_return {
+            ret = inferred_return.unwrap_or(Ty::Unit);
+            if ret != Ty::Unit && !matches!(body.ty, Ty::Never) && !compatible(&ret, &body.ty) {
+                self.error(
+                    "SAQ1004",
+                    format!(
+                        "async block can fall through without returning `{}`",
+                        ret.display()
+                    ),
+                    span,
+                );
+            }
+        }
         let args: Vec<TypedExpr> = capture_locals
             .iter()
             .map(|local| TypedExpr::new(TypedExprKind::Local(local.id), local.ty.clone(), span))
@@ -6171,6 +6712,8 @@ impl TypeChecker {
             generic_params: Vec::new(),
             generic_bounds: BTreeMap::new(),
             saw_return: false,
+            infer_return: false,
+            inferred_return: None,
         });
         self.process_effect_reported = false;
         self.scopes.push(BTreeMap::new());
@@ -6502,6 +7045,54 @@ impl TypeChecker {
             return function.is_async;
         }
         false
+    }
+
+    fn check_pin_as_mut(&mut self, args: &[Expr], span: Span) -> TypedExpr {
+        if args.len() != 1 {
+            self.error(
+                "SAQ1005",
+                format!("`pin_as_mut` expects 1 argument, found {}", args.len()),
+                span,
+            );
+            return TypedExpr::error(span);
+        }
+        let arg = self.check_expr(&args[0], None);
+        let inner = match &arg.ty {
+            Ty::Ref {
+                mutable: true,
+                inner,
+            } => inner.as_ref().clone(),
+            _ => {
+                self.error(
+                    "SAQ1004",
+                    "`pin_as_mut` requires `&mut Pin<T>`".to_string(),
+                    args[0].span(),
+                );
+                return TypedExpr::error(span);
+            }
+        };
+        let output = match &inner {
+            Ty::Generic(name, args) if name == "Pin" && args.len() == 1 => args[0].clone(),
+            _ => {
+                self.error(
+                    "SAQ1004",
+                    "`pin_as_mut` requires `&mut Pin<T>`".to_string(),
+                    args[0].span(),
+                );
+                return TypedExpr::error(span);
+            }
+        };
+        TypedExpr::new(
+            TypedExprKind::Builtin {
+                name: "pin_as_mut".to_string(),
+                args: vec![arg],
+            },
+            Ty::Ref {
+                mutable: true,
+                inner: Box::new(output),
+            },
+            span,
+        )
     }
 
     fn check_spawn(&mut self, args: &[Expr], span: Span) -> TypedExpr {
@@ -7931,6 +8522,7 @@ impl TypeChecker {
                 span: arm.span,
             });
         }
+        self.check_match_exhaustive(&scrutinee.ty, &typed_arms, span);
         TypedExpr::new(
             TypedExprKind::Match {
                 scrutinee: Box::new(scrutinee),
@@ -7939,6 +8531,67 @@ impl TypeChecker {
             result_ty.unwrap_or(Ty::Unit),
             span,
         )
+    }
+
+    fn check_match_exhaustive(&mut self, scrutinee: &Ty, arms: &[TypedArm], span: Span) {
+        let unguarded: Vec<&TypedPattern> = arms
+            .iter()
+            .filter(|arm| arm.guard.is_none())
+            .map(|arm| &arm.pattern)
+            .collect();
+        if unguarded
+            .iter()
+            .any(|pattern| typed_pattern_is_catch_all(pattern))
+        {
+            return;
+        }
+        match scrutinee {
+            Ty::Bool => {
+                let mut seen = (false, false);
+                for pattern in &unguarded {
+                    collect_typed_bool_patterns(pattern, &mut seen);
+                }
+                if !seen.0 || !seen.1 {
+                    let missing = match (seen.0, seen.1) {
+                        (false, false) => "true and false",
+                        (false, true) => "true",
+                        (true, false) => "false",
+                        (true, true) => unreachable!(),
+                    };
+                    self.error(
+                        "SAQ1037",
+                        format!("non-exhaustive `bool` match; missing {missing}"),
+                        span,
+                    );
+                }
+            }
+            Ty::Enum(name) | Ty::Generic(name, _) => {
+                let Some(info) = self.enums.get(name).cloned() else {
+                    return;
+                };
+                let mut seen = BTreeSet::new();
+                for pattern in &unguarded {
+                    collect_typed_enum_variants(pattern, name, &mut seen);
+                }
+                let missing = info
+                    .variants
+                    .iter()
+                    .filter(|variant| !seen.contains(&variant.name))
+                    .map(|variant| format!("{}::{}", name, variant.name))
+                    .collect::<Vec<_>>();
+                if !missing.is_empty() {
+                    self.error(
+                        "SAQ1037",
+                        format!(
+                            "non-exhaustive match on `{name}`; missing {}",
+                            missing.join(", ")
+                        ),
+                        span,
+                    );
+                }
+            }
+            _ => {}
+        }
     }
 
     fn check_pattern(&mut self, pattern: &Pattern, scrutinee: &Ty) -> TypedPattern {
@@ -10650,6 +11303,9 @@ fn builtin_signature(name: &str) -> Option<FnSig> {
         "executor_workers" | "executor_pending" | "executor_dropped" | "executor_shutdown" => {
             (Vec::new(), Ty::I32)
         }
+        "executor_configure_workers" => (vec![Ty::I32], Ty::I32),
+        "blocking_pool_workers" => (Vec::new(), Ty::I32),
+        "blocking_pool_configure" => (vec![Ty::I32], Ty::I32),
         "mpsc_i32_new" => (Vec::new(), Ty::U64),
         "mpsc_i32_send" => (vec![Ty::U64, Ty::I32], Ty::I32),
         "mpsc_i32_try_recv" => (vec![Ty::U64], Ty::I64),
@@ -10866,6 +11522,54 @@ fn int_bits_fit(bits: i128, ty: &Ty, source_unsigned: bool) -> bool {
             Some((false, max)) => bits >= 0 && (bits as u128) <= max,
             None => true,
         },
+    }
+}
+
+fn typed_pattern_is_catch_all(pattern: &TypedPattern) -> bool {
+    match pattern {
+        TypedPattern::Wildcard | TypedPattern::Binding(_) => true,
+        TypedPattern::Or(alternatives) => alternatives.iter().any(typed_pattern_is_catch_all),
+        _ => false,
+    }
+}
+
+fn collect_typed_bool_patterns(pattern: &TypedPattern, seen: &mut (bool, bool)) {
+    match pattern {
+        TypedPattern::Bool(value) => {
+            if *value {
+                seen.1 = true;
+            } else {
+                seen.0 = true;
+            }
+        }
+        TypedPattern::Or(alternatives) => {
+            for alternative in alternatives {
+                collect_typed_bool_patterns(alternative, seen);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_typed_enum_variants(
+    pattern: &TypedPattern,
+    enum_name: &str,
+    seen: &mut BTreeSet<String>,
+) {
+    match pattern {
+        TypedPattern::EnumVariant {
+            enum_name: pattern_enum,
+            variant,
+            ..
+        } if pattern_enum == enum_name => {
+            seen.insert(variant.clone());
+        }
+        TypedPattern::Or(alternatives) => {
+            for alternative in alternatives {
+                collect_typed_enum_variants(alternative, enum_name, seen);
+            }
+        }
+        _ => {}
     }
 }
 

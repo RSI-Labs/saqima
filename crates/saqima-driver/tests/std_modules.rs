@@ -263,6 +263,69 @@ fn builds_and_runs_std_generic_vec_module() {
 }
 
 #[test]
+fn builds_and_runs_std_generic_vec_async_iteration() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../libs/saqima-std/src/collections.sqi");
+    std::fs::copy(library, dir.path().join("collections.sqi")).unwrap();
+    let core =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../libs/saqima-std/src/core.sqi");
+    std::fs::copy(core, dir.path().join("core.sqi")).unwrap();
+    std::fs::write(
+        dir.path().join("main.sqi"),
+        r#"
+        module app.main;
+        import collections;
+
+        async fn main() -> i32 {
+            let mut values: Vec<i32> = vec_new();
+            var i = 0;
+            var pushed = true;
+            while i < 20 {
+                if !values.push(i * 2) { pushed = false; }
+                i = i + 1;
+            }
+            var sum = 0;
+            for value in &values {
+                await yield_now();
+                sum = sum + value;
+            }
+            var filtered = 0;
+            for value in &values {
+                await yield_now();
+                if value == 10 { continue; }
+                if value == 20 { break; }
+                filtered = filtered + value;
+            }
+            values.free();
+
+            let mut owned: Vec<i32> = vec_new();
+            let _ = owned.push(4);
+            let _ = owned.push(5);
+            var owned_sum = 0;
+            for value in owned {
+                await yield_now();
+                owned_sum = owned_sum + value;
+            }
+            if pushed && sum == 380 && filtered == 80 && owned_sum == 9 {
+                42
+            } else {
+                1
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let project = Project::load(dir.path()).unwrap();
+    let output = dir.path().join("app");
+    let checked = project.build(&output, &options()).unwrap();
+    assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+    let result = Command::new(&output).output().unwrap();
+    assert_eq!(result.status.code(), Some(42));
+    assert!(result.stderr.is_empty(), "{:?}", result.stderr);
+}
+
+#[test]
 fn builds_and_runs_std_queue_iterator_module() {
     let dir = tempfile::tempdir().unwrap();
     for file in ["collections.sqi", "core.sqi"] {
@@ -407,6 +470,94 @@ fn builds_and_runs_std_queue_compaction_module() {
     let mut options = options();
     options.allocator.mode = AllocatorMode::Tracking;
     let checked = project.build(&output, &options).unwrap();
+    assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+    let result = Command::new(&output).output().unwrap();
+    assert_eq!(result.status.code(), Some(42));
+    assert!(result.stderr.is_empty(), "{:?}", result.stderr);
+}
+
+#[test]
+fn builds_and_runs_std_iterator_for_loop() {
+    let dir = tempfile::tempdir().unwrap();
+    for file in ["collections.sqi", "core.sqi"] {
+        let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-std/src")
+            .join(file);
+        std::fs::copy(library, dir.path().join(file)).unwrap();
+    }
+    std::fs::write(
+        dir.path().join("main.sqi"),
+        r#"
+        module app.main;
+        import core;
+        import collections;
+
+        async fn drain(queue: Queue<i32>) -> i32 {
+            scope {
+                var total = 0;
+                for value in queue {
+                    await yield_now();
+                    total = total + value;
+                }
+                total
+            }
+        }
+
+        async fn main() -> i32 {
+            let mut queue = queue_of(1);
+            let _ = queue.push(2);
+            let _ = queue.push(3);
+            var iter_sum = 0;
+            for value in queue.iter() {
+                await yield_now();
+                iter_sum = iter_sum + value;
+            }
+
+            var drained = 0;
+            for value in queue {
+                await yield_now();
+                drained = drained + value;
+            }
+
+            let mut values: Vec<i32> = vec_new();
+            let _ = values.push(4);
+            let _ = values.push(5);
+            let _ = values.push(6);
+            var filtered = 0;
+            for value in values.iter() {
+                await yield_now();
+                if value == 5 { continue; }
+                if value == 6 { break; }
+                filtered = filtered + value;
+            }
+            values.free();
+
+            var ignored = 0;
+            let mut empty = queue_of(9);
+            let _ = empty.try_pop();
+            for _ in empty.iter() {
+                await yield_now();
+                ignored = ignored + 1;
+            }
+
+            let mut scoped = queue_of(8);
+            let _ = scoped.push(9);
+            let scoped_sum = drain(scoped).await;
+
+            if iter_sum == 6 && drained == 6 && filtered == 4
+                && ignored == 0 && scoped_sum == 17
+            {
+                42
+            } else {
+                1
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let project = Project::load(dir.path()).unwrap();
+    let output = dir.path().join("app");
+    let checked = project.build(&output, &options()).unwrap();
     assert!(checked.is_ok(), "{:?}", checked.diagnostics);
     let result = Command::new(&output).output().unwrap();
     assert_eq!(result.status.code(), Some(42));

@@ -1472,14 +1472,8 @@ impl<'a> FunctionAnalysis<'a> {
                     }
                 }
                 NodeKind::Assign { target } => {
-                    if self.maybe_moved_in[node_id].contains(target) {
-                        diagnostics.push(Diagnostic::error(
-                            "SAQ1013",
-                            format!("use of moved value `{}`", self.local_name(*target)),
-                            node.span,
-                        ));
-                        continue;
-                    }
+                    // Assigning to a moved place reinitializes it, so only
+                    // outstanding borrows make the assignment invalid.
                     for (loan_id, loan) in self.cfg.loans.iter().enumerate() {
                         if self.loan_live_at(loan_id, node_id) && loan.place.local == *target {
                             diagnostics.push(Diagnostic::error(

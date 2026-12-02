@@ -128,7 +128,6 @@ impl Parser {
             }
             items.push(item);
         }
-
         let end = self.peek().span.end;
         Ok(Module {
             name,
@@ -1406,6 +1405,20 @@ impl Parser {
 
     fn parse_assignment(&mut self) -> Result<Expr, ParseError> {
         let target = self.parse_binary(0)?;
+        if self.at(&TokenKind::DotDot) || self.at(&TokenKind::DotDotEq) {
+            let inclusive = self.eat(&TokenKind::DotDotEq);
+            if !inclusive {
+                self.expect(&TokenKind::DotDot)?;
+            }
+            let end = self.parse_binary(0)?;
+            let span = target.span().merge(end.span());
+            return Ok(Expr::Range {
+                start: Some(Box::new(target)),
+                end: Some(Box::new(end)),
+                inclusive,
+                span,
+            });
+        }
         if self.eat(&TokenKind::Eq) {
             let value = self.parse_assignment()?;
             let span = target.span().merge(value.span());
@@ -1526,6 +1539,29 @@ impl Parser {
             } else if self.at(&TokenKind::LParen) {
                 let args = self.parse_call_args()?;
                 let span = Span::new(expr.span().start, self.previous_end());
+                if let Expr::Path(path) = &expr {
+                    if path.segments.len() == 1
+                        && path.segments[0].name == "future_task"
+                        && args.len() == 1
+                    {
+                        let future = args.into_iter().next().expect("checked length");
+                        let awaited = Expr::Await {
+                            expr: Box::new(future),
+                            span,
+                        };
+                        let block = Block {
+                            stmts: vec![Stmt::Expr {
+                                expr: awaited,
+                                semicolon: false,
+                            }],
+                            span,
+                        };
+                        let async_block = Expr::AsyncBlock { block, span };
+                        let spawned = self.call_expr("spawn", vec![async_block], span);
+                        expr = self.call_expr("join_handle", vec![spawned], span);
+                        continue;
+                    }
+                }
                 expr = Expr::Call {
                     callee: Box::new(expr),
                     args,
@@ -1592,9 +1628,40 @@ impl Parser {
     fn parse_variadic_combinator(&mut self, name: &str, start: usize) -> Result<Expr, ParseError> {
         self.expect(&TokenKind::LParen)?;
         let mut args = Vec::new();
+        let mut branches: Vec<(Expr, Option<Ident>, Expr)> = Vec::new();
+        let mut branch_out: Option<Expr> = None;
         if !self.at(&TokenKind::RParen) {
             loop {
-                args.push(self.parse_expr()?);
+                let value = self.parse_expr()?;
+                if name == "select" && self.eat(&TokenKind::FatArrow) {
+                    let binding = if self.eat(&TokenKind::Pipe) {
+                        let ident = self.expect_ident()?;
+                        self.expect(&TokenKind::Pipe)?;
+                        Some(ident)
+                    } else {
+                        None
+                    };
+                    let body = self.parse_expr()?;
+                    branches.push((value, binding, body));
+                } else if !branches.is_empty() {
+                    if matches!(
+                        value,
+                        Expr::Unary {
+                            op: UnOp::RefMut,
+                            ..
+                        }
+                    ) && branch_out.is_none()
+                    {
+                        branch_out = Some(value);
+                    } else {
+                        return Err(ParseError::new(
+                            "`select!` cannot mix branch bodies with plain task arguments",
+                            value.span(),
+                        ));
+                    }
+                } else {
+                    args.push(value);
+                }
                 if !self.eat(&TokenKind::Comma) {
                     break;
                 }
@@ -1605,11 +1672,14 @@ impl Parser {
         }
         let close = self.expect(&TokenKind::RParen)?;
         let span = Span::new(start, close.span.end);
-        if args.is_empty() {
+        if args.is_empty() && branches.is_empty() {
             return Err(ParseError::new(
                 format!("`{name}!` requires at least one argument"),
                 span,
             ));
+        }
+        if !branches.is_empty() {
+            return self.expand_select_branches(branches, branch_out, span);
         }
         if name == "join" {
             let items = args
@@ -1743,6 +1813,194 @@ impl Parser {
                 expr: Box::new(select_call),
                 span,
             },
+            semicolon: false,
+        });
+        Ok(Expr::Block(Block { stmts, span }))
+    }
+
+    fn expand_select_branches(
+        &self,
+        branches: Vec<(Expr, Option<Ident>, Expr)>,
+        out_slot: Option<Expr>,
+        span: Span,
+    ) -> Result<Expr, ParseError> {
+        if branches.iter().any(|(_, binding, _)| binding.is_some()) && out_slot.is_none() {
+            return Err(ParseError::new(
+                "`select!` branch bindings require a trailing `&mut out` slot",
+                span,
+            ));
+        }
+        let generic = out_slot.is_some();
+        let set_name = Ident::new("__saq_select_set", span);
+        let index_name = Ident::new("__saq_select_index", span);
+        let set_expr = || {
+            Expr::Path(Path {
+                segments: vec![set_name.clone()],
+                args: Vec::new(),
+                lifetime_args: Vec::new(),
+                span,
+            })
+        };
+        let index_expr = || {
+            Expr::Path(Path {
+                segments: vec![index_name.clone()],
+                args: Vec::new(),
+                lifetime_args: Vec::new(),
+                span,
+            })
+        };
+        let mut stmts = vec![Stmt::Let(LetStmt {
+            mutable: false,
+            name: set_name.clone(),
+            ty: None,
+            init: Some(if let Some(out) = &out_slot {
+                self.call_expr("join_set_for", vec![out.clone()], span)
+            } else {
+                self.call_expr("join_set_i32", Vec::new(), span)
+            }),
+            span,
+        })];
+        for (handle, _, _) in &branches {
+            let push = self.call_expr(
+                if generic {
+                    "join_set_push"
+                } else {
+                    "join_set_push_i32"
+                },
+                vec![set_expr(), handle.clone()],
+                span,
+            );
+            stmts.push(Stmt::Expr {
+                expr: push,
+                semicolon: true,
+            });
+        }
+        stmts.push(Stmt::Let(LetStmt {
+            mutable: true,
+            name: index_name.clone(),
+            ty: None,
+            init: Some(Expr::Unary {
+                op: UnOp::Neg,
+                expr: Box::new(Expr::Literal(Literal {
+                    kind: LiteralKind::Int("1".to_string()),
+                    span,
+                })),
+                span,
+            }),
+            span,
+        }));
+        let select_call = if let Some(out) = &out_slot {
+            self.call_expr(
+                "join_set_select_index_value",
+                vec![
+                    set_expr(),
+                    out.clone(),
+                    Expr::Unary {
+                        op: UnOp::RefMut,
+                        expr: Box::new(index_expr()),
+                        span,
+                    },
+                ],
+                span,
+            )
+        } else {
+            let value_name = Ident::new("__saq_select_value", span);
+            let value_expr = Expr::Path(Path {
+                segments: vec![value_name.clone()],
+                args: Vec::new(),
+                lifetime_args: Vec::new(),
+                span,
+            });
+            stmts.insert(
+                1,
+                Stmt::Let(LetStmt {
+                    mutable: true,
+                    name: value_name,
+                    ty: None,
+                    init: Some(Expr::Literal(Literal {
+                        kind: LiteralKind::Int("0".to_string()),
+                        span,
+                    })),
+                    span,
+                }),
+            );
+            self.call_expr(
+                "join_set_select_index_into",
+                vec![
+                    set_expr(),
+                    Expr::Unary {
+                        op: UnOp::RefMut,
+                        expr: Box::new(value_expr),
+                        span,
+                    },
+                    Expr::Unary {
+                        op: UnOp::RefMut,
+                        expr: Box::new(index_expr()),
+                        span,
+                    },
+                ],
+                span,
+            )
+        };
+        stmts.push(Stmt::Expr {
+            expr: Expr::Await {
+                expr: Box::new(select_call),
+                span,
+            },
+            semicolon: true,
+        });
+        let out_base = match &out_slot {
+            Some(Expr::Unary {
+                op: UnOp::RefMut,
+                expr,
+                ..
+            }) => Some(expr.as_ref().clone()),
+            Some(_) => {
+                return Err(ParseError::new(
+                    "`select!` branch out slot must be `&mut variable`",
+                    span,
+                ))
+            }
+            None => None,
+        };
+        let mut next: Option<Box<Expr>> = None;
+        for (index, (_, binding, body)) in branches.into_iter().enumerate().rev() {
+            let cond = Expr::Binary {
+                op: BinOp::Eq,
+                lhs: Box::new(index_expr()),
+                rhs: Box::new(Expr::Literal(Literal {
+                    kind: LiteralKind::Int((index as i64).to_string()),
+                    span,
+                })),
+                span,
+            };
+            let mut body_stmts = Vec::new();
+            if let Some(binding) = binding {
+                body_stmts.push(Stmt::Let(LetStmt {
+                    mutable: false,
+                    name: binding,
+                    ty: None,
+                    init: Some(out_base.clone().expect("binding requires out slot")),
+                    span,
+                }));
+            }
+            body_stmts.push(Stmt::Expr {
+                expr: body,
+                semicolon: false,
+            });
+            let then_branch = Block {
+                stmts: body_stmts,
+                span,
+            };
+            next = Some(Box::new(Expr::If {
+                cond: Box::new(cond),
+                then_branch,
+                else_branch: next,
+                span,
+            }));
+        }
+        stmts.push(Stmt::Expr {
+            expr: *next.expect("select branches are non-empty"),
             semicolon: false,
         });
         Ok(Expr::Block(Block { stmts, span }))
@@ -2653,6 +2911,55 @@ fn skips_doc_comments_as_trivia() {
     assert!(output.errors.is_empty(), "{:?}", output.errors);
     let module = output.module.expect("module");
     assert_eq!(module.items.len(), 2);
+}
+
+#[test]
+fn parses_numeric_range_for_iterables() {
+    let exclusive = parse_expression("0..5").expect("range");
+    assert!(matches!(
+        exclusive,
+        Expr::Range {
+            inclusive: false,
+            ..
+        }
+    ));
+    let inclusive = parse_expression("0..=5").expect("inclusive range");
+    assert!(matches!(
+        inclusive,
+        Expr::Range {
+            inclusive: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn lowers_future_task_to_spawned_async_block() {
+    let expr = parse_expression("future_task(work())").expect("future_task");
+    let Expr::Call { callee, args, .. } = expr else {
+        panic!("expected outer call");
+    };
+    let Expr::Path(path) = *callee else {
+        panic!("expected join_handle path");
+    };
+    assert_eq!(path.segments[0].name, "join_handle");
+    assert_eq!(args.len(), 1);
+    let Expr::Call { callee, args, .. } = &args[0] else {
+        panic!("expected spawn call");
+    };
+    let Expr::Path(path) = callee.as_ref() else {
+        panic!("expected spawn path");
+    };
+    assert_eq!(path.segments[0].name, "spawn");
+    assert_eq!(args.len(), 1);
+    let Expr::AsyncBlock { block, .. } = &args[0] else {
+        panic!("expected async block");
+    };
+    let Stmt::Expr { expr, semicolon } = &block.stmts[0] else {
+        panic!("expected await expression");
+    };
+    assert!(!semicolon);
+    assert!(matches!(expr, Expr::Await { .. }));
 }
 
 #[test]

@@ -37,6 +37,8 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/ioctl.h>
+#include <termios.h>
 #include <signal.h>
 #include <poll.h>
 
@@ -482,6 +484,13 @@ static void saq_process_scope_retain(saq_process_scope *scope);
 static void saq_process_scope_release(saq_process_scope *scope);
 int32_t saq_process_cancel(uint64_t handle, int32_t grace_ms);
 
+typedef struct saq_local_entry {
+    uint64_t key;
+    uint64_t value;
+    int used;
+    struct saq_local_entry *next;
+} saq_local_entry;
+
 struct saq_task {
     void *state;
     int (*poll)(void *);
@@ -491,6 +500,7 @@ struct saq_task {
     atomic_int done;
     atomic_int destroyed;
     atomic_int refs;
+    saq_local_entry *locals;
     pthread_mutex_t lock;
     pthread_cond_t done_cond;
     pthread_mutex_t wait_lock;
@@ -522,10 +532,15 @@ static atomic_int g_started;
 static atomic_int g_stopping;
 static atomic_int g_active;
 static atomic_int g_dropped;
+static int g_configured_workers;
 static saq_task *g_all_tasks;
+static int64_t g_waker_parks;
+static int64_t g_waker_wakes;
 
 static __thread int g_worker_index = -1;
 static __thread saq_task *g_current_task = NULL;
+static __thread saq_local_entry *g_thread_locals = NULL;
+static atomic_uint_fast64_t g_local_key;
 
 static void task_wake(saq_task *task);
 static void saq_timer_thread_start(void);
@@ -632,6 +647,30 @@ static void task_wake(saq_task *task) {
     }
 }
 
+// Cancel a scope child and make progress even on a single-worker executor.
+// A parked child has no outstanding queue entry, so it is safe to finish it
+// directly; a running or queued child is only woken and observed normally.
+static void task_cancel_child(saq_task *task) {
+    if (!task) {
+        return;
+    }
+    int idle = 0;
+    pthread_mutex_lock(&task->wait_lock);
+    atomic_store(&task->cancel, 1);
+    if (!task->wait_running) {
+        // No poll is in flight. Finish the task directly; any queued entry
+        // will observe the cancel flag and return without touching state.
+        task->wait_parked = 0;
+        idle = 1;
+    }
+    pthread_mutex_unlock(&task->wait_lock);
+    if (idle) {
+        task_finish(task);
+        return;
+    }
+    task_wake(task);
+}
+
 int saq_panic_guard_async_i32(void *task, int (*poll)(void *),
                              int (*result)(void *)) {
     jmp_buf environment;
@@ -680,11 +719,15 @@ static int task_poll_guarded(saq_task *task) {
 }
 
 static void task_run_on_worker(saq_task *task) {
+    // Claim the running slot and check cancellation under the same lock that
+    // task_cancel_child uses. Without this handshake a cancel could observe
+    // !wait_running and finish the task while a worker is about to poll it.
+    pthread_mutex_lock(&task->wait_lock);
     if (atomic_load(&task->cancel)) {
+        pthread_mutex_unlock(&task->wait_lock);
         task_finish(task);
         return;
     }
-    pthread_mutex_lock(&task->wait_lock);
     task->wait_running = 1;
     pthread_mutex_unlock(&task->wait_lock);
     saq_task *previous = g_current_task;
@@ -783,14 +826,18 @@ static void ensure_started(void) {
     if (hw > 8) {
         hw = 8;
     }
-    const char *override = getenv("SAQ_WORKERS");
-    if (override && atoi(override) > 0) {
-        hw = atoi(override);
-        if (hw < 1) {
-            hw = 1;
-        }
-        if (hw > SAQ_MAX_WORKERS) {
-            hw = SAQ_MAX_WORKERS;
+    if (g_configured_workers > 0) {
+        hw = g_configured_workers;
+    } else {
+        const char *override = getenv("SAQ_WORKERS");
+        if (override && atoi(override) > 0) {
+            hw = atoi(override);
+            if (hw < 1) {
+                hw = 1;
+            }
+            if (hw > SAQ_MAX_WORKERS) {
+                hw = SAQ_MAX_WORKERS;
+            }
         }
     }
     g_worker_count = (int)hw;
@@ -918,6 +965,12 @@ static void task_release(saq_task *task) {
     pthread_mutex_destroy(&task->wait_lock);
     pthread_mutex_destroy(&task->lock);
     pthread_cond_destroy(&task->done_cond);
+    saq_local_entry *entry = task->locals;
+    while (entry) {
+        saq_local_entry *next = entry->next;
+        free(entry);
+        entry = next;
+    }
     free(task);
 }
 
@@ -926,6 +979,311 @@ void saq_task_retain(void *handle) {
     if (task) {
         atomic_fetch_add(&task->refs, 1);
     }
+}
+
+uint64_t saq_waker_current_handle(void) {
+    saq_task *task = g_current_task;
+    if (!task) {
+        return 0;
+    }
+    saq_task_retain(task);
+    return (uint64_t)(uintptr_t)task;
+}
+
+uint64_t saq_waker_retain_handle(uint64_t handle) {
+    saq_task *task = (saq_task *)(uintptr_t)handle;
+    if (!task) {
+        return 0;
+    }
+    saq_task_retain(task);
+    return handle;
+}
+
+void saq_waker_wake_handle(uint64_t handle) {
+    saq_task *task = (saq_task *)(uintptr_t)handle;
+    if (!task) {
+        return;
+    }
+    __atomic_fetch_add(&g_waker_wakes, 1, __ATOMIC_RELAXED);
+    task_wake(task);
+}
+
+void saq_waker_release_handle(uint64_t handle) {
+    saq_task *task = (saq_task *)(uintptr_t)handle;
+    if (task) {
+        task_release(task);
+    }
+}
+
+uint64_t saq_task_local_new_key(void) {
+    return (uint64_t)(atomic_fetch_add(&g_local_key, 1) + 1);
+}
+
+static saq_local_entry **saq_task_local_root(void) {
+    return g_current_task ? &g_current_task->locals : &g_thread_locals;
+}
+
+static saq_local_entry *saq_task_local_find(saq_local_entry *head, uint64_t key) {
+    for (saq_local_entry *entry = head; entry; entry = entry->next) {
+        if (entry->key == key) {
+            return entry;
+        }
+    }
+    return NULL;
+}
+
+int32_t saq_task_local_set_u64(uint64_t key, uint64_t value) {
+    saq_local_entry **root = saq_task_local_root();
+    saq_local_entry *entry = saq_task_local_find(*root, key);
+    if (!entry) {
+        entry = calloc(1, sizeof(*entry));
+        if (!entry) {
+            return 0;
+        }
+        entry->key = key;
+        entry->next = *root;
+        *root = entry;
+    }
+    entry->value = value;
+    entry->used = 1;
+    return 1;
+}
+
+uint64_t saq_task_local_get_u64(uint64_t key, uint64_t fallback, int32_t *found) {
+    saq_local_entry *entry = saq_task_local_find(*saq_task_local_root(), key);
+    if (entry && entry->used) {
+        if (found) {
+            *found = 1;
+        }
+        return entry->value;
+    }
+    if (found) {
+        *found = 0;
+    }
+    return fallback;
+}
+
+void saq_task_local_remove_u64(uint64_t key) {
+    saq_local_entry *entry = saq_task_local_find(*saq_task_local_root(), key);
+    if (entry) {
+        entry->used = 0;
+        entry->value = 0;
+    }
+}
+
+int32_t saq_task_local_set_string(uint64_t key, const char **value_ref) {
+    const char *value = value_ref ? *value_ref : NULL;
+    return saq_task_local_set_u64(key, (uint64_t)(uintptr_t)value);
+}
+
+int32_t saq_task_local_get_string(uint64_t key, const char **out, int32_t *found) {
+    int32_t present = 0;
+    uint64_t value = saq_task_local_get_u64(key, 0, &present);
+    if (found) {
+        *found = present;
+    }
+    if (present && out) {
+        *out = (const char *)(uintptr_t)value;
+    }
+    return present;
+}
+
+#define SAQ_MAX_BLOCKING_WORKERS 64
+
+typedef struct saq_blocking_job {
+    void *closure;
+    void *result;
+    void (*run)(void *, void *);
+    atomic_int done;
+    saq_task *waiter;
+    struct saq_blocking_job *next;
+} saq_blocking_job;
+
+static pthread_mutex_t g_blocking_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_blocking_cond = PTHREAD_COND_INITIALIZER;
+static pthread_t g_blocking_threads[SAQ_MAX_BLOCKING_WORKERS];
+static saq_blocking_job *g_blocking_head;
+static saq_blocking_job *g_blocking_tail;
+static int g_blocking_workers;
+static int g_blocking_configured;
+static int g_blocking_started;
+
+uint64_t saq_current_thread_id(void) {
+    return (uint64_t)(uintptr_t)pthread_self();
+}
+
+int32_t saq_blocking_configure_workers(int32_t workers) {
+    if (workers < 1) {
+        return 0;
+    }
+    pthread_mutex_lock(&g_blocking_lock);
+    if (g_blocking_started) {
+        pthread_mutex_unlock(&g_blocking_lock);
+        return 0;
+    }
+    if (workers > SAQ_MAX_BLOCKING_WORKERS) {
+        workers = SAQ_MAX_BLOCKING_WORKERS;
+    }
+    g_blocking_configured = workers;
+    pthread_mutex_unlock(&g_blocking_lock);
+    return 1;
+}
+
+int32_t saq_blocking_workers(void) {
+    int workers = g_blocking_configured;
+    if (workers > 0) {
+        return workers;
+    }
+    const char *override = getenv("SAQ_BLOCKING_WORKERS");
+    if (override && atoi(override) > 0) {
+        workers = atoi(override);
+    } else {
+        workers = 4;
+    }
+    if (workers < 1) {
+        workers = 1;
+    }
+    if (workers > SAQ_MAX_BLOCKING_WORKERS) {
+        workers = SAQ_MAX_BLOCKING_WORKERS;
+    }
+    return workers;
+}
+
+static void *saq_blocking_worker_main(void *argument) {
+    (void)argument;
+    for (;;) {
+        pthread_mutex_lock(&g_blocking_lock);
+        while (!g_blocking_head) {
+            pthread_cond_wait(&g_blocking_cond, &g_blocking_lock);
+        }
+        saq_blocking_job *job = g_blocking_head;
+        g_blocking_head = job->next;
+        if (!g_blocking_head) {
+            g_blocking_tail = NULL;
+        }
+        pthread_mutex_unlock(&g_blocking_lock);
+        job->run(job->closure, job->result);
+        saq_task *waiter = NULL;
+        pthread_mutex_lock(&g_blocking_lock);
+        waiter = job->waiter;
+        job->waiter = NULL;
+        // Publish completion while still holding the job lock. After this
+        // store the consumer may free the job, so the worker must not touch it
+        // again; it only uses the local waiter reference.
+        atomic_store(&job->done, 1);
+        pthread_mutex_unlock(&g_blocking_lock);
+        if (waiter) {
+            task_wake(waiter);
+            task_release(waiter);
+        }
+    }
+    return NULL;
+}
+
+static void saq_blocking_ensure_started(void) {
+    pthread_mutex_lock(&g_blocking_lock);
+    if (g_blocking_started) {
+        pthread_mutex_unlock(&g_blocking_lock);
+        return;
+    }
+    g_blocking_workers = saq_blocking_workers();
+    g_blocking_started = 1;
+    for (int index = 0; index < g_blocking_workers; index++) {
+        if (pthread_create(&g_blocking_threads[index], NULL,
+                           saq_blocking_worker_main, NULL) != 0) {
+            fprintf(stderr, "saqima blocking pool could not start worker\n");
+            exit(111);
+        }
+    }
+    pthread_mutex_unlock(&g_blocking_lock);
+}
+
+void *saq_blocking_submit(void *closure, void *result, void *run) {
+    saq_blocking_ensure_started();
+    saq_blocking_job *job = calloc(1, sizeof(*job));
+    if (!job) {
+        abort();
+    }
+    job->closure = closure;
+    job->result = result;
+    job->run = (void (*)(void *, void *))run;
+    atomic_init(&job->done, 0);
+    pthread_mutex_lock(&g_blocking_lock);
+    if (g_blocking_tail) {
+        g_blocking_tail->next = job;
+    } else {
+        g_blocking_head = job;
+    }
+    g_blocking_tail = job;
+    pthread_cond_signal(&g_blocking_cond);
+    pthread_mutex_unlock(&g_blocking_lock);
+    return job;
+}
+
+int32_t saq_blocking_is_done(void *handle) {
+    saq_blocking_job *job = (saq_blocking_job *)handle;
+    return job ? (int32_t)atomic_load(&job->done) : 1;
+}
+
+void saq_blocking_set_waiter(void *handle) {
+    saq_blocking_job *job = (saq_blocking_job *)handle;
+    if (!job || !g_current_task) {
+        return;
+    }
+    pthread_mutex_lock(&g_blocking_lock);
+    if (!atomic_load(&job->done) && !job->waiter) {
+        job->waiter = g_current_task;
+        saq_task_retain(job->waiter);
+    }
+    pthread_mutex_unlock(&g_blocking_lock);
+}
+
+void *saq_blocking_take_result(void *handle) {
+    saq_blocking_job *job = (saq_blocking_job *)handle;
+    if (!job || !atomic_load(&job->done)) {
+        return NULL;
+    }
+    pthread_mutex_lock(&g_blocking_lock);
+    saq_task *waiter = job->waiter;
+    job->waiter = NULL;
+    pthread_mutex_unlock(&g_blocking_lock);
+    if (waiter) {
+        task_release(waiter);
+    }
+    void *result = job->result;
+    free(job->closure);
+    free(job);
+    return result;
+}
+
+void saq_blocking_result_free(void *result) {
+    free(result);
+}
+
+int32_t saq_task_park(void) {
+    saq_task *task = g_current_task;
+    if (!task) {
+        sched_yield();
+        return 0;
+    }
+    pthread_mutex_lock(&task->wait_lock);
+    if (task->wait_parked == 2) {
+        task->wait_parked = 0;
+        pthread_mutex_unlock(&task->wait_lock);
+        return 0;
+    }
+    task->wait_parked = 1;
+    pthread_mutex_unlock(&task->wait_lock);
+    __atomic_fetch_add(&g_waker_parks, 1, __ATOMIC_RELAXED);
+    return 1;
+}
+
+int64_t saq_waker_park_count(void) {
+    return __atomic_load_n(&g_waker_parks, __ATOMIC_RELAXED);
+}
+
+int64_t saq_waker_wake_count(void) {
+    return __atomic_load_n(&g_waker_wakes, __ATOMIC_RELAXED);
 }
 
 void saq_task_destroy(void *handle) {
@@ -947,6 +1305,16 @@ void saq_task_destroy(void *handle) {
     }
     task_wait_done(task);
     saq_timer_cancel_waiters(task);
+    // Destroy the state eagerly once the task is done. State destruction may
+    // drop wakers that still hold references to this task; those keep only the
+    // task control block alive, while the state (and its future locals) is
+    // released exactly once. Waking an already-destroyed task is a no-op.
+    if (atomic_exchange(&task->destroyed, 1) == 0) {
+        if (task->destroy) {
+            task->destroy(task->state);
+        }
+        atomic_fetch_add(&g_dropped, 1);
+    }
     task_release(task);
 }
 
@@ -998,7 +1366,7 @@ static void task_cancel_scopes(saq_task *task) {
     pthread_mutex_lock(&task->lock);
     for (saq_scope *scope = task->scopes; scope; scope = scope->task_next) {
         for (saq_scope_entry *entry = scope->head; entry; entry = entry->next) {
-            atomic_store(&entry->task->cancel, 1);
+            task_cancel_child(entry->task);
         }
     }
     pthread_mutex_unlock(&task->lock);
@@ -1017,7 +1385,7 @@ static void task_discard_scopes(saq_task *task) {
         saq_scope_entry *entry = scope->head;
         while (entry) {
             saq_scope_entry *next = entry->next;
-            atomic_store(&entry->task->cancel, 1);
+            task_cancel_child(entry->task);
             task_wait_done(entry->task);
             task_release(entry->task);
             free(entry);
@@ -1059,7 +1427,7 @@ void saq_scope_cancel(void *handle) {
         return;
     }
     for (saq_scope_entry *entry = scope->head; entry; entry = entry->next) {
-        atomic_store(&entry->task->cancel, 1);
+        task_cancel_child(entry->task);
     }
 }
 
@@ -1067,7 +1435,14 @@ static void task_wait_done_with_parent(saq_task *task, saq_task *parent) {
     pthread_mutex_lock(&task->lock);
     while (!atomic_load(&task->done)) {
         if (parent && atomic_load(&parent->cancel)) {
-            atomic_store(&task->cancel, 1);
+            // The parent may be cancelled after it entered scope teardown but
+            // before the child is parked. Cancel and, when possible, finish
+            // the child; a single-worker executor has no other thread that
+            // could poll a parked child.
+            pthread_mutex_unlock(&task->lock);
+            task_cancel_child(task);
+            pthread_mutex_lock(&task->lock);
+            continue;
         }
         struct timespec deadline;
         clock_gettime(CLOCK_REALTIME, &deadline);
@@ -1095,7 +1470,7 @@ void saq_scope_end(void *handle) {
     while (entry) {
         saq_scope_entry *next = entry->next;
         if (parent && atomic_load(&parent->cancel)) {
-            atomic_store(&entry->task->cancel, 1);
+            task_cancel_child(entry->task);
         }
         task_wait_done_with_parent(entry->task, parent);
         task_release(entry->task);
@@ -1104,6 +1479,23 @@ void saq_scope_end(void *handle) {
     }
     scope->head = NULL;
     free(scope);
+}
+
+int32_t saq_executor_configure_workers(int32_t workers) {
+    if (workers < 1) {
+        return 0;
+    }
+    pthread_mutex_lock(&g_start_lock);
+    if (atomic_load(&g_started)) {
+        pthread_mutex_unlock(&g_start_lock);
+        return 0;
+    }
+    if (workers > SAQ_MAX_WORKERS) {
+        workers = SAQ_MAX_WORKERS;
+    }
+    g_configured_workers = workers;
+    pthread_mutex_unlock(&g_start_lock);
+    return 1;
 }
 
 int32_t saq_executor_workers(void) {
@@ -1154,19 +1546,39 @@ int32_t saq_executor_shutdown(void) {
 
     int dropped = 0;
     pthread_mutex_lock(&g_all_lock);
+    size_t count = 0;
     for (saq_task *task = g_all_tasks; task; task = task->all_next) {
+        count += 1;
+    }
+    saq_task **tasks = count == 0 ? NULL : malloc(count * sizeof(*tasks));
+    if (count != 0 && !tasks) {
+        abort();
+    }
+    size_t index = 0;
+    for (saq_task *task = g_all_tasks; task; task = task->all_next) {
+        saq_task_retain(task);
+        tasks[index++] = task;
+    }
+    pthread_mutex_unlock(&g_all_lock);
+    for (size_t i = 0; i < count; i++) {
+        saq_task *task = tasks[i];
         if (!atomic_load(&task->done)) {
             task_finish(task);
         }
         if (atomic_exchange(&task->destroyed, 1) == 0) {
             if (task->destroy) {
+                // State destruction may drop wakers that release task refs.
+                // Do not hold g_all_lock here: task_release takes it again.
                 task->destroy(task->state);
             }
             atomic_fetch_add(&g_dropped, 1);
             dropped += 1;
         }
     }
-    pthread_mutex_unlock(&g_all_lock);
+    for (size_t i = 0; i < count; i++) {
+        task_release(tasks[i]);
+    }
+    free(tasks);
     pthread_mutex_unlock(&g_start_lock);
     return dropped;
 }
@@ -1323,6 +1735,8 @@ static int g_io_thread_started;
 static atomic_int g_io_thread_stop;
 static int g_io_wake_read = -1;
 static int g_io_wake_write = -1;
+static int64_t g_io_parks;
+static int64_t g_io_wakes;
 
 static void saq_io_wake_signal(void) {
     if (g_io_wake_write >= 0) {
@@ -1344,10 +1758,10 @@ static int32_t saq_reactor_register(int fd, short events, int kind, int64_t time
     }
     saq_task *task = g_current_task;
     if (!task) {
-        if (timeout_ns <= 0) {
+        if (timeout_ns == 0) {
             return 0;
         }
-        int millis = (int)((timeout_ns + 999999) / 1000000);
+        int millis = timeout_ns < 0 ? -1 : (int)((timeout_ns + 999999) / 1000000);
         struct pollfd poll_fd;
         poll_fd.fd = fd;
         poll_fd.events = events;
@@ -1355,7 +1769,7 @@ static int32_t saq_reactor_register(int fd, short events, int kind, int64_t time
         poll(&poll_fd, 1, millis);
         return 0;
     }
-    if (timeout_ns <= 0) {
+    if (timeout_ns == 0) {
         return 0;
     }
     saq_io_wait *wait = (saq_io_wait *)calloc(1, sizeof(*wait));
@@ -1365,7 +1779,7 @@ static int32_t saq_reactor_register(int fd, short events, int kind, int64_t time
     wait->fd = fd;
     wait->events = events;
     wait->kind = kind;
-    wait->deadline_ns = saq_timer_now_ns() + timeout_ns;
+    wait->deadline_ns = timeout_ns < 0 ? 0 : saq_timer_now_ns() + timeout_ns;
     wait->task = task;
     saq_task_retain(task);
     pthread_mutex_lock(&task->wait_lock);
@@ -1374,6 +1788,7 @@ static int32_t saq_reactor_register(int fd, short events, int kind, int64_t time
     pthread_mutex_lock(&g_io_lock);
     wait->next = g_io_waits;
     g_io_waits = wait;
+    g_io_parks += 1;
     pthread_mutex_unlock(&g_io_lock);
     saq_io_wake_signal();
     return 1;
@@ -1400,7 +1815,8 @@ static void *saq_reactor_thread_main(void *argument) {
         int64_t earliest = 0;
         for (saq_io_wait *wait = g_io_waits; wait; wait = wait->next) {
             count += 1;
-            if (earliest == 0 || wait->deadline_ns < earliest) {
+            if (wait->deadline_ns != 0 &&
+                (earliest == 0 || wait->deadline_ns < earliest)) {
                 earliest = wait->deadline_ns;
             }
         }
@@ -1438,7 +1854,8 @@ static void *saq_reactor_thread_main(void *argument) {
         for (size_t i = 0; i < count; i++) {
             saq_io_wait *wait = waits[i];
             short revents = poll_fds[i + 1].revents;
-            int fire = (revents & wait->events) != 0 || now >= wait->deadline_ns;
+            int fire = (revents & (wait->events | POLLERR | POLLHUP | POLLNVAL)) != 0 ||
+                       (wait->deadline_ns != 0 && now >= wait->deadline_ns);
             if (!fire) {
                 continue;
             }
@@ -1460,6 +1877,9 @@ static void *saq_reactor_thread_main(void *argument) {
             if (wait->kind == 5) {
                 saq_io_drain(wait->fd);
             }
+            pthread_mutex_lock(&g_io_lock);
+            g_io_wakes += 1;
+            pthread_mutex_unlock(&g_io_lock);
             task_wake(wait->task);
             task_release(wait->task);
             free(wait);
@@ -1504,6 +1924,20 @@ static void saq_reactor_thread_shutdown(void) {
         close(g_io_wake_write);
         g_io_wake_write = -1;
     }
+}
+
+int64_t saq_io_park_count(void) {
+    pthread_mutex_lock(&g_io_lock);
+    int64_t count = g_io_parks;
+    pthread_mutex_unlock(&g_io_lock);
+    return count;
+}
+
+int64_t saq_io_wake_count(void) {
+    pthread_mutex_lock(&g_io_lock);
+    int64_t count = g_io_wakes;
+    pthread_mutex_unlock(&g_io_lock);
+    return count;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -2776,6 +3210,10 @@ static int64_t saq_timer_now_ns(void) {
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 }
 
+int64_t saq_monotonic_now_ns(void) {
+    return saq_timer_now_ns();
+}
+
 static int saq_timer_less(const saq_timer *left, const saq_timer *right) {
     return left->deadline_ns < right->deadline_ns;
 }
@@ -3017,6 +3455,12 @@ int32_t saq_task_park_timer(uint64_t handle) {
         return 0;
     }
     pthread_mutex_lock(&task->wait_lock);
+    if (task->wait_parked == 2) {
+        task->wait_parked = 0;
+        pthread_mutex_unlock(&task->wait_lock);
+        pthread_mutex_unlock(&g_timer_lock);
+        return 0;
+    }
     task->wait_parked = 1;
     pthread_mutex_unlock(&task->wait_lock);
     timer->waiter = task;
@@ -4370,6 +4814,34 @@ int32_t saq_joinset_i32_try_sum_into(uint64_t handle, int32_t *out) {
     return 1;
 }
 
+int32_t saq_joinset_i32_try_select_index_into(uint64_t handle, int32_t *out_value,
+                                               int32_t *out_index) {
+    saq_joinset_i32 *set = (saq_joinset_i32 *)(uintptr_t)handle;
+    if (!set || !out_value || !out_index) {
+        return 0;
+    }
+    if (set->selected) {
+        return 0;
+    }
+    if (set->len == 0) {
+        set->selected = 1;
+        *out_value = -1;
+        *out_index = -1;
+        return 1;
+    }
+    for (size_t i = 0; i < set->len; i++) {
+        if (saq_task_is_done((void *)(uintptr_t)set->items[i])) {
+            int32_t value = (int32_t)saq_task_try_result_i32((void *)(uintptr_t)set->items[i]);
+            saq_joinset_i32_destroy_all(set);
+            set->selected = 1;
+            *out_value = value;
+            *out_index = (int32_t)i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int32_t saq_joinset_i32_try_select_into(uint64_t handle, int32_t *out) {
     saq_joinset_i32 *set = (saq_joinset_i32 *)(uintptr_t)handle;
     if (!set || !out) {
@@ -4459,6 +4931,28 @@ uint64_t saq_joinset_generic_take_done(uint64_t handle) {
             set->items[i] = set->items[set->len - 1];
             set->len -= 1;
             return task;
+        }
+    }
+    return 0;
+}
+
+uint64_t saq_joinset_generic_select_index_done(uint64_t handle, int32_t *out_index) {
+    saq_generic_joinset *set = (saq_generic_joinset *)(uintptr_t)handle;
+    if (!set || set->selected || !out_index) {
+        return 0;
+    }
+    for (size_t i = 0; i < set->len; i++) {
+        if (saq_task_is_done((void *)(uintptr_t)set->items[i])) {
+            uint64_t winner = set->items[i];
+            *out_index = (int32_t)i;
+            for (size_t j = 0; j < set->len; j++) {
+                if (j != i) {
+                    saq_task_destroy((void *)(uintptr_t)set->items[j]);
+                }
+            }
+            set->len = 0;
+            set->selected = 1;
+            return winner;
         }
     }
     return 0;
@@ -4631,7 +5125,7 @@ void saq_unix_stream_free(uint64_t handle) {
     saq_tcp_stream_free(handle);
 }
 
-int32_t saq_task_wait_io(int32_t kind, uint64_t handle, int64_t timeout_ns) {
+static int32_t saq_task_wait_io_core(int32_t kind, uint64_t handle, int64_t timeout_ns) {
     int fd = -1;
     short events = POLLIN;
     if (kind == 1 || kind == 2) {
@@ -4641,6 +5135,13 @@ int32_t saq_task_wait_io(int32_t kind, uint64_t handle, int64_t timeout_ns) {
         }
         fd = stream->fd;
         events = kind == 1 ? POLLIN : POLLOUT;
+    } else if (kind == 6) {
+        saq_tcp_listener *listener = (saq_tcp_listener *)(uintptr_t)handle;
+        if (!listener || listener->fd < 0) {
+            return 0;
+        }
+        fd = listener->fd;
+        events = POLLIN;
     } else if (kind == 3 || kind == 4) {
         saq_udp_socket *socket_handle = (saq_udp_socket *)(uintptr_t)handle;
         if (!socket_handle || socket_handle->fd < 0) {
@@ -4728,6 +5229,7 @@ typedef struct {
     int stdin_fd;
     int stdout_fd;
     int stderr_fd;
+    int is_pty;
     int reaped;
     int status;
     int term_signal;
@@ -4752,6 +5254,45 @@ typedef struct {
     int err_next;
     int err_ready;
 } saq_process;
+
+int32_t saq_task_wait_io(int32_t kind, uint64_t handle, int64_t timeout_ns) {
+    int fd = -1;
+    short events = POLLIN;
+    if (kind == 7 || kind == 8) {
+        saq_file *file = (saq_file *)(uintptr_t)handle;
+        if (!file || file->fd < 0) {
+            return 0;
+        }
+        fd = file->fd;
+        events = kind == 7 ? POLLIN : POLLOUT;
+    } else if (kind >= 9 && kind <= 11) {
+        saq_process *process = (saq_process *)(uintptr_t)handle;
+        if (!process) {
+            return 0;
+        }
+        if (kind == 9) {
+            fd = process->stdout_fd;
+        } else if (kind == 10) {
+            fd = process->stderr_fd;
+        } else {
+            fd = process->stdin_fd;
+        }
+        events = kind == 11 ? POLLOUT : POLLIN;
+    } else {
+        return saq_task_wait_io_core(kind, handle, timeout_ns);
+    }
+    if (fd < 0) {
+        return 0;
+    }
+    struct pollfd poll_fd;
+    poll_fd.fd = fd;
+    poll_fd.events = events;
+    poll_fd.revents = 0;
+    if (poll(&poll_fd, 1, 0) > 0) {
+        return 0;
+    }
+    return saq_reactor_register(fd, events, kind, timeout_ns);
+}
 
 static char **saq_process_argv(const char *program, const char *args) {
     size_t cap = 16;
@@ -5033,6 +5574,7 @@ static uint64_t saq_process_spawn_common(const char *program, char **extra,
         return 0;
     }
     if (pid == 0) {
+        setpgid(0, 0);
         close(stdin_pipe[1]);
         close(stdout_pipe[0]);
         close(stderr_pipe[0]);
@@ -5053,6 +5595,7 @@ static uint64_t saq_process_spawn_common(const char *program, char **extra,
         _exit(127);
     }
     free(argv);
+    setpgid(pid, pid);
     close(stdin_pipe[0]);
     close(stdout_pipe[1]);
     close(stderr_pipe[1]);
@@ -5073,6 +5616,199 @@ static uint64_t saq_process_spawn_common(const char *program, char **extra,
         saq_process_scope_add(g_process_scope, handle);
     }
     return handle;
+}
+
+static uint64_t saq_process_spawn_pty_common(const char *program, char **extra,
+                                              size_t extra_count, const char *cwd,
+                                              char **envp) {
+    if (!program || !program[0]) {
+        return 0;
+    }
+    int master = posix_openpt(O_RDWR | O_NOCTTY);
+    if (master < 0) {
+        return 0;
+    }
+    if (grantpt(master) != 0 || unlockpt(master) != 0) {
+        close(master);
+        return 0;
+    }
+    char *slave_name = ptsname(master);
+    if (!slave_name) {
+        close(master);
+        return 0;
+    }
+    int slave = open(slave_name, O_RDWR | O_NOCTTY);
+    if (slave < 0) {
+        close(master);
+        return 0;
+    }
+    struct termios terminal;
+    if (tcgetattr(slave, &terminal) == 0) {
+        cfmakeraw(&terminal);
+        tcsetattr(slave, TCSANOW, &terminal);
+    }
+    char **argv = malloc((extra_count + 2) * sizeof(char *));
+    if (!argv) {
+        abort();
+    }
+    argv[0] = (char *)program;
+    for (size_t i = 0; i < extra_count; i++) {
+        argv[i + 1] = extra[i];
+    }
+    argv[extra_count + 1] = NULL;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(master);
+        close(slave);
+        free(argv);
+        return 0;
+    }
+    if (pid == 0) {
+        close(master);
+        setsid();
+        ioctl(slave, TIOCSCTTY, 0);
+        dup2(slave, STDIN_FILENO);
+        dup2(slave, STDOUT_FILENO);
+        dup2(slave, STDERR_FILENO);
+        if (slave > STDERR_FILENO) {
+            close(slave);
+        }
+        if (cwd && cwd[0] && chdir(cwd) != 0) {
+            _exit(126);
+        }
+        if (envp) {
+            execve(program, argv, envp);
+        } else {
+            execvp(program, argv);
+        }
+        _exit(127);
+    }
+    free(argv);
+    close(slave);
+    saq_tcp_set_nonblocking(master);
+    int write_fd = dup(master);
+    if (write_fd < 0) {
+        close(master);
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        return 0;
+    }
+    saq_tcp_set_nonblocking(write_fd);
+    saq_process *process = calloc(1, sizeof(*process));
+    if (!process) {
+        abort();
+    }
+    process->pid = pid;
+    process->stdin_fd = write_fd;
+    process->stdout_fd = master;
+    process->stderr_fd = -1;
+    process->is_pty = 1;
+    process->refs = 1;
+    uint64_t handle = (uint64_t)(uintptr_t)process;
+    if (g_process_scope) {
+        saq_process_scope_add(g_process_scope, handle);
+    }
+    return handle;
+}
+
+uint64_t saq_process_spawn_pty(const char *program, const char *args) {
+    char **parsed = saq_process_argv(program, args);
+    size_t count = 0;
+    while (parsed[count]) {
+        count += 1;
+    }
+    uint64_t handle = saq_process_spawn_pty_common(
+        program, parsed + 1, count > 0 ? count - 1 : 0, NULL, NULL);
+    saq_process_argv_free(parsed);
+    return handle;
+}
+
+uint64_t saq_process_spawn_pty_argv(const char *program, const char *args,
+                                    const char *cwd, const char *env) {
+    char **extra = saq_process_lines(args);
+    size_t count = 0;
+    while (extra[count]) {
+        count += 1;
+    }
+    char **envp = NULL;
+    if (env && env[0]) {
+        envp = saq_process_env_with_path(saq_process_lines(env));
+    }
+    uint64_t handle = saq_process_spawn_pty_common(program, extra, count, cwd, envp);
+    saq_process_argv_free(extra);
+    saq_process_argv_free(envp);
+    return handle;
+}
+
+int32_t saq_process_signal(uint64_t handle, int32_t sig) {
+    saq_process *process = (saq_process *)(uintptr_t)handle;
+    if (!process || process->reaped || process->pid <= 0 || sig < 0) {
+        return 0;
+    }
+    return kill(process->pid, sig) == 0 ? 1 : 0;
+}
+
+int32_t saq_process_is_pty(uint64_t handle) {
+    saq_process *process = (saq_process *)(uintptr_t)handle;
+    return process && process->is_pty ? 1 : 0;
+}
+
+int32_t saq_process_set_pty_size(uint64_t handle, int32_t rows, int32_t cols) {
+    saq_process *process = (saq_process *)(uintptr_t)handle;
+    if (!process || !process->is_pty || process->stdout_fd < 0) {
+        return 0;
+    }
+    if (rows <= 0 || cols <= 0 || rows > 65535 || cols > 65535) {
+        return 0;
+    }
+    struct winsize size;
+    memset(&size, 0, sizeof(size));
+    size.ws_row = (unsigned short)rows;
+    size.ws_col = (unsigned short)cols;
+    if (ioctl(process->stdout_fd, TIOCSWINSZ, &size) != 0) {
+        return 0;
+    }
+    if (process->pid > 0 && getpgid(process->pid) == process->pid) {
+        kill(-process->pid, SIGWINCH);
+    }
+    return 1;
+}
+
+int32_t saq_process_pty_rows(uint64_t handle) {
+    saq_process *process = (saq_process *)(uintptr_t)handle;
+    if (!process || !process->is_pty || process->stdout_fd < 0) {
+        return -1;
+    }
+    struct winsize size;
+    memset(&size, 0, sizeof(size));
+    if (ioctl(process->stdout_fd, TIOCGWINSZ, &size) != 0) {
+        return -1;
+    }
+    return (int32_t)size.ws_row;
+}
+
+int32_t saq_process_pty_cols(uint64_t handle) {
+    saq_process *process = (saq_process *)(uintptr_t)handle;
+    if (!process || !process->is_pty || process->stdout_fd < 0) {
+        return -1;
+    }
+    struct winsize size;
+    memset(&size, 0, sizeof(size));
+    if (ioctl(process->stdout_fd, TIOCGWINSZ, &size) != 0) {
+        return -1;
+    }
+    return (int32_t)size.ws_col;
+}
+
+int32_t saq_process_signal_group(uint64_t handle, int32_t sig) {
+    saq_process *process = (saq_process *)(uintptr_t)handle;
+    if (!process || process->reaped || process->pid <= 0 || sig < 0) {
+        return 0;
+    }
+    if (getpgid(process->pid) != process->pid) {
+        return 0;
+    }
+    return kill(-process->pid, sig) == 0 ? 1 : 0;
 }
 
 uint64_t saq_process_spawn(const char *program, const char *args) {

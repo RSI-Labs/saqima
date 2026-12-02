@@ -909,8 +909,30 @@ Limitations:
 
 ## 5. Async checking and tasks
 
+- `for` over a type implementing `AsyncIterator` lowers to a loop that awaits
+  `next()` and matches `AsyncNext::Item`/`Done`. It is accepted only inside an
+  async function; the stream value and loop state survive suspension points.
+  `AsyncIterator` also exposes waker-driven `poll_next`; `stream_next` and the
+  basic map/filter/take step combinators use it.
 - `async fn` is typed with its declared return type; codegen wraps it in a
   state machine with `create`/`poll`/`destroy`/`result`.
+- Assigning to a moved local reinitializes it; assignment to a borrowed local is
+  still rejected. This supports moving a non-Copy `select!` winner out of its
+  out slot and writing it back in the winning branch.
+- Inherent associated functions without a `self` parameter are callable as
+  `Type::name(args)`. This enables constructors such as `Runtime::new()` and
+  `RuntimeBuilder::with_workers(2)`.
+- `block_on` and `Runtime::block_on` are compiler-lowered: a `Task<T>` becomes
+  a sync join, while a user `Future` or direct async call becomes
+  `spawn(async { value.await })` followed by a blocking join. Calls inside async
+  functions report `SAQ1033`.
+- `future_task(future)` is lowered by the parser to
+  `join_handle(spawn(async { future.await }))`, giving arbitrary user futures a
+  concrete task-backed handle for branch select.
+- Async task result transfer clears the result drop flag after loading the
+  value. Explicit task destroy releases task state eagerly even if waker
+  control-block references remain, so non-Copy and custom-`Drop` results are
+  owned exactly once.
 - `await` outside an async function is rejected, except when the operand is a
   `Task<T>`: awaiting a task is a blocking join.
 - A synchronous call to an async function is allowed and lowered to an inline
@@ -918,8 +940,10 @@ Limitations:
 - `await yield_now()` is the built-in suspension primitive.
 - The state object stores locals and child-task pointers, so locals survive
   suspension.
-- `return` inside async control flow is rejected by codegen until cleanup
-  landing pads are implemented (`Unsupported` diagnostic).
+- `return` with a value is supported in async functions and async blocks,
+  including inside nested `if`/`match`/loop control flow and after `await`.
+  Codegen stores the result in task state and finishes the poll with cleanup;
+  async-block result types are inferred from value `return`s and the tail.
 
 ### Tasks
 
@@ -948,9 +972,10 @@ async fn main() -> i32 {
 - `spawn` accepts a direct async function/method call (including imported and
   generic calls) or an `async { ... }` block. Async blocks are lowered to a
   private synthetic async function: outer locals they reference are captured by
-  value as parameters, and the block tail expression determines the result type.
-  Explicit value `return`, reference capture modes and async blocks inside
-  generic functions are not supported yet.
+  value as parameters. The block result type is inferred from value `return`s
+  and the tail expression; returns from nested `if`/`match`/loop control flow
+  and after `await` are supported. Reference capture modes and async blocks
+  inside generic functions are not supported yet.
 
 ### User-defined async destructors
 
@@ -1059,7 +1084,11 @@ executor_shutdown()  explicit shutdown, returns dropped states
 
 ### Limitations
 
-- no task-local storage or structured-concurrency scope;
+- task-local storage is limited to `i32`/`String`; generic/macro task-locals are
+  not available;
+- `spawn_blocking` uses a dedicated capacity-controlled blocking pool and parks
+  the wrapper task while the job runs; the pool is fixed after start and there
+  is no dynamic resize/shutdown API;
 - no `Send`/`Sync` checking of spawned values; tasks may capture references;
 - a panic inside a task is not propagated as a typed error;
 - user-defined async destructors cover owned parameters, locals and results;
