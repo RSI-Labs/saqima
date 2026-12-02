@@ -3910,11 +3910,18 @@ fn scan_repository(root: &FsPath) -> Option<Vec<(String, String)>> {
         dir: &FsPath,
         depth: usize,
         found: &mut std::collections::BTreeMap<String, String>,
+        seen: &mut std::collections::BTreeSet<std::path::PathBuf>,
     ) -> bool {
         // Bound the scan so a mistakenly registered system path cannot turn a
         // reconcile into an unbounded filesystem walk.
         if depth > 64 || found.len() > 10_000 {
             return false;
+        }
+        // A repository may contain symlinked directories (including cycles).
+        // Visit each real directory once so a link cannot fail the whole scan.
+        let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        if !seen.insert(canonical) {
+            return true;
         }
         let Ok(entries) = std::fs::read_dir(dir) else {
             // A transient I/O failure must not look like "all modules were
@@ -3931,11 +3938,18 @@ fn scan_repository(root: &FsPath) -> Option<Vec<(String, String)>> {
                     path.file_name()
                         .and_then(|name| name.to_str())
                         .unwrap_or_default(),
-                ) && !walk(root, &path, depth + 1, found)
+                ) && !walk(root, &path, depth + 1, found, seen)
                 {
                     return false;
                 }
             } else if path.extension().and_then(|ext| ext.to_str()) == Some("sqi") {
+                // Symlinked sources are the same module: hashing the same file
+                // under a second relative path would make the reported module
+                // checksum depend on directory iteration order.
+                let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+                if !seen.insert(canonical) {
+                    continue;
+                }
                 let Ok(bytes) = std::fs::read(&path) else {
                     return false;
                 };
@@ -3969,7 +3983,8 @@ fn scan_repository(root: &FsPath) -> Option<Vec<(String, String)>> {
         true
     }
     let mut found = std::collections::BTreeMap::new();
-    if !walk(root, root, 0, &mut found) {
+    let mut seen = std::collections::BTreeSet::new();
+    if !walk(root, root, 0, &mut found, &mut seen) {
         return None;
     }
     Some(found.into_iter().collect())
@@ -5813,6 +5828,30 @@ mod tests {
             .unwrap();
         let references: Vec<ModuleReference> = body_json(response).await;
         assert!(references.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_repository_ignores_symlink_cycles_and_duplicates() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            "module lib;\npub fn value() -> i32 { 7 }\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("examples")).unwrap();
+        symlink(
+            dir.path().join("lib.sqi"),
+            dir.path().join("examples/lib.sqi"),
+        )
+        .unwrap();
+        symlink(dir.path(), dir.path().join("loop")).unwrap();
+
+        let modules = scan_repository(dir.path()).expect("repository scan");
+        assert_eq!(modules.len(), 1);
+        assert_eq!(modules[0].0, "lib");
     }
 
     #[tokio::test]

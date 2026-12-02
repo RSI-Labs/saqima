@@ -655,6 +655,8 @@ pub trait GlobalManager {
 pub struct HttpGlobalManager {
     base_url: String,
     token: Option<String>,
+    agent: ureq::Agent,
+    timeout: Duration,
 }
 
 impl std::fmt::Debug for HttpGlobalManager {
@@ -663,24 +665,36 @@ impl std::fmt::Debug for HttpGlobalManager {
             .debug_struct("HttpGlobalManager")
             .field("base_url", &self.base_url)
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("timeout", &self.timeout)
             .finish()
     }
 }
 
 impl HttpGlobalManager {
     pub fn new(server_url: impl Into<String>) -> Self {
+        Self::with_timeout(server_url, Duration::from_secs(30))
+    }
+
+    /// Override the connect/read/write timeout for all manager requests.
+    pub fn with_timeout(server_url: impl Into<String>, timeout: Duration) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(timeout)
+            .timeout_read(timeout)
+            .timeout_write(timeout)
+            .build();
         Self {
             base_url: server_url.into().trim_end_matches('/').to_string(),
             token: None,
+            agent,
+            timeout,
         }
     }
 
     /// Attach a bearer token used by worker control-plane endpoints.
     pub fn with_token(server_url: impl Into<String>, token: impl Into<String>) -> Self {
-        Self {
-            base_url: server_url.into().trim_end_matches('/').to_string(),
-            token: Some(token.into()),
-        }
+        let mut manager = Self::new(server_url);
+        manager.token = Some(token.into());
+        manager
     }
 
     pub fn base_url(&self) -> &str {
@@ -714,7 +728,9 @@ impl HttpGlobalManager {
             "source_hash": source_hash,
             "interface_hash": interface_hash,
         });
-        let response = ureq::post(&self.url(&format!("/v1/clients/{client_id}/packages")))
+        let response = self
+            .agent
+            .post(&self.url(&format!("/v1/clients/{client_id}/packages")))
             .send_json(payload)?;
         Ok(response.into_json()?)
     }
@@ -750,7 +766,9 @@ impl HttpGlobalManager {
             "abi_version": abi_version,
             "action_key": action_key,
         });
-        let response = ureq::post(&self.url(&format!("/v1/clients/{client_id}/packages")))
+        let response = self
+            .agent
+            .post(&self.url(&format!("/v1/clients/{client_id}/packages")))
             .send_json(payload)?;
         Ok(response.into_json()?)
     }
@@ -760,8 +778,10 @@ impl HttpGlobalManager {
         name: &str,
         version: &str,
     ) -> Result<PackageAvailability, ClientError> {
-        let response =
-            ureq::get(&self.url(&format!("/v1/packages/{name}/{version}/artifacts"))).call()?;
+        let response = self
+            .agent
+            .get(&self.url(&format!("/v1/packages/{name}/{version}/artifacts")))
+            .call()?;
         Ok(response.into_json()?)
     }
 
@@ -772,10 +792,12 @@ impl HttpGlobalManager {
         version: &str,
         options: &PackagePrepareOptions,
     ) -> Result<PackagePrepareResult, ClientError> {
-        let response = ureq::post(&self.url(&format!(
-            "/v1/clients/{client_id}/packages/{name}/{version}/prepare"
-        )))
-        .send_json(options)?;
+        let response = self
+            .agent
+            .post(&self.url(&format!(
+                "/v1/clients/{client_id}/packages/{name}/{version}/prepare"
+            )))
+            .send_json(options)?;
         Ok(response.into_json()?)
     }
 
@@ -785,10 +807,12 @@ impl HttpGlobalManager {
         name: &str,
         version: &str,
     ) -> Result<bool, ClientError> {
-        let response = ureq::delete(&self.url(&format!(
-            "/v1/clients/{client_id}/packages/{name}/{version}"
-        )))
-        .call()?;
+        let response = self
+            .agent
+            .delete(&self.url(&format!(
+                "/v1/clients/{client_id}/packages/{name}/{version}"
+            )))
+            .call()?;
         let value: serde_json::Value = response.into_json()?;
         Ok(value["removed"].as_bool().unwrap_or(false))
     }
@@ -797,12 +821,15 @@ impl HttpGlobalManager {
         &self,
         client_id: &str,
     ) -> Result<Vec<ClientPackageRecord>, ClientError> {
-        let response = ureq::get(&self.url(&format!("/v1/clients/{client_id}/packages"))).call()?;
+        let response = self
+            .agent
+            .get(&self.url(&format!("/v1/clients/{client_id}/packages")))
+            .call()?;
         Ok(response.into_json()?)
     }
 
     pub fn package_references(&self) -> Result<Vec<PackageReference>, ClientError> {
-        let response = ureq::get(&self.url("/v1/package-references")).call()?;
+        let response = self.agent.get(&self.url("/v1/package-references")).call()?;
         Ok(response.into_json()?)
     }
 
@@ -820,25 +847,32 @@ impl HttpGlobalManager {
             "interface_hash": interface_hash,
             "binary_hash": binary_hash,
         });
-        let response = ureq::post(&self.url(&format!("/v1/clients/{client_id}/modules")))
+        let response = self
+            .agent
+            .post(&self.url(&format!("/v1/clients/{client_id}/modules")))
             .send_json(payload)?;
         Ok(response.into_json()?)
     }
 
     pub fn remove_client_module(&self, client_id: &str, module: &str) -> Result<bool, ClientError> {
-        let response =
-            ureq::delete(&self.url(&format!("/v1/clients/{client_id}/modules/{module}"))).call()?;
+        let response = self
+            .agent
+            .delete(&self.url(&format!("/v1/clients/{client_id}/modules/{module}")))
+            .call()?;
         let value: serde_json::Value = response.into_json()?;
         Ok(value["removed"].as_bool().unwrap_or(false))
     }
 
     pub fn client_modules(&self, client_id: &str) -> Result<Vec<ClientModuleRecord>, ClientError> {
-        let response = ureq::get(&self.url(&format!("/v1/clients/{client_id}/modules"))).call()?;
+        let response = self
+            .agent
+            .get(&self.url(&format!("/v1/clients/{client_id}/modules")))
+            .call()?;
         Ok(response.into_json()?)
     }
 
     pub fn module_references(&self) -> Result<Vec<ModuleReference>, ClientError> {
-        let response = ureq::get(&self.url("/v1/module-references")).call()?;
+        let response = self.agent.get(&self.url("/v1/module-references")).call()?;
         Ok(response.into_json()?)
     }
 }
@@ -854,13 +888,18 @@ impl GlobalManager for HttpGlobalManager {
             "sandbox": config.sandbox,
             "mounted_paths": config.mounted_paths,
         });
-        let response = ureq::post(&self.url("/v1/clients")).send_json(payload)?;
+        let response = self
+            .agent
+            .post(&self.url("/v1/clients"))
+            .send_json(payload)?;
         Ok(response.into_json()?)
     }
 
     fn heartbeat(&self, client_id: &str) -> Result<Heartbeat, ClientError> {
-        let response =
-            ureq::post(&self.url(&format!("/v1/clients/{client_id}/heartbeat"))).send_string("")?;
+        let response = self
+            .agent
+            .post(&self.url(&format!("/v1/clients/{client_id}/heartbeat")))
+            .send_string("")?;
         Ok(response.into_json()?)
     }
 
@@ -872,7 +911,8 @@ impl GlobalManager for HttpGlobalManager {
         recompute_cost_ms: u64,
     ) -> Result<(), ClientError> {
         let url = self.url(&format!("/v1/artifacts/{}", hash.to_hex()));
-        ureq::put(&url)
+        self.agent
+            .put(&url)
             .query("kind", kind)
             .query("recompute_cost_ms", &recompute_cost_ms.to_string())
             .send_bytes(bytes)?;
@@ -880,7 +920,10 @@ impl GlobalManager for HttpGlobalManager {
     }
 
     fn get_artifact(&self, hash: &ContentHash) -> Result<Vec<u8>, ClientError> {
-        let response = ureq::get(&self.url(&format!("/v1/artifacts/{}", hash.to_hex()))).call()?;
+        let response = self
+            .agent
+            .get(&self.url(&format!("/v1/artifacts/{}", hash.to_hex())))
+            .call()?;
         let mut bytes = Vec::new();
         response.into_reader().read_to_end(&mut bytes)?;
         let actual = ContentHash::new(hash_bytes(&bytes));
@@ -899,13 +942,16 @@ impl GlobalManager for HttpGlobalManager {
             "owner_id": owner_id,
             "artifact_id": artifact_id,
         });
-        let response = ureq::post(&self.url("/v1/roots")).send_json(payload)?;
+        let response = self.agent.post(&self.url("/v1/roots")).send_json(payload)?;
         let value: serde_json::Value = response.into_json()?;
         Ok(value["root_id"].as_str().unwrap_or_default().to_string())
     }
 
     fn unpin(&self, root_id: &str) -> Result<bool, ClientError> {
-        let response = ureq::delete(&self.url(&format!("/v1/roots/{root_id}"))).call()?;
+        let response = self
+            .agent
+            .delete(&self.url(&format!("/v1/roots/{root_id}")))
+            .call()?;
         let value: serde_json::Value = response.into_json()?;
         Ok(value["removed"].as_bool().unwrap_or(false))
     }
@@ -919,7 +965,9 @@ impl GlobalManager for HttpGlobalManager {
         action_key: Option<&str>,
     ) -> Result<(), ClientError> {
         let url = self.url(&format!("/v1/artifacts/{}", hash.to_hex()));
-        let mut request = ureq::put(&url)
+        let mut request = self
+            .agent
+            .put(&url)
             .query("kind", kind)
             .query("recompute_cost_ms", &recompute_cost_ms.to_string());
         if let Some(action_key) = action_key {
@@ -935,7 +983,7 @@ impl GlobalManager for HttpGlobalManager {
         kind: &str,
     ) -> Result<Option<ArtifactMetadata>, ClientError> {
         let url = self.url(&format!("/v1/artifacts/by-action/{action_key}"));
-        match ureq::get(&url).query("kind", kind).call() {
+        match self.agent.get(&url).query("kind", kind).call() {
             Ok(response) => Ok(Some(response.into_json()?)),
             Err(ureq::Error::Status(404, _)) => Ok(None),
             Err(error) => Err(error.into()),
@@ -952,7 +1000,9 @@ impl GlobalManager for HttpGlobalManager {
         variant: &ArtifactVariantRecord,
     ) -> Result<(), ClientError> {
         let url = self.url(&format!("/v1/artifacts/{}", hash.to_hex()));
-        let mut request = ureq::put(&url)
+        let mut request = self
+            .agent
+            .put(&url)
             .query("kind", kind)
             .query("recompute_cost_ms", &recompute_cost_ms.to_string());
         if let Some(action_key) = action_key {
@@ -989,9 +1039,10 @@ impl GlobalManager for HttpGlobalManager {
         compiler_version: Option<&str>,
         abi_version: Option<u32>,
     ) -> Result<Option<ArtifactVariantRecord>, ClientError> {
-        let mut request =
-            ureq::get(&self.url(&format!("/v1/artifact-variants/by-action/{action_key}")))
-                .query("kind", kind);
+        let mut request = self
+            .agent
+            .get(&self.url(&format!("/v1/artifact-variants/by-action/{action_key}")))
+            .query("kind", kind);
         if let Some(target) = target {
             request = request.query("target", target);
         }
@@ -1015,8 +1066,10 @@ impl GlobalManager for HttpGlobalManager {
         &self,
         content_hash: &str,
     ) -> Result<Vec<ArtifactVariantRecord>, ClientError> {
-        let response =
-            ureq::get(&self.url(&format!("/v1/artifacts/{content_hash}/variants"))).call()?;
+        let response = self
+            .agent
+            .get(&self.url(&format!("/v1/artifacts/{content_hash}/variants")))
+            .call()?;
         Ok(response.into_json()?)
     }
 
@@ -1029,13 +1082,17 @@ impl GlobalManager for HttpGlobalManager {
             "from_artifact": from_artifact,
             "to_artifact": to_artifact,
         });
-        ureq::post(&self.url("/v1/artifact-deps")).send_json(payload)?;
+        self.agent
+            .post(&self.url("/v1/artifact-deps"))
+            .send_json(payload)?;
         Ok(())
     }
 
     fn artifact_dependencies(&self, artifact_id: &str) -> Result<Vec<String>, ClientError> {
-        let response =
-            ureq::get(&self.url(&format!("/v1/artifact-deps/{artifact_id}/deps"))).call()?;
+        let response = self
+            .agent
+            .get(&self.url(&format!("/v1/artifact-deps/{artifact_id}/deps")))
+            .call()?;
         let value: serde_json::Value = response.into_json()?;
         Ok(value["deps"]
             .as_array()
@@ -1049,8 +1106,10 @@ impl GlobalManager for HttpGlobalManager {
     }
 
     fn artifact_dependents(&self, artifact_id: &str) -> Result<Vec<String>, ClientError> {
-        let response =
-            ureq::get(&self.url(&format!("/v1/artifact-deps/{artifact_id}/dependents"))).call()?;
+        let response = self
+            .agent
+            .get(&self.url(&format!("/v1/artifact-deps/{artifact_id}/dependents")))
+            .call()?;
         let value: serde_json::Value = response.into_json()?;
         Ok(value["dependents"]
             .as_array()
@@ -1064,14 +1123,19 @@ impl GlobalManager for HttpGlobalManager {
     }
 
     fn list_artifacts(&self, limit: u32) -> Result<Vec<ArtifactRecord>, ClientError> {
-        let response = ureq::get(&self.url("/v1/artifacts"))
+        let response = self
+            .agent
+            .get(&self.url("/v1/artifacts"))
             .query("limit", &limit.to_string())
             .call()?;
         Ok(response.into_json()?)
     }
 
     fn remove_client(&self, client_id: &str) -> Result<bool, ClientError> {
-        let response = ureq::delete(&self.url(&format!("/v1/clients/{client_id}"))).call()?;
+        let response = self
+            .agent
+            .delete(&self.url(&format!("/v1/clients/{client_id}")))
+            .call()?;
         let value: serde_json::Value = response.into_json()?;
         Ok(value["roots_released"].is_number())
     }
@@ -1088,7 +1152,7 @@ impl GlobalManager for HttpGlobalManager {
             "artifact_id": artifact_id,
             "ttl_secs": ttl_secs,
         });
-        let response = ureq::post(&self.url("/v1/roots")).send_json(payload)?;
+        let response = self.agent.post(&self.url("/v1/roots")).send_json(payload)?;
         Ok(response.into_json()?)
     }
 
@@ -1104,7 +1168,7 @@ impl GlobalManager for HttpGlobalManager {
             "capabilities": capabilities,
         });
         let response = self
-            .authorize(ureq::post(&self.url("/v1/workers")))
+            .authorize(self.agent.post(&self.url("/v1/workers")))
             .send_json(payload)?;
         Ok(response.into_json()?)
     }
@@ -1125,7 +1189,7 @@ impl GlobalManager for HttpGlobalManager {
             "sandbox": resources.sandbox,
         });
         let response = self
-            .authorize(ureq::post(&self.url("/v1/workers")))
+            .authorize(self.agent.post(&self.url("/v1/workers")))
             .send_json(payload)?;
         Ok(response.into_json()?)
     }
@@ -1151,7 +1215,7 @@ impl GlobalManager for HttpGlobalManager {
             "available_memory_mb": pressure.available_memory_mb,
         });
         let response = self
-            .authorize(ureq::post(&self.url("/v1/workers")))
+            .authorize(self.agent.post(&self.url("/v1/workers")))
             .send_json(payload)?;
         Ok(response.into_json()?)
     }
@@ -1166,18 +1230,20 @@ impl GlobalManager for HttpGlobalManager {
             "available_memory_mb": pressure.available_memory_mb,
         });
         let response = self
-            .authorize(ureq::post(
-                &self.url(&format!("/v1/workers/{worker_id}/heartbeat")),
-            ))
+            .authorize(
+                self.agent
+                    .post(&self.url(&format!("/v1/workers/{worker_id}/heartbeat"))),
+            )
             .send_json(payload)?;
         Ok(response.into_json()?)
     }
 
     fn heartbeat_worker(&self, worker_id: &str) -> Result<WorkerHeartbeat, ClientError> {
         let response = self
-            .authorize(ureq::post(
-                &self.url(&format!("/v1/workers/{worker_id}/heartbeat")),
-            ))
+            .authorize(
+                self.agent
+                    .post(&self.url(&format!("/v1/workers/{worker_id}/heartbeat"))),
+            )
             .send_string("")?;
         Ok(response.into_json()?)
     }
@@ -1187,7 +1253,9 @@ impl GlobalManager for HttpGlobalManager {
             "action_key": action_key,
             "payload": payload,
         });
-        ureq::post(&self.url("/v1/actions")).send_json(payload)?;
+        self.agent
+            .post(&self.url("/v1/actions"))
+            .send_json(payload)?;
         Ok(())
     }
 
@@ -1202,7 +1270,9 @@ impl GlobalManager for HttpGlobalManager {
             "payload": payload,
             "requirements": requirements,
         });
-        ureq::post(&self.url("/v1/actions")).send_json(payload)?;
+        self.agent
+            .post(&self.url("/v1/actions"))
+            .send_json(payload)?;
         Ok(())
     }
 
@@ -1219,7 +1289,9 @@ impl GlobalManager for HttpGlobalManager {
             "requirements": requirements,
             "priority": priority.as_str(),
         });
-        ureq::post(&self.url("/v1/actions")).send_json(payload)?;
+        self.agent
+            .post(&self.url("/v1/actions"))
+            .send_json(payload)?;
         Ok(())
     }
 
@@ -1238,12 +1310,18 @@ impl GlobalManager for HttpGlobalManager {
             "priority": priority.as_str(),
             "callback_url": callback_url,
         });
-        ureq::post(&self.url("/v1/actions")).send_json(payload)?;
+        self.agent
+            .post(&self.url("/v1/actions"))
+            .send_json(payload)?;
         Ok(())
     }
 
     fn get_action(&self, action_key: &str) -> Result<Option<ActionRecord>, ClientError> {
-        match ureq::get(&self.url(&format!("/v1/actions/{action_key}"))).call() {
+        match self
+            .agent
+            .get(&self.url(&format!("/v1/actions/{action_key}")))
+            .call()
+        {
             Ok(response) => Ok(Some(response.into_json()?)),
             Err(ureq::Error::Status(404, _)) => Ok(None),
             Err(error) => Err(error.into()),
@@ -1252,18 +1330,20 @@ impl GlobalManager for HttpGlobalManager {
 
     fn claim_action(&self, worker_id: &str) -> Result<Option<ActionRecord>, ClientError> {
         let response = self
-            .authorize(ureq::post(
-                &self.url(&format!("/v1/workers/{worker_id}/claim")),
-            ))
+            .authorize(
+                self.agent
+                    .post(&self.url(&format!("/v1/workers/{worker_id}/claim"))),
+            )
             .send_string("")?;
         Ok(response.into_json()?)
     }
 
     fn claim_action_report(&self, worker_id: &str) -> Result<ClaimReport, ClientError> {
         let response = self
-            .authorize(ureq::post(
-                &self.url(&format!("/v1/workers/{worker_id}/claim-report")),
-            ))
+            .authorize(
+                self.agent
+                    .post(&self.url(&format!("/v1/workers/{worker_id}/claim-report"))),
+            )
             .send_string("")?;
         Ok(response.into_json()?)
     }
@@ -1275,9 +1355,10 @@ impl GlobalManager for HttpGlobalManager {
     ) -> Result<ActionRecord, ClientError> {
         let payload = serde_json::json!({ "worker_id": worker_id });
         let response = self
-            .authorize(ureq::post(
-                &self.url(&format!("/v1/actions/{action_key}/heartbeat")),
-            ))
+            .authorize(
+                self.agent
+                    .post(&self.url(&format!("/v1/actions/{action_key}/heartbeat"))),
+            )
             .send_json(payload)?;
         Ok(response.into_json()?)
     }
@@ -1289,9 +1370,10 @@ impl GlobalManager for HttpGlobalManager {
     ) -> Result<ActionRecord, ClientError> {
         let payload = serde_json::json!({ "worker_id": worker_id });
         let response = self
-            .authorize(ureq::post(
-                &self.url(&format!("/v1/actions/{action_key}/preempt")),
-            ))
+            .authorize(
+                self.agent
+                    .post(&self.url(&format!("/v1/actions/{action_key}/preempt"))),
+            )
             .send_json(payload)?;
         Ok(response.into_json()?)
     }
@@ -1313,9 +1395,10 @@ impl GlobalManager for HttpGlobalManager {
             "error": error,
         });
         let response = self
-            .authorize(ureq::post(
-                &self.url(&format!("/v1/actions/{action_key}/complete")),
-            ))
+            .authorize(
+                self.agent
+                    .post(&self.url(&format!("/v1/actions/{action_key}/complete"))),
+            )
             .send_json(payload)?;
         Ok(response.into_json()?)
     }
@@ -1519,6 +1602,35 @@ mod tests {
         let debug = format!("{manager:?}");
         assert!(!debug.contains("secret"), "{debug}");
         assert!(debug.contains("<redacted>"), "{debug}");
+    }
+
+    #[test]
+    fn http_manager_times_out_a_stalled_server() {
+        use std::net::TcpListener;
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        let manager = HttpGlobalManager::with_timeout(
+            format!("http://{address}"),
+            Duration::from_millis(100),
+        );
+        let start = Instant::now();
+        let error = manager.heartbeat("client-1").unwrap_err();
+        assert!(
+            matches!(error, ClientError::Transport(_)),
+            "unexpected error: {error}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "request did not time out: {:?}",
+            start.elapsed()
+        );
+        server.join().unwrap();
     }
 
     #[test]

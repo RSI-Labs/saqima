@@ -111,7 +111,16 @@ impl Sandbox {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let name = format!("{}-{}-{unique}", sanitize(action_key), std::process::id());
+        // The clock can return the same value for concurrent creates (its
+        // resolution is coarser than a nanosecond on most platforms). Add a
+        // process-local sequence number so two actions can never share a
+        // sandbox directory, which would mix their files and logs.
+        let sequence = next_sandbox_sequence();
+        let name = format!(
+            "{}-{}-{unique}-{sequence}",
+            sanitize(action_key),
+            std::process::id()
+        );
         let directory = config.root.join(name);
         let work = directory.join("work");
         let home = directory.join("home");
@@ -397,6 +406,11 @@ pub fn detect_available_memory_mb() -> u64 {
     available.unwrap_or_else(detect_memory_mb)
 }
 
+fn next_sandbox_sequence() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 fn sanitize(value: &str) -> String {
     let mut sanitized = value
         .chars()
@@ -494,6 +508,26 @@ mod tests {
         first.finish().unwrap();
         assert!(!directory.exists());
         second.finish().unwrap();
+    }
+
+    #[test]
+    fn concurrent_sandboxes_never_share_a_directory() {
+        let config = config();
+        let mut handles = Vec::new();
+        for _ in 0..32 {
+            let config = config.clone();
+            handles.push(std::thread::spawn(move || {
+                let sandbox = Sandbox::create(&config, "same-key").unwrap();
+                let directory = sandbox.directory().to_path_buf();
+                sandbox.finish().unwrap();
+                directory
+            }));
+        }
+        let directories = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(directories.len(), 32);
     }
 
     #[test]

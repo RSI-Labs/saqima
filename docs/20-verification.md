@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 929
+total tests: 933
 ```
 
 Coverage includes:
@@ -93,7 +93,6 @@ Coverage includes:
   x86_64 PE cross-link validation;
 - full header preprocessing: includes, include guards, macros, conditionals and
   typedef resolution;
-- Windows CRT runtime subset with actual PE execution under Wine;
 - LSP hover types and signature help from checked typed HIR;
 - stable LSP semantic tokens for the full document;
 - bounded GAT trait objects with `Output<i32> = i32` bindings and supertrait
@@ -9934,3 +9933,94 @@ must be supplied through `-I`. The preprocessor handles common macro
 stringification/token-pasting but is not a complete C preprocessor (no full
 `#if` character constants, `_Pragma` evaluation or C++ preprocessing), and
 header import remains a declaration importer rather than a C compiler.
+
+## 4dk. Post-removal syntax and service audit
+
+This pass audited the lexer/parser/type checker and the client, server and
+worker after the Windows runtime removal.
+
+### Syntax: malformed float exponents
+
+`1e`, `1e+`, `1e-` and `1e_` used to lex as a float token; the checker then
+dropped the trailing text and silently produced `1.0`/`0.0`. The lexer now
+requires at least one decimal digit after the exponent marker (and optional
+sign), reporting `expected digits after exponent`. Valid `1e9` and `1E+9`
+literals are unchanged.
+
+### Project and server source discovery
+
+Project loading walked symlinked directories without a visited set. A source
+symlink produced a duplicate module (`duplicate module network`), and a
+directory cycle could recurse until the depth limit. Both the project loader
+and the server's repository scan now canonicalize visited directories and
+files, so each physical source is loaded or reported once.
+
+### Client request timeouts
+
+`HttpGlobalManager` used the process-wide `ureq` helpers, which have no read or
+write timeout: a stalled manager could block a CLI forever. It now owns a
+`ureq::Agent` with configurable connect/read/write timeouts (30 s default) and
+a `with_timeout` constructor. The token constructor keeps the same defaults.
+
+### Worker sandbox name collisions
+
+Sandbox directories were named from the clock and process id only. The clock's
+effective resolution is coarser than a nanosecond, so concurrent creates could
+reuse a directory and mix action files and logs. Names now include a
+process-local atomic sequence.
+
+### Server repository scan
+
+`scan_repository` followed symlinked directories, so a symlink cycle made the
+scan hit its depth bound and return `None`, leaving client module references
+stale. It also hashed a symlinked `.sqi` file under each relative path, making
+the reported checksum depend on directory iteration order. The scan now visits
+each canonical directory and file once.
+
+Regression coverage:
+
+- malformed exponents are rejected while `1e9`/`1E+9` still lex;
+- a project with a source symlink loads one module;
+- a stalled HTTP manager returns a transport error within one second;
+- 32 concurrent sandbox creates produce 32 distinct directories;
+- a repository with a directory symlink cycle and a duplicated source symlink
+  scans to one module.
+
+Evidence:
+
+```text
+$ cargo test -p saqima-lexer --lib --quiet rejects_an_exponent_without_digits
+test result: ok. 1 passed; 0 failed
+
+$ cargo test -p saqima-client --lib --quiet http_manager_times_out_a_stalled_server
+test result: ok. 1 passed; 0 failed
+
+$ cargo test -p saqima-server --lib --quiet scan_repository_ignores_symlink_cycles_and_duplicates
+test result: ok. 1 passed; 0 failed
+
+$ cargo test -p saqima-worker --lib --quiet concurrent_sandboxes_never_share_a_directory
+test result: ok. 1 passed; 0 failed
+
+$ cargo test -p saqima-lexer -p saqima-parser -p saqima-typeck -p saqima-driver \
+    -p saqima-server -p saqima-client -p saqima-worker --quiet
+all passed
+
+$ saq check libs/saqima-network
+modules: 2
+  network  ...  0 diagnostic(s)
+  app.main ...  0 diagnostic(s)
+diagnostics: none
+```
+
+Isolated verification:
+
+```text
+$ ./scripts/check.sh
+check_exit=0
+total_tests=933
+```
+
+Limitations: the client timeout is per connect/read/write operation rather
+than a whole-request deadline; very slow large downloads can still extend the
+total transfer time. Symlinked sources are deduplicated by canonical path;
+hard links and bind mounts are still treated as distinct paths.

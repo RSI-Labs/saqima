@@ -235,11 +235,22 @@ impl<'a> Lexer<'a> {
 
         if matches!(self.peek(), Some('e' | 'E')) {
             is_float = true;
+            let exponent_start = self.pos;
             self.bump();
             if matches!(self.peek(), Some('+' | '-')) {
                 self.bump();
             }
+            let digits_start = self.pos;
             self.consume_decimal_digits();
+            if !self.source[digits_start..self.pos]
+                .chars()
+                .any(|ch| ch.is_ascii_digit())
+            {
+                self.errors.push(LexError::new(
+                    "expected digits after exponent",
+                    Span::new(exponent_start, self.pos),
+                ));
+            }
         }
 
         // Consume type suffixes such as `u32`, `usize`, `f64`.
@@ -590,6 +601,23 @@ mod tests {
         assert!(matches!(kinds[6], TokenKind::PipePipe));
         assert!(matches!(kinds[7], TokenKind::Arrow));
         assert!(matches!(kinds[8], TokenKind::FatArrow));
+    }
+
+    #[test]
+    fn rejects_an_exponent_without_digits() {
+        for source in ["1e", "1e+", "1e-", "1e_"] {
+            let output = lex(source);
+            assert!(
+                output
+                    .errors
+                    .iter()
+                    .any(|error| error.message.contains("exponent")),
+                "{source}: {:?}",
+                output.errors
+            );
+        }
+        assert!(lex("1e9").errors.is_empty());
+        assert!(lex("1E+9").errors.is_empty());
     }
 
     #[test]
