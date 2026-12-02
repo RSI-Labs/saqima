@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 932
+total tests: 935
 ```
 
 Coverage includes:
@@ -94,7 +94,7 @@ Coverage includes:
 - full header preprocessing: includes, include guards, macros, conditionals and
   typedef resolution;
 - Windows CRT runtime subset with actual PE execution under Wine;
-- Windows async executor, process spawn/wait/kill and TCP loopback runtime;
+- Windows async executor, process spawn/wait/kill with stdio pipes, and TCP/UDP runtime;
 - LSP hover types and signature help from checked typed HIR;
 - stable LSP semantic tokens for the full document;
 - bounded GAT trait objects with `Output<i32> = i32` bindings and supertrait
@@ -10060,3 +10060,53 @@ stdin/stdout/stderr streaming for arbitrary programs; the TCP subset covers
 the listener/connect/line APIs, not UDP or Unix-domain sockets. Advanced
 runtime services remain POSIX-only, and the CLI still has no Windows
 `--target` flag; the codegen API is the supported entry point.
+
+## 4dm. Windows process stdio and UDP runtime
+
+`runtime/windows_tasks.c` extends the Windows runtime with:
+
+- `CreateProcessA` stdin/stdout/stderr pipes, non-blocking line reads,
+  `process_write`, `process_close_stdin`, stdout/stderr line accessors and
+  pipe cleanup;
+- Winsock UDP bind/recvfrom/sendto, peer host/port tracking, line accessors and
+  socket free;
+- TCP/UDP executables link `-lws2_32` through the Windows codegen link path.
+
+### Evidence
+
+```text
+$ SAQ_WINDOWS_CC=/tmp/zig-cc SAQ_WINE='.../wine' \
+  cargo test -p saqima-codegen-llvm --quiet windows_
+running 8 tests
+........
+test result: ok. 8 passed
+```
+
+Key tests:
+
+```text
+test typed::tests::windows_process_stdio_runs_under_wine ... ok
+test typed::tests::windows_process_stdin_runs_under_wine ... ok
+test typed::tests::windows_udp_runtime_runs_under_wine ... ok
+test typed::tests::windows_tcp_runtime_runs_under_wine ... ok
+test typed::tests::windows_process_runtime_runs_under_wine ... ok
+test typed::tests::windows_async_executor_runs_under_wine ... ok
+```
+
+- stdio: `cmd.exe /C echo hello` and `echo oops 1>&2` are read back through
+  stdout/stderr pipes; trailing Windows spaces/CRLF are trimmed.
+- stdin: `cmd.exe /C findstr .` receives `hello` through `process_write`,
+  stdin is closed, and the echoed line is read from stdout.
+- UDP: two loopback sockets exchange `ping` and its echo, verified with
+  `str_eq`.
+
+```text
+$ SAQ_WINDOWS_CC=/tmp/zig-cc SAQ_WINE='.../wine' ./scripts/check.sh
+check_exit=0
+total_tests=935
+```
+
+Limitations: Unix-domain sockets and byte-oriented process pipe helpers
+(`process_try_read_bytes`, `process_write_bytes`) remain unimplemented on
+Windows. Advanced Windows service parity and the full conformance matrix are
+still pending.

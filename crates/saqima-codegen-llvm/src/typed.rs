@@ -17042,6 +17042,195 @@ fn main() -> i32 {
         assert_eq!(output.status.code(), Some(42), "wine tcp exit status");
     }
 
+    #[test]
+    fn windows_process_stdio_runs_under_wine() {
+        let windows_cc = std::env::var("SAQ_WINDOWS_CC")
+            .unwrap_or_else(|_| "x86_64-w64-mingw32-gcc".to_string());
+        if Command::new(&windows_cc).arg("--version").output().is_err() {
+            eprintln!("skipping Windows process stdio test: no Windows C cross-compiler");
+            return;
+        }
+        let source = r#"
+            module demo;
+            async fn check_stdout(program: String, args: String) -> bool !{Process} {
+                let child = process_spawn(program, args);
+                var ready = 0;
+                while ready == 0 {
+                    ready = process_try_read_line(child);
+                    await yield_now();
+                }
+                let line = process_line(child);
+                let ok = if str_eq(line, "hello") { true } else { println_str("stdout-bad"); false };
+                var status = -1;
+                while process_try_wait_into(child, &mut status) == 0 {
+                    await yield_now();
+                }
+                process_free(child);
+                ok
+            }
+            async fn check_stderr(program: String, args: String) -> bool !{Process} {
+                let child = process_spawn(program, args);
+                var ready = 0;
+                while ready == 0 {
+                    ready = process_try_read_stderr_line(child);
+                    await yield_now();
+                }
+                let line = process_stderr_line(child);
+                let ok = if str_eq(line, "oops") { true } else { println_str("stderr-bad"); false };
+                var status = -1;
+                while process_try_wait_into(child, &mut status) == 0 {
+                    await yield_now();
+                }
+                process_free(child);
+                ok
+            }
+            async fn main() -> i32 !{Process} {
+                let stdout = check_stdout("cmd.exe", "/C echo hello");
+                let stderr = check_stderr("cmd.exe", "/C echo oops 1>&2");
+                if stdout && stderr { 42 } else { 1 }
+            }
+        "#;
+        let program = typed(source);
+        let mut codegen = options();
+        codegen.target = "x86_64-pc-windows-gnu".to_string();
+        codegen.debug_info = false;
+        codegen.emit_debug_symbols = false;
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("stdio.exe");
+        compile_to_executable(&program, &codegen, &executable)
+            .expect("compile windows process stdio executable");
+        let Some(wine) = find_wine() else {
+            eprintln!("Windows process stdio executable built; set SAQ_WINE to run it");
+            return;
+        };
+        let output = Command::new(wine)
+            .env("WINEDEBUG", "-all")
+            .env("WINEPREFIX", dir.path().join("wineprefix"))
+            .env("WINEDLLOVERRIDES", "mscoree,mshtml=")
+            .arg(&executable)
+            .output()
+            .expect("run windows process stdio executable under wine");
+        assert_eq!(
+            output.status.code(),
+            Some(42),
+            "wine process stdio exit status"
+        );
+    }
+
+    #[test]
+    fn windows_udp_runtime_runs_under_wine() {
+        let windows_cc = std::env::var("SAQ_WINDOWS_CC")
+            .unwrap_or_else(|_| "x86_64-w64-mingw32-gcc".to_string());
+        if Command::new(&windows_cc).arg("--version").output().is_err() {
+            eprintln!("skipping Windows UDP test: no Windows C cross-compiler");
+            return;
+        }
+        let source = r#"
+            module demo;
+            async fn main() -> i32 {
+                let server = udp_socket_new("127.0.0.1", 0);
+                let server_port = udp_socket_port(server);
+                let client = udp_socket_new("127.0.0.1", 0);
+                udp_socket_send_to(client, "127.0.0.1", server_port, "ping");
+                var ready = 0;
+                while ready == 0 {
+                    ready = udp_socket_try_recv(server);
+                    await yield_now();
+                }
+                let line = udp_socket_line(server);
+                let peer_port = udp_socket_peer_port(server);
+                udp_socket_send_to(server, "127.0.0.1", peer_port, line);
+                var client_ready = 0;
+                while client_ready == 0 {
+                    client_ready = udp_socket_try_recv(client);
+                    await yield_now();
+                }
+                let reply = udp_socket_line(client);
+                let ok = str_eq(reply, "ping");
+                udp_socket_free(client);
+                udp_socket_free(server);
+                if ok { 42 } else { 1 }
+            }
+        "#;
+        let program = typed(source);
+        let mut codegen = options();
+        codegen.target = "x86_64-pc-windows-gnu".to_string();
+        codegen.debug_info = false;
+        codegen.emit_debug_symbols = false;
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("udp.exe");
+        compile_to_executable(&program, &codegen, &executable)
+            .expect("compile windows udp executable");
+        let Some(wine) = find_wine() else {
+            eprintln!("Windows UDP executable built; set SAQ_WINE to run it");
+            return;
+        };
+        let output = Command::new(wine)
+            .env("WINEDEBUG", "-all")
+            .env("WINEPREFIX", dir.path().join("wineprefix"))
+            .env("WINEDLLOVERRIDES", "mscoree,mshtml=")
+            .arg(&executable)
+            .output()
+            .expect("run windows udp executable under wine");
+        assert_eq!(output.status.code(), Some(42), "wine udp exit status");
+    }
+
+    #[test]
+    fn windows_process_stdin_runs_under_wine() {
+        let windows_cc = std::env::var("SAQ_WINDOWS_CC")
+            .unwrap_or_else(|_| "x86_64-w64-mingw32-gcc".to_string());
+        if Command::new(&windows_cc).arg("--version").output().is_err() {
+            eprintln!("skipping Windows process stdin test: no Windows C cross-compiler");
+            return;
+        }
+        let source = r#"
+            module demo;
+            async fn main() -> i32 !{Process} {
+                let child = process_spawn("cmd.exe", "/C findstr .");
+                process_write(child, "hello");
+                process_close_stdin(child);
+                var ready = 0;
+                while ready == 0 {
+                    ready = process_try_read_line(child);
+                    await yield_now();
+                }
+                let line = process_line(child);
+                let ok = str_eq(line, "hello");
+                var status = -1;
+                while process_try_wait_into(child, &mut status) == 0 {
+                    await yield_now();
+                }
+                process_free(child);
+                if ok { 42 } else { 1 }
+            }
+        "#;
+        let program = typed(source);
+        let mut codegen = options();
+        codegen.target = "x86_64-pc-windows-gnu".to_string();
+        codegen.debug_info = false;
+        codegen.emit_debug_symbols = false;
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("stdin.exe");
+        compile_to_executable(&program, &codegen, &executable)
+            .expect("compile windows process stdin executable");
+        let Some(wine) = find_wine() else {
+            eprintln!("Windows process stdin executable built; set SAQ_WINE to run it");
+            return;
+        };
+        let output = Command::new(wine)
+            .env("WINEDEBUG", "-all")
+            .env("WINEPREFIX", dir.path().join("wineprefix"))
+            .env("WINEDLLOVERRIDES", "mscoree,mshtml=")
+            .arg(&executable)
+            .output()
+            .expect("run windows process stdin executable under wine");
+        assert_eq!(
+            output.status.code(),
+            Some(42),
+            "wine process stdin exit status"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn builds_and_loads_a_saqima_plugin() {

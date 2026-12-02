@@ -425,9 +425,26 @@ void saq_timer_sleep_ms(int32_t millis) { Sleep((DWORD)(millis < 0 ? 0 : millis)
 
 typedef struct {
     PROCESS_INFORMATION info;
+    HANDLE stdin_write;
+    HANDLE stdout_read;
+    HANDLE stderr_read;
     int running;
     int exit_code;
+    char line[8192];
+    size_t line_len;
+    char err_line[8192];
+    size_t err_len;
+    char out[8192];
+    size_t out_len;
 } saq_win_process;
+
+static int make_pipe(HANDLE *read_end, HANDLE *write_end) {
+    SECURITY_ATTRIBUTES attributes;
+    attributes.nLength = sizeof(attributes);
+    attributes.lpSecurityDescriptor = NULL;
+    attributes.bInheritHandle = TRUE;
+    return CreatePipe(read_end, write_end, &attributes, 0) ? 1 : 0;
+}
 
 uint64_t saq_process_spawn(const char *program, const char *args) {
     if (!program) {
@@ -439,22 +456,47 @@ uint64_t saq_process_spawn(const char *program, const char *args) {
         return 0;
     }
     snprintf(command, length, "%s%s%s", program, args ? " " : "", args ? args : "");
+    HANDLE stdin_read = NULL, stdin_write = NULL;
+    HANDLE stdout_read = NULL, stdout_write = NULL;
+    HANDLE stderr_read = NULL, stderr_write = NULL;
+    if (!make_pipe(&stdin_read, &stdin_write) ||
+        !make_pipe(&stdout_read, &stdout_write) ||
+        !make_pipe(&stderr_read, &stderr_write)) {
+        free(command);
+        return 0;
+    }
+    SetHandleInformation(stdin_write, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(stdout_read, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(stderr_read, HANDLE_FLAG_INHERIT, 0);
     STARTUPINFOA startup;
     memset(&startup, 0, sizeof(startup));
     startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = stdin_read;
+    startup.hStdOutput = stdout_write;
+    startup.hStdError = stderr_write;
     saq_win_process *process = (saq_win_process *)calloc(1, sizeof(*process));
     if (!process) {
         free(command);
         return 0;
     }
-    if (!CreateProcessA(NULL, command, NULL, NULL, FALSE, 0, NULL, NULL,
-                        &startup, &process->info)) {
-        free(command);
+    BOOL created = CreateProcessA(NULL, command, NULL, NULL, TRUE, 0, NULL, NULL,
+                                  &startup, &process->info);
+    free(command);
+    CloseHandle(stdin_read);
+    CloseHandle(stdout_write);
+    CloseHandle(stderr_write);
+    if (!created) {
+        CloseHandle(stdin_write);
+        CloseHandle(stdout_read);
+        CloseHandle(stderr_read);
         free(process);
         return 0;
     }
-    free(command);
     CloseHandle(process->info.hThread);
+    process->stdin_write = stdin_write;
+    process->stdout_read = stdout_read;
+    process->stderr_read = stderr_read;
     process->running = 1;
     return (uint64_t)(uintptr_t)process;
 }
@@ -475,6 +517,172 @@ uint64_t saq_process_spawn_vectors(const char *program, uint64_t argv,
 int32_t saq_process_pid(uint64_t handle) {
     saq_win_process *process = (saq_win_process *)(uintptr_t)handle;
     return process ? (int32_t)GetProcessId(process->info.hProcess) : -1;
+}
+
+static int32_t read_pipe_line(HANDLE pipe, char *buffer, size_t *length,
+                              size_t capacity, int *eof) {
+    for (;;) {
+        if (memchr(buffer, '\n', *length)) {
+            return 1;
+        }
+        DWORD available = 0;
+        if (!PeekNamedPipe(pipe, NULL, 0, NULL, &available, NULL)) {
+            if (eof) {
+                *eof = 1;
+            }
+            return *length > 0 ? 1 : 0;
+        }
+        if (available == 0) {
+            return *length > 0 ? 1 : 0;
+        }
+        DWORD want = (DWORD)(capacity - 1 - *length);
+        if (available < want) {
+            want = available;
+        }
+        if (want == 0) {
+            return 1;
+        }
+        DWORD read = 0;
+        if (!ReadFile(pipe, buffer + *length, want, &read, NULL) || read == 0) {
+            if (eof) {
+                *eof = 1;
+            }
+            return *length > 0 ? 1 : 0;
+        }
+        *length += read;
+        buffer[*length] = '\0';
+    }
+}
+
+static const char *pipe_line(char *buffer, size_t length) {
+    buffer[length] = '\0';
+    char *newline = strchr(buffer, '\n');
+    if (newline) {
+        *newline = '\0';
+        if (newline > buffer && newline[-1] == '\r') {
+            newline[-1] = '\0';
+        }
+    }
+    size_t trimmed = strlen(buffer);
+    while (trimmed > 0 && (buffer[trimmed - 1] == ' ' || buffer[trimmed - 1] == '\t')) {
+        buffer[--trimmed] = '\0';
+    }
+    return buffer;
+}
+
+static int process_update_exit(saq_win_process *process) {
+    if (!process->running) {
+        return 1;
+    }
+    if (WaitForSingleObject(process->info.hProcess, 0) == WAIT_OBJECT_0) {
+        DWORD code = 0;
+        GetExitCodeProcess(process->info.hProcess, &code);
+        process->exit_code = (int32_t)code;
+        process->running = 0;
+        return 1;
+    }
+    return 0;
+}
+
+int32_t saq_process_try_read_line(uint64_t handle) {
+    saq_win_process *process = (saq_win_process *)(uintptr_t)handle;
+    if (!process || !process->stdout_read) {
+        return -1;
+    }
+    int eof = 0;
+    int32_t status = read_pipe_line(process->stdout_read, process->line,
+                                    &process->line_len, sizeof(process->line), &eof);
+    if (status == 1) {
+        pipe_line(process->line, process->line_len);
+        process->line_len = 0;
+    }
+    if (status == 0 && (eof || process_update_exit(process))) {
+        return -1;
+    }
+    return status;
+}
+
+int32_t saq_process_try_read_stderr_line(uint64_t handle) {
+    saq_win_process *process = (saq_win_process *)(uintptr_t)handle;
+    if (!process || !process->stderr_read) {
+        return -1;
+    }
+    int eof = 0;
+    int32_t status = read_pipe_line(process->stderr_read, process->err_line,
+                                    &process->err_len, sizeof(process->err_line), &eof);
+    if (status == 1) {
+        pipe_line(process->err_line, process->err_len);
+        process->err_len = 0;
+    }
+    if (status == 0 && (eof || process_update_exit(process))) {
+        return -1;
+    }
+    return status;
+}
+
+const char *saq_process_stderr_line(uint64_t handle) {
+    saq_win_process *process = (saq_win_process *)(uintptr_t)handle;
+    return process ? process->err_line : "";
+}
+
+const char *saq_process_line(uint64_t handle) {
+    saq_win_process *process = (saq_win_process *)(uintptr_t)handle;
+    return process ? process->line : "";
+}
+
+int32_t saq_process_flush(uint64_t handle) {
+    saq_win_process *process = (saq_win_process *)(uintptr_t)handle;
+    if (!process || !process->stdin_write || process->out_len == 0) {
+        return process ? 0 : -1;
+    }
+    DWORD written = 0;
+    if (!WriteFile(process->stdin_write, process->out, (DWORD)process->out_len,
+                   &written, NULL) || written != process->out_len) {
+        return -1;
+    }
+    process->out_len = 0;
+    return 0;
+}
+
+int32_t saq_process_write_line(uint64_t handle, const char *line) {
+    saq_win_process *process = (saq_win_process *)(uintptr_t)handle;
+    if (!process || !process->stdin_write) {
+        return -1;
+    }
+    size_t length = line ? strlen(line) : 0;
+    if (length > sizeof(process->out) - 1) {
+        length = sizeof(process->out) - 1;
+    }
+    if (length) {
+        memcpy(process->out, line, length);
+    }
+    process->out[length] = '\n';
+    process->out_len = length + 1;
+    return saq_process_flush(handle);
+}
+
+int32_t saq_process_try_read_bytes(uint64_t handle, uint64_t buffer) {
+    (void)handle;
+    (void)buffer;
+    return -1;
+}
+int32_t saq_process_try_read_stderr_bytes(uint64_t handle, uint64_t buffer) {
+    (void)handle;
+    (void)buffer;
+    return -1;
+}
+int32_t saq_process_flush_bytes(uint64_t handle) { return saq_process_flush(handle); }
+int32_t saq_process_write_bytes(uint64_t handle, uint64_t buffer) {
+    (void)handle;
+    (void)buffer;
+    return -1;
+}
+void saq_process_close_stdin(uint64_t handle) {
+    saq_win_process *process = (saq_win_process *)(uintptr_t)handle;
+    if (process && process->stdin_write) {
+        CloseHandle(process->stdin_write);
+        process->stdin_write = NULL;
+    }
 }
 
 int32_t saq_process_try_wait_into(uint64_t handle, int32_t *out) {
@@ -543,10 +751,7 @@ int32_t saq_process_exit_code(uint64_t handle) {
     return process->exit_code;
 }
 
-int32_t saq_process_termination_signal(uint64_t handle) {
-    (void)handle;
-    return 0;
-}
+int32_t saq_process_termination_signal(uint64_t handle) { (void)handle; return 0; }
 
 int32_t saq_process_is_running(uint64_t handle) {
     saq_win_process *process = (saq_win_process *)(uintptr_t)handle;
@@ -568,19 +773,19 @@ void saq_process_free(uint64_t handle) {
     if (!process) {
         return;
     }
+    if (process->stdin_write) {
+        CloseHandle(process->stdin_write);
+    }
+    if (process->stdout_read) {
+        CloseHandle(process->stdout_read);
+    }
+    if (process->stderr_read) {
+        CloseHandle(process->stderr_read);
+    }
     CloseHandle(process->info.hProcess);
     free(process);
 }
 
-int32_t saq_process_try_read_line(uint64_t handle) { (void)handle; return -1; }
-int32_t saq_process_try_read_stderr_line(uint64_t handle) { (void)handle; return -1; }
-int32_t saq_process_flush(uint64_t handle) { (void)handle; return -1; }
-int32_t saq_process_write_line(uint64_t handle, const char *line) { (void)handle; (void)line; return -1; }
-int32_t saq_process_try_read_bytes(uint64_t handle, uint64_t buffer) { (void)handle; (void)buffer; return -1; }
-int32_t saq_process_try_read_stderr_bytes(uint64_t handle, uint64_t buffer) { (void)handle; (void)buffer; return -1; }
-int32_t saq_process_flush_bytes(uint64_t handle) { (void)handle; return -1; }
-int32_t saq_process_write_bytes(uint64_t handle, uint64_t buffer) { (void)handle; (void)buffer; return -1; }
-void saq_process_close_stdin(uint64_t handle) { (void)handle; }
 void *saq_process_scope_begin(void) { return NULL; }
 void saq_process_scope_add(void *scope, uint64_t handle) { (void)scope; (void)handle; }
 void saq_process_scope_end(void *scope) { (void)scope; }
@@ -881,4 +1086,144 @@ void saq_tcp_stream_free(uint64_t handle) {
 int32_t saq_str_len(const char *value) { return value ? (int32_t)strlen(value) : 0; }
 int32_t saq_str_eq(const char *left, const char *right) {
     return left && right && strcmp(left, right) == 0 ? 1 : 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Minimal Windows UDP runtime.                                              */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    SOCKET socket;
+    int port;
+    int peer_port;
+    char host[64];
+    char line[8192];
+} saq_win_udp;
+
+uint64_t saq_udp_socket_new(const char *host, int32_t port) {
+    ensure_winsock();
+    struct addrinfo hints;
+    struct addrinfo *result = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_flags = AI_PASSIVE;
+    char port_text[16];
+    snprintf(port_text, sizeof(port_text), "%d", port);
+    if (getaddrinfo(host && *host ? host : "127.0.0.1", port_text, &hints, &result) != 0) {
+        return 0;
+    }
+    SOCKET socket_handle = socket(result->ai_family, result->ai_socktype, result->ai_protocol);
+    if (socket_handle == INVALID_SOCKET) {
+        freeaddrinfo(result);
+        return 0;
+    }
+    if (bind(socket_handle, result->ai_addr, (int)result->ai_addrlen) != 0 ||
+        !set_nonblocking(socket_handle)) {
+        closesocket(socket_handle);
+        freeaddrinfo(result);
+        return 0;
+    }
+    freeaddrinfo(result);
+    saq_win_udp *udp = (saq_win_udp *)calloc(1, sizeof(*udp));
+    if (!udp) {
+        closesocket(socket_handle);
+        return 0;
+    }
+    udp->socket = socket_handle;
+    struct sockaddr_in local;
+    int length = sizeof(local);
+    if (getsockname(socket_handle, (struct sockaddr *)&local, &length) == 0) {
+        udp->port = (int)ntohs(local.sin_port);
+    }
+    return (uint64_t)(uintptr_t)udp;
+}
+
+int32_t saq_udp_socket_port(uint64_t handle) {
+    saq_win_udp *udp = (saq_win_udp *)(uintptr_t)handle;
+    return udp ? udp->port : 0;
+}
+
+int32_t saq_udp_socket_try_recv(uint64_t handle) {
+    saq_win_udp *udp = (saq_win_udp *)(uintptr_t)handle;
+    if (!udp) {
+        return -1;
+    }
+    struct sockaddr_in peer;
+    int peer_length = sizeof(peer);
+    int received = recvfrom(udp->socket, udp->line, sizeof(udp->line) - 1, 0,
+                            (struct sockaddr *)&peer, &peer_length);
+    if (received >= 0) {
+        udp->line[received] = '\0';
+        while (received > 0 &&
+               (udp->line[received - 1] == '\n' || udp->line[received - 1] == '\r')) {
+            udp->line[--received] = '\0';
+        }
+        udp->peer_port = (int)ntohs(peer.sin_port);
+        inet_ntop(AF_INET, &peer.sin_addr, udp->host, sizeof(udp->host));
+        return 1;
+    }
+    if (WSAGetLastError() == WSAEWOULDBLOCK) {
+        return 0;
+    }
+    return -1;
+}
+
+const char *saq_udp_socket_line(uint64_t handle) {
+    saq_win_udp *udp = (saq_win_udp *)(uintptr_t)handle;
+    return udp ? udp->line : "";
+}
+
+const char *saq_udp_socket_peer_host(uint64_t handle) {
+    saq_win_udp *udp = (saq_win_udp *)(uintptr_t)handle;
+    return udp ? udp->host : "";
+}
+
+int32_t saq_udp_socket_peer_port(uint64_t handle) {
+    saq_win_udp *udp = (saq_win_udp *)(uintptr_t)handle;
+    return udp ? udp->peer_port : 0;
+}
+
+int32_t saq_udp_socket_flush(uint64_t handle) { (void)handle; return 1; }
+
+int32_t saq_udp_socket_send_to(uint64_t handle, const char *host, int32_t port,
+                               const char *line) {
+    saq_win_udp *udp = (saq_win_udp *)(uintptr_t)handle;
+    if (!udp || !line) {
+        return -1;
+    }
+    struct sockaddr_in destination;
+    memset(&destination, 0, sizeof(destination));
+    destination.sin_family = AF_INET;
+    destination.sin_port = htons((u_short)port);
+    if (inet_pton(AF_INET, host && *host ? host : "127.0.0.1",
+                  &destination.sin_addr) != 1) {
+        return -1;
+    }
+    int sent = sendto(udp->socket, line, (int)strlen(line), 0,
+                      (struct sockaddr *)&destination, sizeof(destination));
+    return sent == (int)strlen(line) ? 1 : -1;
+}
+
+int32_t saq_udp_socket_try_recv_bytes(uint64_t handle, uint64_t buffer) {
+    (void)handle;
+    (void)buffer;
+    return -1;
+}
+int32_t saq_udp_socket_flush_bytes(uint64_t handle) { (void)handle; return 1; }
+int32_t saq_udp_socket_send_bytes_to(uint64_t handle, const char **host,
+                                     int32_t port, uint64_t buffer) {
+    (void)handle;
+    (void)host;
+    (void)port;
+    (void)buffer;
+    return -1;
+}
+void saq_udp_socket_free(uint64_t handle) {
+    saq_win_udp *udp = (saq_win_udp *)(uintptr_t)handle;
+    if (!udp) {
+        return;
+    }
+    closesocket(udp->socket);
+    free(udp);
 }
