@@ -5,7 +5,7 @@ use saqima_common::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::format::{format_fn_signature, format_path, format_type};
+use crate::format::{format_fn_signature, format_generics, format_path, format_type};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -79,6 +79,10 @@ pub enum InterfaceItem {
         trait_path: Option<String>,
         self_ty: String,
         methods: Vec<String>,
+        /// Associated type bindings formatted as `Item = i32` or
+        /// `Item<T> = Vec<T>`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        assoc_types: Vec<String>,
     },
     Const {
         name: String,
@@ -172,11 +176,30 @@ impl ModuleInterface {
                             _ => None,
                         })
                         .collect();
-                    if definition.trait_path.is_some() || !methods.is_empty() {
+                    let assoc_types: Vec<_> = definition
+                        .items
+                        .iter()
+                        .filter_map(|item| match item {
+                            Item::TypeAlias(alias) if definition.trait_path.is_some() => {
+                                Some(format!(
+                                    "{}{} = {}",
+                                    alias.name.name,
+                                    format_generics(&alias.generics),
+                                    format_type(&alias.ty)
+                                ))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if definition.trait_path.is_some()
+                        || !methods.is_empty()
+                        || !assoc_types.is_empty()
+                    {
                         items.push(InterfaceItem::Impl {
                             trait_path: definition.trait_path.as_ref().map(format_path),
                             self_ty: format_type(&definition.self_ty),
                             methods,
+                            assoc_types,
                         });
                     }
                 }
@@ -404,7 +427,7 @@ fn trait_item(definition: &TraitDef) -> InterfaceItem {
         assoc_types: definition
             .assoc_types
             .iter()
-            .map(|item| item.name.name.clone())
+            .map(|item| format!("{}{}", item.name.name, format_generics(&item.generics)))
             .collect(),
         methods: definition.methods.iter().map(format_fn_signature).collect(),
     }

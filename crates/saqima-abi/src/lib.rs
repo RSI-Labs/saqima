@@ -151,6 +151,17 @@ pub enum PointerWidth {
     Bits64,
 }
 
+/// Platform ABI family inferred from the target triple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlatformAbi {
+    SystemV,
+    Aapcs64,
+    WindowsX64,
+    WindowsArm64,
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetInfo {
     pub triple: String,
@@ -192,6 +203,50 @@ impl TargetInfo {
                 PointerWidth::Bits32
             },
         }
+    }
+
+    /// Platform ABI family used for stable-boundary calling conventions.
+    pub fn platform_abi(&self) -> PlatformAbi {
+        if self.os == "windows" {
+            return match self.arch.as_str() {
+                "x86_64" => PlatformAbi::WindowsX64,
+                "aarch64" => PlatformAbi::WindowsArm64,
+                _ => PlatformAbi::Unknown,
+            };
+        }
+        match self.arch.as_str() {
+            "x86_64" if self.os == "linux" || self.os == "macos" => PlatformAbi::SystemV,
+            "aarch64" if self.os == "linux" || self.os == "macos" => PlatformAbi::Aapcs64,
+            _ => PlatformAbi::Unknown,
+        }
+    }
+
+    /// Validate target-specific stable ABI invariants.
+    pub fn validate_platform_abi(&self) -> Result<(), String> {
+        if self.os == "windows" {
+            if !self.triple.contains("-windows-") {
+                return Err(format!(
+                    "Windows target triple `{}` does not contain `-windows-`",
+                    self.triple
+                ));
+            }
+            if self.pointer_width != PointerWidth::Bits64 {
+                return Err("Windows stable ABI requires 64-bit pointers".to_string());
+            }
+            if self.endianness != Endianness::Little {
+                return Err("Windows stable ABI requires little-endian layout".to_string());
+            }
+            if !matches!(self.arch.as_str(), "x86_64" | "aarch64") {
+                return Err(format!(
+                    "Windows stable ABI does not support architecture `{}`",
+                    self.arch
+                ));
+            }
+        }
+        if self.platform_abi() == PlatformAbi::Unknown {
+            return Err(format!("unsupported stable-ABI target `{}`", self.triple));
+        }
+        Ok(())
     }
 }
 
@@ -242,7 +297,7 @@ impl ModuleAbiDescriptor {
             abi_version: MODULE_ABI_VERSION,
             abi_minor: 0,
             interface_format_version: INTERFACE_FORMAT_VERSION,
-            interface_format_minor: 0,
+            interface_format_minor: 1,
             artifact_format_version: ARTIFACT_FORMAT_VERSION,
             language_edition: LANGUAGE_EDITION.to_string(),
             compiler_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -285,7 +340,7 @@ impl AbiHost {
             module_abi_version: MODULE_ABI_VERSION,
             module_abi_minor: 0,
             interface_format_version: INTERFACE_FORMAT_VERSION,
-            interface_format_minor: 0,
+            interface_format_minor: 1,
             artifact_format_version: ARTIFACT_FORMAT_VERSION,
             language_editions: vec![LANGUAGE_EDITION.to_string()],
             runtime_capabilities: default_runtime_capabilities(),
@@ -362,6 +417,12 @@ pub enum CompatibilityError {
     LanguageEdition { artifact: String, host: Vec<String> },
     #[error("target triple mismatch: artifact {artifact}, host {host}")]
     TargetTriple { artifact: String, host: String },
+    #[error("platform ABI mismatch: artifact {artifact}, host {host}")]
+    PlatformAbi {
+        artifact: String,
+        host: String,
+        detail: String,
+    },
     #[error("endianness mismatch: artifact {artifact:?}, host {host:?}")]
     Endianness {
         artifact: Endianness,
@@ -532,6 +593,34 @@ pub fn check_artifact_compatibility(
         report.fail(CompatibilityError::TargetTriple {
             artifact: artifact.target.triple.clone(),
             host: host.target.triple.clone(),
+        });
+    }
+
+    let artifact_platform = artifact.target.platform_abi();
+    let host_platform = host.target.platform_abi();
+    let artifact_valid = artifact.target.validate_platform_abi();
+    let host_valid = host.target.validate_platform_abi();
+    let platform_ok = artifact_platform == host_platform
+        && artifact_platform != PlatformAbi::Unknown
+        && artifact_valid.is_ok()
+        && host_valid.is_ok();
+    report.check(
+        "target-platform-abi",
+        platform_ok,
+        format!(
+            "artifact `{}` ({artifact_platform:?}), host `{}` ({host_platform:?})",
+            artifact.target.triple, host.target.triple
+        ),
+    );
+    if !platform_ok {
+        let detail = artifact_valid
+            .err()
+            .or_else(|| host_valid.err())
+            .unwrap_or_else(|| "platform ABIs differ".to_string());
+        report.fail(CompatibilityError::PlatformAbi {
+            artifact: artifact.target.triple.clone(),
+            host: host.target.triple.clone(),
+            detail,
         });
     }
 
@@ -890,6 +979,51 @@ mod tests {
             .any(|error| matches!(error, CompatibilityError::TargetTriple { .. })));
     }
 
+    fn windows_target(arch: &str) -> TargetInfo {
+        TargetInfo {
+            triple: format!("{arch}-pc-windows-msvc"),
+            arch: arch.to_string(),
+            os: "windows".to_string(),
+            cpu_features: Vec::new(),
+            endianness: Endianness::Little,
+            pointer_width: PointerWidth::Bits64,
+        }
+    }
+
+    #[test]
+    fn windows_targets_are_conformant_and_distinct() {
+        let mut artifact = artifact();
+        artifact.target = windows_target("x86_64");
+        let mut host = AbiHost::current();
+        host.target = windows_target("x86_64");
+        let report = check_artifact_compatibility(&artifact, &host);
+        assert!(report.compatible, "{:?}", report.errors);
+        assert!(report
+            .checks
+            .iter()
+            .any(|check| check.rule == "target-platform-abi" && check.passed));
+
+        let mut host = AbiHost::current();
+        host.target = windows_target("aarch64");
+        let report = check_artifact_compatibility(&artifact, &host);
+        assert!(!report.compatible);
+        assert!(report
+            .errors
+            .iter()
+            .any(|error| matches!(error, CompatibilityError::PlatformAbi { .. })));
+
+        let mut malformed = artifact.clone();
+        malformed.target.pointer_width = PointerWidth::Bits32;
+        let mut host = AbiHost::current();
+        host.target = malformed.target.clone();
+        let report = check_artifact_compatibility(&malformed, &host);
+        assert!(!report.compatible);
+        assert!(report.errors.iter().any(|error| matches!(
+            error,
+            CompatibilityError::PlatformAbi { detail, .. } if detail.contains("64-bit")
+        )));
+    }
+
     #[test]
     fn missing_runtime_and_dependency_are_rejected() {
         let mut artifact = artifact();
@@ -1068,7 +1202,7 @@ mod tests {
             .any(|error| matches!(error, CompatibilityError::InterfaceFormat { .. })));
 
         let mut artifact = fixture(include_str!("../fixtures/v1-stable.json"));
-        artifact.interface_format_minor = 1;
+        artifact.interface_format_minor = current_host().interface_format_minor + 1;
         let report = check_artifact_compatibility(&artifact, &current_host());
         assert!(report
             .errors

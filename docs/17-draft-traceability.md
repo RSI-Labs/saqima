@@ -17,7 +17,7 @@ Status values:
 | Draft | Requirement | Where | Status |
 |---|---|---|---|
 | goal.md L1 | design all compilers, checker, global cache DB, package manager | docs/03, 05, 07, 09, 19, 22 | compiler/checker/cache/package infrastructure implemented; remaining language gaps tracked below |
-| goal.md L9–11 | stable module ABI across modules/repos/compatible compilers | docs/05, ADR-0003, ADR-0008 | stable boundary subset; cross-version stable linking, admission, `.smi` decoder/gate, consumer type checking and trait/effect method reconstruction implemented; associated-type/impl records pending |
+| goal.md L9–11 | stable module ABI across modules/repos/compatible compilers | docs/05, ADR-0003, ADR-0008 | stable boundary subset; cross-version stable linking, admission, `.smi` decoder/gate, consumer type checking, trait/effect method reconstruction, associated-type/GAT metadata and impl bindings implemented; Windows execution services pending |
 | goal.md L14–16 | fine-grained incremental cache at file/function/interface/generic/action | docs/03, 06, 23, 24 | interface hash, ActionKey, canonical IR, persistent check cache, function-granular canonical value reuse, per-function dependency body-check skipping, project-wide module/function dependency cache, cross-package graph invalidation, IR-keyed codegen cache and eviction done; persistent package metadata cache/signing/vendoring done |
 | goal.md L19–21 | global build coordinator deduplicates agents | docs/07, crates/saqima-build, saqima-db | done (queue/dedup) |
 | goal.md L24–26 | reference-aware artifact storage | docs/07, crates/saqima-db | done (roots/reachability) |
@@ -93,7 +93,7 @@ Status values:
 | Part VII | async/threads/tasks/processes | docs/04, 05, 10, 19 | async state machines, work-stealing pool, global shutdown, path-sensitive task/param/local/result async drop, recursive field/generic destructor glue and effectful tasks with thread-local handlers implemented; structured scopes and Send checking implemented; process spawn/stdio/stderr/wait, argv/env/cwd vectors, task-aware structured process scopes, cancellation, exit/signal status, panic abort/unwind, local `catch` panic recovery (including async bodies/handlers with awaits and early-exit frame cleanup, async `Result` returns and nested enum payloads) and compile-time `Process` effects implemented |
 | Part VIII | control flow/patterns/defer | docs/04, crates/saqima-parser | parser done; typeck planned |
 | Part IX | modules/packages | docs/04, 09, 22 | project multi-module builds, generic structs/enums/methods and receivers, trait bounds, enum struct payloads, imported bodies, private helper closure, manifest, resolver and registry done |
-| Part X | stable ABI | docs/05 | versioned descriptors, minor-range admission, cross-compiler fixtures, old-artifact link/run, async/effect/generic-dictionary contract matrix and `.smi` consumer trait/effect typechecking done; associated-type/impl metadata and Windows target conformance pending |
+| Part X | stable ABI | docs/05 | versioned descriptors, minor-range admission, cross-compiler fixtures, old-artifact link/run, async/effect/generic-dictionary contract matrix, `.smi` consumer trait/effect/associated-type typechecking, associated-type/GAT impl metadata and Windows target/platform ABI conformance done; Windows SEH/linking execution pending |
 | Part XI | compiler pipeline/LLVM | docs/03, 18, 23, crates/saqima-codegen-llvm | canonical IR v9, IR-native LLVM backend, DWARF/dSYM debug info, per-statement/per-await source mapping, LLDB/WinDbg pretty printers and persisted/distributed ThinLTO done; formal ABI pending |
 | Part XII | global artifact system | docs/06, 07, 24 | CAS/reference graph, artifact variants, dependency reverse lookup, periodic reconcile/GC and persistent query DB done |
 | Part XIII | standard library | docs/10, crates/saqima-std | `std.collections` (i32 `I32Vec`/`I32Queue` plus generic `Vec<T>`, `Queue<T>` with front compaction, an `Iterator` trait with associated `Item` and map/filter pipelines, and first-class function pointers), `std.core` (`Option`/`Result` with `?` plus `into_error` conversion, `ok`/`err` and borrowing predicates), `std.math`, `std.io` and `std.time` implemented in Rust and compiled `.sqi`; generic containers planned |
@@ -103,7 +103,7 @@ Status values:
 | Part XVII | diagnostics/LSP/agent interface | docs/03, 11, crates/saqima-lsp | diagnostics, JSON-RPC, formatting, lint quick fixes, definition/completion/rename, hover/signature help, semantic tokens, workspace index/references and cooperative mid-request cancellation done; completion resolve pending |
 | Part XVIII | runtime/platform | docs/10, crates/saqima-runtime | block_on plus generated-runtime executor, poll reactor/timer, panic strategy and allocator interface (system/tracking, fail-after, arena, hooks) done |
 | Part XIX | versioning | docs/05, crates/saqima-common | constants done |
-| Part XX | testing/conformance | docs/13 | 913 workspace tests; conformance matrix and remaining gaps tracked in docs/13 and docs/20 |
+| Part XX | testing/conformance | docs/13 | 917 workspace tests; conformance matrix and remaining gaps tracked in docs/13 and docs/20 |
 | Part XXI | example program | examples/hello.sqi | subset done |
 | Part XXII | roadmap | docs/14 | done |
 | Part XXIII | decisions/deferred | docs/16 | done |

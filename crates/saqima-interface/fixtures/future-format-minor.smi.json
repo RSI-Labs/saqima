@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "format_version": 1,
-  "format_minor": 1,
+  "format_minor": 2,
   "module_abi_version": 1,
   "module_abi_minor": 0,
   "language_edition": "2026",

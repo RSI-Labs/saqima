@@ -16386,6 +16386,27 @@ fn main() -> i32 {
     }
 
     #[test]
+    fn emits_windows_stable_target_triples() {
+        let source = r#"
+            module demo;
+            #[ffi(C)]
+            pub extern "C" fn add(a: i32, b: i32) -> i32 { a + b }
+            fn main() -> i32 { add(40, 2) }
+        "#;
+        let program = typed(source);
+        for triple in ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] {
+            let mut codegen = options();
+            codegen.target = triple.to_string();
+            let ir = crate::emit_llvm_ir(&program, &codegen).expect("emit windows ir");
+            assert!(
+                ir.contains(&format!("target triple = \"{triple}\"")),
+                "{ir}"
+            );
+            assert!(ir.contains("define i32 @add(i32 %arg0, i32 %arg1)"));
+        }
+    }
+
+    #[test]
     fn exports_c_abi_functions() {
         let source = r#"
             module demo;

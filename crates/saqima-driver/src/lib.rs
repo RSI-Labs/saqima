@@ -43,9 +43,9 @@ use saqima_ir::{CanonicalFunction, CanonicalModule};
 use saqima_parser::parse_module;
 use saqima_query::{QueryDatabase, QueryError, QueryKey};
 use saqima_typeck::{
-    metadata_from_attributes, CachedFunctionBody, EnumInfo, Externals, FieldInfo, FnSig,
-    FunctionBodyCache, FunctionBodyKey, OwnershipKind, StructInfo, Ty, TypeChecker, TypedBlock,
-    TypedExpr, TypedExprKind, TypedProgram, TypedStmt, VariantInfo,
+    metadata_from_attributes, AssocImpl, AssocTemplate, CachedFunctionBody, EnumInfo, Externals,
+    FieldInfo, FnSig, FunctionBodyCache, FunctionBodyKey, OwnershipKind, StructInfo, Ty,
+    TypeChecker, TypedBlock, TypedExpr, TypedExprKind, TypedProgram, TypedStmt, VariantInfo,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -1135,12 +1135,28 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                         ));
                     }
                 }
-                externals
-                    .trait_supertraits
-                    .insert(name.clone(), supertraits.iter().cloned().collect());
+                let mut closure: BTreeSet<String> = supertraits.iter().cloned().collect();
+                closure.insert(name.clone());
+                externals.trait_supertraits.insert(name.clone(), closure);
+                let mut assoc_names = Vec::new();
+                let mut assoc_params = BTreeMap::new();
+                for assoc in assoc_types {
+                    let (assoc_name, params) = parse_assoc_decl(assoc)?;
+                    if !assoc_names.contains(&assoc_name) {
+                        assoc_names.push(assoc_name.clone());
+                    }
+                    if !params.is_empty() {
+                        assoc_params.insert(assoc_name, params);
+                    }
+                }
                 externals
                     .trait_assoc_types
-                    .insert(name.clone(), assoc_types.clone());
+                    .insert(name.clone(), assoc_names);
+                if !assoc_params.is_empty() {
+                    externals
+                        .trait_assoc_type_params
+                        .insert(name.clone(), assoc_params);
+                }
                 externals.trait_methods.insert(name.clone(), parsed);
                 externals.traits.insert(name.clone());
             }
@@ -1170,6 +1186,7 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                 trait_path,
                 self_ty,
                 methods,
+                assoc_types,
             } => {
                 // Impl blocks are exported through the interface as a self type
                 // plus method signature strings. Recover the impl generics from
@@ -1183,12 +1200,43 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                 let Ok(parsed_self) = parse_interface_type(self_ty, &impl_generics, &known) else {
                     continue;
                 };
-                if let Some(trait_path) = trait_path {
-                    let trait_name = trait_path
-                        .rsplit('.')
-                        .next()
-                        .unwrap_or(trait_path)
-                        .to_string();
+                let trait_name = trait_path
+                    .as_deref()
+                    .map(|path| path.rsplit('.').next().unwrap_or(path).to_string());
+                let mut types = BTreeMap::new();
+                let mut templates = BTreeMap::new();
+                if let Some(trait_name) = &trait_name {
+                    for binding in assoc_types {
+                        let Some((decl, ty_text)) = binding.split_once('=') else {
+                            return Err(format!(
+                                "interface `{}` has malformed associated type binding `{binding}`",
+                                interface.module
+                            ));
+                        };
+                        let (assoc_name, params) = parse_assoc_decl(decl)?;
+                        let mut scope = impl_generics.clone();
+                        scope.extend(params.iter().cloned());
+                        let ty = parse_interface_type(ty_text.trim(), &scope, &known)?;
+                        if params.is_empty() {
+                            types.insert(assoc_name, ty);
+                        } else {
+                            templates.insert(assoc_name, AssocTemplate { params, ty });
+                        }
+                    }
+                    if !types.is_empty() || !templates.is_empty() {
+                        let binding = AssocImpl {
+                            pattern: parsed_self.clone(),
+                            types: types.clone(),
+                            templates: templates.clone(),
+                        };
+                        let key = format!("{trait_name}|{}", parsed_self.display());
+                        externals.assoc_impls.insert(key, binding.clone());
+                        if let Ty::Generic(name, _) = &parsed_self {
+                            externals
+                                .assoc_impls
+                                .insert(format!("{trait_name}|{name}"), binding);
+                        }
+                    }
                     let key = format!("{trait_name}|{}", parsed_self.display());
                     externals.trait_impls.insert(key.clone());
                     externals
@@ -1202,7 +1250,7 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                             .insert(head, interface.module.clone());
                     }
                     externals.impl_records.push(saqima_typeck::TraitImplRecord {
-                        trait_name,
+                        trait_name: trait_name.clone(),
                         self_ty: parsed_self.clone(),
                         generics: impl_generics.clone(),
                         module: interface.module.clone(),
@@ -1224,8 +1272,22 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                     };
                     for param in &mut signature.params {
                         *param = substitute_self(param, &parsed_self);
+                        *param = substitute_associated_types(
+                            param,
+                            &types,
+                            &templates,
+                            &signature.generic_params,
+                            &known,
+                        );
                     }
                     signature.ret = substitute_self(&signature.ret, &parsed_self);
+                    signature.ret = substitute_associated_types(
+                        &signature.ret,
+                        &types,
+                        &templates,
+                        &signature.generic_params,
+                        &known,
+                    );
                     if externals
                         .methods
                         .insert(signature.name.clone(), signature)
@@ -1653,6 +1715,200 @@ fn interface_generics(generics: &[String]) -> Result<InterfaceGenerics, String> 
     Ok((names, lifetimes, bounds))
 }
 
+fn parse_assoc_decl(text: &str) -> Result<(String, Vec<String>), String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("empty associated type declaration".to_string());
+    }
+    if let Some((name, args)) = split_named_generic(text) {
+        let params = split_top_level(args, ',')
+            .into_iter()
+            .filter(|param| !param.is_empty())
+            .map(|param| {
+                param
+                    .split_once(':')
+                    .map(|(name, _)| name.trim())
+                    .unwrap_or(param.trim())
+                    .to_string()
+            })
+            .collect();
+        Ok((name.trim().to_string(), params))
+    } else {
+        Ok((text.to_string(), Vec::new()))
+    }
+}
+
+fn substitute_associated_types(
+    ty: &Ty,
+    types: &BTreeMap<String, Ty>,
+    templates: &BTreeMap<String, AssocTemplate>,
+    generics: &[String],
+    known: &BTreeMap<String, bool>,
+) -> Ty {
+    match ty {
+        Ty::Param(name) => {
+            let Some((base, assoc_text)) = name.split_once("::") else {
+                return ty.clone();
+            };
+            if base != "Self" {
+                return ty.clone();
+            }
+            let (assoc, args) = match split_named_generic(assoc_text) {
+                Some((assoc, args)) => {
+                    let args = split_top_level(args, ',')
+                        .into_iter()
+                        .filter(|arg| !arg.trim().is_empty())
+                        .map(|arg| parse_interface_type(arg, generics, known))
+                        .collect::<Result<Vec<_>, _>>();
+                    match args {
+                        Ok(args) => (assoc.trim(), args),
+                        Err(_) => return ty.clone(),
+                    }
+                }
+                None => (assoc_text.trim(), Vec::new()),
+            };
+            if let Some(binding) = types.get(assoc) {
+                return binding.clone();
+            }
+            if let Some(template) = templates.get(assoc) {
+                if template.params.len() == args.len() {
+                    let substitution: BTreeMap<String, Ty> =
+                        template.params.iter().cloned().zip(args).collect();
+                    return substitute_ty(&template.ty, &substitution);
+                }
+            }
+            ty.clone()
+        }
+        Ty::Array(element, length) => Ty::Array(
+            Box::new(substitute_associated_types(
+                element, types, templates, generics, known,
+            )),
+            *length,
+        ),
+        Ty::Generic(name, args) => Ty::Generic(
+            name.clone(),
+            args.iter()
+                .map(|arg| substitute_associated_types(arg, types, templates, generics, known))
+                .collect(),
+        ),
+        Ty::Dyn { traits, bindings } => Ty::Dyn {
+            traits: traits.clone(),
+            bindings: bindings
+                .iter()
+                .map(|(name, binding)| {
+                    (
+                        name.clone(),
+                        saqima_typeck::DynBinding {
+                            args: binding
+                                .args
+                                .iter()
+                                .map(|arg| {
+                                    substitute_associated_types(
+                                        arg, types, templates, generics, known,
+                                    )
+                                })
+                                .collect(),
+                            ty: substitute_associated_types(
+                                &binding.ty,
+                                types,
+                                templates,
+                                generics,
+                                known,
+                            ),
+                        },
+                    )
+                })
+                .collect(),
+        },
+        Ty::Task(inner) => Ty::Task(Box::new(substitute_associated_types(
+            inner, types, templates, generics, known,
+        ))),
+        Ty::Ref { mutable, inner } => Ty::Ref {
+            mutable: *mutable,
+            inner: Box::new(substitute_associated_types(
+                inner, types, templates, generics, known,
+            )),
+        },
+        Ty::Ptr { mutable, inner } => Ty::Ptr {
+            mutable: *mutable,
+            inner: Box::new(substitute_associated_types(
+                inner, types, templates, generics, known,
+            )),
+        },
+        Ty::Fn { params, ret } => Ty::Fn {
+            params: params
+                .iter()
+                .map(|param| substitute_associated_types(param, types, templates, generics, known))
+                .collect(),
+            ret: Box::new(substitute_associated_types(
+                ret, types, templates, generics, known,
+            )),
+        },
+        other => other.clone(),
+    }
+}
+
+fn substitute_ty(ty: &Ty, substitution: &BTreeMap<String, Ty>) -> Ty {
+    match ty {
+        Ty::Param(name) => {
+            if let Some(value) = substitution.get(name) {
+                return value.clone();
+            }
+            if let Some((prefix, suffix)) = name.split_once("::") {
+                if let Some(value) = substitution.get(prefix) {
+                    return Ty::Param(format!("{}::{suffix}", value.display()));
+                }
+            }
+            ty.clone()
+        }
+        Ty::Array(element, length) => {
+            Ty::Array(Box::new(substitute_ty(element, substitution)), *length)
+        }
+        Ty::Generic(name, args) => Ty::Generic(
+            name.clone(),
+            args.iter()
+                .map(|arg| substitute_ty(arg, substitution))
+                .collect(),
+        ),
+        Ty::Dyn { traits, bindings } => Ty::Dyn {
+            traits: traits.clone(),
+            bindings: bindings
+                .iter()
+                .map(|(name, binding)| {
+                    (
+                        name.clone(),
+                        saqima_typeck::DynBinding {
+                            args: binding
+                                .args
+                                .iter()
+                                .map(|arg| substitute_ty(arg, substitution))
+                                .collect(),
+                            ty: substitute_ty(&binding.ty, substitution),
+                        },
+                    )
+                })
+                .collect(),
+        },
+        Ty::Task(inner) => Ty::Task(Box::new(substitute_ty(inner, substitution))),
+        Ty::Ref { mutable, inner } => Ty::Ref {
+            mutable: *mutable,
+            inner: Box::new(substitute_ty(inner, substitution)),
+        },
+        Ty::Ptr { mutable, inner } => Ty::Ptr {
+            mutable: *mutable,
+            inner: Box::new(substitute_ty(inner, substitution)),
+        },
+        Ty::Fn { params, ret } => Ty::Fn {
+            params: params
+                .iter()
+                .map(|param| substitute_ty(param, substitution))
+                .collect(),
+            ret: Box::new(substitute_ty(ret, substitution)),
+        },
+        other => other.clone(),
+    }
+}
+
 fn parse_interface_type(
     text: &str,
     generics: &[String],
@@ -1698,17 +1954,65 @@ fn parse_interface_type(
         });
     }
     if let Some(rest) = text.strip_prefix("dyn ") {
-        let traits = split_top_level(rest, '+')
-            .into_iter()
-            .map(|trait_name| {
-                let name = trait_name.split('<').next().unwrap_or(trait_name).trim();
-                name.to_string()
-            })
-            .collect();
-        return Ok(Ty::Dyn {
-            traits,
-            bindings: BTreeMap::new(),
-        });
+        let mut traits = std::collections::BTreeSet::new();
+        let mut bindings = BTreeMap::new();
+        for bound in split_top_level(rest, '+') {
+            let bound = bound.trim();
+            if bound.is_empty() {
+                continue;
+            }
+            let (trait_name, args_text) = match split_named_generic(bound) {
+                Some((name, args)) => (name.trim(), Some(args)),
+                None => (bound, None),
+            };
+            if !generics.is_empty() && trait_name.is_empty() {
+                return Err(format!("invalid trait bound `{bound}` in `{text}`"));
+            }
+            traits.insert(trait_name.to_string());
+            let Some(args_text) = args_text else {
+                continue;
+            };
+            for arg in split_top_level(args_text, ',') {
+                let arg = arg.trim();
+                if arg.is_empty() {
+                    continue;
+                }
+                let Some((left, right)) = arg.split_once('=') else {
+                    // Generic arguments on the trait itself are not part of
+                    // `Ty::Dyn`; associated bindings are.
+                    continue;
+                };
+                let left = left.trim();
+                let (owner, assoc_text) = match left.rsplit_once("::") {
+                    Some((owner, assoc)) => (owner, assoc),
+                    None => (trait_name, left),
+                };
+                let (assoc_name, assoc_args_text) = match split_named_generic(assoc_text) {
+                    Some((name, args)) => (name.trim(), args),
+                    None => (assoc_text, ""),
+                };
+                let args = split_top_level(assoc_args_text, ',')
+                    .into_iter()
+                    .filter(|arg| !arg.trim().is_empty())
+                    .map(|arg| parse_interface_type(arg, generics, known))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let assoc_key = if args.is_empty() {
+                    assoc_name.to_string()
+                } else {
+                    format!(
+                        "{}<{}>",
+                        assoc_name,
+                        args.iter().map(Ty::display).collect::<Vec<_>>().join(", ")
+                    )
+                };
+                let ty = parse_interface_type(right.trim(), generics, known)?;
+                bindings.insert(
+                    format!("{owner}::{assoc_key}"),
+                    saqima_typeck::DynBinding { args, ty },
+                );
+            }
+        }
+        return Ok(Ty::Dyn { traits, bindings });
     }
     if let Some(inner) = text
         .strip_prefix('[')
@@ -1749,6 +2053,30 @@ fn parse_interface_type(
     }
     if let Some(primitive) = primitive_type(text) {
         return Ok(primitive);
+    }
+    if let Some((base, assoc_text)) = text.split_once("::") {
+        if (base == "Self" || generics.iter().any(|generic| generic == base))
+            && !assoc_text.contains("::")
+        {
+            let (assoc, args_text) = match split_named_generic(assoc_text) {
+                Some((name, args)) => (name.trim(), args),
+                None => (assoc_text, ""),
+            };
+            let args = split_top_level(args_text, ',')
+                .into_iter()
+                .filter(|arg| !arg.trim().is_empty())
+                .map(|arg| parse_interface_type(arg, generics, known))
+                .collect::<Result<Vec<_>, _>>()?;
+            let suffix = if args.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "<{}>",
+                    args.iter().map(Ty::display).collect::<Vec<_>>().join(", ")
+                )
+            };
+            return Ok(Ty::Param(format!("{base}::{assoc}{suffix}")));
+        }
     }
     if let Some((name, args)) = split_named_generic(text) {
         if generics.iter().any(|generic| generic == name) {
@@ -2148,7 +2476,7 @@ mod tests {
         assert_eq!(abi.abi_version, MODULE_ABI_VERSION);
         assert_eq!(abi.abi_minor, 0);
         assert_eq!(abi.interface_format_version, INTERFACE_FORMAT_VERSION);
-        assert_eq!(abi.interface_format_minor, 0);
+        assert_eq!(abi.interface_format_minor, 1);
         assert_eq!(
             abi.artifact_format_version,
             saqima_common::ARTIFACT_FORMAT_VERSION
@@ -2838,6 +3166,117 @@ fn main() -> i32 { pipeline() }
             &artifact.interface,
         );
         assert!(!wrong_effect_arg.is_ok());
+    }
+
+    #[test]
+    fn smi_interface_reconstructs_associated_types_and_gats() {
+        let lib_source = r#"
+            module lib;
+            pub trait Container {
+                type Item;
+                fn get(&self) -> Self::Item;
+            }
+            pub trait Factory {
+                type Output<T>;
+                fn make<T>(&self, value: T) -> Self::Output<T>;
+            }
+            pub struct Wrapper<T> { pub value: T }
+            pub struct Number { pub value: i32 }
+            pub struct Boxed { pub value: i32 }
+            impl<T> Container for Wrapper<T> {
+                type Item = T;
+                fn get(&self) -> Self::Item { self.value }
+            }
+            impl Container for Number {
+                type Item = i32;
+                fn get(&self) -> Self::Item { self.value }
+            }
+            impl Factory for Boxed {
+                type Output<T> = Wrapper<T>;
+                fn make<T>(&self, value: T) -> Self::Output<T> {
+                    Wrapper { value }
+                }
+            }
+        "#;
+        let parsed = parse_module(lib_source);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        let interface =
+            ModuleInterface::from_ast(parsed.module.as_ref().expect("parsed lib module"));
+
+        let externals = externals_from_interface(&interface).expect("decode associated types");
+        assert_eq!(
+            externals.trait_assoc_types.get("Container"),
+            Some(&vec!["Item".to_string()])
+        );
+        assert_eq!(
+            externals.trait_assoc_types.get("Factory"),
+            Some(&vec!["Output".to_string()])
+        );
+        assert_eq!(
+            externals
+                .trait_assoc_type_params
+                .get("Factory")
+                .and_then(|params| params.get("Output")),
+            Some(&vec!["T".to_string()])
+        );
+        let container = externals
+            .assoc_impls
+            .get("Container|Wrapper<T>")
+            .expect("container assoc impl");
+        assert_eq!(
+            container.types.get("Item"),
+            Some(&Ty::Param("T".to_string()))
+        );
+        assert_eq!(
+            externals.methods["Wrapper<T>::get"].ret,
+            Ty::Param("T".to_string())
+        );
+        let factory = externals
+            .assoc_impls
+            .get("Factory|Boxed")
+            .expect("factory assoc impl");
+        let template = factory.templates.get("Output").expect("GAT template");
+        assert_eq!(template.params, ["T"]);
+        assert_eq!(
+            template.ty,
+            Ty::Generic("Wrapper".to_string(), vec![Ty::Param("T".to_string())])
+        );
+
+        let app_source = r#"
+            module app;
+            import lib;
+            fn main() -> i32 {
+                let number = Number { value: 42 };
+                let direct = number.get();
+                let dynamic: &dyn Container<Item = i32> = &number;
+                let via_dyn = dynamic.get();
+                if direct == 42 && via_dyn == 42 { 42 } else { 1 }
+            }
+        "#;
+        let output = Compiler::new().check_source_with_interface(app_source, "app.sqi", &interface);
+        assert!(output.is_ok(), "{:?}", output.diagnostics);
+
+        let artifact =
+            saqima_interface::InterfaceArtifact::new(interface.clone(), "associated-test");
+        let bytes = artifact.encode_binary().expect("encode binary smi");
+        let decoded =
+            saqima_interface::InterfaceArtifact::decode_binary(&bytes).expect("decode binary smi");
+        let decoded_externals =
+            externals_from_interface(&decoded.interface).expect("decode binary associated types");
+        assert_eq!(
+            decoded_externals
+                .assoc_impls
+                .get("Container|Wrapper<T>")
+                .and_then(|binding| binding.types.get("Item")),
+            Some(&Ty::Param("T".to_string()))
+        );
+        assert_eq!(
+            decoded_externals
+                .trait_assoc_type_params
+                .get("Factory")
+                .and_then(|params| params.get("Output")),
+            Some(&vec!["T".to_string()])
+        );
     }
 
     #[test]

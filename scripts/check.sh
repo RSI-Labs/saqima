@@ -515,7 +515,8 @@ if cargo run --quiet -p saqima-cli -- interface-check \
   echo "future interface format unexpectedly passed"
   exit 1
 fi
-grep -q "interface format minor 1 is newer" /tmp/saqima-check-future-smi.log
+grep -q "interface format minor" /tmp/saqima-check-future-smi.log
+grep -q "is newer" /tmp/saqima-check-future-smi.log
 cat > /tmp/saqima-check-iface-bad.sqi <<'EOF'
 module app;
 import lib;

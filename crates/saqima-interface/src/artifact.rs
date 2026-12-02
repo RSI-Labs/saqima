@@ -199,7 +199,7 @@ impl InterfaceHost {
     pub fn current() -> Self {
         Self {
             format_version: INTERFACE_FORMAT_VERSION,
-            format_minor: 0,
+            format_minor: 1,
             module_abi_version: MODULE_ABI_VERSION,
             module_abi_minor: 0,
             language_editions: vec![LANGUAGE_EDITION.to_string()],
@@ -248,7 +248,7 @@ impl InterfaceArtifact {
         Self {
             schema_version: INTERFACE_ARTIFACT_SCHEMA,
             format_version: interface.format_version,
-            format_minor: 0,
+            format_minor: 1,
             module_abi_version: interface.module_abi_version,
             module_abi_minor: 0,
             language_edition: interface.language_edition.clone(),
@@ -767,6 +767,40 @@ mod tests {
     }
 
     #[test]
+    fn binary_roundtrips_associated_type_metadata() {
+        use crate::InterfaceItem;
+        let artifact = InterfaceArtifact::new(
+            interface(
+                r#"
+                module lib;
+                pub trait Container { type Item; fn get(&self) -> Self::Item; }
+                pub struct Number { pub value: i32 }
+                impl Container for Number {
+                    type Item = i32;
+                    fn get(&self) -> Self::Item { self.value }
+                }
+                "#,
+            ),
+            "assoc-test",
+        );
+        assert_eq!(artifact.format_minor, 1);
+        let decoded = InterfaceArtifact::decode_binary(&artifact.encode_binary().unwrap()).unwrap();
+        assert_eq!(decoded, artifact);
+        let trait_item = decoded.interface.items.iter().find_map(|item| match item {
+            InterfaceItem::Trait {
+                name, assoc_types, ..
+            } if name == "Container" => Some(assoc_types),
+            _ => None,
+        });
+        assert_eq!(trait_item, Some(&vec!["Item".to_string()]));
+        let impl_item = decoded.interface.items.iter().find_map(|item| match item {
+            InterfaceItem::Impl { assoc_types, .. } => Some(assoc_types),
+            _ => None,
+        });
+        assert_eq!(impl_item, Some(&vec!["Item = i32".to_string()]));
+    }
+
+    #[test]
     fn binary_signed_artifact_verifies_and_rejects_tampering() {
         let signer = InterfaceSigner::from_seed("alice", [9u8; 32]).unwrap();
         let mut artifact = artifact();
@@ -777,7 +811,7 @@ mod tests {
         decoded.verify_signature(true).unwrap();
 
         let mut tampered = decoded.clone();
-        tampered.format_minor = 1;
+        tampered.format_minor = decoded.format_minor + 1;
         assert!(tampered.verify_signature(true).is_err());
 
         let unsigned = self::artifact();
@@ -836,7 +870,7 @@ mod tests {
     #[test]
     fn future_versions_editions_and_runtime_are_rejected() {
         let mut artifact = artifact();
-        artifact.format_minor = 1;
+        artifact.format_minor = 2;
         let host = InterfaceHost::current();
         let report = artifact.check_compatibility(&host);
         assert!(!report.compatible);

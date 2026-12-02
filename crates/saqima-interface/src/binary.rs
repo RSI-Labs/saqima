@@ -151,7 +151,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn write_item(writer: &mut Writer, item: &InterfaceItem) {
+fn write_item(writer: &mut Writer, item: &InterfaceItem, format_minor: u32) {
     match item {
         InterfaceItem::Struct {
             name,
@@ -234,11 +234,15 @@ fn write_item(writer: &mut Writer, item: &InterfaceItem) {
             trait_path,
             self_ty,
             methods,
+            assoc_types,
         } => {
             writer.u8(5);
             writer.opt_str(trait_path.as_deref());
             writer.str(self_ty);
             writer.strings(methods);
+            if format_minor >= 1 {
+                writer.strings(assoc_types);
+            }
         }
         InterfaceItem::Const { name, ty } => {
             writer.u8(6);
@@ -253,7 +257,7 @@ fn write_item(writer: &mut Writer, item: &InterfaceItem) {
     }
 }
 
-fn read_item(reader: &mut Reader<'_>) -> Result<InterfaceItem> {
+fn read_item(reader: &mut Reader<'_>, format_minor: u32) -> Result<InterfaceItem> {
     Ok(match reader.u8()? {
         0 => {
             let name = reader.str()?;
@@ -338,6 +342,11 @@ fn read_item(reader: &mut Reader<'_>) -> Result<InterfaceItem> {
             trait_path: reader.opt_str()?,
             self_ty: reader.str()?,
             methods: reader.strings()?,
+            assoc_types: if format_minor >= 1 {
+                reader.strings()?
+            } else {
+                Vec::new()
+            },
         },
         6 => InterfaceItem::Const {
             name: reader.str()?,
@@ -380,7 +389,7 @@ pub(crate) fn encode_body(artifact: &InterfaceArtifact) -> std::result::Result<V
     writer.strings(&interface.imports);
     writer.u32(interface.items.len() as u32);
     for item in &interface.items {
-        write_item(&mut writer, item);
+        write_item(&mut writer, item, artifact.format_minor);
     }
     Ok(writer.bytes)
 }
@@ -418,7 +427,7 @@ pub(crate) fn decode_body(bytes: &[u8]) -> std::result::Result<(InterfaceArtifac
     let item_count = reader.len()?;
     let mut items = Vec::with_capacity(item_count);
     for _ in 0..item_count {
-        items.push(read_item(&mut reader)?);
+        items.push(read_item(&mut reader, format_minor)?);
     }
     let interface = ModuleInterface {
         format_version: interface_format_version,

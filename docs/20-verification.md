@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 913
+total tests: 917
 ```
 
 Coverage includes:
@@ -85,6 +85,8 @@ Coverage includes:
   headers;
 - stable plugin ABI v1 with a versioned descriptor, capability requirements,
   named C exports, init/shutdown hooks and runtime load/validation;
+- associated-type/GAT metadata in `.smi` (impl bindings, projections, `dyn`
+  bindings) and Windows x64/ARM64 target platform conformance;
 - LSP hover types and signature help from checked typed HIR;
 - stable LSP semantic tokens for the full document;
 - bounded GAT trait objects with `Output<i32> = i32` bindings and supertrait
@@ -9616,3 +9618,98 @@ Limitations: ABI v1 exports are named C symbols without encoded type
 signatures; callers use the C calling convention and documentation. The ABI is
 language-neutral and tested with C producers; a compiler-emitted `#[plugin]`
 packaging shortcut is not part of v1 and remains future tooling.
+
+## 4dg. Associated-type `.smi` conformance and Windows target ABI
+
+### Associated types through interfaces
+
+Interface format minor 1 adds associated-type metadata without changing the
+major schema:
+
+- trait `assoc_types` strings keep GAT parameters (`Item<T>`);
+- `InterfaceItem::Impl` carries bindings formatted as `Item = i32` or
+  `Item<T> = Vec<T>`;
+- binary `.smi` tags 5 write the binding list only when `format_minor >= 1`,
+  so minor-0 artifacts remain readable;
+- the driver reconstructs `trait_assoc_types`, `trait_assoc_type_params` and
+  `AssocImpl { pattern, types, templates }` from the interface;
+- impl method signatures substitute `Self::Item` / `Self::Item<T>` through the
+  reconstructed bindings;
+- `parse_interface_type` accepts `Self::Item`, `T::Item`, GAT projections and
+  `dyn Trait<Item = i32>` bindings;
+- trait supertrait closures include the trait itself, which is required by
+  imported `dyn` associated bindings.
+
+Example interface consumer:
+
+```sqi
+module app;
+import lib;
+fn main() -> i32 {
+    let number = Number { value: 42 };
+    let direct = number.get();
+    let dynamic: &dyn Container<Item = i32> = &number;
+    let via_dyn = dynamic.get();
+    if direct == 42 && via_dyn == 42 { 42 } else { 1 }
+}
+```
+
+### Windows stable target conformance
+
+`TargetInfo::platform_abi()` maps targets to `SystemV`, `Aapcs64`,
+`WindowsX64`, `WindowsArm64` or `Unknown`. Stable admission adds a
+`target-platform-abi` rule:
+
+- Windows requires 64-bit pointers, little-endian layout, a `*-windows-*`
+  triple and x86_64/aarch64;
+- artifact and host must resolve to the same platform ABI;
+- malformed Windows targets report `CompatibilityError::PlatformAbi`.
+
+Codegen emits the requested Windows LLVM target triple for both x86_64 and
+ARM64; the C export wrapper remains the unmangled C symbol.
+
+### Evidence
+
+```text
+$ cargo test -p saqima-driver --lib smi_interface_reconstructs_associated_types_and_gats
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-interface --quiet binary_roundtrips_associated_type_metadata
+running 1 test
+.
+test result: ok. 1 passed
+
+$ cargo test -p saqima-abi --quiet
+running 20 tests
+....................
+test result: ok. 20 passed
+
+$ cargo test -p saqima-codegen-llvm --quiet emits_windows_stable_target_triples
+running 1 test
+.
+test result: ok. 1 passed
+```
+
+Key tests:
+
+```text
+test tests::smi_interface_reconstructs_associated_types_and_gats ... ok
+test artifact::tests::binary_roundtrips_associated_type_metadata ... ok
+test tests::windows_targets_are_conformant_and_distinct ... ok
+test typed::tests::emits_windows_stable_target_triples ... ok
+```
+
+Isolated verification:
+
+```text
+$ ./scripts/check.sh
+check_exit=0
+total_tests=917
+```
+
+Limitations: the interface type parser remains narrower than the frontend for
+arbitrary source type syntax; Windows conformance covers target metadata,
+admission and LLVM IR emission, not Windows SEH/linking/execution. Actual
+Windows host/toolchain runs remain platform-layer work.

@@ -688,6 +688,25 @@ compiler artifact, and runs the executable (exit 42). A second link with a
 missing stable symbol is rejected by the linker. This is a real cross-version
 boundary link/run test, not only descriptor comparison.
 
+## Target platform conformance
+
+`TargetInfo::platform_abi()` maps the target triple to a platform family:
+
+```text
+x86_64 linux/macos       SystemV
+aarch64 linux/macos      Aapcs64
+x86_64 windows           WindowsX64
+aarch64 windows          WindowsArm64
+other                    Unknown
+```
+
+Stable admission adds a `target-platform-abi` rule. Windows descriptors must
+use 64-bit little-endian targets, a `*-windows-*` triple and a supported
+architecture; artifact and host must resolve to the same platform ABI.
+Codegen emits the requested target triple (`x86_64-pc-windows-msvc` or
+`aarch64-pc-windows-msvc`) for the LLVM module. Windows SEH and host linking
+are separate platform-layer concerns.
+
 ## Conformance
 
 The ABI conformance suite must test:
@@ -718,14 +737,20 @@ runs. Source-level compilation alone is not sufficient.
    locals and results. The async-drop ABI is internal (not a stable boundary).
 2. **Cross-version metadata.** Stable binary linking, ABI admission, a versioned
    `.smi` decoder/gate and consumer type checking for functions/structs/enums,
-   trait method signatures, supertraits/associated-type names and effect
-   operations are implemented. The interface-to-externals parser covers the
-   concrete type surface used by the checker (primitives, refs/pointers, arrays,
-   `Task`, generics and `dyn` names); associated-type projections such as
-   `Self::Item`, trait impl records and the full type syntax remain pending.
+   trait method signatures, supertraits, associated-type names/GAT parameters,
+   impl associated-type bindings, associated-type projections
+   (`Self::Item`, `Self::Item<T>`), `dyn Trait<Item = ...>` bindings and effect
+   operations are implemented. Interface format minor 1 carries impl associated
+   type bindings; older minor-0 artifacts remain readable. A broader parser for
+   arbitrary source type syntax is still intentionally narrower than the
+   frontend.
 3. **Trait object layout.** Freeze it or require explicit vtables.
 4. **Unwinding.** v1 uses abort at the stable boundary or catches into status.
 5. **LTO.** Cross-module LTO is not compatible with a frozen boundary; it is an
    internal, same-fingerprint optimization. `--thin-lto` implements the internal
    bitcode/summary path; it must not be used across a stable boundary.
-6. **Windows.** SEH and calling conventions need a separate target ABI chapter.
+6. **Windows.** The stable target conformance layer recognizes
+   `x86_64-pc-windows-msvc`/`aarch64-pc-windows-msvc`, validates 64-bit
+   little-endian target descriptors, distinguishes Windows x64/ARM64 platform
+   ABIs and emits the Windows LLVM target triple. Windows SEH unwinding and
+   actual Windows linking/execution remain host-toolchain work.
