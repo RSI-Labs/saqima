@@ -767,8 +767,9 @@ x86_64 PE with `lld-link` and verifies the PE machine/subsystem fields. For
 actual execution, `compile_to_executable` with
 `target = "x86_64-pc-windows-gnu"` uses a MinGW-compatible C compiler
 (`SAQ_WINDOWS_CC`, default `x86_64-w64-mingw32-gcc`) to link IR plus
-`runtime/windows_tasks.c`, and the test runs the PE under Wine
-(`SAQ_WINE`).
+`runtime/windows_tasks.c`, and the tests run the PE under Wine (`SAQ_WINE`).
+Windows conformance covers async executor tasks, process spawn/wait/kill,
+Winsock TCP loopback echo, and SEH/panic execution.
 
 ## Conformance
 

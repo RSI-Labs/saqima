@@ -202,6 +202,7 @@ fn compile_windows_executable(
     let linked = Command::new(&cc)
         .arg(&object)
         .arg(&runtime_object)
+        .arg("-lws2_32")
         .arg("-o")
         .arg(output)
         .output()
@@ -16880,6 +16881,165 @@ fn main() -> i32 {
             sections.iter().any(|section| section == ".xdata"),
             "{sections:?}"
         );
+    }
+
+    #[test]
+    fn windows_async_executor_runs_under_wine() {
+        let windows_cc = std::env::var("SAQ_WINDOWS_CC")
+            .unwrap_or_else(|_| "x86_64-w64-mingw32-gcc".to_string());
+        if Command::new(&windows_cc).arg("--version").output().is_err() {
+            eprintln!("skipping Windows async test: no Windows C cross-compiler");
+            return;
+        }
+        let source = r#"
+            module demo;
+            async fn work() -> i32 { await yield_now(); 42 }
+            async fn main() -> i32 {
+                let first = spawn(work());
+                let second = spawn(work());
+                await first + await second - 42
+            }
+        "#;
+        let program = typed(source);
+        let mut codegen = options();
+        codegen.target = "x86_64-pc-windows-gnu".to_string();
+        codegen.debug_info = false;
+        codegen.emit_debug_symbols = false;
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("async.exe");
+        compile_to_executable(&program, &codegen, &executable)
+            .expect("compile windows async executable");
+        let Some(wine) = find_wine() else {
+            eprintln!("Windows async executable built; set SAQ_WINE to run it");
+            return;
+        };
+        let output = Command::new(wine)
+            .env("WINEDEBUG", "-all")
+            .env("WINEPREFIX", dir.path().join("wineprefix"))
+            .env("WINEDLLOVERRIDES", "mscoree,mshtml=")
+            .arg(&executable)
+            .output()
+            .expect("run windows async executable under wine");
+        assert_eq!(output.status.code(), Some(42), "wine async exit status");
+    }
+
+    #[test]
+    fn windows_process_runtime_runs_under_wine() {
+        let windows_cc = std::env::var("SAQ_WINDOWS_CC")
+            .unwrap_or_else(|_| "x86_64-w64-mingw32-gcc".to_string());
+        if Command::new(&windows_cc).arg("--version").output().is_err() {
+            eprintln!("skipping Windows process test: no Windows C cross-compiler");
+            return;
+        }
+        let source = r#"
+            module demo;
+            async fn main() -> i32 !{Process} {
+                let child = process_spawn("cmd.exe", "/C exit 42");
+                var status = -1;
+                var done = false;
+                while !done {
+                    let ready = process_try_wait_into(child, &mut status);
+                    if ready != 0 { done = true; }
+                    await yield_now();
+                }
+                process_free(child);
+                status
+            }
+        "#;
+        let program = typed(source);
+        let mut codegen = options();
+        codegen.target = "x86_64-pc-windows-gnu".to_string();
+        codegen.debug_info = false;
+        codegen.emit_debug_symbols = false;
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("process.exe");
+        compile_to_executable(&program, &codegen, &executable)
+            .expect("compile windows process executable");
+        let Some(wine) = find_wine() else {
+            eprintln!("Windows process executable built; set SAQ_WINE to run it");
+            return;
+        };
+        let output = Command::new(wine)
+            .env("WINEDEBUG", "-all")
+            .env("WINEPREFIX", dir.path().join("wineprefix"))
+            .env("WINEDLLOVERRIDES", "mscoree,mshtml=")
+            .arg(&executable)
+            .output()
+            .expect("run windows process executable under wine");
+        assert_eq!(output.status.code(), Some(42), "wine process exit status");
+    }
+
+    #[test]
+    fn windows_tcp_runtime_runs_under_wine() {
+        let windows_cc = std::env::var("SAQ_WINDOWS_CC")
+            .unwrap_or_else(|_| "x86_64-w64-mingw32-gcc".to_string());
+        if Command::new(&windows_cc).arg("--version").output().is_err() {
+            eprintln!("skipping Windows TCP test: no Windows C cross-compiler");
+            return;
+        }
+        let source = r#"
+            module demo;
+            async fn echo_server(listener: u64) -> i32 {
+                var stream: u64 = 0;
+                while stream == 0 {
+                    stream = tcp_listener_try_accept(listener);
+                    await yield_now();
+                }
+                var ready = 0;
+                while ready == 0 {
+                    ready = tcp_stream_try_read_line(stream);
+                    await yield_now();
+                }
+                let line = tcp_stream_line(stream);
+                tcp_stream_write_line(stream, line);
+                tcp_stream_free(stream);
+                0
+            }
+            async fn main() -> i32 {
+                let listener = tcp_listener_new("127.0.0.1", 0);
+                let port = tcp_listener_port(listener);
+                let server = spawn(echo_server(listener));
+                let client = tcp_connect_start("127.0.0.1", port);
+                var status = 0;
+                while status == 0 {
+                    status = tcp_connect_status(client);
+                    await yield_now();
+                }
+                tcp_stream_write_line(client, "ping");
+                var ready = 0;
+                while ready == 0 {
+                    ready = tcp_stream_try_read_line(client);
+                    await yield_now();
+                }
+                let line = tcp_stream_line(client);
+                let ok = str_eq(line, "ping");
+                tcp_stream_free(client);
+                await server;
+                tcp_listener_free(listener);
+                if ok { 42 } else { 1 }
+            }
+        "#;
+        let program = typed(source);
+        let mut codegen = options();
+        codegen.target = "x86_64-pc-windows-gnu".to_string();
+        codegen.debug_info = false;
+        codegen.emit_debug_symbols = false;
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("tcp.exe");
+        compile_to_executable(&program, &codegen, &executable)
+            .expect("compile windows tcp executable");
+        let Some(wine) = find_wine() else {
+            eprintln!("Windows TCP executable built; set SAQ_WINE to run it");
+            return;
+        };
+        let output = Command::new(wine)
+            .env("WINEDEBUG", "-all")
+            .env("WINEPREFIX", dir.path().join("wineprefix"))
+            .env("WINEDLLOVERRIDES", "mscoree,mshtml=")
+            .arg(&executable)
+            .output()
+            .expect("run windows tcp executable under wine");
+        assert_eq!(output.status.code(), Some(42), "wine tcp exit status");
     }
 
     #[cfg(unix)]
