@@ -521,7 +521,7 @@ and FFI trade-offs; this is an open decision.
 - pattern exhaustiveness diagnostics;
 - const evaluation;
 - macros / metaprogramming;
-- C header import, callback/variadic FFI and a stable plugin ABI;
+- C header import, callback/variadic FFI and compiler-generated plugin packaging (the stable plugin ABI v1 descriptor/loader exists);
 - canonical IR serialization.
 
 These are P1/P2 items. The parser, AST and typed HIR were built to accommodate

@@ -5,6 +5,8 @@
 //! the blocking bridge (`block_on`) and the capability vocabulary used by the
 //! effect ABI.
 
+pub mod plugin;
+
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::sync::Arc;

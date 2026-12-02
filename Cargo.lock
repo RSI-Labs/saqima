@@ -1207,8 +1207,11 @@ dependencies = [
 name = "saqima-runtime"
 version = "0.1.0"
 dependencies = [
+ "saqima-abi",
  "saqima-common",
  "serde",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

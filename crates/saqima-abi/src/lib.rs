@@ -10,6 +10,13 @@ use saqima_common::{
 };
 use serde::{Deserialize, Serialize};
 
+pub mod plugin;
+
+pub use plugin::{
+    PluginAbiError, PluginDescriptor, PluginExport, SaqPluginDescriptorV1, SaqPluginExportV1,
+    SaqPluginHostV1, PLUGIN_ABI_VERSION, PLUGIN_DESCRIPTOR_MAGIC, PLUGIN_DESCRIPTOR_SYMBOL,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CallingConvention {

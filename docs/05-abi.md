@@ -540,8 +540,58 @@ declarations and callback signatures). Header import does not replace a full C
 frontend: include resolution, macro expansion and typedef resolution beyond the
 built-in names are not implemented.
 
-Not implemented yet: full C preprocessor/include/macro expansion, custom
-`--link` libraries and a stable plugin ABI.
+Not implemented yet: full C preprocessor/include/macro expansion and custom
+`--link` libraries.
+
+## Plugin ABI
+
+The stable plugin ABI is language-neutral and versioned independently from the
+module ABI (`PLUGIN_ABI_VERSION = 1`). A plugin is a shared library exporting
+one descriptor symbol:
+
+```text
+saq_plugin_descriptor
+```
+
+The descriptor is a `#[repr(C)]` `SaqPluginDescriptorV1`:
+
+```text
+magic                 0x53415149504C5547 ("SAQIPLUG")
+struct_size           size_of(SaqPluginDescriptorV1)
+abi_version           1
+name                  NUL-terminated UTF-8
+version               NUL-terminated UTF-8
+capabilities[]        required host capabilities
+exports[]             SaqPluginExportV1 { name, symbol, abi_version, reserved }
+init(host) -> int     required in v1; non-zero aborts loading
+shutdown()            called once on unload / failed init
+```
+
+`SaqPluginHostV1` carries the host ABI version, a host name and the granted
+capability strings. The runtime loader:
+
+1. `dlopen`s the library and resolves `saq_plugin_descriptor`;
+2. checks the magic, descriptor size and ABI version (`UnsupportedAbiVersion`,
+   `InvalidMagic`, `TruncatedDescriptor`);
+3. validates names, versions, capability syntax, duplicate capabilities and
+   exports, C identifier symbols and export ABI versions;
+4. verifies that every required capability is granted
+   (`MissingCapability`);
+5. resolves every named export symbol (`MissingSymbol`);
+6. calls `init(&host)`; a non-zero status calls `shutdown` and unloads
+   (`InitFailed`);
+7. calls `shutdown` exactly once on explicit shutdown or drop.
+
+Capabilities use the same normalized vocabulary as effects and package
+manifests. A plugin is never initialized before its capability requirements
+have been checked. Export entries are named C symbols: ABI v1 deliberately
+does not encode typed signatures in the descriptor, so callers use the C
+calling convention and the module/plugin documentation for argument types.
+
+The ABI is implemented in `saqima-abi::plugin`; `saqima-runtime::plugin`
+provides `PluginHost`, `load_plugin` and `LoadedPlugin`. Tests build real C
+shared libraries, load them, call exports, and cover wrong ABI versions,
+missing capabilities, missing exports and failing init hooks.
 
 ## Compatibility and versioning
 

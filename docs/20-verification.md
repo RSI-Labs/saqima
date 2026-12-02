@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 905
+total tests: 913
 ```
 
 Coverage includes:
@@ -83,6 +83,8 @@ Coverage includes:
 - explicit ownership/safety contracts for C-exported definitions, carried into
   typed IR, canonical IR, ABI descriptors, `.smi` signatures and generated C
   headers;
+- stable plugin ABI v1 with a versioned descriptor, capability requirements,
+  named C exports, init/shutdown hooks and runtime load/validation;
 - LSP hover types and signature help from checked typed HIR;
 - stable LSP semantic tokens for the full document;
 - bounded GAT trait objects with `Output<i32> = i32` bindings and supertrait
@@ -9539,3 +9541,78 @@ tracking across the C boundary; C code must still honour the stated
 transfers/borrows. String transfer maps to `char *` in the header but the
 generated header does not add a destructor. Declarations keep contracts
 optional so existing generated header imports remain source-compatible.
+
+## 4df. Stable plugin ABI v1
+
+Plugins are shared libraries exporting one versioned C descriptor:
+
+```text
+saq_plugin_descriptor -> SaqPluginDescriptorV1
+  magic = 0x53415149504C5547 ("SAQIPLUG")
+  struct_size, abi_version = 1
+  name, version
+  capabilities[]                required host capabilities
+  exports[] { name, symbol, abi_version, reserved }
+  init(host) -> int
+  shutdown()
+```
+
+`SaqPluginHostV1` carries the host ABI version, host name and granted
+capabilities. The ABI implementation lives in `saqima-abi::plugin`; the loader
+is `saqima-runtime::plugin`.
+
+Loading steps:
+
+1. `dlopen` the library and resolve `saq_plugin_descriptor`;
+2. validate magic, `struct_size`, ABI version, UTF-8 labels, capabilities,
+   export names/symbols and duplicate entries;
+3. reject the plugin if a required capability was not granted;
+4. resolve every named export with `dlsym`;
+5. call `init(&host)`; non-zero status calls `shutdown` and unloads;
+6. call `shutdown` exactly once on explicit shutdown or drop.
+
+`LoadedPlugin` exposes the validated descriptor, named export pointers and
+`shutdown`/`drop` semantics.
+
+### Evidence
+
+Runtime tests compile real C shared libraries and exercise them:
+
+```text
+$ cargo test -p saqima-runtime --lib plugin
+running 7 tests
+.......
+test result: ok. 7 passed; 0 failed
+```
+
+ABI validation tests:
+
+```text
+$ cargo test -p saqima-abi --lib plugin
+running 4 tests
+....
+test result: ok. 4 passed; 0 failed
+```
+
+Covered cases:
+
+- valid plugin with capability `network`; `init` runs, exports `add`/`state`
+  are callable (`add(40, 2) == 42`), `shutdown` transitions plugin state;
+- missing host capability -> `MissingCapability`;
+- descriptor ABI version 2 -> `UnsupportedAbiVersion`;
+- descriptor references an unresolved export -> `MissingSymbol`;
+- `init` returns 7 -> `InitFailed`;
+- library without `saq_plugin_descriptor` -> `MissingSymbol`.
+
+Isolated verification:
+
+```text
+$ ./scripts/check.sh
+check_exit=0
+total_tests=913
+```
+
+Limitations: ABI v1 exports are named C symbols without encoded type
+signatures; callers use the C calling convention and documentation. The ABI is
+language-neutral and tested with C producers; a compiler-emitted `#[plugin]`
+packaging shortcut is not part of v1 and remains future tooling.
