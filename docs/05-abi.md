@@ -744,8 +744,12 @@ Stable admission adds a `target-platform-abi` rule. Windows descriptors must
 use 64-bit little-endian targets, a `*-windows-*` triple and a supported
 architecture; artifact and host must resolve to the same platform ABI.
 Codegen emits the requested target triple (`x86_64-pc-windows-msvc` or
-`aarch64-pc-windows-msvc`) for the LLVM module. Windows SEH and host linking
-are separate platform-layer concerns.
+`aarch64-pc-windows-msvc`) for the LLVM module and marks generated functions
+`uwtable`. LLVM then emits `.pdata`/`.xdata` SEH unwind records for panic and
+`catch` frames. The conformance test cross-links a COFF object into an
+x86_64 PE with `lld-link` and verifies the PE machine/subsystem fields. The
+PE run step is gated on a Windows host; this repository's CI host has no
+Windows/Wine runtime.
 
 ## Conformance
 
@@ -792,5 +796,8 @@ runs. Source-level compilation alone is not sufficient.
 6. **Windows.** The stable target conformance layer recognizes
    `x86_64-pc-windows-msvc`/`aarch64-pc-windows-msvc`, validates 64-bit
    little-endian target descriptors, distinguishes Windows x64/ARM64 platform
-   ABIs and emits the Windows LLVM target triple. Windows SEH unwinding and
-   actual Windows linking/execution remain host-toolchain work.
+   ABIs and emits the Windows LLVM target triple. Windows-targeted functions
+   are marked `uwtable`, producing `.pdata`/`.xdata` SEH unwind records; panic
+   frames use the CRT `setjmp`/`longjmp` path. A cross-linked x86_64 PE passes
+   machine/subsystem checks. Full Windows runtime/CRT porting and execution
+   still require a Windows host or Wine runner.

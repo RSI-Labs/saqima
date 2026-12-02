@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 920
+total tests: 922
 ```
 
 Coverage includes:
@@ -89,6 +89,8 @@ Coverage includes:
   bindings) and Windows x64/ARM64 target platform conformance;
 - compiler-generated `#[plugin]` descriptors, capability metadata and shared
   libraries loadable through the stable runtime loader;
+- Windows-targeted `uwtable` emission with `.pdata`/`.xdata` SEH records and
+  x86_64 PE cross-link validation;
 - LSP hover types and signature help from checked typed HIR;
 - stable LSP semantic tokens for the full document;
 - bounded GAT trait objects with `Output<i32> = i32` bindings and supertrait
@@ -9805,3 +9807,47 @@ does not add a dedicated `saq plugin build` CLI verb; users can use the codegen
 API or link the emitted IR themselves. Windows plugin execution still depends
 on the Windows SEH/linking work, and plugin export signatures remain untyped C
 symbols.
+
+## 4di. Windows SEH unwind tables and PE cross-link conformance
+
+Windows-targeted codegen now post-processes the emitted module:
+
+- every `define` gets a `uwtable` attribute group;
+- LLVM emits `.pdata`/`.xdata` SEH records for functions that can unwind;
+- panic/catch frames keep using the CRT `setjmp`/`longjmp` path;
+- the target triple remains `x86_64-pc-windows-msvc` or
+  `aarch64-pc-windows-msvc`.
+
+Tests:
+
+```text
+test typed::tests::windows_objects_emit_seh_unwind_tables_and_link_pe ... ok
+test typed::tests::windows_panic_frames_emit_seh_unwind_tables ... ok
+```
+
+The first test:
+
+1. emits Windows IR and asserts `attributes #0 = { uwtable }` and
+   `define i32 @main() #0 {`;
+2. compiles it to COFF with `clang --target=x86_64-pc-windows-msvc -c`;
+3. parses the COFF section table and requires `.pdata` and `.xdata`;
+4. links a stub runtime object with `lld-link /entry:main
+   /subsystem:console /nodefaultlib`;
+5. parses the PE header and asserts machine `0x8664` and console subsystem `3`.
+
+The second test compiles a `catch`/`panic` function, asserts the IR calls
+`setjmp` and marks functions `uwtable`, and requires `.pdata`/`.xdata` in the
+resulting COFF object.
+
+```text
+$ ./scripts/check.sh
+check_exit=0
+total_tests=922
+```
+
+A Windows-host run assertion is compiled behind `#[cfg(windows)]` and compares
+the PE exit code with 42. This host is macOS without Wine or a Windows runner,
+so the run half remains unverified here; the cross-link and SEH object/PE
+conformance is verified. Full Windows `tasks.c`/runtime porting is still
+required before a normal Saqima executable can link and run against the MSVC
+CRT.

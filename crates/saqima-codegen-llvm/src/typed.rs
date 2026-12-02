@@ -383,6 +383,33 @@ pub fn compile_ir_text_to_object(
     Ok(())
 }
 
+fn target_is_windows(options: &CodegenOptions) -> bool {
+    if options.target == "host" || options.target.is_empty() {
+        cfg!(target_os = "windows")
+    } else {
+        options.target.contains("windows")
+    }
+}
+
+/// Mark generated functions as unwindable so LLVM emits Windows `.pdata` and
+/// `.xdata` SEH records. The runtime panic implementation uses setjmp/longjmp;
+/// the unwind tables keep the Windows stack walker and debuggers consistent.
+fn add_windows_unwind_tables(ir: &str) -> String {
+    let mut output = String::with_capacity(ir.len() + 64);
+    for line in ir.lines() {
+        if line.starts_with("define ") && line.trim_end().ends_with('{') {
+            let line = line.trim_end();
+            output.push_str(line.trim_end_matches('{').trim_end());
+            output.push_str(" #0 {\n");
+        } else {
+            output.push_str(line);
+            output.push('\n');
+        }
+    }
+    output.push_str("\nattributes #0 = { uwtable }\n");
+    output
+}
+
 fn clang_binary() -> String {
     std::env::var("SAQ_CLANG").unwrap_or_else(|_| "clang".to_string())
 }
@@ -849,7 +876,12 @@ impl<'a> Emitter<'a> {
         self.emit_globals();
         self.emit_debug_tail();
 
-        Ok(self.out.clone())
+        let ir = self.out.clone();
+        if target_is_windows(self.options) {
+            Ok(add_windows_unwind_tables(&ir))
+        } else {
+            Ok(ir)
+        }
     }
 
     fn emit_ffi_exports(&mut self, functions: &[IrFunction]) -> Result<(), CodegenError> {
@@ -13606,6 +13638,47 @@ mod tests {
         assert!(matches!(error, CodegenError::Unsupported(_)), "{error:?}");
     }
 
+    fn coff_sections(path: &std::path::Path) -> Vec<String> {
+        let bytes = std::fs::read(path).expect("read COFF object");
+        assert_eq!(&bytes[0..2], b"\x64\x86", "unexpected COFF machine");
+        let count = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
+        let optional = u16::from_le_bytes([bytes[16], bytes[17]]) as usize;
+        let mut offset = 20 + optional;
+        let mut sections = Vec::new();
+        for _ in 0..count {
+            let name = String::from_utf8_lossy(&bytes[offset..offset + 8])
+                .trim_end_matches('\0')
+                .to_string();
+            sections.push(name);
+            offset += 40;
+        }
+        sections
+    }
+
+    fn find_lld_link() -> Option<String> {
+        let candidates = [
+            std::env::var("SAQ_LLD_LINK").ok(),
+            Some("lld-link".to_string()),
+            Some("/opt/homebrew/opt/lld@20/bin/lld-link".to_string()),
+            Some("/opt/homebrew/opt/lld/bin/lld-link".to_string()),
+            Some("/usr/local/opt/lld/bin/lld-link".to_string()),
+        ];
+        candidates
+            .into_iter()
+            .flatten()
+            .find(|candidate| Command::new(candidate).arg("/?").output().is_ok())
+    }
+
+    fn pe_header(path: &std::path::Path) -> (u16, u16) {
+        let bytes = std::fs::read(path).expect("read PE");
+        assert_eq!(&bytes[0..2], b"MZ");
+        let pe = u32::from_le_bytes([bytes[0x3c], bytes[0x3d], bytes[0x3e], bytes[0x3f]]) as usize;
+        assert_eq!(&bytes[pe..pe + 4], b"PE\0\0");
+        let machine = u16::from_le_bytes([bytes[pe + 4], bytes[pe + 5]]);
+        let subsystem = u16::from_le_bytes([bytes[pe + 92], bytes[pe + 93]]);
+        (machine, subsystem)
+    }
+
     fn options() -> CodegenOptions {
         CodegenOptions {
             opt_level: OptLevel::O0,
@@ -16514,6 +16587,159 @@ fn main() -> i32 {
             );
             assert!(ir.contains("define i32 @add(i32 %arg0, i32 %arg1)"));
         }
+    }
+
+    #[test]
+    fn windows_objects_emit_seh_unwind_tables_and_link_pe() {
+        let source = r#"
+            module demo;
+            fn main() -> i32 { 42 }
+        "#;
+        let program = typed(source);
+        let mut codegen = options();
+        codegen.target = "x86_64-pc-windows-msvc".to_string();
+        codegen.effect_runtime = false;
+        codegen.task_runtime = false;
+        codegen.debug_info = false;
+        codegen.emit_debug_symbols = false;
+        let ir = crate::emit_llvm_ir(&program, &codegen).expect("emit windows ir");
+        assert!(ir.contains("attributes #0 = { uwtable }"));
+        assert!(ir.contains("define i32 @main() #0 {"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let ll = dir.path().join("windows.ll");
+        std::fs::write(&ll, &ir).unwrap();
+        let object = dir.path().join("windows.obj");
+        let compiled = Command::new(clang_binary())
+            .arg("--target=x86_64-pc-windows-msvc")
+            .arg("-c")
+            .arg(&ll)
+            .arg("-o")
+            .arg(&object)
+            .output()
+            .expect("run clang");
+        assert!(
+            compiled.status.success(),
+            "clang failed: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let sections = coff_sections(&object);
+        assert!(
+            sections.iter().any(|section| section == ".pdata"),
+            "{sections:?}"
+        );
+        assert!(
+            sections.iter().any(|section| section == ".xdata"),
+            "{sections:?}"
+        );
+
+        let Some(lld_link) = find_lld_link() else {
+            eprintln!("skipping PE link: lld-link is not installed");
+            return;
+        };
+        let stub = dir.path().join("stub.c");
+        std::fs::write(
+            &stub,
+            r#"
+            void saq_allocator_configure(int mode, long long fail) {
+                (void)mode; (void)fail;
+            }
+            int saq_executor_shutdown(void) { return 0; }
+            int saq_panicked(void) { return 0; }
+            int saq_panic_guard(int (*entry)(void)) { return entry(); }
+            "#,
+        )
+        .unwrap();
+        let stub_object = dir.path().join("stub.obj");
+        let compiled = Command::new(clang_binary())
+            .arg("--target=x86_64-pc-windows-msvc")
+            .arg("-c")
+            .arg(&stub)
+            .arg("-o")
+            .arg(&stub_object)
+            .output()
+            .expect("compile windows stub");
+        assert!(
+            compiled.status.success(),
+            "stub clang failed: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let executable = dir.path().join("windows.exe");
+        let linked = Command::new(lld_link)
+            .arg("/entry:main")
+            .arg("/subsystem:console")
+            .arg("/nodefaultlib")
+            .arg(format!("/out:{}", executable.display()))
+            .arg(&object)
+            .arg(&stub_object)
+            .output()
+            .expect("run lld-link");
+        assert!(
+            linked.status.success(),
+            "lld-link failed: {}",
+            String::from_utf8_lossy(&linked.stderr)
+        );
+        let (machine, subsystem) = pe_header(&executable);
+        assert_eq!(machine, 0x8664);
+        assert_eq!(subsystem, 3);
+
+        #[cfg(windows)]
+        {
+            let status = Command::new(&executable).status().expect("run windows PE");
+            assert_eq!(status.code(), Some(42));
+        }
+        #[cfg(not(windows))]
+        {
+            eprintln!("Windows PE linked; run conformance requires a Windows host");
+        }
+    }
+
+    #[test]
+    fn windows_panic_frames_emit_seh_unwind_tables() {
+        let source = r#"
+            module demo;
+            fn main() -> i32 {
+                let value = catch { panic("windows-boom"); 1 } with message { 42 };
+                value
+            }
+        "#;
+        let program = typed(source);
+        let mut codegen = options();
+        codegen.target = "x86_64-pc-windows-msvc".to_string();
+        codegen.effect_runtime = false;
+        codegen.task_runtime = false;
+        codegen.debug_info = false;
+        codegen.emit_debug_symbols = false;
+        let ir = crate::emit_llvm_ir(&program, &codegen).expect("emit windows panic ir");
+        assert!(ir.contains("call i32 @setjmp"));
+        assert!(ir.contains("attributes #0 = { uwtable }"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let ll = dir.path().join("panic.ll");
+        std::fs::write(&ll, &ir).unwrap();
+        let object = dir.path().join("panic.obj");
+        let compiled = Command::new(clang_binary())
+            .arg("--target=x86_64-pc-windows-msvc")
+            .arg("-c")
+            .arg(&ll)
+            .arg("-o")
+            .arg(&object)
+            .output()
+            .expect("run clang");
+        assert!(
+            compiled.status.success(),
+            "clang failed: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let sections = coff_sections(&object);
+        assert!(
+            sections.iter().any(|section| section == ".pdata"),
+            "{sections:?}"
+        );
+        assert!(
+            sections.iter().any(|section| section == ".xdata"),
+            "{sections:?}"
+        );
     }
 
     #[cfg(unix)]
