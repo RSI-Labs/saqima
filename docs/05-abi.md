@@ -763,14 +763,9 @@ Codegen emits the requested target triple (`x86_64-pc-windows-msvc` or
 `aarch64-pc-windows-msvc`) for the LLVM module and marks generated functions
 `uwtable`. LLVM then emits `.pdata`/`.xdata` SEH unwind records for panic and
 `catch` frames. The conformance test cross-links a COFF object into an
-x86_64 PE with `lld-link` and verifies the PE machine/subsystem fields. For
-actual execution, `compile_to_executable` with
-`target = "x86_64-pc-windows-gnu"` uses a MinGW-compatible C compiler
-(`SAQ_WINDOWS_CC`, default `x86_64-w64-mingw32-gcc`) to link IR plus
-`runtime/windows_tasks.c`, and the tests run the PE under Wine (`SAQ_WINE`).
-Windows conformance covers async executor tasks, process spawn/wait/kill with
-stdio streaming, Winsock TCP loopback echo, UDP loopback, and SEH/panic
-execution.
+x86_64 PE with `lld-link` and verifies the PE machine/subsystem fields. The
+Windows executable/runtime port was removed from this tree; target metadata,
+SEH unwind tables and PE cross-link conformance remain.
 
 ## Conformance
 

@@ -394,7 +394,8 @@ impl Project {
     pub fn load(root: impl AsRef<Path>) -> Result<Self, ProjectError> {
         let root = root.as_ref().to_path_buf();
         let mut paths = Vec::new();
-        collect_sqi_files(&root, &mut paths)?;
+        let mut seen = BTreeSet::new();
+        collect_sqi_files(&root, &mut paths, &mut seen)?;
         paths.sort();
 
         let mut modules = BTreeMap::new();
@@ -1391,7 +1392,15 @@ fn sanitize(value: &str) -> String {
         .collect()
 }
 
-fn collect_sqi_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), ProjectError> {
+fn collect_sqi_files(
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+    seen: &mut BTreeSet<PathBuf>,
+) -> Result<(), ProjectError> {
+    let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    if !seen.insert(canonical) {
+        return Ok(());
+    }
     let entries = std::fs::read_dir(dir).map_err(|source| ProjectError::Io {
         path: dir.to_path_buf(),
         source,
@@ -1413,9 +1422,12 @@ fn collect_sqi_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), ProjectEr
             ) {
                 continue;
             }
-            collect_sqi_files(&path, out)?;
+            collect_sqi_files(&path, out, seen)?;
         } else if path.extension().and_then(|extension| extension.to_str()) == Some("sqi") {
-            out.push(path);
+            let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+            if seen.insert(canonical) {
+                out.push(path);
+            }
         }
     }
     Ok(())
@@ -1470,6 +1482,28 @@ mod tests {
     use saqima_codegen_llvm::{CodegenOptions, OptLevel};
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_sources_are_deduplicated() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.sqi"),
+            "module lib; pub fn value() -> i32 { 7 }",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("examples")).unwrap();
+        symlink(
+            dir.path().join("lib.sqi"),
+            dir.path().join("examples/lib.sqi"),
+        )
+        .unwrap();
+        let project = Project::load(dir.path()).unwrap();
+        assert_eq!(project.modules.len(), 1);
+        assert!(project.modules.contains_key("lib"));
+    }
 
     fn write_project(root: &Path) {
         let lib = root.join("src/lib");

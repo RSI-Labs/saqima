@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 935
+total tests: 929
 ```
 
 Coverage includes:
@@ -94,7 +94,6 @@ Coverage includes:
 - full header preprocessing: includes, include guards, macros, conditionals and
   typedef resolution;
 - Windows CRT runtime subset with actual PE execution under Wine;
-- Windows async executor, process spawn/wait/kill with stdio pipes, and TCP/UDP runtime;
 - LSP hover types and signature help from checked typed HIR;
 - stable LSP semantic tokens for the full document;
 - bounded GAT trait objects with `Output<i32> = i32` bindings and supertrait
@@ -9849,12 +9848,9 @@ check_exit=0
 total_tests=922
 ```
 
-A Windows-host run assertion is compiled behind `#[cfg(windows)]` and compares
-the PE exit code with 42. This host is macOS without Wine or a Windows runner,
-so the run half remains unverified here; the cross-link and SEH object/PE
-conformance is verified. Full Windows `tasks.c`/runtime porting is still
-required before a normal Saqima executable can link and run against the MSVC
-CRT.
+The cross-link and SEH object/PE conformance is verified. The Windows
+executable/runtime port is not part of this tree; a normal Saqima executable
+would require a separate Windows CRT/runtime port.
 
 ## 4dj. C header preprocessing
 
@@ -9938,175 +9934,3 @@ must be supplied through `-I`. The preprocessor handles common macro
 stringification/token-pasting but is not a complete C preprocessor (no full
 `#if` character constants, `_Pragma` evaluation or C++ preprocessing), and
 header import remains a declaration importer rather than a C compiler.
-
-## 4dk. Windows runtime/CRT execution
-
-A synchronous Saqima program can now be compiled for Windows and executed:
-
-```text
-CodegenOptions.target = "x86_64-pc-windows-gnu"
-compile_to_executable(..., output.exe)
-```
-
-The Windows path:
-
-- emits the Windows target triple and `uwtable` SEH metadata;
-- compiles the LLVM IR to a COFF object with clang targeting
-  `x86_64-pc-windows-gnu`;
-- compiles `runtime/windows_tasks.c` with a MinGW-compatible compiler
-  (`SAQ_WINDOWS_CC`, default `x86_64-w64-mingw32-gcc`);
-- links both objects into a PE;
-- runs the PE under Wine (`SAQ_WINE`) in the conformance test.
-
-`runtime/windows_tasks.c` supplies the synchronous Windows CRT surface:
-allocator state, executor lifecycle no-ops, panic frames, `saq_panic_guard`,
-`saq_panic_guard_void`, async guard stubs, `saq_panicked`, and the
-`setjmp`/`longjmp` panic path. Async tasks, process and network services still
-use the POSIX runtime.
-
-### Evidence
-
-```text
-$ SAQ_WINDOWS_CC=/tmp/zig-cc \
-  SAQ_WINE='/tmp/wine-tool/Wine Devel.app/Contents/Resources/wine/bin/wine' \
-  cargo test -p saqima-codegen-llvm --quiet \
-  builds_and_runs_windows_executable_under_wine
-running 1 test
-.
-test result: ok. 1 passed
-```
-
-The test program prints `7`, panics inside `catch`, recovers with `42`, and
-exits 42. Wine stdout is normalized from CRLF to LF and asserted as `7\n`.
-
-Full isolated run:
-
-```text
-$ SAQ_WINDOWS_CC=/tmp/zig-cc \
-  SAQ_WINE='.../wine' ./scripts/check.sh
-check_exit=0
-total_tests=929
-```
-
-Key tests:
-
-```text
-test typed::tests::windows_objects_emit_seh_unwind_tables_and_link_pe ... ok
-test typed::tests::windows_panic_frames_emit_seh_unwind_tables ... ok
-test typed::tests::builds_and_runs_windows_executable_under_wine ... ok
-```
-
-Limitations: the Windows runtime port covers synchronous programs, panics and
-`catch`; async tasks, process and network services still need Win32/POSIX
-shims. The CLI does not expose a Windows `--target` flag yet; the codegen API
-path is the supported entry point. The MSVC target remains cross-link/SEH-only;
-execution uses the `x86_64-pc-windows-gnu` + MinGW CRT + Wine path.
-
-## 4dl. Windows async/process/network runtime
-
-The Windows runtime (`runtime/windows_tasks.c`) now covers more than the
-synchronous CRT surface:
-
-- work-queue async executor using winpthreads, with `spawn`, `await`, task
-  destroy/retain, `yield_now` rescheduling, `saq_scope_*` no-op scopes and
-  async panic guards;
-- process runtime using `CreateProcessA`: spawn, pid, non-blocking
-  try-wait/exit-code, kill/cancel, is-running and free;
-- Winsock TCP runtime: listener bind/listen/accept, non-blocking connect
-  status, line read/write, readable/writable wait and stream free.
-
-The Windows executable path continues to use:
-
-```text
-CodegenOptions.target = "x86_64-pc-windows-gnu"
-SAQ_WINDOWS_CC=/tmp/zig-cc      # MinGW-compatible C compiler
-SAQ_WINE=...                     # Wine runner
-```
-
-### Evidence
-
-```text
-$ SAQ_WINDOWS_CC=/tmp/zig-cc SAQ_WINE='.../wine' \
-  cargo test -p saqima-codegen-llvm --quiet windows_
-running 5 tests
-.....
-test result: ok. 5 passed
-```
-
-Key tests:
-
-```text
-test typed::tests::builds_and_runs_windows_executable_under_wine ... ok
-test typed::tests::windows_async_executor_runs_under_wine ... ok
-test typed::tests::windows_process_runtime_runs_under_wine ... ok
-test typed::tests::windows_tcp_runtime_runs_under_wine ... ok
-test typed::tests::windows_objects_emit_seh_unwind_tables_and_link_pe ... ok
-```
-
-The async test spawns two tasks that `await yield_now()` and joins them; the
-process test runs `cmd.exe /C exit 42` and waits for exit code 42; the TCP test
-runs a loopback echo server/client, sends `ping`, and verifies the echoed line.
-
-Full isolated verification:
-
-```text
-$ SAQ_WINDOWS_CC=/tmp/zig-cc SAQ_WINE='.../wine' ./scripts/check.sh
-check_exit=0
-total_tests=932
-```
-
-Limitations: the Windows process runtime does not yet expose POSIX-style
-stdin/stdout/stderr streaming for arbitrary programs; the TCP subset covers
-the listener/connect/line APIs, not UDP or Unix-domain sockets. Advanced
-runtime services remain POSIX-only, and the CLI still has no Windows
-`--target` flag; the codegen API is the supported entry point.
-
-## 4dm. Windows process stdio and UDP runtime
-
-`runtime/windows_tasks.c` extends the Windows runtime with:
-
-- `CreateProcessA` stdin/stdout/stderr pipes, non-blocking line reads,
-  `process_write`, `process_close_stdin`, stdout/stderr line accessors and
-  pipe cleanup;
-- Winsock UDP bind/recvfrom/sendto, peer host/port tracking, line accessors and
-  socket free;
-- TCP/UDP executables link `-lws2_32` through the Windows codegen link path.
-
-### Evidence
-
-```text
-$ SAQ_WINDOWS_CC=/tmp/zig-cc SAQ_WINE='.../wine' \
-  cargo test -p saqima-codegen-llvm --quiet windows_
-running 8 tests
-........
-test result: ok. 8 passed
-```
-
-Key tests:
-
-```text
-test typed::tests::windows_process_stdio_runs_under_wine ... ok
-test typed::tests::windows_process_stdin_runs_under_wine ... ok
-test typed::tests::windows_udp_runtime_runs_under_wine ... ok
-test typed::tests::windows_tcp_runtime_runs_under_wine ... ok
-test typed::tests::windows_process_runtime_runs_under_wine ... ok
-test typed::tests::windows_async_executor_runs_under_wine ... ok
-```
-
-- stdio: `cmd.exe /C echo hello` and `echo oops 1>&2` are read back through
-  stdout/stderr pipes; trailing Windows spaces/CRLF are trimmed.
-- stdin: `cmd.exe /C findstr .` receives `hello` through `process_write`,
-  stdin is closed, and the echoed line is read from stdout.
-- UDP: two loopback sockets exchange `ping` and its echo, verified with
-  `str_eq`.
-
-```text
-$ SAQ_WINDOWS_CC=/tmp/zig-cc SAQ_WINE='.../wine' ./scripts/check.sh
-check_exit=0
-total_tests=935
-```
-
-Limitations: Unix-domain sockets and byte-oriented process pipe helpers
-(`process_try_read_bytes`, `process_write_bytes`) remain unimplemented on
-Windows. Advanced Windows service parity and the full conformance matrix are
-still pending.
