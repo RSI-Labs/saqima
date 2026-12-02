@@ -515,33 +515,49 @@ metadata is emitted for annotated functions.
 ## C header import
 
 `saq header-import <header.h> [--output <bindings.sqi>] [--module <name>]
-[--strict]` parses an ABI-safe subset of a C header and emits a Saqima module
-of `pub unsafe extern "C"` declarations. The generated module can be imported
-like any other Saqima module; calls still require `unsafe`.
+[--strict] [-I <dir>] [-D <name>[=<value>]]` preprocesses an ABI-safe C header
+and emits a Saqima module of `pub unsafe extern "C"` declarations. The
+generated module can be imported like any other Saqima module; calls still
+require `unsafe`.
+
+The preprocessor implements:
+
+- quoted includes relative to the including file and `-I` search directories,
+  angle includes through `-I` and built-in `stddef.h`/`stdint.h`/`stdbool.h`
+  support, include guards, `#pragma once` and canonical-path cycle detection;
+- object-like and function-like macros, `#undef`, `-D` predefined macros,
+  basic `#` stringification and `##` token pasting, recursive expansion with a
+  depth limit;
+- nested `#if`/`#ifdef`/`#ifndef`/`#elif`/`#else`/`#endif` with integer and
+  boolean expression evaluation and `defined(...)`;
+- `#error`, `#warning` and `#pragma once` handling;
+- `typedef` resolution for scalar aliases, pointer aliases, chained aliases,
+  function-pointer typedefs, aggregate typedefs used through pointers, and
+  array typedefs in parameter position.
 
 The importer:
 
-- strips C comments and preprocessor directive lines;
 - recognizes function prototypes with C scalar types, pointers, C strings,
-  inline callback/function-pointer parameters and an optional `...` variadic
-  tail;
+  inline callback/function-pointer parameters, typedef aliases and an optional
+  `...` variadic tail;
 - maps LP64 C types (`int`, `unsigned`, `long`, `size_t`, fixed-width integer
   typedefs, `float`, `double`) to Saqima integers/floats, and `const char *`
   to `String`;
 - emits `arg0`, `arg1`, ... parameter names and marks every declaration
   `unsafe`;
-- skips typedefs, structs/enums/unions by value, static/inline definitions and
+- skips structs/enums/unions by value, static/inline definitions and
   unsupported types. With `--strict`, any skipped function-like declaration is
   an error instead.
 
 The generated bindings are ordinary source, so the project resolver and
 `.smi` pipeline treat them as a normal module (including public variadic
-declarations and callback signatures). Header import does not replace a full C
-frontend: include resolution, macro expansion and typedef resolution beyond the
-built-in names are not implemented.
+declarations and callback signatures). This is a header preprocessor, not a C
+compiler: the built-in system header set is intentionally small (headers such
+as `stdio.h` must be supplied through `-I`), C++ templates and full C grammar
+are out of scope, and complex macro operators beyond basic stringification and
+token pasting are not supported.
 
-Not implemented yet: full C preprocessor/include/macro expansion and custom
-`--link` libraries.
+Not implemented yet: custom `--link` libraries.
 
 ## Plugin ABI
 

@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 922
+total tests: 928
 ```
 
 Coverage includes:
@@ -91,6 +91,8 @@ Coverage includes:
   libraries loadable through the stable runtime loader;
 - Windows-targeted `uwtable` emission with `.pdata`/`.xdata` SEH records and
   x86_64 PE cross-link validation;
+- full header preprocessing: includes, include guards, macros, conditionals and
+  typedef resolution;
 - LSP hover types and signature help from checked typed HIR;
 - stable LSP semantic tokens for the full document;
 - bounded GAT trait objects with `Output<i32> = i32` bindings and supertrait
@@ -9851,3 +9853,86 @@ so the run half remains unverified here; the cross-link and SEH object/PE
 conformance is verified. Full Windows `tasks.c`/runtime porting is still
 required before a normal Saqima executable can link and run against the MSVC
 CRT.
+
+## 4dj. C header preprocessing
+
+`saq header-import` now preprocesses headers before extracting ABI-safe
+declarations. The preprocessor lives in `saqima_driver::c_preprocessor`.
+
+Implemented:
+
+- quoted includes relative to the including file and `-I` include directories;
+- angle includes through `-I` plus small built-in `stddef.h`/`stdint.h`/
+  `stdbool.h` definitions;
+- include guards, `#pragma once`, canonical-path cycle detection and a depth
+  limit;
+- object-like and function-like macros, `#undef`, `-D NAME[=VALUE]`,
+  recursive expansion with a depth limit, basic `#` stringification and `##`
+  token pasting;
+- nested `#if`/`#ifdef`/`#ifndef`/`#elif`/`#else`/`#endif` with integer/
+  boolean expressions and `defined(...)`;
+- `#error`/`#warning` and unsupported-directive errors;
+- typedef resolution for scalar, pointer, chained, function-pointer and
+  aggregate-pointer aliases; array typedefs decay to pointers in parameter
+  position.
+
+CLI:
+
+```text
+saq header-import /tmp/preproc/api.h \
+    -I /tmp/preproc/inc -D SAQ_EXTRA=1 \
+    --module demo_ffi --strict
+```
+
+Generated bindings from the fixture:
+
+```sqi
+#[ffi(C)]
+pub unsafe extern "C" fn extra(arg0: i32) -> i32;
+
+#[ffi(C)]
+pub unsafe extern "C" fn apply(
+    arg0: fn(i32, i32) -> i32,
+    arg1: String,
+    arg2: u32,
+) -> i32;
+```
+
+### Evidence
+
+```text
+$ cargo test -p saqima-driver --lib --quiet c_header_import
+running 8 tests
+........
+test result: ok. 8 passed; 0 failed
+
+$ cargo test -p saqima-cli --test c_header_import --quiet
+running 3 tests
+...
+test result: ok. 3 passed; 0 failed
+```
+
+Covered tests:
+
+- includes + `#pragma once` + include guard + object/function macros +
+  `#if/#elif` + typedef aliases;
+- typedef chains (`unsigned long -> word -> word2`), `const char *` aliases,
+  aggregate-pointer aliases and function-pointer aliases;
+- missing include and `#error` rejection;
+- nested conditionals and `#undef`;
+- repeated include guarded by an include guard;
+- CLI `-I` and `-D` preprocessing with `--strict`.
+
+Isolated verification:
+
+```text
+$ ./scripts/check.sh
+check_exit=0
+total_tests=928
+```
+
+Limitations: the built-in system header set is small; headers like `stdio.h`
+must be supplied through `-I`. The preprocessor handles common macro
+stringification/token-pasting but is not a complete C preprocessor (no full
+`#if` character constants, `_Pragma` evaluation or C++ preprocessing), and
+header import remains a declaration importer rather than a C compiler.

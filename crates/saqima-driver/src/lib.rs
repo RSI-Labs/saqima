@@ -11,6 +11,7 @@
 //! project-level loading, module ordering and cross-module checking.
 
 pub mod c_header_import;
+pub mod c_preprocessor;
 pub mod project;
 pub mod thin_lto;
 

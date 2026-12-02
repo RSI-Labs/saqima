@@ -27,7 +27,9 @@ use saqima_common::{
 use saqima_db::{now_unix, ArtifactVariantRecord, ClientKind};
 use saqima_dbg::{DebugBuildOptions, DebugSession};
 use saqima_doc::generate as generate_docs;
-use saqima_driver::c_header_import::{import_c_header, sanitize_module_name};
+use saqima_driver::c_header_import::{
+    import_c_header_with_options, sanitize_module_name, HeaderImportOptions,
+};
 use saqima_driver::{debug_map_from_program, Compiler, CompilerFingerprint, Project, ThinLtoIndex};
 use saqima_format::format_source;
 use saqima_lint::{line_column, lint_source_with, LintOptions};
@@ -349,6 +351,12 @@ enum Command {
         /// Fail when a declaration is not ABI-safe instead of skipping it.
         #[arg(long)]
         strict: bool,
+        /// Add a C include search directory.
+        #[arg(short = 'I', long = "include", value_name = "DIR")]
+        include: Vec<PathBuf>,
+        /// Predefine a macro as `NAME` or `NAME=VALUE`.
+        #[arg(short = 'D', long = "define", value_name = "NAME[=VALUE]")]
+        define: Vec<String>,
     },
     /// Print the stable ABI descriptor and optionally check compatibility.
     Abi {
@@ -1201,7 +1209,16 @@ async fn main() -> Result<()> {
             output,
             module,
             strict,
-        } => run_header_import(&header, output.as_deref(), module.as_deref(), strict),
+            include,
+            define,
+        } => run_header_import(
+            &header,
+            output.as_deref(),
+            module.as_deref(),
+            strict,
+            &include,
+            &define,
+        ),
         Command::Abi {
             path,
             check,
@@ -2863,6 +2880,8 @@ fn run_header_import(
     output: Option<&std::path::Path>,
     module: Option<&str>,
     strict: bool,
+    include: &[PathBuf],
+    define: &[String],
 ) -> Result<()> {
     let source =
         std::fs::read_to_string(header).with_context(|| format!("reading {}", header.display()))?;
@@ -2875,8 +2894,26 @@ fn run_header_import(
                 .map(sanitize_module_name)
         })
         .unwrap_or_else(|| "ffi_bindings".to_string());
-    let generated = import_c_header(&source, &header.display().to_string(), &module, strict)
-        .map_err(|error| anyhow::anyhow!(error))?;
+    let options = HeaderImportOptions {
+        include_dirs: include.to_vec(),
+        defines: define
+            .iter()
+            .map(|definition| {
+                definition
+                    .split_once('=')
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .unwrap_or_else(|| (definition.clone(), "1".to_string()))
+            })
+            .collect(),
+    };
+    let generated = import_c_header_with_options(
+        &source,
+        &header.display().to_string(),
+        &module,
+        strict,
+        &options,
+    )
+    .map_err(|error| anyhow::anyhow!(error))?;
     match output {
         Some(output) => {
             if let Some(parent) = output.parent() {

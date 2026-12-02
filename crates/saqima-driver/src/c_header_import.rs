@@ -6,7 +6,10 @@
 //! ignores preprocessor directives, typedefs, aggregates and inline functions,
 //! and skips declarations that do not fit Saqima's C ABI surface.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use crate::c_preprocessor::{PreprocessOptions, Preprocessor};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CFunction {
@@ -22,13 +25,41 @@ pub struct HeaderImport {
     pub skipped: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct HeaderImportOptions {
+    pub include_dirs: Vec<PathBuf>,
+    pub defines: Vec<(String, String)>,
+}
+
 pub fn import_c_header(
     source: &str,
     header: &str,
     module: &str,
     strict: bool,
 ) -> Result<String, String> {
-    let import = parse_declarations(source);
+    import_c_header_with_options(
+        source,
+        header,
+        module,
+        strict,
+        &HeaderImportOptions::default(),
+    )
+}
+
+pub fn import_c_header_with_options(
+    source: &str,
+    header: &str,
+    module: &str,
+    strict: bool,
+    options: &HeaderImportOptions,
+) -> Result<String, String> {
+    let preprocess = PreprocessOptions {
+        include_dirs: options.include_dirs.clone(),
+        defines: options.defines.clone(),
+    };
+    let mut preprocessor = Preprocessor::new(&preprocess);
+    let preprocessed = preprocessor.process(source, std::path::Path::new(header))?;
+    let import = parse_preprocessed(&preprocessed);
     if strict && !import.skipped.is_empty() {
         return Err(format!(
             "unsupported C declarations in {header}:\n{}",
@@ -41,35 +72,40 @@ pub fn import_c_header(
 pub fn parse_declarations(source: &str) -> HeaderImport {
     let cleaned = strip_comments(source);
     let cleaned = remove_preprocessor_lines(&cleaned);
+    parse_preprocessed(&cleaned)
+}
+
+fn parse_preprocessed(source: &str) -> HeaderImport {
+    let cleaned = strip_comments(source);
+    let cleaned = strip_extern_c_blocks(&cleaned);
+    let declarations = split_declarations(&cleaned);
+    let (aliases, mut skipped) = collect_typedefs(&declarations);
     let mut result = HeaderImport::default();
     let mut seen = BTreeSet::new();
-    for declaration in split_declarations(&cleaned) {
+    for declaration in &declarations {
         let text = declaration.trim();
-        if text.is_empty() || !text.contains('(') {
+        if text.is_empty() || text.starts_with("typedef ") || !text.contains('(') {
             continue;
         }
         if text.contains('{') {
             continue;
         }
         if word_present(text, "static") || word_present(text, "inline") {
-            result
-                .skipped
-                .push(format!("static/inline function `{}`", short(text)));
+            skipped.push(format!("static/inline function `{}`", short(text)));
             continue;
         }
-        match parse_function(text) {
+        match parse_function(text, &aliases) {
             Ok(function) => {
                 if seen.insert(function.name.clone()) {
                     result.functions.push(function);
                 } else {
-                    result
-                        .skipped
-                        .push(format!("duplicate function `{}`", function.name));
+                    skipped.push(format!("duplicate function `{}`", function.name));
                 }
             }
-            Err(reason) => result.skipped.push(format!("`{}`: {reason}", short(text))),
+            Err(reason) => skipped.push(format!("`{}`: {reason}", short(text))),
         }
     }
+    result.skipped.extend(skipped);
     result
 }
 
@@ -112,7 +148,187 @@ fn render_module(module: &str, header: &str, import: &HeaderImport) -> String {
     out
 }
 
-fn parse_function(declaration: &str) -> Result<CFunction, String> {
+fn strip_extern_c_blocks(source: &str) -> String {
+    let source = source
+        .replace("extern \"C\" {", " ")
+        .replace("extern \"C\"{", " ");
+    let mut output = String::with_capacity(source.len());
+    let mut depth = 0i32;
+    for ch in source.chars() {
+        match ch {
+            '{' => {
+                depth += 1;
+                output.push(ch);
+            }
+            '}' if depth == 0 => {}
+            '}' => {
+                depth -= 1;
+                output.push(ch);
+            }
+            _ => output.push(ch),
+        }
+    }
+    output
+}
+
+fn collect_typedefs(declarations: &[String]) -> (BTreeMap<String, String>, Vec<String>) {
+    let mut aliases = BTreeMap::new();
+    let mut skipped = Vec::new();
+    for declaration in declarations {
+        let text = declaration.trim();
+        if !text.starts_with("typedef ") {
+            continue;
+        }
+        if !text.contains("(*") {
+            if let Some((name, _)) = last_identifier(text) {
+                if is_type_word(&name) {
+                    // Built-in/system typedefs are already part of the ABI
+                    // type vocabulary; do not shadow them with alias text.
+                    continue;
+                }
+            }
+        }
+        match parse_typedef(text, &aliases) {
+            Ok((name, ty)) => {
+                if aliases.insert(name.clone(), ty).is_some() {
+                    skipped.push(format!("duplicate typedef `{name}`"));
+                }
+            }
+            Err(reason) => skipped.push(format!("`{}`: {reason}", short(text))),
+        }
+    }
+    for _ in 0..16 {
+        let snapshot = aliases.clone();
+        let mut changed = false;
+        for (name, ty) in &snapshot {
+            let expanded = expand_aliases(ty, &snapshot);
+            if expanded != *ty {
+                aliases.insert(name.clone(), expanded);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (aliases, skipped)
+}
+
+fn parse_typedef(
+    declaration: &str,
+    aliases: &BTreeMap<String, String>,
+) -> Result<(String, String), String> {
+    let text = declaration.trim().trim_start_matches("typedef").trim();
+    if text.is_empty() {
+        return Err("empty typedef".to_string());
+    }
+    let mut text = text.to_string();
+    for attribute in ["__attribute__", "__declspec"] {
+        text = remove_balanced_call(&text, attribute);
+    }
+    let text = text.trim();
+    if let Some(open) = text.find("(*") {
+        let after_star = text[open + 2..].trim_start();
+        let Some(close) = after_star.find(')') else {
+            return Err("unterminated function-pointer typedef".to_string());
+        };
+        let name = after_star[..close].trim();
+        if name.is_empty() || !is_saqima_identifier(name) {
+            return Err("invalid function-pointer typedef name".to_string());
+        }
+        let after = after_star[close + 1..].trim();
+        let Some(inner_open) = after.find('(') else {
+            return Err("missing function-pointer parameter list".to_string());
+        };
+        let Some(inner_close) = matching_paren(after, inner_open) else {
+            return Err("unterminated function-pointer parameter list".to_string());
+        };
+        let ret = parse_c_return_type(text[..open].trim(), aliases)?;
+        let (params, variadic) = parse_params(&after[inner_open + 1..inner_close], aliases)?;
+        if variadic {
+            return Err("variadic callback typedefs are not supported".to_string());
+        }
+        let params = params.join(", ");
+        let ty = match ret {
+            Some(ret) => format!("fn({params}) -> {ret}"),
+            None => format!("fn({params})"),
+        };
+        return Ok((name.to_string(), ty));
+    }
+
+    let (name, name_start) =
+        last_identifier(text).ok_or_else(|| "missing typedef name".to_string())?;
+    if !is_saqima_identifier(&name) || is_type_word(&name) {
+        return Err(format!("invalid typedef name `{name}`"));
+    }
+    let mut ty = text[..name_start].trim().to_string();
+    if ty.is_empty() {
+        return Err("missing typedef type".to_string());
+    }
+    if ty.contains('{') {
+        ty = format!("struct {name}");
+    } else if let Some(bracket) = ty.find('[') {
+        ty.truncate(bracket);
+        ty = ty.trim().to_string();
+        if !ty.contains('*') {
+            ty.push_str(" *");
+        }
+    }
+    if ty == name {
+        return Err(format!("recursive typedef `{name}`"));
+    }
+    Ok((name, ty))
+}
+
+fn expand_aliases(text: &str, aliases: &BTreeMap<String, String>) -> String {
+    if aliases.is_empty() {
+        return text.to_string();
+    }
+    let mut current = text.trim().to_string();
+    for _ in 0..16 {
+        let mut replaced = false;
+        let mut output: Vec<String> = Vec::new();
+        let mut previous = String::new();
+        for word in current.split_whitespace() {
+            let (base, stars) = split_stars(word);
+            let replace = if matches!(previous.as_str(), "struct" | "union" | "enum") {
+                None
+            } else {
+                aliases.get(base).cloned()
+            };
+            if let Some(value) = replace {
+                output.push(value);
+                output.push(stars.to_string());
+                replaced = true;
+            } else {
+                output.push(word.to_string());
+            }
+            previous = base.to_string();
+        }
+        if !replaced {
+            return current;
+        }
+        current = output
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    current
+}
+
+fn split_stars(word: &str) -> (&str, &str) {
+    let mut end = word.len();
+    while end > 0 && word.as_bytes()[end - 1] == b'*' {
+        end -= 1;
+    }
+    (&word[..end], &word[end..])
+}
+
+fn parse_function(
+    declaration: &str,
+    aliases: &BTreeMap<String, String>,
+) -> Result<CFunction, String> {
     let mut text = declaration.to_string();
     for attribute in ["__attribute__", "__declspec", "__asm__"] {
         text = remove_balanced_call(&text, attribute);
@@ -129,7 +345,7 @@ fn parse_function(declaration: &str) -> Result<CFunction, String> {
     if ret_text.is_empty() {
         return Err("missing return type".to_string());
     }
-    let ret = parse_c_return_type(ret_text)?;
+    let ret = parse_c_return_type(ret_text, aliases)?;
     let close =
         matching_paren(text, open).ok_or_else(|| "unterminated parameter list".to_string())?;
     let after = text[close + 1..].trim();
@@ -137,7 +353,7 @@ fn parse_function(declaration: &str) -> Result<CFunction, String> {
         return Err(format!("unsupported trailing text `{}`", short(after)));
     }
     let params_text = &text[open + 1..close];
-    let (params, variadic) = parse_params(params_text)?;
+    let (params, variadic) = parse_params(params_text, aliases)?;
     if variadic && params.is_empty() {
         return Err("variadic functions require a fixed parameter".to_string());
     }
@@ -149,7 +365,10 @@ fn parse_function(declaration: &str) -> Result<CFunction, String> {
     })
 }
 
-fn parse_params(text: &str) -> Result<(Vec<String>, bool), String> {
+fn parse_params(
+    text: &str,
+    aliases: &BTreeMap<String, String>,
+) -> Result<(Vec<String>, bool), String> {
     let text = text.trim();
     if text.is_empty() || text == "void" {
         return Ok((Vec::new(), false));
@@ -169,12 +388,12 @@ fn parse_params(text: &str) -> Result<(Vec<String>, bool), String> {
             variadic = true;
             continue;
         }
-        params.push(parse_c_param(part)?);
+        params.push(parse_c_param(part, aliases)?);
     }
     Ok((params, variadic))
 }
 
-fn parse_c_param(param: &str) -> Result<String, String> {
+fn parse_c_param(param: &str, aliases: &BTreeMap<String, String>) -> Result<String, String> {
     if let Some(open) = param.find('(') {
         let after_open = param[open + 1..].trim_start();
         if let Some(rest) = after_open.strip_prefix('*') {
@@ -196,11 +415,11 @@ fn parse_c_param(param: &str) -> Result<String, String> {
                 .ok_or_else(|| "missing callback parameter list".to_string())?;
             let inner_close = matching_paren(after, inner_open)
                 .ok_or_else(|| "unterminated callback parameter list".to_string())?;
-            let (params, variadic) = parse_params(&after[inner_open + 1..inner_close])?;
+            let (params, variadic) = parse_params(&after[inner_open + 1..inner_close], aliases)?;
             if variadic {
                 return Err("variadic callback types are not supported".to_string());
             }
-            let ret = parse_c_return_type(param[..open].trim())?;
+            let ret = parse_c_return_type(param[..open].trim(), aliases)?;
             let params = params.join(", ");
             return Ok(match ret {
                 Some(ret) => format!("fn({params}) -> {ret}"),
@@ -237,24 +456,34 @@ fn parse_c_param(param: &str) -> Result<String, String> {
     if array_pointer && !ty.contains('*') {
         ty.push_str(" *");
     }
-    parse_c_type(&ty)
+    parse_c_type(&ty, aliases)
 }
 
-fn parse_c_return_type(text: &str) -> Result<Option<String>, String> {
+fn parse_c_return_type(
+    text: &str,
+    aliases: &BTreeMap<String, String>,
+) -> Result<Option<String>, String> {
     let text = text.trim();
     if text == "void" {
         Ok(None)
     } else if text.starts_with('(') {
         Err("function-pointer return types are not supported".to_string())
     } else {
-        parse_c_type(text).map(Some)
+        parse_c_type(text, aliases).map(Some)
     }
 }
 
-fn parse_c_type(text: &str) -> Result<String, String> {
+fn parse_c_type(text: &str, aliases: &BTreeMap<String, String>) -> Result<String, String> {
     let original = text.trim();
     if original.is_empty() {
         return Err("missing type".to_string());
+    }
+    let expanded = expand_aliases(original, aliases);
+    if expanded != original {
+        return parse_c_type(&expanded, aliases);
+    }
+    if original.starts_with("fn(") {
+        return Ok(original.to_string());
     }
     if original.contains('{') || original.contains('}') {
         return Err("aggregate type".to_string());
@@ -703,6 +932,187 @@ mod tests {
         let import = parse_declarations("int apply(int (*callback)(int, int), int value);");
         assert_eq!(import.functions.len(), 1);
         assert_eq!(import.functions[0].params, ["fn(i32, i32) -> i32", "i32"]);
+    }
+
+    #[test]
+    fn preprocesses_includes_macros_conditionals_and_typedefs() {
+        let dir = tempfile::tempdir().unwrap();
+        let include_dir = dir.path().join("include");
+        std::fs::create_dir_all(&include_dir).unwrap();
+        std::fs::write(
+            include_dir.join("types.h"),
+            r#"
+            #pragma once
+            #ifndef DEMO_TYPES_H
+            #define DEMO_TYPES_H
+            typedef unsigned int uint;
+            typedef const char *cstr;
+            typedef int (*callback_t)(int, int);
+            #define DEMO_API
+            #endif
+            "#,
+        )
+        .unwrap();
+        let header = dir.path().join("api.h");
+        let source = r#"
+            #include "types.h"
+            #include <stddef.h>
+            #define DECL(name) int name(int value);
+            #if defined(SAQ_EXTRA) && SAQ_EXTRA > 0
+            DECL(extra)
+            #else
+            DECL(base)
+            #endif
+            DEMO_API int apply(callback_t cb, cstr name, uint value);
+        "#;
+        std::fs::write(&header, source).unwrap();
+        let options = HeaderImportOptions {
+            include_dirs: vec![include_dir.clone()],
+            defines: Vec::new(),
+        };
+        let generated = import_c_header_with_options(
+            source,
+            &header.display().to_string(),
+            "demo_ffi",
+            true,
+            &options,
+        )
+        .unwrap();
+        assert!(generated.contains("pub unsafe extern \"C\" fn base(arg0: i32) -> i32;"));
+        assert!(generated.contains(
+            "pub unsafe extern \"C\" fn apply(arg0: fn(i32, i32) -> i32, arg1: String, arg2: u32) -> i32;"
+        ));
+        assert!(!generated.contains("fn extra"));
+
+        let defined = HeaderImportOptions {
+            include_dirs: vec![include_dir],
+            defines: vec![("SAQ_EXTRA".to_string(), "1".to_string())],
+        };
+        let generated = import_c_header_with_options(
+            source,
+            &header.display().to_string(),
+            "demo_ffi",
+            true,
+            &defined,
+        )
+        .unwrap();
+        assert!(generated.contains("pub unsafe extern \"C\" fn extra(arg0: i32) -> i32;"));
+        assert!(!generated.contains("fn base"));
+    }
+
+    #[test]
+    fn resolves_typedef_chains_and_function_pointer_aliases() {
+        let import = parse_declarations(
+            r#"
+            typedef unsigned long word;
+            typedef word word2;
+            typedef const char *cstr;
+            typedef struct Foo Foo;
+            typedef void (*sink)(word2);
+            word2 transform(word2 value, cstr text, Foo *handle, sink callback);
+            "#,
+        );
+        assert_eq!(import.functions.len(), 1);
+        assert_eq!(
+            import.functions[0].params,
+            ["u64", "String", "*mut u8", "fn(u64)"]
+        );
+        assert_eq!(import.functions[0].ret.as_deref(), Some("u64"));
+    }
+
+    #[test]
+    fn preprocessor_rejects_missing_include_and_error_directives() {
+        let options = HeaderImportOptions::default();
+        let missing = import_c_header_with_options(
+            "#include \"missing.h\"\nint f(void);",
+            "demo.h",
+            "demo_ffi",
+            false,
+            &options,
+        );
+        assert!(missing.is_err());
+        assert!(missing.unwrap_err().contains("not found"));
+
+        let failed = import_c_header_with_options(
+            "#if 1\n#error header rejected\n#endif\nint f(void);",
+            "demo.h",
+            "demo_ffi",
+            false,
+            &options,
+        );
+        assert!(failed.is_err());
+        assert!(failed.unwrap_err().contains("header rejected"));
+    }
+
+    #[test]
+    fn evaluates_nested_conditionals_and_undef() {
+        let source = r#"
+            #define MODE 2
+            #define ENABLED
+            #if MODE == 1
+            int wrong(void);
+            #elif MODE == 2
+            #ifdef ENABLED
+            int right(void);
+            #else
+            int also_wrong(void);
+            #endif
+            #else
+            int still_wrong(void);
+            #endif
+            #undef ENABLED
+            #ifdef ENABLED
+            int after_undef(void);
+            #endif
+            "#;
+        let generated = import_c_header_with_options(
+            source,
+            "demo.h",
+            "demo_ffi",
+            true,
+            &HeaderImportOptions::default(),
+        )
+        .unwrap();
+        assert!(generated.contains("fn right"));
+        for wrong in ["wrong", "also_wrong", "still_wrong", "after_undef"] {
+            assert!(!generated.contains(&format!("fn {wrong}")), "{generated}");
+        }
+    }
+
+    #[test]
+    fn honors_include_guards_and_pragma_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let include_dir = dir.path().join("include");
+        std::fs::create_dir_all(&include_dir).unwrap();
+        std::fs::write(
+            include_dir.join("guard.h"),
+            r#"
+            #ifndef GUARD_H
+            #define GUARD_H
+            int guarded(int value);
+            #endif
+            "#,
+        )
+        .unwrap();
+        let header = dir.path().join("api.h");
+        let source = r#"#include "guard.h"
+#include "guard.h"
+int other(void);"#;
+        std::fs::write(&header, source).unwrap();
+        let options = HeaderImportOptions {
+            include_dirs: vec![include_dir],
+            defines: Vec::new(),
+        };
+        let generated = import_c_header_with_options(
+            source,
+            &header.display().to_string(),
+            "demo_ffi",
+            true,
+            &options,
+        )
+        .unwrap();
+        assert_eq!(generated.matches("fn guarded").count(), 1);
+        assert!(generated.contains("fn other"));
     }
 
     #[test]
