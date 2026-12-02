@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 928
+total tests: 929
 ```
 
 Coverage includes:
@@ -93,6 +93,7 @@ Coverage includes:
   x86_64 PE cross-link validation;
 - full header preprocessing: includes, include guards, macros, conditionals and
   typedef resolution;
+- Windows CRT runtime subset with actual PE execution under Wine;
 - LSP hover types and signature help from checked typed HIR;
 - stable LSP semantic tokens for the full document;
 - bounded GAT trait objects with `Output<i32> = i32` bindings and supertrait
@@ -9936,3 +9937,66 @@ must be supplied through `-I`. The preprocessor handles common macro
 stringification/token-pasting but is not a complete C preprocessor (no full
 `#if` character constants, `_Pragma` evaluation or C++ preprocessing), and
 header import remains a declaration importer rather than a C compiler.
+
+## 4dk. Windows runtime/CRT execution
+
+A synchronous Saqima program can now be compiled for Windows and executed:
+
+```text
+CodegenOptions.target = "x86_64-pc-windows-gnu"
+compile_to_executable(..., output.exe)
+```
+
+The Windows path:
+
+- emits the Windows target triple and `uwtable` SEH metadata;
+- compiles the LLVM IR to a COFF object with clang targeting
+  `x86_64-pc-windows-gnu`;
+- compiles `runtime/windows_tasks.c` with a MinGW-compatible compiler
+  (`SAQ_WINDOWS_CC`, default `x86_64-w64-mingw32-gcc`);
+- links both objects into a PE;
+- runs the PE under Wine (`SAQ_WINE`) in the conformance test.
+
+`runtime/windows_tasks.c` supplies the synchronous Windows CRT surface:
+allocator state, executor lifecycle no-ops, panic frames, `saq_panic_guard`,
+`saq_panic_guard_void`, async guard stubs, `saq_panicked`, and the
+`setjmp`/`longjmp` panic path. Async tasks, process and network services still
+use the POSIX runtime.
+
+### Evidence
+
+```text
+$ SAQ_WINDOWS_CC=/tmp/zig-cc \
+  SAQ_WINE='/tmp/wine-tool/Wine Devel.app/Contents/Resources/wine/bin/wine' \
+  cargo test -p saqima-codegen-llvm --quiet \
+  builds_and_runs_windows_executable_under_wine
+running 1 test
+.
+test result: ok. 1 passed
+```
+
+The test program prints `7`, panics inside `catch`, recovers with `42`, and
+exits 42. Wine stdout is normalized from CRLF to LF and asserted as `7\n`.
+
+Full isolated run:
+
+```text
+$ SAQ_WINDOWS_CC=/tmp/zig-cc \
+  SAQ_WINE='.../wine' ./scripts/check.sh
+check_exit=0
+total_tests=929
+```
+
+Key tests:
+
+```text
+test typed::tests::windows_objects_emit_seh_unwind_tables_and_link_pe ... ok
+test typed::tests::windows_panic_frames_emit_seh_unwind_tables ... ok
+test typed::tests::builds_and_runs_windows_executable_under_wine ... ok
+```
+
+Limitations: the Windows runtime port covers synchronous programs, panics and
+`catch`; async tasks, process and network services still need Win32/POSIX
+shims. The CLI does not expose a Windows `--target` flag yet; the codegen API
+path is the supported entry point. The MSVC target remains cross-link/SEH-only;
+execution uses the `x86_64-pc-windows-gnu` + MinGW CRT + Wine path.

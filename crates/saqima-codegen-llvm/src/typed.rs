@@ -27,6 +27,7 @@ use crate::{AllocatorMode, CodegenError, CodegenOptions, DebugInfoFormat, OptLev
 /// emitted LLVM IR. It is an internal runtime, not a stable ABI.
 const MULTISHOT_RUNTIME: &str = include_str!("../runtime/multishot.c");
 const TASKS_RUNTIME: &str = include_str!("../runtime/tasks.c");
+const WINDOWS_TASKS_RUNTIME: &str = include_str!("../runtime/windows_tasks.c");
 
 fn write_runtime(
     output: &Path,
@@ -86,6 +87,9 @@ pub fn compile_ir_text_to_executable(
     output: &Path,
 ) -> Result<(), CodegenError> {
     validate_debug_format(options)?;
+    if target_is_windows(options) {
+        return compile_windows_executable(ir, options, output);
+    }
     if options.debug_info && options.emit_debug_symbols && cfg!(target_os = "macos") {
         // ld64 keeps a debug map in the executable and reads DWARF from the
         // object files. Keep a temporary object alive until dsymutil has run.
@@ -131,6 +135,81 @@ pub fn compile_ir_text_to_executable(
             "clang exited with {}: {}",
             output_result.status,
             String::from_utf8_lossy(&output_result.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+fn compile_windows_executable(
+    ir: &str,
+    options: &CodegenOptions,
+    output: &Path,
+) -> Result<(), CodegenError> {
+    let target = if options.target == "host" || options.target.is_empty() {
+        "x86_64-pc-windows-gnu".to_string()
+    } else {
+        options.target.clone()
+    };
+    if !target.starts_with("x86_64-pc-windows-gnu") {
+        return Err(CodegenError::Unsupported(format!(
+            "Windows executable port currently supports `x86_64-pc-windows-gnu`, requested `{target}`"
+        )));
+    }
+    let cc =
+        std::env::var("SAQ_WINDOWS_CC").unwrap_or_else(|_| "x86_64-w64-mingw32-gcc".to_string());
+    let ir_path = output.with_extension("ll");
+    std::fs::write(&ir_path, ir).map_err(|error| CodegenError::Io(error.to_string()))?;
+    let runtime_path = write_runtime(output, "windows_tasks.c", WINDOWS_TASKS_RUNTIME)?;
+    let object = output.with_extension("windows-module.o");
+    let runtime_object = output.with_extension("windows-runtime.o");
+
+    let mut compile_ir = Command::new(clang_binary());
+    compile_ir
+        .arg("--target=x86_64-pc-windows-gnu")
+        .arg("-x")
+        .arg("ir")
+        .arg(&ir_path)
+        .arg("-c")
+        .arg("-o")
+        .arg(&object)
+        .arg("-Wno-override-module")
+        .arg("-g0");
+    let compiled = compile_ir
+        .output()
+        .map_err(|error| CodegenError::Io(error.to_string()))?;
+    if !compiled.status.success() {
+        return Err(CodegenError::ClangFailed(format!(
+            "Windows IR compile failed: {}",
+            String::from_utf8_lossy(&compiled.stderr).trim()
+        )));
+    }
+
+    let compiled = Command::new(&cc)
+        .arg("-c")
+        .arg(&runtime_path)
+        .arg("-o")
+        .arg(&runtime_object)
+        .arg("-O2")
+        .output()
+        .map_err(|error| CodegenError::Io(format!("running {cc}: {error}")))?;
+    if !compiled.status.success() {
+        return Err(CodegenError::ClangFailed(format!(
+            "Windows runtime compile failed with `{cc}`: {}",
+            String::from_utf8_lossy(&compiled.stderr).trim()
+        )));
+    }
+
+    let linked = Command::new(&cc)
+        .arg(&object)
+        .arg(&runtime_object)
+        .arg("-o")
+        .arg(output)
+        .output()
+        .map_err(|error| CodegenError::Io(format!("running {cc}: {error}")))?;
+    if !linked.status.success() {
+        return Err(CodegenError::ClangFailed(format!(
+            "Windows link failed with `{cc}`: {}",
+            String::from_utf8_lossy(&linked.stderr).trim()
         )));
     }
     Ok(())
@@ -13655,6 +13734,16 @@ mod tests {
         sections
     }
 
+    fn find_wine() -> Option<String> {
+        if let Ok(path) = std::env::var("SAQ_WINE") {
+            return Some(path);
+        }
+        ["wine64", "wine"]
+            .into_iter()
+            .find(|candidate| Command::new(candidate).arg("--version").output().is_ok())
+            .map(str::to_string)
+    }
+
     fn find_lld_link() -> Option<String> {
         let candidates = [
             std::env::var("SAQ_LLD_LINK").ok(),
@@ -16590,6 +16679,46 @@ fn main() -> i32 {
     }
 
     #[test]
+    fn builds_and_runs_windows_executable_under_wine() {
+        let windows_cc = std::env::var("SAQ_WINDOWS_CC")
+            .unwrap_or_else(|_| "x86_64-w64-mingw32-gcc".to_string());
+        if Command::new(&windows_cc).arg("--version").output().is_err() {
+            eprintln!("skipping Windows executable test: no Windows C cross-compiler");
+            return;
+        }
+        let source = r#"
+            module demo;
+            fn main() -> i32 {
+                println_i32(7);
+                let recovered = catch { panic("windows-boom"); 1 } with message { 42 };
+                recovered
+            }
+        "#;
+        let program = typed(source);
+        let mut codegen = options();
+        codegen.target = "x86_64-pc-windows-gnu".to_string();
+        codegen.debug_info = false;
+        codegen.emit_debug_symbols = false;
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("program.exe");
+        compile_to_executable(&program, &codegen, &executable).expect("compile windows executable");
+        let Some(wine) = find_wine() else {
+            eprintln!("Windows executable built; set SAQ_WINE to run it");
+            return;
+        };
+        let output = Command::new(wine)
+            .env("WINEDEBUG", "-all")
+            .env("WINEPREFIX", dir.path().join("wineprefix"))
+            .env("WINEDLLOVERRIDES", "mscoree,mshtml=")
+            .arg(&executable)
+            .output()
+            .expect("run windows executable under wine");
+        assert_eq!(output.status.code(), Some(42), "wine exit status");
+        let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+        assert_eq!(stdout, "7\n");
+    }
+
+    #[test]
     fn windows_objects_emit_seh_unwind_tables_and_link_pe() {
         let source = r#"
             module demo;
@@ -16690,7 +16819,18 @@ fn main() -> i32 {
         }
         #[cfg(not(windows))]
         {
-            eprintln!("Windows PE linked; run conformance requires a Windows host");
+            if let Some(wine) = find_wine() {
+                let status = Command::new(wine)
+                    .env("WINEDEBUG", "-all")
+                    .env("WINEPREFIX", dir.path().join("wineprefix"))
+                    .env("WINEDLLOVERRIDES", "mscoree,mshtml=")
+                    .arg(&executable)
+                    .status()
+                    .expect("run windows PE under wine");
+                assert_eq!(status.code(), Some(42), "wine PE exit status");
+            } else {
+                eprintln!("Windows PE linked; run conformance requires Windows or Wine");
+            }
         }
     }
 
