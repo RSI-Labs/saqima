@@ -866,6 +866,29 @@ impl<'a> Emitter<'a> {
                     "the `main` function cannot be a C export".into(),
                 ));
             }
+            if let Some(contract) = &function.ffi_contract {
+                if contract.params.len() != function.params.len() {
+                    return Err(CodegenError::Unsupported(format!(
+                        "C export `{}` has {} ownership entries for {} parameters",
+                        function.name,
+                        contract.params.len(),
+                        function.params.len()
+                    )));
+                }
+            } else if function.params.iter().any(|param| {
+                matches!(
+                    param.ty,
+                    Ty::String | Ty::Str | Ty::Ref { .. } | Ty::Ptr { .. } | Ty::Fn { .. }
+                )
+            }) || matches!(
+                function.ret,
+                Ty::String | Ty::Str | Ty::Ref { .. } | Ty::Ptr { .. } | Ty::Fn { .. }
+            ) {
+                return Err(CodegenError::Unsupported(format!(
+                    "C export `{}` is missing an explicit ownership/safety contract",
+                    function.name
+                )));
+            }
             let ret = if function.ret == Ty::Unit {
                 "void".to_string()
             } else {
@@ -12035,6 +12058,7 @@ fn signature_from_typed(function: &IrFunction) -> saqima_typeck::FnSig {
         is_async: function.is_async,
         is_unsafe: function.is_unsafe,
         variadic: false,
+        ffi_contract: function.ffi_contract.clone(),
         is_public: function.is_public,
     }
 }
@@ -13815,6 +13839,7 @@ fn main() -> i32 {
                     is_async: false,
                     is_unsafe: false,
                     variadic: false,
+                    ffi_contract: None,
                     is_public: true,
                 },
             );
@@ -16367,6 +16392,8 @@ fn main() -> i32 {
             #[ffi(C)]
             pub extern "C" fn add(a: i32, b: i32) -> i32 { a + b }
             #[ffi(C)]
+            #[ownership(ptr = borrow_shared)]
+            #[safety("ptr must point to a valid, readable i32")]
             pub extern "C" fn peek(ptr: *const i32) -> i32 { unsafe { *ptr } }
             #[ffi(C)]
             pub extern "C" fn notify(value: i32) { println_i32(value); }
@@ -16559,6 +16586,7 @@ fn main() -> i32 {
         let source = r#"
             module demo;
             #[ffi(C)]
+            #[safety("callback must be a valid function pointer")]
             pub unsafe extern "C" fn apply(
                 callback: fn(i32) -> i32,
                 value: i32

@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 901
+total tests: 905
 ```
 
 Coverage includes:
@@ -80,6 +80,9 @@ Coverage includes:
   specialization;
 - trait-impl specialization: a strictly more specific impl overrides a general
   one in static method lookup, dynamic vtables and cross-module imports;
+- explicit ownership/safety contracts for C-exported definitions, carried into
+  typed IR, canonical IR, ABI descriptors, `.smi` signatures and generated C
+  headers;
 - LSP hover types and signature help from checked typed HIR;
 - stable LSP semantic tokens for the full document;
 - bounded GAT trait objects with `Output<i32> = i32` bindings and supertrait
@@ -9447,3 +9450,92 @@ associated-type bindings do not participate in ordering; interface-only imports
 can select concrete specializations but cannot monomorphize generic method
 bodies without the dependency bodies. Incomparable overlaps remain rejected
 rather than resolved by declaration order.
+
+## 4de. C export ownership and safety contracts
+
+Exported C definitions now declare how values cross the boundary:
+
+```sqi
+#[ffi(C)]
+#[ownership(text = borrow_shared, ret = copy)]
+#[safety("text must be a valid NUL-terminated string")]
+pub extern "C" fn length(text: String) -> i32 { 0 }
+
+#[ffi(C)]
+#[ownership(buffer = transfer, ret = copy)]
+#[safety("buffer must come from the matching allocator")]
+pub unsafe extern "C" fn release(buffer: *mut u8) -> i32 { 0 }
+```
+
+`#[ownership]` entries use parameter names (or `argN`) plus `ret`/`return`/
+`result`. Kinds are `copy`, `transfer`, `borrow_shared`, `borrow_mut`,
+`opaque_handle` and `runtime_owned`.
+
+Checker rules (`SAQ1029`):
+
+- exported definitions require a contract for every non-copy parameter and
+  result; scalars and function pointers default to `copy`;
+- `copy` is rejected for `String`, pointers and references;
+- `borrow_shared` requires `String`/`str`, `*const` or `&`;
+- `borrow_mut` requires `*mut` or `&mut`;
+- `transfer` requires an owning string or raw pointer;
+- unsafe or pointer-bearing exports require a non-empty `#[safety("...")]`;
+- unknown parameters, duplicate entries, invalid kinds, empty safety text and
+  contracts on non-C functions are rejected;
+- declarations may omit the contract for generated header-import bindings, but
+  supplied contracts are validated.
+
+The contract is stored on `TypedFunction`, carried through `IrFunction` and
+canonical IR, and recorded in `FunctionAbi` as `ownership` (return),
+`param_ownership[]` and `safety`. Interface signatures append the attributes,
+so `.smi` round-trips preserve them for binary-only consumers. Codegen rejects a C export whose contract
+length does not match its parameters, or whose pointer-bearing signature has no
+contract. `saq header` prints the contract and uses `borrow_shared` to force a
+`const` pointer:
+
+```text
+$ saq header /tmp/contract-check/main.sqi
+/* ownership: arg0=borrow_shared; return=copy; safety: text must be a valid NUL-terminated string */
+int32_t length(const char * arg0);
+/* ownership: arg0=borrow_shared; return=copy; safety: ptr must point to a readable i32 */
+int32_t peek(const void * arg0);
+```
+
+### Evidence
+
+Negative checks:
+
+```text
+$ saq check /tmp/contract-check/missing.sqi
+missing_exit=1
+Error[SAQ1029]: C ABI parameter `ptr` requires an ownership contract
+
+$ saq check /tmp/contract-check/missing_safety.sqi
+missing_safety_exit=1
+Error[SAQ1029]: C ABI export with unsafe or pointer-bearing values requires #[safety("...")]
+```
+
+Tests:
+
+```text
+test tests::accepts_c_export_ownership_and_safety_contracts ... ok
+test tests::rejects_missing_or_invalid_c_export_contracts ... ok
+test tests::abi_descriptor_records_c_export_ownership_contracts ... ok
+test tests::smi_interface_preserves_c_export_contracts ... ok
+test c_header::tests::emits_ffi_exports_declarations_and_callbacks ... ok
+test typed::tests::exports_c_abi_functions ... ok
+```
+
+Isolated verification:
+
+```text
+$ ./scripts/check.sh
+check_exit=0
+total_tests=905
+```
+
+Limitations: contracts are declarative ABI metadata, not runtime ownership
+tracking across the C boundary; C code must still honour the stated
+transfers/borrows. String transfer maps to `char *` in the header but the
+generated header does not add a destructor. Declarations keep contracts
+optional so existing generated header imports remain source-compatible.

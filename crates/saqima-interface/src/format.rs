@@ -217,6 +217,24 @@ pub fn format_fn_signature(function: &FnDef) -> String {
         );
         value.push('}');
     }
+    // Keep C export contracts in the public signature so binary-only
+    // interfaces retain ownership/safety metadata.
+    for attribute in &function.attrs {
+        match attribute.name.as_str() {
+            "ownership" => {
+                value.push_str(&format!(" #[ownership({})]", attribute.args.join(", ")));
+            }
+            "safety" => {
+                let text = attribute
+                    .args
+                    .join(", ")
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"");
+                value.push_str(&format!(" #[safety(\"{text}\")]"));
+            }
+            _ => {}
+        }
+    }
     value
 }
 

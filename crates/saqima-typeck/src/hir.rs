@@ -4,6 +4,7 @@ use saqima_ast::{BinOp, UnOp};
 use saqima_common::{ContentHash, Span};
 use serde::{Deserialize, Serialize};
 
+use crate::ffi_contract::FfiContract;
 use crate::Ty;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -106,6 +107,8 @@ pub struct TypedFunction {
     pub is_unsafe: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_ffi_export: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ffi_contract: Option<FfiContract>,
     pub is_public: bool,
     pub locals: Vec<LocalInfo>,
     pub body: TypedBlock,
@@ -723,6 +726,8 @@ pub struct FnSig {
     pub is_unsafe: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub variadic: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ffi_contract: Option<FfiContract>,
     pub is_public: bool,
 }
 

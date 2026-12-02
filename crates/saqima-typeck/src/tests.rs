@@ -3349,6 +3349,141 @@ fn rejects_bad_variadic_c_ffi() {
 }
 
 #[test]
+fn accepts_c_export_ownership_and_safety_contracts() {
+    let program = assert_ok(
+        r#"
+        module demo;
+        #[ffi(C)]
+        #[ownership(text = borrow_shared, ret = copy)]
+        #[safety("text must be a valid NUL-terminated string")]
+        pub extern "C" fn length(text: String) -> i32 { 0 }
+
+        #[ffi(C)]
+        #[ownership(buffer = transfer, ret = copy)]
+        #[safety("buffer must come from the matching allocator")]
+        pub unsafe extern "C" fn release(buffer: *mut u8) -> i32 { 0 }
+
+        #[ffi(C)]
+        #[ownership(callback = copy, value = copy, ret = copy)]
+        #[safety("callback must be callable with the supplied value")]
+        pub unsafe extern "C" fn apply(callback: fn(i32) -> i32, value: i32) -> i32 {
+            callback(value)
+        }
+        fn main() -> i32 { 0 }
+        "#,
+    );
+    let length = program.functions["length"]
+        .ffi_contract
+        .as_ref()
+        .expect("length contract");
+    assert_eq!(length.params, [crate::OwnershipKind::BorrowShared]);
+    assert_eq!(length.ret, crate::OwnershipKind::Copy);
+    assert_eq!(
+        length.safety.as_deref(),
+        Some("text must be a valid NUL-terminated string")
+    );
+    let release = program.functions["release"]
+        .ffi_contract
+        .as_ref()
+        .expect("release contract");
+    assert_eq!(release.params, [crate::OwnershipKind::Transfer]);
+    assert!(program.functions["apply"]
+        .ffi_contract
+        .as_ref()
+        .is_some_and(
+            |contract| contract.params == [crate::OwnershipKind::Copy, crate::OwnershipKind::Copy]
+        ));
+}
+
+#[test]
+fn rejects_missing_or_invalid_c_export_contracts() {
+    assert_error(
+        r#"
+        module demo;
+        #[ffi(C)]
+        #[safety("text must be valid")]
+        pub extern "C" fn length(text: String) -> i32 { 0 }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1029",
+    );
+    assert_error(
+        r#"
+        module demo;
+        #[ffi(C)]
+        #[ownership(missing = borrow_shared)]
+        #[safety("text must be valid")]
+        pub extern "C" fn length(text: String) -> i32 { 0 }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1029",
+    );
+    assert_error(
+        r#"
+        module demo;
+        #[ffi(C)]
+        #[ownership(ptr = copy)]
+        #[safety("ptr must be valid")]
+        pub extern "C" fn peek(ptr: *const i32) -> i32 { unsafe { *ptr } }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1029",
+    );
+    assert_error(
+        r#"
+        module demo;
+        #[ffi(C)]
+        #[ownership(ptr = borrow_mut)]
+        #[safety("ptr must be valid")]
+        pub extern "C" fn peek(ptr: *const i32) -> i32 { unsafe { *ptr } }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1029",
+    );
+    assert_error(
+        r#"
+        module demo;
+        #[ffi(C)]
+        #[ownership(ptr = borrow_shared)]
+        pub extern "C" fn peek(ptr: *const i32) -> i32 { unsafe { *ptr } }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1029",
+    );
+    assert_error(
+        r#"
+        module demo;
+        #[ownership(value = copy)]
+        pub fn plain(value: i32) -> i32 { value }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1029",
+    );
+    assert_error(
+        r#"
+        module demo;
+        #[ffi(C)]
+        #[ownership(text = copy, text = borrow_shared)]
+        #[safety("text must be valid")]
+        pub extern "C" fn length(text: String) -> i32 { 0 }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1029",
+    );
+    assert_error(
+        r#"
+        module demo;
+        #[ffi(C)]
+        #[ownership(ptr = borrow_shared)]
+        #[safety]
+        pub extern "C" fn peek(ptr: *const i32) -> i32 { unsafe { *ptr } }
+        fn main() -> i32 { 0 }
+        "#,
+        "SAQ1029",
+    );
+}
+
+#[test]
 fn checks_c_ffi_callback_signatures() {
     let program = assert_ok(
         r#"
@@ -3358,6 +3493,7 @@ fn checks_c_ffi_callback_signatures() {
         #[ffi(C)]
         unsafe extern "C" fn get_callback() -> fn(i32) -> i32;
         #[ffi(C)]
+        #[safety("callback must be a valid function pointer")]
         pub unsafe extern "C" fn call(callback: fn(i32) -> i32, value: i32) -> i32 {
             callback(value)
         }

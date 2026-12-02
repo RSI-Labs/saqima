@@ -28,6 +28,7 @@ use saqima_abi::{
     GenericDictionaryAbi, ModuleAbiDescriptor, OwnershipContract, StableType, TargetInfo,
     GENERIC_DICTIONARY_LAYOUT_VERSION,
 };
+use saqima_ast::{Attribute, Item, Module};
 use saqima_build::{ActionKey, ActionKeyBuilder, ActionKind};
 use saqima_codegen_llvm::{
     emit_llvm_ir, emit_llvm_ir_from_canonical, CodegenOptions, CodegenUnit, DebugFunction,
@@ -42,9 +43,9 @@ use saqima_ir::{CanonicalFunction, CanonicalModule};
 use saqima_parser::parse_module;
 use saqima_query::{QueryDatabase, QueryError, QueryKey};
 use saqima_typeck::{
-    CachedFunctionBody, EnumInfo, Externals, FieldInfo, FnSig, FunctionBodyCache, FunctionBodyKey,
-    StructInfo, Ty, TypeChecker, TypedBlock, TypedExpr, TypedExprKind, TypedProgram, TypedStmt,
-    VariantInfo,
+    metadata_from_attributes, CachedFunctionBody, EnumInfo, Externals, FieldInfo, FnSig,
+    FunctionBodyCache, FunctionBodyKey, OwnershipKind, StructInfo, Ty, TypeChecker, TypedBlock,
+    TypedExpr, TypedExprKind, TypedProgram, TypedStmt, VariantInfo,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -847,7 +848,7 @@ impl Compiler {
         let module = parsed.module.expect("parser returns a module on success");
         let interface = ModuleInterface::from_ast(&module);
         let interface_hash = interface.interface_content_hash();
-        let abi = build_abi_descriptor(&interface, &self.fingerprint);
+        let abi = build_abi_descriptor(&interface, &module, &self.fingerprint);
         let body_cache = self.query.as_ref().map(|query| {
             Box::new(QueryBodyCache {
                 query: Arc::clone(query),
@@ -1056,6 +1057,10 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
             } => {
                 let (generic_params, lifetime_params, generic_bounds) =
                     interface_generics(generics)?;
+                let params_names = params
+                    .iter()
+                    .map(|param| (param.name.clone(), param.ty.clone()))
+                    .collect::<Vec<_>>();
                 let params = params
                     .iter()
                     .map(|param| parse_interface_type(&param.ty, &generic_params, &known))
@@ -1064,7 +1069,7 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                     Some(ret) => parse_interface_type(ret, &generic_params, &known)?,
                     None => Ty::Unit,
                 };
-                let signature = FnSig {
+                let mut signature = FnSig {
                     module: if interface_signature_is_c_declaration(function_signature) {
                         "__c".to_string()
                     } else {
@@ -1080,8 +1085,19 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                     generic_params,
                     is_async: *is_async,
                     variadic: interface_signature_is_variadic(function_signature),
+                    ffi_contract: None,
                     is_public: true,
                 };
+                let (_, attributes) = split_signature_attributes(function_signature);
+                if !attributes.is_empty() {
+                    let param_names = params_names
+                        .iter()
+                        .map(|(name, _)| name.clone())
+                        .collect::<Vec<_>>();
+                    if let Ok(contract) = metadata_from_attributes(&attributes, &param_names) {
+                        signature.ffi_contract = contract;
+                    }
+                }
                 if externals
                     .functions
                     .insert(name.clone(), signature)
@@ -1333,6 +1349,7 @@ fn parse_interface_signature(
     owner_bounds: &BTreeMap<String, Vec<String>>,
     allow_self: bool,
 ) -> Result<(String, FnSig), String> {
+    let (text, _) = split_signature_attributes(text);
     let mut rest = text.trim();
     let mut is_async = false;
     let mut is_unsafe = false;
@@ -1453,6 +1470,7 @@ fn parse_interface_signature(
             is_async,
             is_unsafe,
             variadic: false,
+            ffi_contract: None,
             is_public: true,
         },
     ))
@@ -1489,6 +1507,95 @@ pub fn externals_from_interfaces(interfaces: &[ModuleInterface]) -> Result<Exter
 }
 
 type InterfaceGenerics = (Vec<String>, Vec<String>, BTreeMap<String, Vec<String>>);
+
+/// Split trailing `#[ownership(...)]` / `#[safety(...)]` annotations from a
+/// public interface signature. Attributes are appended at the end by
+/// `format_fn_signature`.
+fn split_signature_attributes(text: &str) -> (&str, Vec<Attribute>) {
+    let Some(start) = text.find(" #[") else {
+        return (text, Vec::new());
+    };
+    let mut rest = &text[start..];
+    let mut attributes = Vec::new();
+    loop {
+        let rest_trimmed = rest.trim_start();
+        let Some(full_body) = rest_trimmed.strip_prefix("#[") else {
+            break;
+        };
+        let Some(close) = matching_bracket(full_body) else {
+            break;
+        };
+        let body = &full_body[..close];
+        let (name, args) = match body.split_once('(') {
+            Some((name, args)) => {
+                let args = args.strip_suffix(')').unwrap_or(args);
+                (
+                    name.trim().to_string(),
+                    split_contract_args(args)
+                        .into_iter()
+                        .filter(|arg| !arg.is_empty())
+                        .collect(),
+                )
+            }
+            None => (body.trim().to_string(), Vec::new()),
+        };
+        attributes.push(Attribute {
+            name,
+            args,
+            span: saqima_common::Span::empty(0),
+        });
+        rest = &full_body[close + 1..];
+    }
+    (&text[..start], attributes)
+}
+
+fn split_contract_args(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if quoted {
+            if escaped {
+                current.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = false;
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '"' {
+            quoted = true;
+        } else if ch == ',' {
+            parts.push(current.trim().to_string());
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+    parts.push(current.trim().to_string());
+    parts
+}
+
+fn matching_bracket(text: &str) -> Option<usize> {
+    // `text` starts immediately after the opening `[`.
+    let mut depth = 1i32;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
 
 fn interface_signature_is_c_declaration(signature: &str) -> bool {
     signature.starts_with("extern \"C\" ") || signature.starts_with("unsafe extern \"C\" ")
@@ -1761,8 +1868,57 @@ fn split_top_level(text: &str, separator: char) -> Vec<&str> {
     parts
 }
 
+fn abi_ownership(kind: OwnershipKind) -> OwnershipContract {
+    match kind {
+        OwnershipKind::Copy => OwnershipContract::Copy,
+        OwnershipKind::Transfer => OwnershipContract::Transfer,
+        OwnershipKind::BorrowShared => OwnershipContract::BorrowShared,
+        OwnershipKind::BorrowMut => OwnershipContract::BorrowMut,
+        OwnershipKind::OpaqueHandle => OwnershipContract::OpaqueHandle,
+        OwnershipKind::RuntimeOwned => OwnershipContract::RuntimeOwned,
+    }
+}
+
+fn abi_export_contract(
+    module: &Module,
+    name: &str,
+    param_count: usize,
+) -> (OwnershipContract, Vec<OwnershipContract>, Option<String>) {
+    let contract = module.items.iter().find_map(|item| {
+        let Item::Fn(function) = item else {
+            return None;
+        };
+        if function.name.name != name {
+            return None;
+        }
+        let names = function
+            .params
+            .iter()
+            .map(|param| param.name.name.clone())
+            .collect::<Vec<_>>();
+        metadata_from_attributes(&function.attrs, &names)
+            .ok()
+            .flatten()
+    });
+    match contract {
+        Some(contract) => (
+            abi_ownership(contract.ret),
+            contract
+                .params
+                .iter()
+                .copied()
+                .map(abi_ownership)
+                .take(param_count)
+                .collect(),
+            contract.safety,
+        ),
+        None => (OwnershipContract::RuntimeOwned, Vec::new(), None),
+    }
+}
+
 fn build_abi_descriptor(
     interface: &ModuleInterface,
+    module: &Module,
     fingerprint: &CompilerFingerprint,
 ) -> ModuleAbiDescriptor {
     let mut abi = ModuleAbiDescriptor::v0(interface.module.clone());
@@ -1788,12 +1944,16 @@ fn build_abi_descriptor(
                 ..
             } => {
                 let symbol = format!("saq_{}_{}", interface.module.replace('.', "_"), name);
+                let (ownership, param_ownership, safety) =
+                    abi_export_contract(module, name, params.len());
                 abi.exports.push(FunctionAbi {
                     symbol: symbol.clone(),
                     convention: CallingConvention::SaqimaStable,
                     params: params.iter().map(|_| StableType::OpaqueHandle).collect(),
                     ret: StableType::OpaqueHandle,
-                    ownership: OwnershipContract::RuntimeOwned,
+                    ownership,
+                    param_ownership,
+                    safety,
                     error: ErrorContract::StatusCode,
                     is_async: *is_async,
                 });
@@ -2779,6 +2939,96 @@ fn main() -> i32 { pipeline() }
         "#;
         let output = compiler.check_source_with_interface(source, "app.sqi", &artifact.interface);
         assert!(output.is_ok(), "{:?}", output.diagnostics);
+    }
+
+    #[test]
+    fn smi_interface_preserves_c_export_contracts() {
+        let source = r#"
+            module demo.contract;
+            #[ffi(C)]
+            #[ownership(text = borrow_shared, ret = copy)]
+            #[safety("text must be valid, including commas")]
+            pub extern "C" fn length(text: String) -> i32 { 0 }
+            fn main() -> i32 { 0 }
+        "#;
+        let parsed = parse_module(source);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        let interface = ModuleInterface::from_ast(parsed.module.as_ref().expect("parsed module"));
+        let length = interface
+            .items
+            .iter()
+            .find_map(|item| match item {
+                InterfaceItem::Function {
+                    name, signature, ..
+                } if name == "length" => Some(signature),
+                _ => None,
+            })
+            .expect("length interface item");
+        assert!(length.contains(" #[ownership("));
+        let (base, parsed_attrs) = split_signature_attributes(length);
+        assert_eq!(base, "fn length(text: String) -> i32");
+        assert_eq!(parsed_attrs.len(), 2, "{parsed_attrs:?}");
+        assert!(length.contains("text=borrow_shared"));
+        assert!(length.contains("ret=copy"));
+        assert!(length.contains("#[safety(\"text must be valid, including commas\")]"));
+
+        let externals = externals_from_interface(&interface).expect("decode interface");
+        let contract = externals.functions["length"]
+            .ffi_contract
+            .as_ref()
+            .expect("decoded contract");
+        assert_eq!(contract.params, [OwnershipKind::BorrowShared]);
+        assert_eq!(contract.ret, OwnershipKind::Copy);
+        assert_eq!(
+            contract.safety.as_deref(),
+            Some("text must be valid, including commas")
+        );
+
+        let artifact = saqima_interface::InterfaceArtifact::new(interface.clone(), "contract-test");
+        let bytes = artifact.encode_binary().expect("encode binary smi");
+        let decoded =
+            saqima_interface::InterfaceArtifact::decode_binary(&bytes).expect("decode binary smi");
+        let decoded_externals =
+            externals_from_interface(&decoded.interface).expect("decode binary interface");
+        let decoded_contract = decoded_externals.functions["length"]
+            .ffi_contract
+            .as_ref()
+            .expect("binary smi contract");
+        assert_eq!(decoded_contract.params, [OwnershipKind::BorrowShared]);
+        assert_eq!(decoded_contract.ret, OwnershipKind::Copy);
+        assert_eq!(
+            decoded_contract.safety.as_deref(),
+            Some("text must be valid, including commas")
+        );
+    }
+
+    #[test]
+    fn abi_descriptor_records_c_export_ownership_contracts() {
+        let source = r#"
+            module demo.contract;
+            #[ffi(C)]
+            #[ownership(text = borrow_shared, ret = copy)]
+            #[safety("text must be a valid NUL-terminated string")]
+            pub extern "C" fn length(text: String) -> i32 { 0 }
+            fn main() -> i32 { 0 }
+        "#;
+        let output = Compiler::new().check_source(source, "contract.sqi");
+        assert!(output.is_ok(), "{:?}", output.diagnostics);
+        let abi = output.abi.expect("abi descriptor");
+        let export = abi
+            .exports
+            .iter()
+            .find(|export| export.symbol == "saq_demo_contract_length")
+            .expect("length export");
+        assert_eq!(export.ownership, OwnershipContract::Copy);
+        assert_eq!(
+            export.param_ownership,
+            vec![OwnershipContract::BorrowShared]
+        );
+        assert_eq!(
+            export.safety.as_deref(),
+            Some("text must be a valid NUL-terminated string")
+        );
     }
 
     #[test]

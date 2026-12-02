@@ -63,6 +63,8 @@ pub struct IrFunction {
     pub is_unsafe: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_ffi_export: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ffi_contract: Option<saqima_typeck::FfiContract>,
     pub is_public: bool,
     pub locals: Vec<LocalInfo>,
     pub body: IrBlock,
@@ -356,6 +358,7 @@ impl From<&TypedFunction> for IrFunction {
             is_async: function.is_async,
             is_unsafe: function.is_unsafe,
             is_ffi_export: function.is_ffi_export,
+            ffi_contract: function.ffi_contract.clone(),
             is_public: function.is_public,
             locals: function.locals.clone(),
             body: IrBlock::from(&function.body),

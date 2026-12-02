@@ -143,6 +143,7 @@ pub fn exports_from_program(program: &TypedProgram) -> Externals {
                 is_async: function.is_async,
                 is_unsafe: function.is_unsafe,
                 variadic: false,
+                ffi_contract: function.ffi_contract.clone(),
                 is_public: true,
             },
         );
@@ -179,6 +180,7 @@ pub fn exports_from_program(program: &TypedProgram) -> Externals {
                 is_async: function.is_async,
                 is_unsafe: function.is_unsafe,
                 variadic: false,
+                ffi_contract: None,
                 is_public: true,
             },
         );
@@ -312,6 +314,7 @@ impl TypeChecker {
                     is_async: function.is_async,
                     is_unsafe: function.is_unsafe,
                     variadic: false,
+                    ffi_contract: None,
                     is_public: true,
                 },
             );
@@ -684,6 +687,7 @@ impl TypeChecker {
                         is_async: method.is_async,
                         is_unsafe: method.is_unsafe,
                         variadic: false,
+                        ffi_contract: None,
                         is_public: true,
                     },
                 );
@@ -733,6 +737,7 @@ impl TypeChecker {
                         is_async: method.is_async,
                         is_unsafe: method.is_unsafe,
                         variadic: false,
+                        ffi_contract: None,
                         is_public: true,
                     },
                 );
@@ -1057,6 +1062,7 @@ impl TypeChecker {
                 is_async: function.is_async,
                 is_unsafe: function.is_unsafe,
                 variadic: function.variadic,
+                ffi_contract: None,
                 is_public: function.vis == Visibility::Public,
             };
             for (name, bounds) in where_clause_bounds(&function.where_clause) {
@@ -1189,6 +1195,17 @@ impl TypeChecker {
                         function.span,
                     );
                 }
+            }
+
+            let is_ffi_export = function.abi.as_deref() == Some("C") && function.body.is_some();
+            match crate::ffi_contract::parse_contract(
+                function,
+                &signature.params,
+                &signature.ret,
+                is_ffi_export,
+            ) {
+                Ok(contract) => signature.ffi_contract = contract,
+                Err(message) => self.error("SAQ1029", message, function.span),
             }
 
             if function.variadic {
@@ -1497,6 +1514,7 @@ impl TypeChecker {
                     is_async: function.is_async,
                     is_unsafe: function.is_unsafe,
                     variadic: false,
+                    ffi_contract: None,
                     is_public: is_trait_impl || function.vis == Visibility::Public,
                 };
                 if self
@@ -2637,6 +2655,7 @@ impl TypeChecker {
             && typed.name == key
             && typed.ret == signature.ret
             && typed.is_async == signature.is_async
+            && typed.ffi_contract == signature.ffi_contract
             && typed.is_public == signature.is_public
             && typed.generic_params == signature.generic_params
             && typed.generic_bounds == signature.generic_bounds
@@ -2929,6 +2948,7 @@ impl TypeChecker {
             is_async: signature.is_async,
             is_unsafe: signature.is_unsafe,
             is_ffi_export: function.abi.as_deref() == Some("C") && function.body.is_some(),
+            ffi_contract: signature.ffi_contract.clone(),
             is_public: signature.is_public,
             locals: self.locals.clone(),
             body,
@@ -5921,6 +5941,7 @@ impl TypeChecker {
             is_async: true,
             is_unsafe: false,
             is_ffi_export: false,
+            ffi_contract: None,
             is_public: false,
             locals,
             body,
@@ -6169,6 +6190,7 @@ impl TypeChecker {
             is_async: false,
             is_unsafe: false,
             is_ffi_export: false,
+            ffi_contract: None,
             is_public: false,
             locals,
             body: body_block,
@@ -10705,6 +10727,7 @@ fn builtin_signature(name: &str) -> Option<FnSig> {
         is_async: false,
         is_unsafe: false,
         variadic: false,
+        ffi_contract: None,
         is_public: true,
     })
 }

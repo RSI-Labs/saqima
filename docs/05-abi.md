@@ -229,6 +229,8 @@ FunctionAbi
   params[]          StableType
   ret               StableType
   ownership         Copy | Transfer | BorrowShared | BorrowMut | OpaqueHandle | RuntimeOwned
+  param_ownership[] per-parameter contracts (empty for legacy descriptors)
+  safety            optional caller-obligation text
   error             None | StatusCode | ResultStorage | Trap
   is_async
 ```
@@ -238,6 +240,9 @@ Rules:
 - `symbol` is stable and globally unique for exported functions.
 - `convention = SaqimaStable` means the frozen calling convention.
 - Ownership is explicit. A callee never frees memory it does not own.
+- `param_ownership` records one contract per C parameter for annotated
+  exports; `safety` records the caller obligations for unsafe or
+  pointer-bearing exports.
 - Errors are status codes plus out-parameters; no compiler-specific unwinder.
 
 ## Memory ABI
@@ -378,8 +383,7 @@ ABI and type surface before codegen:
 - no generics, async, effects, `self` or mutable parameters;
 - parameters and return values must be C ABI safe: 8/16/32/64-bit integers,
   `usize`/`isize`, `f32`/`f64`, raw pointers, references, `String`/`str`
-  (passed as C `char*`, ownership remains with Saqima), `fn(...)` callbacks and
-  `()`;
+  (passed as C `char*`), `fn(...)` callbacks and `()`;
 - `bool`, `char`, arrays, structs, enums and 128-bit integers are rejected
   (`SAQ1029`).
 
@@ -432,6 +436,60 @@ before the call, and emits an LLVM call with the explicit varargs function type
 (for example `call i32 (ptr, ...) @printf(...)`). Other varargs are passed
 according to their Saqima type.
 
+## C export ownership and safety contracts
+
+Exported C definitions must state how parameters and results cross the
+boundary. The contract uses two attributes:
+
+```rust
+#[ffi(C)]
+#[ownership(text = borrow_shared, ret = copy)]
+#[safety("text must be a valid NUL-terminated UTF-8 string")]
+pub extern "C" fn length(text: String) -> i32 { /* ... */ }
+
+#[ffi(C)]
+#[ownership(buffer = transfer, ret = copy)]
+#[safety("buffer must come from the matching allocator")]
+pub unsafe extern "C" fn release(buffer: *mut u8) -> i32 { /* ... */ }
+```
+
+`#[ownership(...)]` accepts `name = kind` entries for parameters (by name or
+`argN`) and `ret`/`return`/`result` for the result. Kinds are:
+
+- `copy` - trivial scalar or function-pointer value;
+- `transfer` - ownership moves to the callee/returning module;
+- `borrow_shared` - callee may read but not free or mutate;
+- `borrow_mut` - callee has exclusive mutable access;
+- `opaque_handle` - pointer whose pointee layout is private;
+- `runtime_owned` - ownership is managed by the runtime lifecycle functions.
+
+Rules enforced by the checker (`SAQ1029`):
+
+- every non-copy parameter and result of an exported definition needs an
+  explicit contract (scalars and function pointers default to `copy`);
+- `copy` is rejected for `String`, references and pointers;
+- `borrow_shared` requires `String`/`str`, `*const` or `&`;
+- `borrow_mut` requires `*mut` or `&mut`;
+- `transfer` requires an owning `String` or raw pointer;
+- every unsafe or pointer-bearing export needs a non-empty
+  `#[safety("...")]` caller obligation;
+- unknown names, duplicate entries, empty safety text, and contracts on
+  non-C functions are errors;
+- declarations may omit the contract for compatibility with generated C header
+  bindings, but supplied contracts are validated.
+
+The contract is carried on `TypedFunction`, canonical IR and `FunctionAbi`
+(`ownership` is the result contract, `param_ownership` is the parameter list,
+`safety` is the caller obligation). Interface signatures append the same
+attributes, so binary `.smi` artifacts preserve the metadata and
+`externals_from_interface` reconstructs the `FnSig` contract. `saq header` emits it as a comment and uses
+`borrow_shared` to force `const` pointer types:
+
+```c
+/* ownership: arg0=borrow_shared; return=copy; safety: text must be a valid NUL-terminated UTF-8 string */
+int32_t length(const char * arg0);
+```
+
 ## C headers
 
 `saq header <file-or-project> [--output <file>]` type-checks the module/project
@@ -450,8 +508,9 @@ C-safe scalars map to fixed-width integer types, floats to `float`/`double`,
 `String`/`str` to `const char *`, references/pointers to `const void *`/`void *`,
 and callbacks to generated `saq_callback_N` typedefs. Function parameters are
 named `arg0`, `arg1`, ... in the generated header; callers use the C ABI
-directly. The header is implementation-facing: callback provenance, ownership
-and panic behavior still follow the limitations described above.
+directly. The header is implementation-facing: callback provenance and panic
+behavior still follow the limitations described above; ownership and safety
+metadata is emitted for annotated functions.
 
 ## C header import
 
@@ -482,8 +541,7 @@ frontend: include resolution, macro expansion and typedef resolution beyond the
 built-in names are not implemented.
 
 Not implemented yet: full C preprocessor/include/macro expansion, custom
-`--link` libraries, ownership/safety contracts for exported definitions and a
-stable plugin ABI.
+`--link` libraries and a stable plugin ABI.
 
 ## Compatibility and versioning
 

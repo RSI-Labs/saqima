@@ -72,7 +72,17 @@ pub struct FunctionAbi {
     pub convention: CallingConvention,
     pub params: Vec<StableType>,
     pub ret: StableType,
+    /// Ownership of the returned value. `RuntimeOwned` for compiler-managed
+    /// stable-boundary values, explicit `Copy`/`Transfer`/borrow kinds for
+    /// annotated C exports.
     pub ownership: OwnershipContract,
+    /// Per-parameter ownership contracts. Empty for descriptors produced
+    /// before per-parameter contracts were recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_ownership: Vec<OwnershipContract>,
+    /// Caller obligations attached to unsafe or pointer-bearing exports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety: Option<String>,
     pub error: ErrorContract,
     pub is_async: bool,
 }

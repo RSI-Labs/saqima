@@ -8,13 +8,14 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use saqima_typeck::{Ty, TypedProgram};
+use saqima_typeck::{FfiContract, OwnershipKind, Ty, TypedProgram};
 
 struct HeaderFunction {
     name: String,
     params: Vec<Ty>,
     ret: Ty,
     variadic: bool,
+    contract: Option<FfiContract>,
 }
 
 #[derive(Default)]
@@ -26,6 +27,10 @@ struct TypeGenerator {
 
 impl TypeGenerator {
     fn c_type(&mut self, ty: &Ty) -> Result<String, String> {
+        self.c_type_with(ty, None)
+    }
+
+    fn c_type_with(&mut self, ty: &Ty, contract: Option<OwnershipKind>) -> Result<String, String> {
         Ok(match ty {
             Ty::I8 => "int8_t".to_string(),
             Ty::I16 => "int16_t".to_string(),
@@ -39,9 +44,17 @@ impl TypeGenerator {
             Ty::Isize => "ptrdiff_t".to_string(),
             Ty::F32 => "float".to_string(),
             Ty::F64 => "double".to_string(),
-            Ty::String | Ty::Str => "const char *".to_string(),
+            Ty::String | Ty::Str => {
+                if contract == Some(OwnershipKind::Transfer) {
+                    "char *".to_string()
+                } else {
+                    "const char *".to_string()
+                }
+            }
             Ty::Ptr { mutable, .. } | Ty::Ref { mutable, .. } => {
-                if *mutable {
+                if contract == Some(OwnershipKind::BorrowShared) {
+                    "const void *".to_string()
+                } else if *mutable {
                     "void *".to_string()
                 } else {
                     "const void *".to_string()
@@ -83,12 +96,19 @@ impl TypeGenerator {
     }
 
     fn prototype(&mut self, function: &HeaderFunction) -> Result<String, String> {
-        let ret = self.c_type(&function.ret)?;
+        let ret_kind = function.contract.as_ref().map(|contract| contract.ret);
+        let ret = self.c_type_with(&function.ret, ret_kind)?;
         let params = function
             .params
             .iter()
             .enumerate()
-            .map(|(index, ty)| Ok(format!("{} arg{index}", self.c_type(ty)?)))
+            .map(|(index, ty)| {
+                let kind = function
+                    .contract
+                    .as_ref()
+                    .and_then(|contract| contract.params.get(index).copied());
+                Ok(format!("{} arg{index}", self.c_type_with(ty, kind)?))
+            })
             .collect::<Result<Vec<_>, String>>()?
             .join(", ");
         let params = if params.is_empty() {
@@ -98,7 +118,28 @@ impl TypeGenerator {
         } else {
             params
         };
-        Ok(format!("{ret} {}({params});", function.name))
+        let mut prototype = String::new();
+        if let Some(contract) = &function.contract {
+            let params = contract
+                .params
+                .iter()
+                .enumerate()
+                .map(|(index, kind)| format!("arg{index}={}", kind.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let safety = contract
+                .safety
+                .as_deref()
+                .map(|text| format!("; safety: {}", text.replace("*/", "* /")))
+                .unwrap_or_default();
+            let _ = writeln!(
+                prototype,
+                "/* ownership: {params}; return={}{safety} */",
+                contract.ret.as_str()
+            );
+        }
+        prototype.push_str(&format!("{ret} {}({params});", function.name));
+        Ok(prototype)
     }
 }
 
@@ -108,9 +149,14 @@ fn add_function(
     params: Vec<Ty>,
     ret: Ty,
     variadic: bool,
+    contract: Option<FfiContract>,
 ) -> Result<(), String> {
     if let Some(existing) = functions.get(name) {
-        if existing.params != params || existing.ret != ret || existing.variadic != variadic {
+        if existing.params != params
+            || existing.ret != ret
+            || existing.variadic != variadic
+            || existing.contract != contract
+        {
             return Err(format!(
                 "conflicting C FFI declarations for symbol `{name}`"
             ));
@@ -124,6 +170,7 @@ fn add_function(
             params,
             ret,
             variadic,
+            contract,
         },
     );
     Ok(())
@@ -163,6 +210,7 @@ pub fn emit_c_header(programs: &[&TypedProgram]) -> Result<String, String> {
                     .collect(),
                 function.ret.clone(),
                 false,
+                function.ffi_contract.clone(),
             )?;
         }
         for (name, signature) in &program.ffi_functions {
@@ -172,6 +220,7 @@ pub fn emit_c_header(programs: &[&TypedProgram]) -> Result<String, String> {
                 signature.params.clone(),
                 signature.ret.clone(),
                 signature.variadic,
+                signature.ffi_contract.clone(),
             )?;
         }
     }
@@ -235,6 +284,7 @@ mod tests {
             #[ffi(C)]
             pub extern "C" fn add(a: i32, b: i32) -> i32 { a + b }
             #[ffi(C)]
+            #[safety("callback must be a valid function pointer")]
             pub unsafe extern "C" fn apply(
                 callback: fn(i32) -> i32,
                 value: i32
@@ -243,6 +293,7 @@ mod tests {
             }
             fn double(value: i32) -> i32 { value * 2 }
             #[ffi(C)]
+            #[safety("returned callback is valid for the module lifetime")]
             pub unsafe extern "C" fn get_callback() -> fn(i32) -> i32 {
                 double
             }

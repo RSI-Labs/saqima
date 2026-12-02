@@ -17,6 +17,7 @@ fn write_program(dir: &std::path::Path) -> std::path::PathBuf {
         pub extern "C" fn add(a: i32, b: i32) -> i32 { a + b }
 
         #[ffi(C)]
+        #[safety("callback must be a valid function pointer")]
         pub unsafe extern "C" fn apply(
             callback: fn(i32) -> i32,
             value: i32
@@ -27,7 +28,13 @@ fn write_program(dir: &std::path::Path) -> std::path::PathBuf {
         fn double(value: i32) -> i32 { value * 2 }
 
         #[ffi(C)]
+        #[safety("returned callback is valid for the module lifetime")]
         pub unsafe extern "C" fn get_callback() -> fn(i32) -> i32 { double }
+
+        #[ffi(C)]
+        #[ownership(text = borrow_shared, ret = copy)]
+        #[safety("text must be a valid NUL-terminated string")]
+        pub extern "C" fn length(text: String) -> i32 { 0 }
 
         #[ffi(C)]
         unsafe extern "C" fn printf(format: String, ...) -> i32;
@@ -59,6 +66,10 @@ fn prints_ffi_header_to_stdout() {
     assert!(header.contains("int32_t add(int32_t arg0, int32_t arg1);"));
     assert!(header.contains("int32_t apply(saq_callback_0 arg0, int32_t arg1);"));
     assert!(header.contains("saq_callback_0 get_callback(void);"));
+    assert!(header.contains("int32_t length(const char * arg0);"));
+    assert!(header.contains(
+        "/* ownership: arg0=borrow_shared; return=copy; safety: text must be a valid NUL-terminated string */"
+    ));
     assert!(header.contains("int32_t printf(const char * arg0, ...);"));
     assert!(header.contains("extern \"C\" {"));
 }

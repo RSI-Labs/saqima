@@ -1133,6 +1133,17 @@ executor_shutdown()  explicit shutdown, returns dropped states
 - FFI callback signatures: `fn(...)` types are C-ABI-safe when all their
   parameter/return types are; any C ABI declaration/definition whose signature
   contains a callback must be `unsafe` (`SAQ1029`).
+- C export ownership/safety contracts: `#[ownership(param = kind, ...,
+  ret = kind)]` names a contract for every non-copy parameter and result;
+  scalars and function pointers default to `copy`. `copy` is rejected for
+  pointers, references and `String`; `borrow_shared` requires an immutable
+  pointer/reference or string; `borrow_mut` requires a mutable pointer or
+  reference; `transfer` requires an owning string or raw pointer. Exported
+  unsafe or pointer-bearing functions also require a non-empty
+  `#[safety("...")]` description. Unknown parameter names, duplicate entries,
+  invalid kinds and contracts on non-C functions are `SAQ1029`. The typed
+  contract is carried on `TypedFunction`, canonical IR and `FunctionAbi`, and
+  generated C headers print the ownership/safety comment.
 - Variadic C declarations must be `unsafe`, body-less and have at least one
   fixed parameter (`SAQ1029`); calls allow extra C-safe arguments and report
   non-C-safe varargs with `SAQ1029`. Variadic function values are rejected.

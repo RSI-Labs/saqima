@@ -7,11 +7,13 @@
 
 mod borrow;
 mod checker;
+mod ffi_contract;
 mod hir;
 mod ty;
 
 pub use borrow::check_ownership;
 pub use checker::{check_module, collect_exports, exports_from_program, CheckOutput, TypeChecker};
+pub use ffi_contract::{metadata_from_attributes, FfiContract, OwnershipKind};
 pub use hir::*;
 pub use ty::{impl_allows_specialization, impl_covers, DynBinding, Ty};
 
