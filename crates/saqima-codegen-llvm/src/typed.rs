@@ -7187,9 +7187,17 @@ done:
     fn gen_cast(&mut self, inner: &IrExpr, target: &Ty) -> Result<Value, CodegenError> {
         let value = self.gen_expr(inner)?;
         let source_ty = value.ty.clone();
-        let temp = self.new_temp();
         let source = self.llvm_ty(&source_ty)?;
         let dest = self.llvm_ty(target)?;
+        if source == dest {
+            // Same-width signedness changes (i32 <-> u32, i64 <-> u64) are
+            // bit-preserving and must not emit `sext i32 ... to i32`.
+            return Ok(Value {
+                operand: value.operand,
+                ty: target.clone(),
+            });
+        }
+        let temp = self.new_temp();
         let instruction = match (&source_ty, target) {
             (a, b) if a.is_integer() && b.is_integer() => {
                 if bit_width(b) < bit_width(a) {
@@ -10571,8 +10579,13 @@ done:
                     .get(1)
                     .ok_or_else(|| CodegenError::Unsupported("missing value".into()))?;
                 let pointer = self.new_temp();
+                // The builtin is only reachable inside `unsafe`; like Rust's
+                // raw-pointer dereference, a null pointer is invalid. Emitting
+                // a direct store keeps the access visible to LLVM's inliner,
+                // alias analysis and loop vectorizer instead of forcing an
+                // opaque runtime call.
                 self.out.push_str(&format!(
-                    "  {pointer} = inttoptr i64 {} to ptr\n  call void @saq_ptr_store_i32(ptr {pointer}, i32 {})\n",
+                    "  {pointer} = inttoptr i64 {} to ptr\n  store i32 {}, ptr {pointer}\n",
                     handle.operand, value.operand
                 ));
                 Ok(Value::unit())
@@ -10584,7 +10597,7 @@ done:
                 let pointer = self.new_temp();
                 let value = self.new_temp();
                 self.out.push_str(&format!(
-                    "  {pointer} = inttoptr i64 {} to ptr\n  {value} = call i32 @saq_ptr_load_i32(ptr {pointer})\n",
+                    "  {pointer} = inttoptr i64 {} to ptr\n  {value} = load i32, ptr {pointer}\n",
                     handle.operand
                 ));
                 Ok(Value {
@@ -14920,6 +14933,33 @@ fn main() -> i32 {
         "#;
         let (code, stdout) = run_with_options(source, &options());
         assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn pointer_i32_builtins_lower_to_direct_loads_and_stores() {
+        let source = r#"
+            module demo;
+            fn main() -> i32 {
+                let block = alloc(4);
+                if block == 0 { return 1; }
+                ptr_store_i32(block, 42);
+                let value = ptr_load_i32(block) as u32;
+                dealloc(block);
+                if value == 42 { 42 } else { 1 }
+            }
+        "#;
+        let program = typed(source);
+        let ir = emit_llvm_ir(&program, &options()).unwrap();
+        assert!(
+            !ir.contains("call void @saq_ptr_store_i32"),
+            "ptr_store_i32 should not call the runtime helper:\n{ir}"
+        );
+        assert!(
+            !ir.contains("call i32 @saq_ptr_load_i32"),
+            "ptr_load_i32 should not call the runtime helper:\n{ir}"
+        );
+        assert!(ir.contains("load i32, ptr"), "missing direct load:\n{ir}");
+        assert!(ir.contains("store i32"), "missing direct store:\n{ir}");
     }
 
     #[test]

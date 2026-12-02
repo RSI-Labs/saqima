@@ -414,7 +414,9 @@ an optional `fail_after` limit. The generated `@main` calls
 `saq_allocator_configure(i32 mode, i64 fail_after)` before the entry function.
 Allocation builtins lower to `saq_alloc`/`saq_dealloc`/`saq_realloc`, with raw
 handles passed as `i64`; arena builtins call the `saq_arena_*` runtime table.
-`ptr_store_i32`/`ptr_load_i32` lower through `inttoptr` to the runtime helpers.
+`ptr_store_i32`/`ptr_load_i32` lower through `inttoptr` to direct LLVM
+`store`/`load` instructions. They are unsafe raw accesses; the pointer must be
+non-null and properly aligned, like a Rust raw-pointer dereference.
 
 ### Generic vectors
 
