@@ -236,7 +236,7 @@ impl SymbolIndex {
             );
         }
         if let Some(body) = &function.body {
-            self.collect_block(body, scope);
+            self.collect_block(body, body.span);
         }
     }
 
@@ -267,14 +267,14 @@ impl SymbolIndex {
     fn collect_expr(&mut self, expr: &Expr, scope: Span) {
         match expr {
             Expr::Block(block) | Expr::UnsafeBlock { block, .. } => {
-                self.collect_block(block, scope)
+                self.collect_block(block, block.span)
             }
             Expr::If {
                 then_branch,
                 else_branch,
                 ..
             } => {
-                self.collect_block(then_branch, scope);
+                self.collect_block(then_branch, then_branch.span);
                 if let Some(else_branch) = else_branch {
                     self.collect_expr(else_branch, scope);
                 }
@@ -285,8 +285,8 @@ impl SymbolIndex {
                 }
             }
             Expr::Catch { body, handler, .. } => {
-                self.collect_block(body, scope);
-                self.collect_block(handler, scope);
+                self.collect_block(body, body.span);
+                self.collect_block(handler, handler.span);
             }
             Expr::Closure {
                 params, body, span, ..
@@ -301,7 +301,7 @@ impl SymbolIndex {
                         true,
                     );
                 }
-                self.collect_expr(body, scope);
+                self.collect_expr(body, *span);
             }
             Expr::While { body, .. }
             | Expr::Loop { body, .. }
@@ -309,7 +309,7 @@ impl SymbolIndex {
             | Expr::Handle { body, .. }
             | Expr::AsyncBlock { block: body, .. }
             | Expr::Scope { block: body, .. }
-            | Expr::Process { block: body, .. } => self.collect_block(body, scope),
+            | Expr::Process { block: body, .. } => self.collect_block(body, body.span),
             Expr::Call { callee, args, .. } => {
                 self.collect_expr(callee, scope);
                 for arg in args {
@@ -486,6 +486,7 @@ impl SymbolIndex {
             .iter()
             .filter(|definition| {
                 definition.local
+                    && definition.span.start <= offset
                     && definition
                         .scope
                         .is_some_and(|scope| scope.start <= offset && offset <= scope.end)
@@ -537,6 +538,34 @@ pub(crate) fn occurrences(source: &str, name: &str, scope: Option<Span>) -> Vec<
                     None
                 } else {
                     Some(token.span)
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Occurrences that resolve to exactly the same definition. This avoids
+/// renaming a shadowed local with the same spelling in an inner block.
+pub(crate) fn definition_occurrences(
+    source: &str,
+    name: &str,
+    definition: &SymbolDef,
+    index: &SymbolIndex,
+) -> Vec<Span> {
+    lex(source)
+        .tokens
+        .into_iter()
+        .filter_map(|token| match token.kind {
+            TokenKind::Ident(candidate) if candidate == name => {
+                if token.span == definition.span
+                    || index
+                        .resolve(name, token.span.start)
+                        .is_some_and(|resolved| resolved.span == definition.span)
+                {
+                    Some(token.span)
+                } else {
+                    None
                 }
             }
             _ => None,

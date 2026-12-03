@@ -397,9 +397,9 @@ async fn main() -> i32 !{Process} {
     let tcp = tcp_listen("127.0.0.1", 0);
     let tcp_port = tcp.port();
     let tcp_client = tcp_connect("127.0.0.1", tcp_port).await;
-    let tcp_server = tcp_accept(tcp).await;
-    let tcp_sent = tcp_write_line(tcp_client, "hello").await;
-    let tcp_line = tcp_read_line(tcp_server).await;
+    let tcp_server = tcp_accept(&tcp).await;
+    let tcp_sent = tcp_write_line(&tcp_client, "hello").await;
+    let tcp_line = tcp_read_line(&tcp_server).await;
     let tcp_line_ok = tcp_line.is_line();
     let tcp_text_ok = string_eq(tcp_line.line, "hello");
     let tcp_ok = tcp_line_ok && tcp_text_ok && tcp_sent;
@@ -413,8 +413,8 @@ async fn main() -> i32 !{Process} {
     let udp_a = udp_bind("127.0.0.1", 0);
     let udp_b = udp_bind("127.0.0.1", 0);
     let udp_b_port = udp_b.port();
-    let udp_sent = udp_send_to(udp_a, "127.0.0.1", udp_b_port, "ping").await;
-    let udp_packet = udp_recv_from(udp_b).await;
+    let udp_sent = udp_send_to(&udp_a, "127.0.0.1", udp_b_port, "ping").await;
+    let udp_packet = udp_recv_from(&udp_b).await;
     let udp_packet_ok = udp_packet.is_packet();
     let udp_text_ok = string_eq(udp_packet.line, "ping");
     let udp_ok = udp_sent && udp_packet_ok && udp_text_ok;
@@ -426,13 +426,13 @@ async fn main() -> i32 !{Process} {
 
     let _ = remove_file("/tmp/saqima-network-example-fs.txt");
     let fs_writer = open_file("/tmp/saqima-network-example-fs.txt", "w");
-    let fs_wrote = write_file_line(fs_writer, "hello").await;
+    let fs_wrote = write_file_line(&fs_writer, "hello").await;
     fs_writer.free();
     let echo_child = spawn_process("/bin/echo", "hello");
-    let echo_line = process_read_line(echo_child).await;
+    let echo_line = process_read_line(&echo_child).await;
     let echo_line_ok = echo_line.is_line();
     let echo_text_ok = string_eq(echo_line.line, "hello");
-    let echo_status = process_wait(echo_child).await;
+    let echo_status = process_wait(&echo_child).await;
     let echo_ok = echo_line_ok && echo_text_ok && echo_status == 0;
     println_str("process line:");
     println_bool(echo_ok);
@@ -442,9 +442,9 @@ async fn main() -> i32 !{Process} {
     let _ = remove_file("/tmp/saqima-network-example-unix.sock");
     let unix_l = unix_listen("/tmp/saqima-network-example-unix.sock");
     let unix_c = unix_connect("/tmp/saqima-network-example-unix.sock").await;
-    let unix_s = unix_accept(unix_l).await;
-    let unix_sent = unix_write_line(unix_c, "hello").await;
-    let unix_line = unix_read_line(unix_s).await;
+    let unix_s = unix_accept(&unix_l).await;
+    let unix_sent = unix_write_line(&unix_c, "hello").await;
+    let unix_line = unix_read_line(&unix_s).await;
     let unix_line_ok = unix_line.is_line();
     let unix_text_ok = string_eq(unix_line.line, "hello");
     let unix_ok = unix_sent && unix_line_ok && unix_text_ok;
@@ -457,7 +457,7 @@ async fn main() -> i32 !{Process} {
     let _ = remove_file("/tmp/saqima-network-example-unix.sock");
 
     let fs_reader = open_file("/tmp/saqima-network-example-fs.txt", "r");
-    let fs_line = read_file_line(fs_reader).await;
+    let fs_line = read_file_line(&fs_reader).await;
     let fs_line_ok = fs_line.is_line();
     let fs_text_ok = string_eq(fs_line.line, "hello");
     let fs_ok = fs_wrote && fs_line_ok && fs_text_ok;

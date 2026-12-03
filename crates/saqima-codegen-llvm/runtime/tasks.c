@@ -64,6 +64,34 @@ static atomic_ullong g_alloc_calls;
 static atomic_ullong g_alloc_live_bytes;
 static atomic_ullong g_alloc_live_count;
 
+void *saq_alloc(int64_t size);
+void saq_dealloc(void *pointer);
+
+/*
+ * Line-oriented APIs return `String` views.  Returning a pointer into an
+ * `saq_file`/`saq_tcp_stream`/`saq_process` buffer makes the string dangle as
+ * soon as the handle is freed (and silently changes when the ring buffer is
+ * reused).  Copy into an allocation owned by the returned String; the caller
+ * can release it with `string_free`/`Line::free`.
+ */
+static const char *saq_retain_string(const char *value) {
+    const char *source = value ? value : "";
+    size_t length = strlen(source);
+    char *copy = (char *)saq_alloc((int64_t)(length + 1));
+    if (!copy) {
+        abort();
+    }
+    memcpy(copy, source, length + 1);
+    return copy;
+}
+
+/* Explicit release for line results. */
+void saq_string_free(const char *value) {
+    if (value) {
+        saq_dealloc((void *)value);
+    }
+}
+
 void saq_allocator_set_hooks(saq_alloc_hook alloc_hook, saq_free_hook free_hook,
                              saq_realloc_hook realloc_hook) {
     if (alloc_hook) {
@@ -190,6 +218,9 @@ uint64_t saq_vec_new(int64_t elem_size) {
         return 0;
     }
     vector->elem_size = (size_t)elem_size;
+    vector->len = 0;
+    vector->cap = 0;
+    vector->data = NULL;
     return (uint64_t)(uintptr_t)vector;
 }
 
@@ -290,6 +321,31 @@ int64_t saq_allocator_live_bytes(void) {
 
 int64_t saq_allocator_live_count(void) {
     return (int64_t)atomic_load(&g_alloc_live_count);
+}
+
+/* Deterministic trap for checked integer arithmetic. */
+void saq_arith_fail(int32_t kind) {
+    switch (kind) {
+    case 0:
+        fprintf(stderr, "integer division by zero or overflow\n");
+        break;
+    case 2:
+        fprintf(stderr, "shift count is out of range\n");
+        break;
+    default:
+        fprintf(stderr, "integer arithmetic overflow\n");
+        break;
+    }
+    fflush(stderr);
+    exit(101);
+}
+
+/* Deterministic trap for checked array indexing. */
+void saq_bounds_fail(int64_t index, int64_t len) {
+    fprintf(stderr, "array index %lld is out of bounds for length %lld\n",
+            (long long)index, (long long)len);
+    fflush(stderr);
+    exit(101);
 }
 
 /* Raw pointer helpers for the low-level allocation tests. */
@@ -3958,7 +4014,7 @@ int32_t saq_tcp_stream_try_read_line(uint64_t handle) {
 
 const char *saq_tcp_stream_line(uint64_t handle) {
     saq_tcp_stream *stream = (saq_tcp_stream *)(uintptr_t)handle;
-    return stream ? stream->line_history[stream->line_ready] : "";
+    return saq_retain_string(stream ? stream->line_history[stream->line_ready] : "");
 }
 
 int32_t saq_tcp_stream_flush(uint64_t handle) {
@@ -4250,12 +4306,12 @@ int32_t saq_udp_socket_try_recv(uint64_t handle) {
 
 const char *saq_udp_socket_line(uint64_t handle) {
     saq_udp_socket *socket_handle = (saq_udp_socket *)(uintptr_t)handle;
-    return socket_handle ? socket_handle->line : "";
+    return saq_retain_string(socket_handle ? socket_handle->line : "");
 }
 
 const char *saq_udp_socket_peer_host(uint64_t handle) {
     saq_udp_socket *socket_handle = (saq_udp_socket *)(uintptr_t)handle;
-    return socket_handle ? socket_handle->host : "";
+    return saq_retain_string(socket_handle ? socket_handle->host : "");
 }
 
 int32_t saq_udp_socket_peer_port(uint64_t handle) {
@@ -4578,7 +4634,7 @@ int32_t saq_file_try_read_line(uint64_t handle) {
 
 const char *saq_file_line(uint64_t handle) {
     saq_file *file = (saq_file *)(uintptr_t)handle;
-    return file ? file->line_history[file->line_ready] : "";
+    return saq_retain_string(file ? file->line_history[file->line_ready] : "");
 }
 
 int32_t saq_file_flush(uint64_t handle) {
@@ -5951,12 +6007,12 @@ int32_t saq_process_try_read_stderr_line(uint64_t handle) {
 
 const char *saq_process_stderr_line(uint64_t handle) {
     saq_process *process = (saq_process *)(uintptr_t)handle;
-    return process ? process->err_history[process->err_ready] : "";
+    return saq_retain_string(process ? process->err_history[process->err_ready] : "");
 }
 
 const char *saq_process_line(uint64_t handle) {
     saq_process *process = (saq_process *)(uintptr_t)handle;
-    return process ? process->line_history[process->line_ready] : "";
+    return saq_retain_string(process ? process->line_history[process->line_ready] : "");
 }
 
 int32_t saq_process_flush(uint64_t handle) {

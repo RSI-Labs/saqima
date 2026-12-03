@@ -1,0 +1,12 @@
+---
+triple:          'arm64-apple-darwin'
+binary-path:     'examples/effects'
+relocations:
+  - { offset: 0x1A, size: 0x8, addend: 0x0, symName: _saq_example_effects_MockClock__now, symObjAddr: 0x27C, symBinAddr: 0x100000954, symSize: 0x18 }
+  - { offset: 0x27, size: 0x8, addend: 0x0, symName: _saq_example_effects_MockClock__now, symObjAddr: 0x27C, symBinAddr: 0x100000954, symSize: 0x18 }
+  - { offset: 0x53, size: 0x8, addend: 0x0, symName: _saq_example_effects_MockNetwork__get, symObjAddr: 0x294, symBinAddr: 0x10000096C, symSize: 0x1C }
+  - { offset: 0x8D, size: 0x8, addend: 0x0, symName: _saq_example_effects_combined, symObjAddr: 0x2B0, symBinAddr: 0x100000988, symSize: 0x2C }
+  - { offset: 0xAA, size: 0x8, addend: 0x0, symName: _saq_example_effects_fetch, symObjAddr: 0x2DC, symBinAddr: 0x1000009B4, symSize: 0xA8 }
+  - { offset: 0xC7, size: 0x8, addend: 0x0, symName: _saq_example_effects_main, symObjAddr: 0x384, symBinAddr: 0x100000A5C, symSize: 0x88 }
+  - { offset: 0xE4, size: 0x8, addend: 0x0, symName: _saq_example_effects_time, symObjAddr: 0x40C, symBinAddr: 0x100000AE4, symSize: 0x9C }
+...

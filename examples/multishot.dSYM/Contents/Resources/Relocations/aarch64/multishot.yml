@@ -1,0 +1,8 @@
+---
+triple:          'arm64-apple-darwin'
+binary-path:     'examples/multishot'
+relocations:
+  - { offset: 0x1A, size: 0x8, addend: 0x0, symName: _saq_example_multishot_Handler__choose, symObjAddr: 0x27C, symBinAddr: 0x100000954, symSize: 0x4C }
+  - { offset: 0x27, size: 0x8, addend: 0x0, symName: _saq_example_multishot_Handler__choose, symObjAddr: 0x27C, symBinAddr: 0x100000954, symSize: 0x4C }
+  - { offset: 0x6F, size: 0x8, addend: 0x0, symName: _saq_example_multishot_main, symObjAddr: 0x2C8, symBinAddr: 0x1000009A0, symSize: 0x78 }
+...

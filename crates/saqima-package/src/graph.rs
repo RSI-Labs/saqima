@@ -365,6 +365,7 @@ mod tests {
                     source_hash: Some(ContentHash::new(hash_str("app-source"))),
                     interface_hash: Some(ContentHash::new(hash_str("app-iface"))),
                     dependencies: BTreeMap::from([("lib".to_string(), "1.0.0".to_string())]),
+                    publisher_public_key: None,
                 },
                 LockedPackage {
                     name: "lib".to_string(),
@@ -374,6 +375,7 @@ mod tests {
                     source_hash: Some(ContentHash::new(hash_str("lib-source"))),
                     interface_hash: Some(ContentHash::new(hash_str("lib-iface"))),
                     dependencies: BTreeMap::new(),
+                    publisher_public_key: None,
                 },
             ],
         }

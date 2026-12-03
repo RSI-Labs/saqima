@@ -66,8 +66,8 @@ On macOS the linker/debugger artifact is a `dSYM` bundle next to the executable
 
 - fixed-width integers, `bool`, `f32`, `f64`, `char` (as `u32`);
 - raw pointers and `usize`/`isize`;
-- `#[repr(C)]` structs and unions with explicit field order;
-- `#[repr(C)]` enums with explicit discriminants;
+- `#[repr(C)]` structs with explicit field order (unions are not part of the current subset);
+- enums are represented as a tag plus payload; explicit C discriminant layout is not yet supported;
 - `#[repr(frozen)]` Saqima structs whose layout is frozen by the interface;
 - opaque handles (`*mut Opaque`) with lifecycle functions;
 - slices as `(ptr, len)`;

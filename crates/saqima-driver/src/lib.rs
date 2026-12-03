@@ -45,8 +45,8 @@ use saqima_parser::parse_module;
 use saqima_query::{QueryDatabase, QueryError, QueryKey};
 use saqima_typeck::{
     metadata_from_attributes, AssocImpl, AssocTemplate, CachedFunctionBody, EnumInfo, Externals,
-    FieldInfo, FnSig, FunctionBodyCache, FunctionBodyKey, OwnershipKind, StructInfo, Ty,
-    TypeChecker, TypedBlock, TypedExpr, TypedExprKind, TypedProgram, TypedStmt, VariantInfo,
+    FieldInfo, FnSig, FunctionBodyCache, FunctionBodyKey, OwnershipKind, StructInfo, StructLayout,
+    Ty, TypeChecker, TypedBlock, TypedExpr, TypedExprKind, TypedProgram, TypedStmt, VariantInfo,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -61,26 +61,27 @@ pub fn debug_map_from_program(
     let mut functions = std::collections::BTreeMap::new();
     let mut statements = std::collections::BTreeMap::new();
     let mut awaits = std::collections::BTreeMap::new();
+    let source_lines = SourceLines::new(source);
     for function in program.functions.values().chain(program.methods.values()) {
         functions.insert(
             function.name.clone(),
             DebugFunction {
                 name: function.name.clone(),
-                line: source_line(source, function.span.start),
+                line: source_lines.line(function.span.start),
             },
         );
         let mut lines = Vec::new();
         if function.is_async {
             for stmt in &function.body.stmts {
-                lines.push(source_line(source, statement_span(stmt).start));
+                lines.push(source_lines.line(statement_span(stmt).start));
             }
             let mut await_lines = Vec::new();
-            collect_await_lines(&function.body, source, &mut await_lines);
+            collect_await_lines(&function.body, &source_lines, &mut await_lines);
             if !await_lines.is_empty() {
                 awaits.insert(function.name.clone(), await_lines);
             }
         } else {
-            collect_statement_lines(&function.body, source, &mut lines);
+            collect_statement_lines(&function.body, &source_lines, &mut lines);
         }
         if !lines.is_empty() {
             statements.insert(function.name.clone(), lines);
@@ -105,9 +106,9 @@ fn statement_span(stmt: &TypedStmt) -> saqima_common::Span {
     }
 }
 
-fn collect_statement_lines(block: &TypedBlock, source: &str, out: &mut Vec<u32>) {
+fn collect_statement_lines(block: &TypedBlock, source: &SourceLines, out: &mut Vec<u32>) {
     for stmt in &block.stmts {
-        out.push(source_line(source, statement_span(stmt).start));
+        out.push(source.line(statement_span(stmt).start));
         match stmt {
             TypedStmt::While { body, .. }
             | TypedStmt::Loop { body, .. }
@@ -117,7 +118,7 @@ fn collect_statement_lines(block: &TypedBlock, source: &str, out: &mut Vec<u32>)
     }
 }
 
-fn collect_await_lines(block: &TypedBlock, source: &str, out: &mut Vec<u32>) {
+fn collect_await_lines(block: &TypedBlock, source: &SourceLines, out: &mut Vec<u32>) {
     for stmt in &block.stmts {
         let await_expr = match stmt {
             TypedStmt::Let {
@@ -134,7 +135,7 @@ fn collect_await_lines(block: &TypedBlock, source: &str, out: &mut Vec<u32>) {
         }) = await_expr
         {
             if !matches!(expr.ty, Ty::Task(_)) {
-                out.push(source_line(source, span.start));
+                out.push(source.line(span.start));
             }
         }
     }
@@ -145,17 +146,31 @@ fn collect_await_lines(block: &TypedBlock, source: &str, out: &mut Vec<u32>) {
     }) = block.tail.as_deref()
     {
         if !matches!(expr.ty, Ty::Task(_)) {
-            out.push(source_line(source, span.start));
+            out.push(source.line(span.start));
         }
     }
 }
 
-fn source_line(source: &str, offset: usize) -> u32 {
-    source[..offset.min(source.len())]
-        .bytes()
-        .filter(|byte| *byte == b'\n')
-        .count() as u32
-        + 1
+/// Precomputed line starts, so debug-map construction is O(spans log lines)
+/// instead of rescanning the whole source for every span.
+struct SourceLines {
+    starts: Vec<usize>,
+}
+
+impl SourceLines {
+    fn new(source: &str) -> Self {
+        let mut starts = vec![0];
+        for (index, byte) in source.bytes().enumerate() {
+            if byte == b'\n' {
+                starts.push(index + 1);
+            }
+        }
+        Self { starts }
+    }
+
+    fn line(&self, offset: usize) -> u32 {
+        self.starts.partition_point(|start| *start <= offset) as u32
+    }
 }
 
 #[derive(Debug, Error)]
@@ -213,6 +228,23 @@ impl CheckOutput {
     pub fn ir_hash(&self) -> Option<ContentHash> {
         self.ir.as_ref().map(CanonicalModule::content_hash)
     }
+
+    /// Lower the canonical IR without invoking clang or the linker. This is
+    /// the cheap half of a build and catches unsupported codegen paths before
+    /// `saq check` reports success.
+    pub fn codegen_preflight(&self) -> Vec<Diagnostic> {
+        let Some(ir) = &self.ir else {
+            return Vec::new();
+        };
+        match emit_llvm_ir_from_canonical(ir, &CodegenOptions::default()) {
+            Ok(_) => Vec::new(),
+            Err(error) => vec![Diagnostic::error(
+                "SAQ3001",
+                format!("codegen preflight failed: {error}"),
+                Span::empty(0),
+            )],
+        }
+    }
 }
 
 /// Result of indexing a checked module into function-granular query rows.
@@ -255,8 +287,14 @@ pub struct CompilerFingerprint {
 impl CompilerFingerprint {
     pub fn current() -> Self {
         let target = TargetInfo::host();
+        let build = option_env!("SAQIMA_BUILD_HASH").unwrap_or("unversioned");
         Self {
-            version: format!("saqc {} ({})", env!("CARGO_PKG_VERSION"), target.triple),
+            version: format!(
+                "saqc {} [build {}] ({})",
+                env!("CARGO_PKG_VERSION"),
+                build,
+                target.triple
+            ),
             target,
         }
     }
@@ -836,11 +874,30 @@ impl Compiler {
                 abi: None,
                 typed: None,
                 ir: None,
-                diagnostics: parsed
-                    .errors
-                    .into_iter()
-                    .map(|error| Diagnostic::error("SAQ0001", error.message, error.span))
-                    .collect(),
+                diagnostics: {
+                    let mut diagnostics = Vec::new();
+                    let mut previous: Option<Span> = None;
+                    for error in parsed.errors {
+                        let mut diagnostic =
+                            Diagnostic::error("SAQ0001", error.message.clone(), error.span);
+                        if let Some(span) = previous {
+                            diagnostic = diagnostic
+                                .with_related("previous syntax error before parser recovery", span);
+                        }
+                        if error.message.contains("expected `;`")
+                            || error.message.contains("expected `;` or `}`")
+                        {
+                            diagnostic = diagnostic.with_fix(
+                                "insert `;`",
+                                Span::new(error.span.start, error.span.start),
+                                ";",
+                            );
+                        }
+                        previous = Some(error.span);
+                        diagnostics.push(diagnostic);
+                    }
+                    diagnostics
+                },
                 reused_bodies: BTreeSet::new(),
                 rechecked_bodies: BTreeSet::new(),
             };
@@ -977,6 +1034,7 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                             name: field.name.clone(),
                             ty: parse_interface_type(&field.ty, &generic_params, &known)?,
                             index,
+                            public: field.public,
                         })
                     })
                     .collect::<Result<Vec<_>, String>>()?;
@@ -988,6 +1046,8 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                     name.clone(),
                     StructInfo {
                         name: name.clone(),
+                        module: String::new(),
+                        layout: StructLayout::Default,
                         fields,
                         lifetime_params,
                         generic_params,
@@ -995,6 +1055,7 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                         invariants: Vec::new(),
                         invariant_self: None,
                         is_tuple,
+                        non_copy: false,
                         is_public: true,
                     },
                 );
@@ -1042,6 +1103,7 @@ pub fn externals_from_interface(interface: &ModuleInterface) -> Result<Externals
                         lifetime_params,
                         generic_params,
                         generic_bounds,
+                        non_copy: false,
                         is_public: true,
                     },
                 );
@@ -2395,6 +2457,13 @@ impl Default for VersionTuple {
 mod tests {
     use super::*;
 
+    #[test]
+    fn compiler_fingerprint_embeds_the_build_identity() {
+        let fingerprint = CompilerFingerprint::current();
+        assert!(fingerprint.version.contains("build "));
+        assert!(fingerprint.version.contains(env!("SAQIMA_BUILD_HASH")));
+    }
+
     const SOURCE: &str = r#"
         module demo.math;
 
@@ -2493,9 +2562,61 @@ mod tests {
         let compiler = Compiler::new();
         let output = compiler.check_source("module demo; fn f( { }", "fallback");
         assert!(!output.is_ok());
-        assert_eq!(output.diagnostics.len(), 1);
+        assert!(!output.diagnostics.is_empty());
         assert_eq!(output.diagnostics[0].code, "SAQ0001");
         assert!(output.diagnostics[0].span.is_some());
+    }
+
+    #[test]
+    fn codegen_preflight_reports_unsupported_canonical_ir() {
+        let compiler = Compiler::new();
+        let mut output = compiler.check_source("module demo; fn main() -> i32 { 0 }", "fallback");
+        assert!(output.is_ok());
+        assert!(output.codegen_preflight().is_empty());
+        output
+            .ir
+            .as_mut()
+            .unwrap()
+            .program
+            .functions
+            .get_mut("main")
+            .unwrap()
+            .ret = Ty::Error;
+        let diagnostics = output.codegen_preflight();
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].code, "SAQ3001");
+        assert!(diagnostics[0].message.contains("codegen preflight failed"));
+    }
+
+    #[test]
+    fn parse_diagnostics_include_fixes_and_related_locations() {
+        let compiler = Compiler::new();
+        let output = compiler.check_source(
+            "module demo; fn f() -> i32 { let x = 1 let y = 2; let z = 3 let w = 4; x + y + z + w }",
+            "fallback",
+        );
+        assert!(!output.is_ok());
+        assert!(
+            output.diagnostics.len() >= 2,
+            "expected multiple recovered errors, got {:?}",
+            output.diagnostics
+        );
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| !diagnostic.fixes.is_empty()),
+            "missing machine-applicable semicolon fix: {:?}",
+            output.diagnostics
+        );
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| !diagnostic.related.is_empty()),
+            "missing related previous-error location: {:?}",
+            output.diagnostics
+        );
     }
 
     #[test]
@@ -3025,6 +3146,17 @@ mod tests {
         assert!(output.is_ok());
         assert_eq!(output.module, "hello");
     }
+    #[test]
+    fn source_line_index_handles_multibyte_text_and_past_end_offsets() {
+        let source = "a\nβ\n\nc";
+        let lines = SourceLines::new(source);
+        assert_eq!(lines.line(0), 1);
+        assert_eq!(lines.line(2), 2);
+        assert_eq!(lines.line(5), 3);
+        assert_eq!(lines.line(6), 4);
+        assert_eq!(lines.line(source.len() + 100), 4);
+    }
+
     #[test]
     fn debug_map_records_statement_and_await_lines() {
         let source = "module demo;

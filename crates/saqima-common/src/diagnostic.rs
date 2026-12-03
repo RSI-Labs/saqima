@@ -12,6 +12,21 @@ pub enum Severity {
     Help,
 }
 
+/// A machine-applicable replacement: replace `span` with `replacement`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticFix {
+    pub title: String,
+    pub span: Span,
+    pub replacement: String,
+}
+
+/// A secondary location that helps explain the primary diagnostic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticRelated {
+    pub message: String,
+    pub span: Span,
+}
+
 /// A structured diagnostic.
 ///
 /// Every diagnostic carries a stable code so that agents and editors do not
@@ -25,6 +40,10 @@ pub struct Diagnostic {
     pub span: Option<Span>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fixes: Vec<DiagnosticFix>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related: Vec<DiagnosticRelated>,
 }
 
 impl Diagnostic {
@@ -35,6 +54,8 @@ impl Diagnostic {
             message: message.into(),
             span: Some(span),
             notes: Vec::new(),
+            fixes: Vec::new(),
+            related: Vec::new(),
         }
     }
 
@@ -45,6 +66,8 @@ impl Diagnostic {
             message: message.into(),
             span: Some(span),
             notes: Vec::new(),
+            fixes: Vec::new(),
+            related: Vec::new(),
         }
     }
 
@@ -59,11 +82,35 @@ impl Diagnostic {
             message: message.into(),
             span: None,
             notes: Vec::new(),
+            fixes: Vec::new(),
+            related: Vec::new(),
         }
     }
 
     pub fn with_note(mut self, note: impl Into<String>) -> Self {
         self.notes.push(note.into());
+        self
+    }
+
+    pub fn with_fix(
+        mut self,
+        title: impl Into<String>,
+        span: Span,
+        replacement: impl Into<String>,
+    ) -> Self {
+        self.fixes.push(DiagnosticFix {
+            title: title.into(),
+            span,
+            replacement: replacement.into(),
+        });
+        self
+    }
+
+    pub fn with_related(mut self, message: impl Into<String>, span: Span) -> Self {
+        self.related.push(DiagnosticRelated {
+            message: message.into(),
+            span,
+        });
         self
     }
 

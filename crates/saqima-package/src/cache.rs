@@ -16,6 +16,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use saqima_common::{hash_bytes, hash_canonical_json, ContentHash};
+use semver::{Version, VersionReq};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -482,7 +483,16 @@ fn vendor_packages_inner(
                 )));
             }
         }
-        package.verify_signature(require_signatures)?;
+        if require_signatures && locked.publisher_public_key.is_none() {
+            return Err(PackageError::Signature(format!(
+                "lockfile has no publisher key pin for `{} {}`; regenerate it with signatures enabled",
+                locked.name, locked.version
+            )));
+        }
+        package.verify_signature_with_pin(
+            require_signatures,
+            locked.publisher_public_key.as_deref(),
+        )?;
         cache.store_package(package)?;
         packages.push(package.clone());
     }
@@ -682,7 +692,47 @@ fn verify_vendor_pair(
                 )));
             }
         }
-        package.verify_signature(require_signatures)?;
+        // The lockfile's dependency edges must be exactly the edges covered by
+        // the signed package metadata.  Otherwise a tampered vendor lockfile
+        // can silently change the graph used for incremental invalidation.
+        let declared: BTreeSet<&str> = package.dependencies.keys().map(String::as_str).collect();
+        let locked_deps: BTreeSet<&str> = locked.dependencies.keys().map(String::as_str).collect();
+        if declared != locked_deps {
+            return Err(PackageError::Invalid(format!(
+                "vendor dependency edges for `{} {}` do not match the signed index",
+                locked.name, locked.version
+            )));
+        }
+        for (dependency, requirement) in &package.dependencies {
+            let Some(version) = locked.dependencies.get(dependency) else {
+                continue;
+            };
+            let requirement = VersionReq::parse(requirement).map_err(|_| {
+                PackageError::Invalid(format!(
+                    "vendor index has invalid requirement `{requirement}` for `{dependency}`"
+                ))
+            })?;
+            let version = Version::parse(version).map_err(|_| {
+                PackageError::Invalid(format!(
+                    "vendor lockfile has invalid version `{version}` for `{dependency}`"
+                ))
+            })?;
+            if !requirement.matches(&version) {
+                return Err(PackageError::Invalid(format!(
+                    "vendor dependency `{dependency} {version}` does not satisfy `{requirement}`"
+                )));
+            }
+        }
+        if require_signatures && locked.publisher_public_key.is_none() {
+            return Err(PackageError::Signature(format!(
+                "lockfile has no publisher key pin for `{} {}`; regenerate it with signatures enabled",
+                locked.name, locked.version
+            )));
+        }
+        package.verify_signature_with_pin(
+            require_signatures,
+            locked.publisher_public_key.as_deref(),
+        )?;
     }
     Ok(())
 }
@@ -1133,6 +1183,97 @@ mod tests {
             &lockfile,
             &tampered,
             dir.path().join("tampered-vendor"),
+            true
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn vendor_rejects_lockfile_dependency_edges_that_disagree_with_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = PackageCache::open(dir.path().join("cache")).unwrap();
+        let registry = signed_registry(&signer());
+        let lockfile = crate::resolve_manifest(&manifest(), &registry).unwrap();
+
+        let mut tampered = lockfile.clone();
+        tampered.packages[0]
+            .dependencies
+            .insert("ghost".to_string(), "^1.0.0".to_string());
+        assert!(vendor_packages(
+            &cache,
+            &tampered,
+            &registry,
+            dir.path().join("extra-edge-vendor"),
+            true
+        )
+        .is_err());
+
+        let mut tampered = lockfile;
+        tampered
+            .packages
+            .iter_mut()
+            .find(|package| package.name == "math")
+            .unwrap()
+            .dependencies
+            .clear();
+        assert!(vendor_packages(
+            &cache,
+            &tampered,
+            &registry,
+            dir.path().join("missing-edge-vendor"),
+            true
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn vendor_rejects_a_lockfile_publisher_key_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = PackageCache::open(dir.path().join("cache")).unwrap();
+        let registry = signed_registry(&signer());
+        let lockfile = crate::resolve_manifest(&manifest(), &registry).unwrap();
+        let pinned = lockfile
+            .packages
+            .iter()
+            .find(|package| package.name == "math")
+            .and_then(|package| package.publisher_public_key.clone())
+            .expect("resolver records the signed publisher key");
+        assert_eq!(
+            pinned,
+            registry
+                .package("math", "1.2.0")
+                .unwrap()
+                .signature
+                .as_ref()
+                .unwrap()
+                .public_key
+        );
+
+        let mut unpinned = lockfile.clone();
+        for package in &mut unpinned.packages {
+            package.publisher_public_key = None;
+        }
+        assert!(vendor_packages(
+            &cache,
+            &unpinned,
+            &registry,
+            dir.path().join("unpinned-vendor"),
+            true
+        )
+        .is_err());
+
+        let mut tampered = lockfile;
+        tampered
+            .packages
+            .iter_mut()
+            .find(|package| package.name == "math")
+            .unwrap()
+            .publisher_public_key = Some("00".repeat(32));
+        assert!(vendor_packages(
+            &cache,
+            &tampered,
+            &registry,
+            dir.path().join("swapped-key-vendor"),
             true
         )
         .is_err());

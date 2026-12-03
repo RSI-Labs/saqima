@@ -30,11 +30,33 @@ pub struct FieldInfo {
     pub name: String,
     pub ty: Ty,
     pub index: usize,
+    #[serde(default = "default_true")]
+    pub public: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StructLayout {
+    /// Compiler default layout (currently C-compatible field order/alignment).
+    #[default]
+    Default,
+    /// Explicit `#[repr(C)]`.
+    C,
+    /// Explicit `#[repr(packed)]`: no padding between fields.
+    Packed,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StructInfo {
     pub name: String,
+    #[serde(default)]
+    pub module: String,
+    #[serde(default)]
+    pub layout: StructLayout,
     pub fields: Vec<FieldInfo>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lifetime_params: Vec<String>,
@@ -46,6 +68,10 @@ pub struct StructInfo {
     pub invariant_self: Option<LocalId>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_tuple: bool,
+    /// A type with a consuming `self` method (for example `free(self)` or
+    /// `close(self)`) owns a resource and must not be implicitly copied.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub non_copy: bool,
     pub is_public: bool,
 }
 
@@ -73,6 +99,8 @@ pub struct EnumInfo {
     pub lifetime_params: Vec<String>,
     pub generic_params: Vec<String>,
     pub generic_bounds: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub non_copy: bool,
     pub is_public: bool,
 }
 
@@ -456,36 +484,79 @@ impl Externals {
 }
 
 impl TypedProgram {
+    /// Whether a type may be implicitly copied.
+    ///
+    /// A `Drop` implementation or a consuming `self` method makes a type an
+    /// owning resource.  Such types must never be Copy: copying them would
+    /// duplicate ownership and can lead to double free / use-after-free.
+    fn implements_drop(&self, ty: &Ty) -> bool {
+        let exact = format!("Drop|{}", ty.display());
+        if self.trait_impls.contains(&exact) {
+            return true;
+        }
+        let head = match ty {
+            Ty::Struct(name) | Ty::Generic(name, _) | Ty::Enum(name) => Some(name.as_str()),
+            _ => None,
+        };
+        head.is_some_and(|name| self.trait_impls.contains(&format!("Drop|{name}")))
+    }
+
     pub fn is_copy(&self, ty: &Ty) -> bool {
+        if self.implements_drop(ty) {
+            return false;
+        }
         match ty {
             Ty::Struct(name) => self
                 .structs
                 .get(name)
-                .map(|info| info.fields.iter().all(|field| self.is_copy(&field.ty)))
+                .map(|info| {
+                    !info.non_copy && info.fields.iter().all(|field| self.is_copy(&field.ty))
+                })
                 .unwrap_or(false),
             Ty::Generic(name, _) if name == "Vec" || name == "Queue" => false,
-            Ty::Generic(name, args) => self
-                .structs
-                .get(name)
-                .map(|info| {
+            Ty::Generic(name, args) => {
+                if let Some(info) = self.structs.get(name) {
+                    if info.non_copy {
+                        return false;
+                    }
                     let substitution: BTreeMap<String, Ty> = info
                         .generic_params
                         .iter()
                         .cloned()
                         .zip(args.iter().cloned())
                         .collect();
-                    info.fields.iter().all(|field| {
+                    return info.fields.iter().all(|field| {
                         self.is_copy(&crate::checker::substitute(&field.ty, &substitution))
-                    })
-                })
-                .unwrap_or(false),
+                    });
+                }
+                if let Some(info) = self.enums.get(name) {
+                    if info.non_copy {
+                        return false;
+                    }
+                    let substitution: BTreeMap<String, Ty> = info
+                        .generic_params
+                        .iter()
+                        .cloned()
+                        .zip(args.iter().cloned())
+                        .collect();
+                    return info.variants.iter().all(|variant| {
+                        variant
+                            .fields
+                            .iter()
+                            .all(|ty| self.is_copy(&crate::checker::substitute(ty, &substitution)))
+                    });
+                }
+                false
+            }
             Ty::Enum(name) => self
                 .enums
                 .get(name)
                 .map(|info| {
-                    info.variants
-                        .iter()
-                        .all(|variant| variant.fields.iter().all(|ty| self.is_copy(ty)))
+                    !info.non_copy
+                        && info
+                            .variants
+                            .iter()
+                            .all(|variant| variant.fields.iter().all(|ty| self.is_copy(ty)))
                 })
                 .unwrap_or(false),
             Ty::Array(element, _) => self.is_copy(element),

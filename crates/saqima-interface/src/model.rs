@@ -5,7 +5,9 @@ use saqima_common::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::format::{format_fn_signature, format_generics, format_path, format_type};
+use crate::format::{
+    format_expr_summary, format_fn_signature, format_generics, format_path, format_type,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -13,6 +15,8 @@ pub enum LayoutMode {
     Opaque,
     Frozen,
     Packed,
+    /// Explicit C-compatible field order/alignment (`#[repr(C)]`).
+    C,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +91,10 @@ pub enum InterfaceItem {
     Const {
         name: String,
         ty: String,
+        /// Canonical source summary of the value.  Two public constants with
+        /// the same type but different values must not share an interface hash.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
     },
     TypeAlias {
         name: String,
@@ -207,6 +215,7 @@ impl ModuleInterface {
                     items.push(InterfaceItem::Const {
                         name: definition.name.name.clone(),
                         ty: format_type(&definition.ty),
+                        value: Some(format_expr_summary(&definition.value)),
                     });
                 }
                 Item::TypeAlias(definition) if definition.vis == Visibility::Public => {
@@ -325,6 +334,9 @@ fn layout_mode(attrs: &[Attribute]) -> LayoutMode {
             if attr.args.iter().any(|arg| arg == "packed") {
                 return LayoutMode::Packed;
             }
+            if attr.args.iter().any(|arg| arg == "C") {
+                return LayoutMode::C;
+            }
         }
     }
     LayoutMode::Opaque
@@ -335,7 +347,9 @@ fn struct_item(definition: &StructDef) -> InterfaceItem {
     let mut fields: Vec<InterfaceField> = definition
         .fields
         .iter()
-        .filter(|field| layout == LayoutMode::Frozen || field.vis == Visibility::Public)
+        .filter(|field| {
+            matches!(layout, LayoutMode::Frozen | LayoutMode::C) || field.vis == Visibility::Public
+        })
         .map(|field| InterfaceField {
             name: field.name.name.clone(),
             ty: format_type(&field.ty),

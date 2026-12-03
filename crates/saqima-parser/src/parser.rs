@@ -46,15 +46,23 @@ pub fn parse_module(source: &str) -> ParseOutput {
         };
     }
 
-    match Parser::new(lexed.tokens).parse_module() {
-        Ok(module) => ParseOutput {
+    let mut parser = Parser::new(lexed.tokens);
+    match parser.parse_module() {
+        Ok(module) if parser.errors.is_empty() => ParseOutput {
             module: Some(module),
             errors: Vec::new(),
         },
-        Err(error) => ParseOutput {
+        Ok(_) => ParseOutput {
             module: None,
-            errors: vec![error],
+            errors: parser.errors,
         },
+        Err(error) => {
+            parser.errors.push(error);
+            ParseOutput {
+                module: None,
+                errors: parser.errors,
+            }
+        }
     }
 }
 
@@ -77,6 +85,8 @@ pub struct Parser {
     /// Suppresses struct-literal parsing in `if`/`match`/`while` conditions,
     /// where `{` starts the body rather than a struct literal.
     no_struct_init: usize,
+    /// Recoverable top-level errors collected while parsing subsequent items.
+    pub errors: Vec<ParseError>,
 }
 
 impl Parser {
@@ -91,6 +101,7 @@ impl Parser {
             tokens,
             pos: 0,
             no_struct_init: 0,
+            errors: Vec::new(),
         }
     }
 
@@ -104,29 +115,22 @@ impl Parser {
         let mut items = Vec::new();
 
         while !self.at(&TokenKind::Eof) {
-            if self.at(&TokenKind::Import) {
-                imports.push(self.parse_import()?);
-                continue;
-            }
-
-            let attrs = self.parse_attributes()?;
-            let vis = self.parse_visibility();
-            let is_async = self.eat(&TokenKind::Async);
-            let is_unsafe = self.eat(&TokenKind::Unsafe);
-            let extern_abi = if matches!(self.peek_kind(), TokenKind::Ident(name) if name == "extern")
-            {
-                Some(self.parse_extern_abi()?)
+            let item_start = self.pos;
+            let result = if self.at(&TokenKind::Import) {
+                self.parse_import().map(|import| {
+                    imports.push(import);
+                })
             } else {
-                None
+                self.parse_top_level_item().map(|item| items.push(item))
             };
-            let mut item = self.parse_item_after_modifiers(attrs, vis, is_async, is_unsafe)?;
-            if let Some(abi) = extern_abi {
-                match &mut item {
-                    Item::Fn(function) => function.abi = Some(abi),
-                    _ => return self.error("`extern` is only valid on function declarations"),
+            if let Err(error) = result {
+                let failure_pos = self.pos;
+                self.errors.push(error);
+                self.recover_top_level(item_start);
+                if self.pos == failure_pos {
+                    self.bump();
                 }
             }
-            items.push(item);
         }
         let end = self.peek().span.end;
         Ok(Module {
@@ -135,6 +139,82 @@ impl Parser {
             items,
             span: Span::new(start, end),
         })
+    }
+
+    fn parse_top_level_item(&mut self) -> Result<Item, ParseError> {
+        let attrs = self.parse_attributes()?;
+        let vis = self.parse_visibility();
+        let is_async = self.eat(&TokenKind::Async);
+        let is_unsafe = self.eat(&TokenKind::Unsafe);
+        let extern_abi = if matches!(self.peek_kind(), TokenKind::Ident(name) if name == "extern") {
+            Some(self.parse_extern_abi()?)
+        } else {
+            None
+        };
+        let mut item = self.parse_item_after_modifiers(attrs, vis, is_async, is_unsafe)?;
+        if let Some(abi) = extern_abi {
+            match &mut item {
+                Item::Fn(function) => function.abi = Some(abi),
+                _ => return self.error("`extern` is only valid on function declarations"),
+            }
+        }
+        Ok(item)
+    }
+
+    /// Skip the remainder of a broken top-level item and stop at a plausible
+    /// next item boundary. Brace depth is reconstructed from the tokens the
+    /// failed parse consumed so an error inside a function body does not treat
+    /// statements as new items.
+    fn recover_top_level(&mut self, start: usize) {
+        let mut depth = 0i32;
+        let end = self.pos.min(self.tokens.len());
+        for token in &self.tokens[start.min(end)..end] {
+            match token.kind {
+                TokenKind::LBrace => depth += 1,
+                TokenKind::RBrace => depth = (depth - 1).max(0),
+                _ => {}
+            }
+        }
+        if self.pos == start {
+            self.bump();
+        }
+        while !self.at(&TokenKind::Eof) {
+            if depth == 0 {
+                if self.at_item_start() {
+                    return;
+                }
+                if self.at(&TokenKind::Semicolon) {
+                    self.bump();
+                    return;
+                }
+            }
+            match self.peek_kind() {
+                TokenKind::LBrace => depth += 1,
+                TokenKind::RBrace => depth = (depth - 1).max(0),
+                _ => {}
+            }
+            self.bump();
+        }
+    }
+
+    fn at_item_start(&self) -> bool {
+        matches!(
+            self.peek_kind(),
+            TokenKind::Import
+                | TokenKind::Pub
+                | TokenKind::Struct
+                | TokenKind::Enum
+                | TokenKind::Trait
+                | TokenKind::Impl
+                | TokenKind::Fn
+                | TokenKind::Const
+                | TokenKind::Static
+                | TokenKind::Type
+                | TokenKind::Async
+                | TokenKind::Unsafe
+                | TokenKind::Effect
+                | TokenKind::Hash
+        ) || matches!(self.peek_kind(), TokenKind::Ident(name) if name == "extern")
     }
 
     // ---------------------------------------------------------------------
@@ -283,6 +363,18 @@ impl Parser {
                 TokenKind::Lt => depth += 1,
                 TokenKind::Gt => {
                     depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return matches!(
+                            self.tokens
+                                .get(self.pos + offset + 1)
+                                .map(|token| &token.kind),
+                            Some(TokenKind::LParen) | Some(TokenKind::LBrace)
+                        );
+                    }
+                }
+                TokenKind::Shr => {
+                    // A lexer token `>>` closes two nested type-argument lists.
+                    depth = depth.saturating_sub(2);
                     if depth == 0 {
                         return matches!(
                             self.tokens
@@ -2136,7 +2228,13 @@ impl Parser {
                         Span::new(open.span.start, close.span.end),
                     ));
                 }
-                let first = self.parse_expr()?;
+                // Parentheses make a struct literal unambiguous even when the
+                // surrounding `if`/`match`/`while` condition disables bare `{`.
+                let saved = self.no_struct_init;
+                self.no_struct_init = 0;
+                let first = self.parse_expr();
+                self.no_struct_init = saved;
+                let first = first?;
                 if self.eat(&TokenKind::Comma) {
                     let mut items = vec![first];
                     while !self.at(&TokenKind::RParen) {
@@ -2562,85 +2660,17 @@ impl Parser {
             if self.at(&TokenKind::Eof) {
                 return self.error("unterminated block");
             }
-
-            if self.at(&TokenKind::Let) || self.at(&TokenKind::Var) {
-                stmts.push(Stmt::Let(self.parse_let()?));
-                continue;
-            }
-            if self.at(&TokenKind::Return) {
-                let start = self.bump().span.start;
-                if self.eat(&TokenKind::Semicolon) {
-                    stmts.push(Stmt::Return(None, Span::new(start, self.peek().span.start)));
-                } else {
-                    let expr = self.parse_expr()?;
-                    let end = self.expect(&TokenKind::Semicolon)?.span.end;
-                    stmts.push(Stmt::Return(Some(expr), Span::new(start, end)));
+            let stmt_start = self.pos;
+            match self.parse_block_statement() {
+                Ok(stmt) => stmts.push(stmt),
+                Err(error) => {
+                    let failure_pos = self.pos;
+                    self.errors.push(error);
+                    self.recover_statement(stmt_start);
+                    if self.pos == failure_pos {
+                        self.bump();
+                    }
                 }
-                continue;
-            }
-            if self.at(&TokenKind::Break) {
-                let span = self.bump().span;
-                self.expect(&TokenKind::Semicolon)?;
-                stmts.push(Stmt::Break(span));
-                continue;
-            }
-            if self.at(&TokenKind::Continue) {
-                let span = self.bump().span;
-                self.expect(&TokenKind::Semicolon)?;
-                stmts.push(Stmt::Continue(span));
-                continue;
-            }
-            if matches!(
-                self.peek_kind(),
-                TokenKind::Fn
-                    | TokenKind::Struct
-                    | TokenKind::Enum
-                    | TokenKind::Trait
-                    | TokenKind::Impl
-                    | TokenKind::Effect
-                    | TokenKind::Const
-                    | TokenKind::Type
-            ) {
-                let attrs = self.parse_attributes()?;
-                let vis = self.parse_visibility();
-                let is_async = self.eat(&TokenKind::Async);
-                let is_unsafe = self.eat(&TokenKind::Unsafe);
-                let item = self.parse_item_after_modifiers(attrs, vis, is_async, is_unsafe)?;
-                stmts.push(Stmt::Item(item));
-                continue;
-            }
-
-            let expr = self.parse_expr()?;
-            let block_like = matches!(
-                expr,
-                Expr::If { .. }
-                    | Expr::Match { .. }
-                    | Expr::While { .. }
-                    | Expr::Loop { .. }
-                    | Expr::For { .. }
-                    | Expr::Block(_)
-                    | Expr::AsyncBlock { .. }
-                    | Expr::Scope { .. }
-                    | Expr::Process { .. }
-            );
-            if self.eat(&TokenKind::Semicolon) {
-                stmts.push(Stmt::Expr {
-                    expr,
-                    semicolon: true,
-                });
-            } else if self.at(&TokenKind::RBrace) {
-                stmts.push(Stmt::Expr {
-                    expr,
-                    semicolon: false,
-                });
-                break;
-            } else if block_like {
-                stmts.push(Stmt::Expr {
-                    expr,
-                    semicolon: false,
-                });
-            } else {
-                return self.error("expected `;` or `}` after expression");
             }
         }
 
@@ -2649,6 +2679,138 @@ impl Parser {
             stmts,
             span: Span::new(start, close.span.end),
         })
+    }
+
+    fn parse_block_statement(&mut self) -> Result<Stmt, ParseError> {
+        if self.at(&TokenKind::Let) || self.at(&TokenKind::Var) {
+            return Ok(Stmt::Let(self.parse_let()?));
+        }
+        if self.at(&TokenKind::Return) {
+            let start = self.bump().span.start;
+            if self.eat(&TokenKind::Semicolon) {
+                return Ok(Stmt::Return(None, Span::new(start, self.peek().span.start)));
+            }
+            let expr = self.parse_expr()?;
+            let end = self.expect(&TokenKind::Semicolon)?.span.end;
+            return Ok(Stmt::Return(Some(expr), Span::new(start, end)));
+        }
+        if self.at(&TokenKind::Break) {
+            let span = self.bump().span;
+            self.expect(&TokenKind::Semicolon)?;
+            return Ok(Stmt::Break(span));
+        }
+        if self.at(&TokenKind::Continue) {
+            let span = self.bump().span;
+            self.expect(&TokenKind::Semicolon)?;
+            return Ok(Stmt::Continue(span));
+        }
+        if matches!(
+            self.peek_kind(),
+            TokenKind::Fn
+                | TokenKind::Struct
+                | TokenKind::Enum
+                | TokenKind::Trait
+                | TokenKind::Impl
+                | TokenKind::Effect
+                | TokenKind::Const
+                | TokenKind::Type
+        ) {
+            let attrs = self.parse_attributes()?;
+            let vis = self.parse_visibility();
+            let is_async = self.eat(&TokenKind::Async);
+            let is_unsafe = self.eat(&TokenKind::Unsafe);
+            let item = self.parse_item_after_modifiers(attrs, vis, is_async, is_unsafe)?;
+            return Ok(Stmt::Item(item));
+        }
+
+        let expr = self.parse_expr()?;
+        let block_like = matches!(
+            expr,
+            Expr::If { .. }
+                | Expr::Match { .. }
+                | Expr::While { .. }
+                | Expr::Loop { .. }
+                | Expr::For { .. }
+                | Expr::Block(_)
+                | Expr::AsyncBlock { .. }
+                | Expr::Scope { .. }
+                | Expr::Process { .. }
+        );
+        if self.eat(&TokenKind::Semicolon) {
+            Ok(Stmt::Expr {
+                expr,
+                semicolon: true,
+            })
+        } else if self.at(&TokenKind::RBrace) || block_like {
+            Ok(Stmt::Expr {
+                expr,
+                semicolon: false,
+            })
+        } else {
+            self.error("expected `;` or `}` after expression")
+        }
+    }
+
+    /// Skip to the next statement boundary inside a block. The closing brace is
+    /// left for `parse_block` so recovery cannot swallow the rest of the file.
+    fn recover_statement(&mut self, start: usize) {
+        let mut depth = 0i32;
+        let end = self.pos.min(self.tokens.len());
+        for token in &self.tokens[start.min(end)..end] {
+            match token.kind {
+                TokenKind::LBrace => depth += 1,
+                TokenKind::RBrace => depth = (depth - 1).max(0),
+                _ => {}
+            }
+        }
+        if self.pos == start {
+            self.bump();
+        }
+        while !self.at(&TokenKind::Eof) {
+            if depth == 0 {
+                if self.at(&TokenKind::Semicolon) {
+                    self.bump();
+                    return;
+                }
+                if self.at(&TokenKind::RBrace) {
+                    return;
+                }
+                if self.pos > start && self.at_statement_start() {
+                    return;
+                }
+            }
+            match self.peek_kind() {
+                TokenKind::LBrace => depth += 1,
+                TokenKind::RBrace => {
+                    depth = (depth - 1).max(0);
+                    if depth == 0 {
+                        return;
+                    }
+                }
+                _ => {}
+            }
+            self.bump();
+        }
+    }
+
+    fn at_statement_start(&self) -> bool {
+        matches!(
+            self.peek_kind(),
+            TokenKind::Let
+                | TokenKind::Var
+                | TokenKind::Return
+                | TokenKind::Break
+                | TokenKind::Continue
+                | TokenKind::Fn
+                | TokenKind::Struct
+                | TokenKind::Enum
+                | TokenKind::Trait
+                | TokenKind::Impl
+                | TokenKind::Effect
+                | TokenKind::Const
+                | TokenKind::Type
+                | TokenKind::Hash
+        ) || matches!(self.peek_kind(), TokenKind::Ident(name) if name == "extern")
     }
 
     fn parse_let(&mut self) -> Result<LetStmt, ParseError> {
@@ -2796,6 +2958,97 @@ mod tests {
         let output = parse_module("module demo; fn f( { }");
         assert!(!output.errors.is_empty());
         assert!(output.errors[0].message.contains("expected"));
+    }
+
+    #[test]
+    fn recovers_and_reports_multiple_top_level_errors() {
+        let source = r#"
+            module demo;
+            fn broken( { }
+            struct Bad { value: }
+            fn good() -> i32 { 42 }
+        "#;
+        let output = parse_module(source);
+        assert!(output.errors.len() >= 2, "{:?}", output.errors);
+        assert!(output.module.is_none());
+
+        let lexed = lex(source);
+        let mut parser = Parser::new(lexed.tokens);
+        let module = parser.parse_module().expect("module header parses");
+        assert!(
+            parser.errors.len() >= 2,
+            "expected multiple recovered errors, got {:?}",
+            parser.errors
+        );
+        assert!(module
+            .items
+            .iter()
+            .any(|item| { matches!(item, Item::Fn(function) if function.name.name == "good") }));
+    }
+
+    #[test]
+    fn recovers_inside_function_bodies_and_keeps_later_statements() {
+        let source = r#"
+            module demo;
+            fn broken() -> i32 {
+                let invalid = ;
+                let valid = 2;
+                missing(;
+                valid
+            }
+            fn good() -> i32 { 42 }
+        "#;
+        let lexed = lex(source);
+        let mut parser = Parser::new(lexed.tokens);
+        let module = parser.parse_module().expect("module header parses");
+        assert!(
+            parser.errors.len() >= 2,
+            "expected multiple body errors, got {:?}",
+            parser.errors
+        );
+        let broken = module
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Fn(function) if function.name.name == "broken" => Some(function),
+                _ => None,
+            })
+            .expect("broken function is retained");
+        assert!(
+            broken
+                .body
+                .as_ref()
+                .is_some_and(|body| !body.stmts.is_empty()),
+            "statements after the first body error should be retained"
+        );
+        assert!(module
+            .items
+            .iter()
+            .any(|item| { matches!(item, Item::Fn(function) if function.name.name == "good") }));
+    }
+
+    #[test]
+    fn parses_nested_type_arguments_in_expression_position() {
+        let source = r#"
+            module demo;
+            fn id<T>(value: T) -> T { value }
+            struct W<T> { value: T }
+            fn main() -> i32 {
+                let wrapped = W<i32> { value: 42 };
+                id<W<i32>>(wrapped).value
+            }
+        "#;
+        let output = parse_module(source);
+        assert!(output.errors.is_empty(), "{:?}", output.errors);
+        assert!(output.module.is_some());
+    }
+
+    #[test]
+    fn parenthesized_struct_literals_are_allowed_in_conditions() {
+        let source = "module demo; struct Point { x: i32 } fn f() -> i32 { if (Point { x: 1 }).x > 0 { 1 } else { 0 } }";
+        let output = parse_module(source);
+        assert!(output.errors.is_empty(), "{:?}", output.errors);
+        assert!(output.module.is_some());
     }
 
     #[test]

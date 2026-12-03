@@ -153,9 +153,11 @@ impl OwnershipChecker<'_> {
         let entry = builder.node(NodeKind::Nop, function.span);
         builder.current = Some(entry);
         builder.walk_block(&function.body, true);
+        let builder_diagnostics = std::mem::take(&mut builder.diagnostics);
         let cfg = builder.finish();
         let mut analysis = FunctionAnalysis::new(self.program, function, &cfg);
         analysis.run();
+        self.diagnostics.extend(builder_diagnostics);
         self.diagnostics.extend(analysis.diagnostics);
     }
 }
@@ -175,6 +177,7 @@ struct Builder<'a> {
     /// Borrowing aggregates consumed by the current initializer. Their loans
     /// are transferred to the destination local.
     pending_sources: Vec<LocalId>,
+    diagnostics: Vec<Diagnostic>,
 }
 
 impl<'a> Builder<'a> {
@@ -189,6 +192,17 @@ impl<'a> Builder<'a> {
             loops: Vec::new(),
             block_locals: Vec::new(),
             pending_sources: Vec::new(),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    fn report(&mut self, diagnostic: Diagnostic) {
+        if !self.diagnostics.iter().any(|existing| {
+            existing.code == diagnostic.code
+                && existing.span == diagnostic.span
+                && existing.message == diagnostic.message
+        }) {
+            self.diagnostics.push(diagnostic);
         }
     }
 
@@ -355,7 +369,32 @@ impl<'a> Builder<'a> {
             | TypedExprKind::Function(_)
             | TypedExprKind::GenericFunction { .. }
             | TypedExprKind::Error => {}
-            TypedExprKind::Call { args, .. } | TypedExprKind::Builtin { args, .. } => {
+            TypedExprKind::Call { args, .. } => {
+                for arg in args {
+                    self.emit_value(arg);
+                }
+            }
+            TypedExprKind::Builtin { name, args } => {
+                if name == "vec_new" {
+                    if let Ty::Generic(type_name, type_args) = &expr.ty {
+                        if type_name == "Vec" {
+                            if let Some(element) = type_args.first() {
+                                if !self.is_copy(element)
+                                    && !crate::checker::ty_has_type_param(element)
+                                {
+                                    self.report(Diagnostic::error(
+                                        "SAQ1032",
+                                        format!(
+                                            "`Vec<{}>` needs Copy elements; use a Vec of Copy values or add explicit ownership glue",
+                                            element.display()
+                                        ),
+                                        expr.span,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
                 for arg in args {
                     self.emit_value(arg);
                 }
@@ -437,11 +476,33 @@ impl<'a> Builder<'a> {
                 if self.is_copy(&expr.ty) {
                     self.emit_read(base);
                 } else {
+                    if matches!(base.ty, Ty::Ref { mutable: false, .. })
+                        && !crate::checker::ty_has_type_param(&expr.ty)
+                    {
+                        self.report(Diagnostic::error(
+                            "SAQ1013",
+                            format!(
+                                "cannot move `{}` out of a borrowed value",
+                                expr.ty.display()
+                            ),
+                            expr.span,
+                        ));
+                    }
                     self.emit_value(base);
                 }
             }
             TypedExprKind::Index { base, index, .. } => {
-                self.emit_value(base);
+                if !self.is_copy(&expr.ty) {
+                    self.report(Diagnostic::error(
+                        "SAQ1013",
+                        format!(
+                            "cannot copy non-Copy array element `{}`; use a reference or a Copy element type",
+                            expr.ty.display()
+                        ),
+                        expr.span,
+                    ));
+                }
+                self.emit_read(base);
                 self.emit_value(index);
             }
             TypedExprKind::Array(items) => {
@@ -898,6 +959,18 @@ impl<'a> Builder<'a> {
     }
 
     fn emit_for(&mut self, local: LocalId, iter: &TypedExpr, body: &TypedBlock, span: Span) {
+        if let Ty::Array(element, _) = &iter.ty {
+            if !self.is_copy(element) {
+                self.report(Diagnostic::error(
+                    "SAQ1013",
+                    format!(
+                        "cannot iterate over an array of non-Copy `{}`; iterate over references or move the elements explicitly",
+                        element.display()
+                    ),
+                    span,
+                ));
+            }
+        }
         self.emit_value(iter);
         self.end_stmt();
         let Some(entry) = self.current else {

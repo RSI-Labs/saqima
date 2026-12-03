@@ -34,10 +34,12 @@ use saqima_driver::{debug_map_from_program, Compiler, CompilerFingerprint, Proje
 use saqima_format::format_source;
 use saqima_lint::{line_column, lint_source_with, LintOptions};
 use saqima_package::{
-    resolve_manifest, vendor_packages, vendor_packages_with_blobs_filtered, Lockfile, Manifest,
-    PackageCache, PackageGraph, PackageSigner, RegistryIndex, VendorArtifactPolicy, VendorBundle,
+    path_dependency_roots, resolve_manifest, vendor_packages, vendor_packages_with_blobs_filtered,
+    Lockfile, Manifest, PackageCache, PackageGraph, PackageSigner, PackageTrustStore,
+    RegistryIndex, VendorArtifactPolicy, VendorBundle,
 };
 use saqima_query::QueryDatabase;
+use saqima_registry::RegistryClient;
 use saqima_server::{DownloadStrategy, ServerConfig};
 use saqima_test::{discover_tests, run_path, TestOptions};
 use saqima_worker::{
@@ -941,6 +943,9 @@ enum PackageCommand {
         /// Allow unsigned packages.
         #[arg(long)]
         allow_unsigned: bool,
+        /// Publisher pin file (`[publishers]` name = "public key").
+        #[arg(long)]
+        trust: Option<PathBuf>,
     },
     /// Copy signed package metadata and a lockfile into a vendor directory.
     Vendor {
@@ -1550,13 +1555,14 @@ fn run_check(
         None => Compiler::new(),
     };
     let output = compiler.check_path(path)?;
+    let preflight = output.codegen_preflight();
     let reuse = if functions {
         compiler.index_functions(&output)?
     } else {
         None
     };
 
-    let ok = output.is_ok();
+    let ok = output.is_ok() && preflight.is_empty();
     if json {
         let value = serde_json::json!({
             "module": &output.module,
@@ -1568,6 +1574,7 @@ fn run_check(
             "abi": &output.abi,
             "function_reuse": &reuse,
             "diagnostics": &output.diagnostics,
+            "codegen_preflight": &preflight,
         });
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
@@ -1641,10 +1648,10 @@ fn run_check(
                 None => println!("function cache: disabled (no query database)"),
             }
         }
-        if output.diagnostics.is_empty() {
+        if output.diagnostics.is_empty() && preflight.is_empty() {
             println!("diagnostics: none");
         } else {
-            for diagnostic in &output.diagnostics {
+            for diagnostic in output.diagnostics.iter().chain(&preflight) {
                 println!(
                     "{:?}[{}]: {}",
                     diagnostic.severity, diagnostic.code, diagnostic.message
@@ -1685,12 +1692,12 @@ fn run_ir(path: &PathBuf, json: bool, functions: bool) -> Result<()> {
 }
 
 fn run_project_check(
-    path: &PathBuf,
+    path: &std::path::Path,
     json: bool,
     query_db: Option<&std::path::Path>,
     functions: bool,
 ) -> Result<()> {
-    let project = Project::load(path)?;
+    let project = load_project_tree(path)?;
     let check = match query_db {
         Some(path) => {
             let database = QueryDatabase::open(path)?;
@@ -1698,6 +1705,7 @@ fn run_project_check(
         }
         None => project.check(),
     };
+    let preflight = check.codegen_preflight();
     if json {
         let modules = check
             .modules
@@ -1717,6 +1725,7 @@ fn run_project_check(
             serde_json::to_string_pretty(&serde_json::json!({
                 "modules": modules,
                 "diagnostics": &check.diagnostics,
+                "codegen_preflight": &preflight,
                 "reuse": &check.reuse,
                 "graph": &check.graph,
             }))?
@@ -1768,19 +1777,130 @@ fn run_project_check(
                 );
             }
         }
-        if check.diagnostics.is_empty() {
+        for diagnostic in &preflight {
+            println!(
+                "  {:?}[{}]: {}",
+                diagnostic.severity, diagnostic.code, diagnostic.message
+            );
+        }
+        if check.diagnostics.is_empty() && preflight.is_empty() {
             println!("diagnostics: none");
         }
     }
-    if !check.is_ok() {
+    if !check.is_ok() || !preflight.is_empty() {
         std::process::exit(1);
     }
     Ok(())
 }
 
+fn load_project_tree(path: &std::path::Path) -> Result<Project> {
+    let manifest = path.join("saqima.toml");
+    let mut extra_roots = if manifest.is_file() {
+        path_dependency_roots(&manifest)?
+    } else {
+        Vec::new()
+    };
+    // A vendored registry dependency is already materialized under
+    // `vendor/packages/<name>-<version>/files`; ordinary builds can consume it
+    // without running a network resolver first.
+    let vendor_packages = path.join("vendor/packages");
+    if vendor_packages.is_dir() {
+        for entry in std::fs::read_dir(&vendor_packages)? {
+            let entry = entry?;
+            let files = entry.path().join("files");
+            if files.is_dir() {
+                extra_roots.push(files);
+            }
+        }
+    }
+    extra_roots.extend(registry_lock_roots(path)?);
+    Ok(Project::load_with_extra_roots(path, &extra_roots)?)
+}
+
+fn registry_lock_roots(path: &std::path::Path) -> Result<Vec<PathBuf>> {
+    let lockfile = path.join("saqima.lock");
+    if !lockfile.is_file() {
+        return Ok(Vec::new());
+    }
+    let text = std::fs::read_to_string(&lockfile)
+        .with_context(|| format!("reading {}", lockfile.display()))?;
+    let lock = Lockfile::parse(&text)?;
+    let mut roots = Vec::new();
+    for package in lock.packages {
+        let Some(url) = package.source.strip_prefix("registry+") else {
+            continue;
+        };
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            continue;
+        }
+        let key: String = format!("{}-{}", package.name, package.version)
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || ch == '-' || ch == '.' {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let directory = path.join(".saqima").join("registry").join(key);
+        let marker = directory.join(".complete");
+        if !marker.is_file() {
+            let client = RegistryClient::new(url);
+            let fetched = client
+                .package(&package.name, &package.version)
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "fetching registry package `{} {}`: {error}",
+                        package.name,
+                        package.version
+                    )
+                })?;
+            if let Some(expected) = package.checksum.as_deref() {
+                if fetched.checksum.as_deref() != Some(expected) {
+                    anyhow::bail!(
+                        "registry package `{} {}` checksum mismatch",
+                        package.name,
+                        package.version
+                    );
+                }
+            }
+            if fetched.source_files.is_empty() {
+                anyhow::bail!(
+                    "registry package `{} {}` has no source files",
+                    package.name,
+                    package.version
+                );
+            }
+            for (relative, contents) in &fetched.source_files {
+                let relative_path = std::path::Path::new(relative);
+                if relative_path.is_absolute()
+                    || relative_path
+                        .components()
+                        .any(|component| matches!(component, std::path::Component::ParentDir))
+                {
+                    anyhow::bail!(
+                        "registry package `{} {}` contains unsafe source path `{relative}`",
+                        package.name,
+                        package.version
+                    );
+                }
+                let destination = directory.join(relative_path);
+                if let Some(parent) = destination.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&destination, contents)?;
+            }
+            std::fs::write(&marker, b"ok")?;
+        }
+        roots.push(directory);
+    }
+    Ok(roots)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_project_build(
-    path: &PathBuf,
+    path: &std::path::Path,
     optimization: &str,
     thin_lto: bool,
     debug_format: saqima_codegen_llvm::DebugInfoFormat,
@@ -1793,7 +1913,7 @@ fn run_project_build(
     program_args: &[String],
     server: Option<&str>,
 ) -> Result<()> {
-    let project = Project::load(path)?;
+    let project = load_project_tree(path)?;
     let check = match query_db {
         Some(path) => {
             let database = QueryDatabase::open(path)?;
@@ -2143,6 +2263,42 @@ fn stage_offline_project(
                     locked.version
                 )
             })?;
+            if let Some(expected) = locked.checksum.as_deref() {
+                if package.checksum.as_deref() != Some(expected) {
+                    anyhow::bail!(
+                        "offline package cache checksum mismatch for `{} {}`",
+                        locked.name,
+                        locked.version
+                    );
+                }
+            }
+            if let Some(expected) = locked.source_hash {
+                if package.source_hash != Some(expected) {
+                    anyhow::bail!(
+                        "offline package cache source hash mismatch for `{} {}`",
+                        locked.name,
+                        locked.version
+                    );
+                }
+            }
+            if dependencies.require_signature && locked.publisher_public_key.is_none() {
+                anyhow::bail!(
+                    "lockfile has no publisher key pin for `{} {}`; regenerate it with signatures enabled",
+                    locked.name,
+                    locked.version
+                );
+            }
+            package
+                .verify_signature_with_pin(
+                    dependencies.require_signature,
+                    locked.publisher_public_key.as_deref(),
+                )
+                .with_context(|| {
+                    format!(
+                        "verifying offline package `{} {}`",
+                        locked.name, locked.version
+                    )
+                })?;
             packages.insert(
                 format!("{}-{}", package.name, package.version),
                 package.source_files.clone(),
@@ -2417,6 +2573,7 @@ fn run_build(
     if options.debug_format != saqima_codegen_llvm::DebugInfoFormat::Dwarf {
         codegen_flags.push(format!("debug-format:{:?}", options.debug_format));
     }
+    append_codegen_options_flags(&mut codegen_flags, &options);
     let key = compiler
         .action_key(
             ActionKind::Codegen,
@@ -2765,6 +2922,39 @@ fn default_output_path(path: &std::path::Path) -> PathBuf {
     }
 }
 
+/// Add every code-generation option that changes the emitted artifact to the
+/// action key.  Allocator mode/fail-after and panic strategy used to be absent,
+/// so switching them could return a stale binary from the action cache.
+fn append_codegen_options_flags(
+    flags: &mut Vec<String>,
+    options: &saqima_codegen_llvm::CodegenOptions,
+) {
+    flags.push(format!("allocator-mode:{:?}", options.allocator.mode));
+    if let Some(fail_after) = options.allocator.fail_after {
+        flags.push(format!("allocator-fail-after:{fail_after}"));
+    }
+    if options.panic_abort {
+        flags.push("panic:abort".to_string());
+    }
+    for feature in &options.cpu_features {
+        flags.push(format!("cpu-feature:{feature}"));
+    }
+    if let Some(entry) = &options.entry_function {
+        flags.push(format!("entry:{entry}"));
+    }
+    if !options.effect_runtime {
+        flags.push("effect-runtime:off".to_string());
+    }
+    if !options.task_runtime {
+        flags.push("task-runtime:off".to_string());
+    }
+    // The C runtime is compiled into every executable.  Its source must be
+    // part of the action identity even when the compiler version string is
+    // unchanged (for example during local development).
+    let runtime_hash = hash_bytes(include_bytes!("../../saqima-codegen-llvm/runtime/tasks.c"));
+    flags.push(format!("runtime:{}", saqima_common::to_hex(&runtime_hash)));
+}
+
 fn parse_opt_level(value: &str) -> Result<OptLevel> {
     match value {
         "debug" | "o0" | "0" => Ok(OptLevel::O0),
@@ -2823,7 +3013,7 @@ fn run_interface(
 
 fn run_header(path: &std::path::Path, output: Option<&std::path::Path>) -> Result<()> {
     let header = if path.is_dir() {
-        let project = Project::load(path)?;
+        let project = load_project_tree(path)?;
         let check = project.check();
         if !check.is_ok() {
             for diagnostic in check.diagnostics.iter().filter(|item| item.is_error()) {
@@ -3330,6 +3520,8 @@ fn run_worker(
                     variant.compiler_version = spec.compiler_fingerprint.clone();
                     variant.abi_version = saqima_common::MODULE_ABI_VERSION;
                     variant.action_key = Some(action.action_key.clone());
+                    variant.source_hash =
+                        Some(ContentHash::new(hash_bytes(spec.source.as_bytes())).to_hex());
                     manager.put_artifact_with_variant(
                         &hash,
                         &bytes,
@@ -4306,14 +4498,33 @@ fn run_package(command: PackageCommand) -> Result<()> {
         PackageCommand::Verify {
             registry,
             allow_unsigned,
+            trust,
         } => {
             let registry_text = std::fs::read_to_string(&registry)
                 .with_context(|| format!("reading {}", registry.display()))?;
             let index = RegistryIndex::parse(&registry_text)?;
             let require = !allow_unsigned;
-            let signed = index.verify_signatures(require)?;
+            let trust = match trust {
+                Some(path) => {
+                    let text = std::fs::read_to_string(&path)
+                        .with_context(|| format!("reading {}", path.display()))?;
+                    PackageTrustStore::parse(&text)?
+                }
+                None => PackageTrustStore::default(),
+            };
+            if require && trust.is_empty() {
+                anyhow::bail!(
+                    "`package verify` requires `--trust <publishers.toml>` when signatures are required; otherwise a package can embed any self-signed key"
+                );
+            }
+            let signed = if trust.is_empty() {
+                index.verify_signatures(require)?
+            } else {
+                trust.verify_index(&index, require)?
+            };
+            let pinned = trust.publishers.len();
             println!(
-                "verified {} package(s): {} signed, {} unsigned (require signatures: {require})",
+                "verified {} package(s): {} signed, {} unsigned (require signatures: {require}, trusted publishers: {pinned})",
                 index.packages.len(),
                 signed,
                 index.packages.len() - signed
@@ -4946,7 +5157,7 @@ fn run_lto_index(
     if matches!(opt_level, OptLevel::O0) {
         anyhow::bail!("ThinLTO requires -O1 or higher");
     }
-    let project = Project::load(path)?;
+    let project = load_project_tree(path)?;
     let check = project.check();
     if !check.is_ok() {
         for diagnostic in &check.diagnostics {
@@ -5097,6 +5308,7 @@ fn run_action_key(path: &PathBuf, action: ActionArg, optimization: &str) -> Resu
             ));
         }
     }
+    append_codegen_options_flags(&mut codegen_flags, &options);
     let key = compiler
         .action_key(
             action.into_build(),
@@ -5491,14 +5703,41 @@ mod tests {
             output: signed.clone(),
         })
         .unwrap();
+        assert!(run_package(PackageCommand::Verify {
+            registry: signed.clone(),
+            allow_unsigned: false,
+            trust: None,
+        })
+        .is_err());
+        let trust = directory.path().join("trust.toml");
+        let public_key = std::fs::read_to_string(&public).unwrap();
+        std::fs::write(
+            &trust,
+            format!("[publishers]\nalice = \"{}\"\n", public_key.trim()),
+        )
+        .unwrap();
         run_package(PackageCommand::Verify {
             registry: signed.clone(),
             allow_unsigned: false,
+            trust: Some(trust.clone()),
         })
         .unwrap();
+        let wrong_trust = directory.path().join("wrong-trust.toml");
+        std::fs::write(
+            &wrong_trust,
+            format!("[publishers]\nalice = \"{}\"\n", "00".repeat(32)),
+        )
+        .unwrap();
+        assert!(run_package(PackageCommand::Verify {
+            registry: signed.clone(),
+            allow_unsigned: false,
+            trust: Some(wrong_trust),
+        })
+        .is_err());
         assert!(run_package(PackageCommand::Verify {
             registry: registry.clone(),
             allow_unsigned: false,
+            trust: Some(trust.clone()),
         })
         .is_err());
 
@@ -5508,6 +5747,7 @@ mod tests {
         assert!(run_package(PackageCommand::Verify {
             registry: tampered,
             allow_unsigned: false,
+            trust: Some(trust.clone()),
         })
         .is_err());
 
@@ -5989,6 +6229,28 @@ mod tests {
     }
 
     #[test]
+    fn allocator_and_panic_options_change_the_action_key_flags() {
+        let mut options = saqima_codegen_llvm::CodegenOptions::default();
+        let mut default_flags = Vec::new();
+        append_codegen_options_flags(&mut default_flags, &options);
+
+        options.allocator.mode = saqima_codegen_llvm::AllocatorMode::Tracking;
+        options.allocator.fail_after = Some(3);
+        options.panic_abort = true;
+        let mut changed_flags = Vec::new();
+        append_codegen_options_flags(&mut changed_flags, &options);
+
+        assert_ne!(default_flags, changed_flags);
+        assert!(changed_flags
+            .iter()
+            .any(|flag| flag.contains("allocator-mode")));
+        assert!(changed_flags.iter().any(|flag| flag == "panic:abort"));
+        assert!(changed_flags
+            .iter()
+            .any(|flag| flag == "allocator-fail-after:3"));
+    }
+
+    #[test]
     fn allocator_cli_options_track_and_fail_allocations() {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("alloc.sqi");
@@ -5996,12 +6258,12 @@ mod tests {
             &source,
             r#"module demo;
 fn main() -> i32 {
-    let block = alloc(8);
+    let block = unsafe { alloc(8) };
     if block == 0 { return 1; }
-    ptr_store_i32(block, 42);
+    unsafe { ptr_store_i32(block, 42); };
     let tracked = allocator_live_count() == 1 && allocator_live_bytes() == 8;
-    let failed = alloc(8) == 0;
-    dealloc(block);
+    let failed = unsafe { alloc(8) } == 0;
+    unsafe { dealloc(block); };
     if tracked && failed && allocator_live_count() == 0 { 42 } else { 2 }
 }
 "#,
@@ -6405,8 +6667,21 @@ fn main() -> i32 {
 
         let compiler = Compiler::new();
         let checked = compiler.check_path(&source_path).unwrap();
+        // Keep this in sync with the codegen flags `run_build` adds to the
+        // action key (allocator/panic/runtime identity).
+        let mut codegen_flags = Vec::new();
+        append_codegen_options_flags(
+            &mut codegen_flags,
+            &saqima_codegen_llvm::CodegenOptions::default(),
+        );
         let action_key = compiler
-            .action_key(ActionKind::Codegen, &checked, "release", &[], &[])
+            .action_key(
+                ActionKind::Codegen,
+                &checked,
+                "release",
+                &[],
+                &codegen_flags,
+            )
             .unwrap()
             .content_hash()
             .to_hex();

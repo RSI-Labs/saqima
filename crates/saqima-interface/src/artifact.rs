@@ -199,7 +199,7 @@ impl InterfaceHost {
     pub fn current() -> Self {
         Self {
             format_version: INTERFACE_FORMAT_VERSION,
-            format_minor: 1,
+            format_minor: 2,
             module_abi_version: MODULE_ABI_VERSION,
             module_abi_minor: 0,
             language_editions: vec![LANGUAGE_EDITION.to_string()],
@@ -248,7 +248,7 @@ impl InterfaceArtifact {
         Self {
             schema_version: INTERFACE_ARTIFACT_SCHEMA,
             format_version: interface.format_version,
-            format_minor: 1,
+            format_minor: 2,
             module_abi_version: interface.module_abi_version,
             module_abi_minor: 0,
             language_edition: interface.language_edition.clone(),
@@ -693,6 +693,7 @@ mod tests {
         tampered.interface.items.push(crate::InterfaceItem::Const {
             name: "EVIL".to_string(),
             ty: "i32".to_string(),
+            value: None,
         });
         assert!(matches!(
             tampered.validate(),
@@ -783,7 +784,7 @@ mod tests {
             ),
             "assoc-test",
         );
-        assert_eq!(artifact.format_minor, 1);
+        assert_eq!(artifact.format_minor, 2);
         let decoded = InterfaceArtifact::decode_binary(&artifact.encode_binary().unwrap()).unwrap();
         assert_eq!(decoded, artifact);
         let trait_item = decoded.interface.items.iter().find_map(|item| match item {
@@ -862,7 +863,7 @@ mod tests {
         older.format_minor = 0;
         older.module_abi_minor = 0;
         let mut host = InterfaceHost::current();
-        host.format_minor = 1;
+        host.format_minor = 2;
         host.module_abi_minor = 1;
         assert!(older.check_compatibility(&host).compatible);
     }
@@ -870,7 +871,7 @@ mod tests {
     #[test]
     fn future_versions_editions_and_runtime_are_rejected() {
         let mut artifact = artifact();
-        artifact.format_minor = 2;
+        artifact.format_minor = 3;
         let host = InterfaceHost::current();
         let report = artifact.check_compatibility(&host);
         assert!(!report.compatible);

@@ -555,6 +555,8 @@ impl TypeChecker {
                     let generics = generic_names(&definition.generics);
                     let info = StructInfo {
                         name: definition.name.name.clone(),
+                        module: self.module_name.clone(),
+                        layout: struct_layout(&definition.attrs),
                         fields: Vec::new(),
                         lifetime_params: lifetime_names(&definition.generics),
                         generic_params: generics,
@@ -562,6 +564,10 @@ impl TypeChecker {
                         invariants: Vec::new(),
                         invariant_self: None,
                         is_tuple: !definition.tuple_fields.is_empty(),
+                        non_copy: definition
+                            .attrs
+                            .iter()
+                            .any(|attr| attr.name == "non_copy" || attr.name == "no_copy"),
                         is_public: definition.vis == Visibility::Public,
                     };
                     if self
@@ -585,6 +591,10 @@ impl TypeChecker {
                         lifetime_params: lifetime_names(&definition.generics),
                         generic_params: generics,
                         generic_bounds: generic_bounds(&definition.generics),
+                        non_copy: definition
+                            .attrs
+                            .iter()
+                            .any(|attr| attr.name == "non_copy" || attr.name == "no_copy"),
                         is_public: definition.vis == Visibility::Public,
                     };
                     if self
@@ -795,6 +805,7 @@ impl TypeChecker {
                             name: index.to_string(),
                             ty: self.resolve_type(ty, &generics),
                             index,
+                            public: true,
                         });
                     }
                     for (index, field) in definition.fields.iter().enumerate() {
@@ -813,6 +824,7 @@ impl TypeChecker {
                             name: field.name.name.clone(),
                             ty,
                             index,
+                            public: field.vis == Visibility::Public,
                         });
                     }
                     if let Some(info) = self.structs.get_mut(&definition.name.name) {
@@ -1646,6 +1658,22 @@ impl TypeChecker {
                     plugin: None,
                     is_public: is_trait_impl || function.vis == Visibility::Public,
                 };
+                if let Some(trait_name) = &impl_trait {
+                    if let Some(declared) = self
+                        .trait_methods
+                        .get(trait_name)
+                        .and_then(|methods| methods.get(&function.name.name))
+                        .cloned()
+                    {
+                        self.check_trait_impl_signature(
+                            trait_name,
+                            &declared,
+                            &signature,
+                            &self_type,
+                            function.name.span,
+                        );
+                    }
+                }
                 if self
                     .method_defs
                     .insert(key.clone(), (function.clone(), signature))
@@ -1754,6 +1782,98 @@ impl TypeChecker {
             }
             self.impl_type = None;
             self.current_trait = None;
+        }
+    }
+
+    /// Compare an impl method against the trait declaration.
+    ///
+    /// Full projection/associated-type normalization belongs to a later
+    /// pass; this checks the concrete shape that codegen relies on (receiver
+    /// and parameter arity, async/unsafe, and types when they contain no
+    /// unresolved projections).
+    fn check_trait_impl_signature(
+        &mut self,
+        trait_name: &str,
+        declared: &FnSig,
+        actual: &FnSig,
+        self_ty: &Ty,
+        span: Span,
+    ) {
+        let mut substitution = BTreeMap::new();
+        substitution.insert("Self".to_string(), self_ty.clone());
+        let declared_params: Vec<Ty> = declared
+            .params
+            .iter()
+            .map(|ty| substitute(ty, &substitution))
+            .collect();
+        if declared_params.len() != actual.params.len() {
+            self.error(
+                "SAQ1038",
+                format!(
+                    "method `{}` has {} parameter(s), but trait `{trait_name}` declares {}",
+                    actual.name,
+                    actual.params.len(),
+                    declared_params.len()
+                ),
+                span,
+            );
+            return;
+        }
+        if declared.is_async != actual.is_async {
+            self.error(
+                "SAQ1038",
+                format!(
+                    "method `{}` async-ness does not match trait `{trait_name}`",
+                    actual.name
+                ),
+                span,
+            );
+        }
+        if declared.is_unsafe != actual.is_unsafe {
+            self.error(
+                "SAQ1038",
+                format!(
+                    "method `{}` unsafe-ness does not match trait `{trait_name}`",
+                    actual.name
+                ),
+                span,
+            );
+        }
+        for (index, (declared_ty, actual_ty)) in
+            declared_params.iter().zip(actual.params.iter()).enumerate()
+        {
+            if type_contains_projection(declared_ty) || type_contains_projection(actual_ty) {
+                continue;
+            }
+            if declared_ty != actual_ty {
+                self.error(
+                    "SAQ1038",
+                    format!(
+                        "parameter {} of method `{}` has type `{}`, but trait `{trait_name}` declares `{}`",
+                        index + 1,
+                        actual.name,
+                        actual_ty.display(),
+                        declared_ty.display()
+                    ),
+                    span,
+                );
+            }
+        }
+        let declared_ret = substitute(&declared.ret, &substitution);
+        if !type_contains_projection(&declared_ret)
+            && !type_contains_projection(&actual.ret)
+            && declared_ret != actual.ret
+        {
+            self.error(
+                "SAQ1038",
+                format!(
+                    "method `{}` returns `{}`, but trait `{trait_name}` declares `{}`",
+                    actual.name,
+                    actual.ret.display(),
+                    declared_ret.display()
+                ),
+                span,
+            );
         }
     }
 
@@ -1878,14 +1998,10 @@ impl TypeChecker {
             | Ty::Never
             | Ty::Error => true,
             Ty::Array(element, _) => self.is_send_depth(element, depth + 1),
-            Ty::Ref { inner, mutable, .. } => {
-                if *mutable {
-                    self.is_send_depth(inner, depth + 1)
-                } else {
-                    self.is_sync_depth(inner, depth + 1)
-                }
-            }
-            Ty::Ptr { .. } | Ty::Fn { .. } => false,
+            // A spawned task has no lifetime parameter tying the reference to
+            // the caller's stack.  References are therefore never Send across
+            // a task boundary in this version of the checker.
+            Ty::Ref { .. } | Ty::Ptr { .. } | Ty::Fn { .. } => false,
             Ty::Dyn { traits, .. } => traits.iter().any(|trait_name| trait_name == "Send"),
             Ty::Param(name) => self
                 .current_bounds
@@ -2116,6 +2232,242 @@ impl TypeChecker {
         true
     }
 
+    /// Anonymous tuples are lowered to a private synthetic tuple struct. This
+    /// reuses the existing tuple-struct construction, field access, layout and
+    /// drop paths instead of adding a parallel aggregate representation.
+    fn tuple_struct(&mut self, types: &[Ty]) -> String {
+        let key = types.iter().map(Ty::display).collect::<Vec<_>>().join(",");
+        let name = format!("__tuple_{}", ContentHash::new(hash_str(&key)).to_hex());
+        if !self.structs.contains_key(&name) {
+            self.structs.insert(
+                name.clone(),
+                StructInfo {
+                    name: name.clone(),
+                    module: self.module_name.clone(),
+                    layout: StructLayout::C,
+                    fields: types
+                        .iter()
+                        .enumerate()
+                        .map(|(index, ty)| FieldInfo {
+                            name: index.to_string(),
+                            ty: ty.clone(),
+                            index,
+                            public: true,
+                        })
+                        .collect(),
+                    lifetime_params: Vec::new(),
+                    generic_params: Vec::new(),
+                    generic_bounds: BTreeMap::new(),
+                    invariants: Vec::new(),
+                    invariant_self: None,
+                    is_tuple: true,
+                    non_copy: false,
+                    is_public: false,
+                },
+            );
+        }
+        name
+    }
+
+    /// A slice over an array is represented as `{ base: &[T; N], start: i64,
+    /// end: i64 }`. Reusing a concrete struct keeps the canonical IR and LLVM
+    /// backend small while still giving slices a first-class value.
+    fn slice_struct(&mut self, array_ty: &Ty) -> String {
+        let name = format!(
+            "__slice_{}",
+            ContentHash::new(hash_str(&array_ty.display())).to_hex()
+        );
+        if !self.structs.contains_key(&name) {
+            let fields = vec![
+                FieldInfo {
+                    name: "base".to_string(),
+                    ty: Ty::Ref {
+                        mutable: false,
+                        inner: Box::new(array_ty.clone()),
+                    },
+                    index: 0,
+                    public: true,
+                },
+                FieldInfo {
+                    name: "start".to_string(),
+                    ty: Ty::I64,
+                    index: 1,
+                    public: true,
+                },
+                FieldInfo {
+                    name: "end".to_string(),
+                    ty: Ty::I64,
+                    index: 2,
+                    public: true,
+                },
+            ];
+            self.structs.insert(
+                name.clone(),
+                StructInfo {
+                    name: name.clone(),
+                    module: self.module_name.clone(),
+                    layout: StructLayout::C,
+                    fields,
+                    lifetime_params: Vec::new(),
+                    generic_params: Vec::new(),
+                    generic_bounds: BTreeMap::new(),
+                    invariants: Vec::new(),
+                    invariant_self: None,
+                    is_tuple: false,
+                    non_copy: false,
+                    is_public: false,
+                },
+            );
+        }
+        name
+    }
+
+    fn range_struct(&mut self, element_ty: &Ty) -> String {
+        let name = format!(
+            "__range_{}",
+            ContentHash::new(hash_str(&element_ty.display())).to_hex()
+        );
+        if !self.structs.contains_key(&name) {
+            self.structs.insert(
+                name.clone(),
+                StructInfo {
+                    name: name.clone(),
+                    module: self.module_name.clone(),
+                    layout: StructLayout::C,
+                    fields: vec![
+                        FieldInfo {
+                            name: "start".to_string(),
+                            ty: element_ty.clone(),
+                            index: 0,
+                            public: true,
+                        },
+                        FieldInfo {
+                            name: "end".to_string(),
+                            ty: element_ty.clone(),
+                            index: 1,
+                            public: true,
+                        },
+                        FieldInfo {
+                            name: "inclusive".to_string(),
+                            ty: Ty::Bool,
+                            index: 2,
+                            public: true,
+                        },
+                    ],
+                    lifetime_params: Vec::new(),
+                    generic_params: Vec::new(),
+                    generic_bounds: BTreeMap::new(),
+                    invariants: Vec::new(),
+                    invariant_self: None,
+                    is_tuple: false,
+                    non_copy: false,
+                    is_public: false,
+                },
+            );
+        }
+        name
+    }
+
+    fn range_element(&self, ty: &Ty) -> Option<Ty> {
+        let Ty::Struct(name) = ty else {
+            return None;
+        };
+        if !name.starts_with("__range_") {
+            return None;
+        }
+        let info = self.structs.get(name)?;
+        if info.fields.len() == 3 && info.fields[0].name == "start" {
+            Some(info.fields[0].ty.clone())
+        } else {
+            None
+        }
+    }
+
+    fn slice_element(&self, ty: &Ty) -> Option<(Ty, usize)> {
+        let Ty::Struct(name) = ty else {
+            return None;
+        };
+        let info = self.structs.get(name)?;
+        if info.fields.len() != 3
+            || info.fields[0].name != "base"
+            || info.fields[1].name != "start"
+            || info.fields[2].name != "end"
+        {
+            return None;
+        }
+        let Ty::Ref { inner, .. } = &info.fields[0].ty else {
+            return None;
+        };
+        let Ty::Array(element, len) = inner.as_ref() else {
+            return None;
+        };
+        Some(((**element).clone(), *len))
+    }
+
+    fn check_slice(&mut self, base: &Expr, range: &Expr, span: Span) -> TypedExpr {
+        let Expr::Range {
+            start,
+            end,
+            inclusive,
+            span: range_span,
+        } = range
+        else {
+            return TypedExpr::error(span);
+        };
+        if *inclusive {
+            self.error(
+                "SAQ1014",
+                "inclusive slices are not supported yet",
+                *range_span,
+            );
+        }
+        let base = self.check_expr(base, None);
+        let Ty::Array(element, len) = base.ty.clone() else {
+            self.error(
+                "SAQ1004",
+                format!("cannot slice `{}`", base.ty.display()),
+                span,
+            );
+            return TypedExpr::error(span);
+        };
+        let bound = |checker: &mut Self, expr: Option<&Expr>, default: i64, at: Span| {
+            let value = match expr {
+                Some(expr) => checker.check_expr(expr, Some(&Ty::I64)),
+                None => TypedExpr::new(TypedExprKind::Int(default as i128), Ty::I64, at),
+            };
+            checker.coerce_to(value, &Ty::I64)
+        };
+        let start = bound(self, start.as_deref(), 0, *range_span);
+        let end = bound(self, end.as_deref(), len as i64, *range_span);
+        let array_ty = Ty::Array(element, len);
+        let reference = TypedExpr::new(
+            TypedExprKind::Unary {
+                op: UnOp::Ref,
+                expr: Box::new(base),
+            },
+            Ty::Ref {
+                mutable: false,
+                inner: Box::new(array_ty.clone()),
+            },
+            span,
+        );
+        let name = self.slice_struct(&array_ty);
+        let fields = vec![
+            ("base".to_string(), reference),
+            ("start".to_string(), start),
+            ("end".to_string(), end),
+        ];
+        TypedExpr::new(
+            TypedExprKind::StructInit {
+                name: name.clone(),
+                type_args: Vec::new(),
+                fields,
+            },
+            Ty::Struct(name),
+            span,
+        )
+    }
+
     fn resolve_type(&mut self, ty: &Type, generics: &[String]) -> Ty {
         match ty {
             Type::Path(path) => {
@@ -2260,12 +2612,16 @@ impl TypeChecker {
                 mutable: *mutable,
                 inner: Box::new(self.resolve_type(inner, generics)),
             },
-            Type::Tuple(types, span) => {
+            Type::Tuple(types, _) => {
                 if types.is_empty() {
                     Ty::Unit
                 } else {
-                    self.error("SAQ1014", "tuple types are not supported yet", *span);
-                    Ty::Error
+                    let resolved = types
+                        .iter()
+                        .map(|ty| self.resolve_type(ty, generics))
+                        .collect::<Vec<_>>();
+                    let name = self.tuple_struct(&resolved);
+                    Ty::Struct(name)
                 }
             }
             Type::Unit(_) => Ty::Unit,
@@ -3035,16 +3391,11 @@ impl TypeChecker {
             body.tail = Some(Box::new(coerced));
         }
         let body_ty = body.ty.clone();
-        let saw_return = self
-            .current
-            .as_ref()
-            .map(|current| current.saw_return)
-            .unwrap_or(false);
         if ret != Ty::Unit
             && body_ty != ret
             && body_ty != Ty::Never
             && body_ty != Ty::Error
-            && !saw_return
+            && !block_definitely_returns(&body)
         {
             self.error(
                 "SAQ1011",
@@ -3106,6 +3457,16 @@ impl TypeChecker {
             contract_result,
             span: function.span,
         };
+
+        // Propagate inferred effects of private functions to the signature
+        // table so later callers see them.  Public functions keep their
+        // declared set (the checker already reports missing declarations).
+        if let Some(signature) = self.functions.get_mut(key) {
+            signature.effects.extend(typed.effects.iter().cloned());
+        }
+        if let Some((_, signature)) = self.method_defs.get_mut(key) {
+            signature.effects.extend(typed.effects.iter().cloned());
+        }
 
         self.current = None;
         self.scopes.clear();
@@ -3387,40 +3748,46 @@ impl TypeChecker {
         }
         let iterable = self.check_expr(iter, None);
         let iterable_ty = iterable.ty.clone();
-        let element_ty = match &iterable_ty {
-            Ty::Array(element, _) => *element.clone(),
-            Ty::Generic(name, args) if name == "Vec" && args.len() == 1 => args[0].clone(),
-            Ty::Ref { inner, .. } => match inner.as_ref() {
+        let element_ty = if let Some(element) = self.range_element(&iterable_ty) {
+            element
+        } else if let Some((element, _)) = self.slice_element(&iterable_ty) {
+            element
+        } else {
+            match &iterable_ty {
+                Ty::Array(element, _) => *element.clone(),
                 Ty::Generic(name, args) if name == "Vec" && args.len() == 1 => args[0].clone(),
-                _ => {
-                    if self.type_implements_iterator(&iterable_ty) {
+                Ty::Ref { inner, .. } => match inner.as_ref() {
+                    Ty::Generic(name, args) if name == "Vec" && args.len() == 1 => args[0].clone(),
+                    _ => {
+                        if self.type_implements_iterator(&iterable_ty) {
+                            return self.check_for_iterator(iterable, pattern, body, span);
+                        }
+                        if self.type_implements_async_iterator(&iterable_ty) {
+                            return self.check_for_async_iterator(iterable, pattern, body, span);
+                        }
+                        self.error(
+                            "SAQ1004",
+                            format!("cannot iterate over `{}`", iterable_ty.display()),
+                            span,
+                        );
+                        Ty::Error
+                    }
+                },
+                Ty::Error => Ty::Error,
+                other => {
+                    if self.type_implements_iterator(other) {
                         return self.check_for_iterator(iterable, pattern, body, span);
                     }
-                    if self.type_implements_async_iterator(&iterable_ty) {
+                    if self.type_implements_async_iterator(other) {
                         return self.check_for_async_iterator(iterable, pattern, body, span);
                     }
                     self.error(
                         "SAQ1004",
-                        format!("cannot iterate over `{}`", iterable_ty.display()),
+                        format!("cannot iterate over `{}`", other.display()),
                         span,
                     );
                     Ty::Error
                 }
-            },
-            Ty::Error => Ty::Error,
-            other => {
-                if self.type_implements_iterator(other) {
-                    return self.check_for_iterator(iterable, pattern, body, span);
-                }
-                if self.type_implements_async_iterator(other) {
-                    return self.check_for_async_iterator(iterable, pattern, body, span);
-                }
-                self.error(
-                    "SAQ1004",
-                    format!("cannot iterate over `{}`", other.display()),
-                    span,
-                );
-                Ty::Error
             }
         };
         let name = match pattern {
@@ -4557,6 +4924,41 @@ impl TypeChecker {
                 if !self.current_is_async() {
                     self.error("SAQ1016", "`await` outside of an async function", *span);
                 }
+                let suspension_builtin = matches!(
+                    &inner.kind,
+                    TypedExprKind::Builtin { name, .. }
+                        if matches!(
+                            name.as_str(),
+                            "yield_now"
+                                | "timer_sleep_ms"
+                                | "timer_park"
+                                | "task_park"
+                                | "wait_io"
+                        )
+                );
+                // v0 supports `await sync_call()` as an eager bridge; existing
+                // code and tests rely on that.  Rejecting primitives/aggregates
+                // catches the actual mistake (`5.await`, `bool.await`) without
+                // breaking the documented sync bridge.
+                let is_call = matches!(&inner.kind, TypedExprKind::Call { .. })
+                    || matches!(&**expr, Expr::Call { .. });
+                if !suspension_builtin && !is_call {
+                    self.error(
+                        "SAQ1016",
+                        format!(
+                            "`await` requires a task, future, or async call; found `{}`",
+                            inner.ty.display()
+                        ),
+                        *span,
+                    );
+                    return TypedExpr::new(
+                        TypedExprKind::Await {
+                            expr: Box::new(inner),
+                        },
+                        Ty::Error,
+                        *span,
+                    );
+                }
                 let ty = inner.ty.clone();
                 TypedExpr::new(
                     TypedExprKind::Await {
@@ -4811,11 +5213,40 @@ impl TypeChecker {
             }
             Expr::Tuple(items, span) => {
                 if items.is_empty() {
-                    TypedExpr::new(TypedExprKind::Unit, Ty::Unit, *span)
-                } else {
-                    self.error("SAQ1014", "tuple expressions are not supported yet", *span);
-                    TypedExpr::error(*span)
+                    return TypedExpr::new(TypedExprKind::Unit, Ty::Unit, *span);
                 }
+                let expected_fields = match expected {
+                    Some(Ty::Struct(name)) => self
+                        .structs
+                        .get(name)
+                        .filter(|info| info.is_tuple)
+                        .map(|info| {
+                            info.fields
+                                .iter()
+                                .map(|field| field.ty.clone())
+                                .collect::<Vec<_>>()
+                        }),
+                    _ => None,
+                };
+                let mut fields = Vec::with_capacity(items.len());
+                let mut types = Vec::with_capacity(items.len());
+                for (index, item) in items.iter().enumerate() {
+                    let field_expected =
+                        expected_fields.as_ref().and_then(|types| types.get(index));
+                    let value = self.check_expr(item, field_expected);
+                    types.push(value.ty.clone());
+                    fields.push((index.to_string(), value));
+                }
+                let name = self.tuple_struct(&types);
+                TypedExpr::new(
+                    TypedExprKind::StructInit {
+                        name: name.clone(),
+                        type_args: Vec::new(),
+                        fields,
+                    },
+                    Ty::Struct(name),
+                    *span,
+                )
             }
             Expr::Paren(inner, _) => self.check_expr(inner, expected),
             Expr::Array { items, span } => {
@@ -4852,21 +5283,28 @@ impl TypeChecker {
                 )
             }
             Expr::Index { base, index, span } => {
+                if matches!(index.as_ref(), Expr::Range { .. }) {
+                    return self.check_slice(base, index, *span);
+                }
                 let base = self.check_expr(base, None);
                 let index = self.check_expr(index, Some(&Ty::I32));
                 if !index.ty.is_integer() {
                     self.error("SAQ1004", "array index must be an integer", index.span);
                 }
-                let ty = match &base.ty {
-                    Ty::Array(element, _) => *element.clone(),
-                    Ty::Error => Ty::Error,
-                    other => {
-                        self.error(
-                            "SAQ1004",
-                            format!("cannot index `{}`", other.display()),
-                            *span,
-                        );
-                        Ty::Error
+                let ty = if let Some((element, _)) = self.slice_element(&base.ty) {
+                    element
+                } else {
+                    match &base.ty {
+                        Ty::Array(element, _) => *element.clone(),
+                        Ty::Error => Ty::Error,
+                        other => {
+                            self.error(
+                                "SAQ1004",
+                                format!("cannot index `{}`", other.display()),
+                                *span,
+                            );
+                            Ty::Error
+                        }
                     }
                 };
                 TypedExpr::new(
@@ -4878,9 +5316,41 @@ impl TypeChecker {
                     *span,
                 )
             }
-            Expr::Range { span, .. } => {
-                self.error("SAQ1014", "range expressions are not supported yet", *span);
-                TypedExpr::error(*span)
+            Expr::Range {
+                start,
+                end,
+                inclusive,
+                span,
+            } => {
+                let (Some(start_expr), Some(end_expr)) = (start.as_deref(), end.as_deref()) else {
+                    self.error("SAQ1014", "range expressions require both bounds", *span);
+                    return TypedExpr::error(*span);
+                };
+                let start_value = self.check_expr(start_expr, None);
+                let end_value = self.check_expr(end_expr, Some(&start_value.ty));
+                if !start_value.ty.is_integer() || !end_value.ty.is_integer() {
+                    self.error("SAQ1004", "range bounds must be integers", *span);
+                    return TypedExpr::error(*span);
+                }
+                let element_ty = start_value.ty.clone();
+                let name = self.range_struct(&element_ty);
+                let fields = vec![
+                    ("start".to_string(), start_value),
+                    ("end".to_string(), end_value),
+                    (
+                        "inclusive".to_string(),
+                        TypedExpr::new(TypedExprKind::Bool(*inclusive), Ty::Bool, *span),
+                    ),
+                ];
+                TypedExpr::new(
+                    TypedExprKind::StructInit {
+                        name: name.clone(),
+                        type_args: Vec::new(),
+                        fields,
+                    },
+                    Ty::Struct(name),
+                    *span,
+                )
             }
         }
     }
@@ -4926,13 +5396,25 @@ impl TypeChecker {
                 TypedExpr::new(TypedExprKind::Int(magnitude as i128), ty, literal.span)
             }
             LiteralKind::Float(raw) => {
-                let value = raw
-                    .replace('_', "")
-                    .trim_end_matches(|ch: char| ch.is_ascii_alphabetic())
-                    .parse::<f64>()
-                    .unwrap_or(0.0);
+                let cleaned = raw.replace('_', "");
+                let body = cleaned
+                    .strip_suffix("f32")
+                    .or_else(|| cleaned.strip_suffix("f64"))
+                    .unwrap_or(&cleaned);
+                let value = match body.parse::<f64>() {
+                    Ok(value) => value,
+                    Err(_) => {
+                        self.error(
+                            "SAQ1004",
+                            format!("malformed floating-point literal `{raw}`"),
+                            literal.span,
+                        );
+                        0.0
+                    }
+                };
                 let ty = match expected {
                     Some(ty) if ty.is_float() => ty.clone(),
+                    _ if cleaned.ends_with("f32") => Ty::F32,
                     _ => Ty::F64,
                 };
                 TypedExpr::new(TypedExprKind::Float(value), ty, literal.span)
@@ -4970,6 +5452,16 @@ impl TypeChecker {
                 }
                 if signature.generic_params.is_empty() {
                     self.require_unsafe(signature.is_unsafe, path.span);
+                    if !signature.effects.is_empty() {
+                        self.error(
+                            "SAQ1038",
+                            format!(
+                                "effectful function `{name}` cannot be used as a first-class value; wrap it in an effect-free function"
+                            ),
+                            path.span,
+                        );
+                        return TypedExpr::error(path.span);
+                    }
                     let ty = Ty::Fn {
                         params: signature.params.clone(),
                         ret: Box::new(signature.ret.clone()),
@@ -6861,6 +7353,7 @@ impl TypeChecker {
             name: "code".to_string(),
             ty: code_ty.clone(),
             index: 0,
+            public: false,
         }];
         let mut init_fields = vec![(
             "code".to_string(),
@@ -6873,6 +7366,7 @@ impl TypeChecker {
                 name: name.clone(),
                 ty: local.ty.clone(),
                 index: index + 1,
+                public: false,
             });
             init_fields.push((
                 name.clone(),
@@ -6884,6 +7378,8 @@ impl TypeChecker {
             name.clone(),
             StructInfo {
                 name: name.clone(),
+                module: self.module_name.clone(),
+                layout: StructLayout::Default,
                 lifetime_params: Vec::new(),
                 fields,
                 generic_params: Vec::new(),
@@ -6891,6 +7387,7 @@ impl TypeChecker {
                 invariants: Vec::new(),
                 invariant_self: None,
                 is_tuple: false,
+                non_copy: false,
                 is_public: false,
             },
         );
@@ -7158,8 +7655,16 @@ impl TypeChecker {
                 );
             }
         }
-        if let TypedExprKind::Call { args, .. } = &call.kind {
-            for arg in args {
+        if let TypedExprKind::Call { function, args, .. } = &call.kind {
+            // Method calls carry an implicit receiver as the first argument.
+            // The receiver is borrowed for the duration of the async method
+            // call and is covered by the method's own borrow checking; it is
+            // not a user-supplied movable task parameter.
+            let skip_receiver = function.contains("::");
+            for (index, arg) in args.iter().enumerate() {
+                if skip_receiver && index == 0 {
+                    continue;
+                }
                 if !self.is_send(&arg.ty) {
                     self.error(
                         "SAQ1034",
@@ -7767,6 +8272,22 @@ impl TypeChecker {
         args: &[Expr],
         span: Span,
     ) -> TypedExpr {
+        if matches!(
+            name.as_str(),
+            "alloc"
+                | "dealloc"
+                | "realloc"
+                | "ptr_load_i32"
+                | "ptr_store_i32"
+                | "ptr_load_i64"
+                | "ptr_store_i64"
+                | "ptr_load_u8"
+                | "ptr_store_u8"
+                | "string_free"
+                | "string_free_ref"
+        ) {
+            self.require_unsafe(true, span);
+        }
         if name.starts_with("process_") {
             self.require_process_effect(span);
         }
@@ -7850,6 +8371,15 @@ impl TypeChecker {
                         ),
                         span,
                     );
+                } else if !type_supports_equality(&lhs.ty) {
+                    self.error(
+                        "SAQ1004",
+                        format!(
+                            "type `{}` does not support `==`; compare fields explicitly",
+                            lhs.ty.display()
+                        ),
+                        span,
+                    );
                 }
                 Ty::Bool
             }
@@ -7897,6 +8427,18 @@ impl TypeChecker {
         span: Span,
         expected: Option<&Ty>,
     ) -> TypedExpr {
+        if op == UnOp::Ref {
+            if let Expr::Index {
+                base,
+                index,
+                span: index_span,
+            } = expr
+            {
+                if matches!(index.as_ref(), Expr::Range { .. }) {
+                    return self.check_slice(base, index, *index_span);
+                }
+            }
+        }
         if op == UnOp::Neg {
             if let Expr::Literal(literal) = expr {
                 if let LiteralKind::Int(raw) = &literal.kind {
@@ -8066,6 +8608,17 @@ impl TypeChecker {
             );
             return TypedExpr::error(span);
         };
+        if !info.module.is_empty() && info.module != self.module_name && !field_info.public {
+            self.error(
+                "SAQ1007",
+                format!(
+                    "field `{}` of struct `{struct_name}` is private to module `{}`",
+                    field.name, info.module
+                ),
+                span,
+            );
+            return TypedExpr::error(span);
+        }
         let substitution: BTreeMap<String, Ty> =
             info.generic_params.iter().cloned().zip(args).collect();
         let ty = substitute(&field_info.ty, &substitution);
@@ -8341,6 +8894,17 @@ impl TypeChecker {
                 );
                 continue;
             };
+            if !info.module.is_empty() && info.module != self.module_name && !field_info.public {
+                self.error(
+                    "SAQ1007",
+                    format!(
+                        "field `{}` of struct `{name}` is private to module `{}`",
+                        field.name.name, info.module
+                    ),
+                    field.span,
+                );
+                continue;
+            }
             let field_ty = substitute(&field_info.ty, &substitution);
             let value = if infer {
                 let value = self.check_expr(&field.value, None);
@@ -8545,6 +9109,13 @@ impl TypeChecker {
         {
             return;
         }
+        // Patterns on `&T` are matched against the pointee's shape.  Without
+        // stripping the reference, `match &enum_value` used to skip the
+        // exhaustiveness check entirely.
+        let scrutinee = match scrutinee {
+            Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => inner.as_ref(),
+            other => other,
+        };
         match scrutinee {
             Ty::Bool => {
                 let mut seen = (false, false);
@@ -8567,6 +9138,16 @@ impl TypeChecker {
             }
             Ty::Enum(name) | Ty::Generic(name, _) => {
                 let Some(info) = self.enums.get(name).cloned() else {
+                    // A generic type that is not an enum has no structural
+                    // patterns we can prove exhaustive; require a catch-all.
+                    self.error(
+                        "SAQ1037",
+                        format!(
+                            "non-exhaustive match on `{}`; add a wildcard arm",
+                            scrutinee.display()
+                        ),
+                        span,
+                    );
                     return;
                 };
                 let mut seen = BTreeSet::new();
@@ -8588,9 +9169,70 @@ impl TypeChecker {
                         ),
                         span,
                     );
+                    return;
+                }
+                // Variant names alone are not enough: `E::Only(0)` does not
+                // cover `E::Only(5)`.  Require one unguarded, irrefutable
+                // pattern per variant unless a wildcard arm already covers
+                // the whole match (handled above).
+                let partial = info
+                    .variants
+                    .iter()
+                    .filter(|variant| {
+                        !match_arms_cover_variant(&unguarded, name, variant, &self.enums)
+                    })
+                    .map(|variant| format!("{}::{}", name, variant.name))
+                    .collect::<Vec<_>>();
+                if !partial.is_empty() {
+                    self.error(
+                        "SAQ1037",
+                        format!(
+                            "non-exhaustive match on `{name}`; payload patterns do not cover {}",
+                            partial.join(", ")
+                        ),
+                        span,
+                    );
                 }
             }
-            _ => {}
+            Ty::Struct(name) => {
+                let exhaustive = unguarded.iter().any(|pattern| {
+                    matches!(
+                        pattern,
+                        TypedPattern::Struct {
+                            name: pattern_name,
+                            fields,
+                        } if pattern_name == name
+                            && fields
+                                .iter()
+                                .all(|(_, field)| pattern_is_irrefutable(field))
+                    ) || pattern_is_irrefutable(pattern)
+                });
+                if !exhaustive {
+                    self.error(
+                        "SAQ1037",
+                        format!(
+                            "non-exhaustive match on `{name}`; add a wildcard arm or bind every field"
+                        ),
+                        span,
+                    );
+                }
+            }
+            Ty::Error | Ty::Never => {}
+            other => {
+                // Integers, chars, strings, arrays, slices, tuples and dyn
+                // objects have no finite variant set here.  Rust would perform
+                // range/value analysis for integers; until that exists, require
+                // an explicit catch-all so the code generator can never fall
+                // through to an uninitialised result slot.
+                self.error(
+                    "SAQ1037",
+                    format!(
+                        "non-exhaustive match on `{}`; add a wildcard arm",
+                        other.display()
+                    ),
+                    span,
+                );
+            }
         }
     }
 
@@ -8656,20 +9298,40 @@ impl TypeChecker {
                 if path.segments.len() == 2 {
                     let enum_name = &path.segments[0].name;
                     let variant_name = &path.segments[1].name;
-                    if let Some(info) = self.enums.get(enum_name) {
-                        if let Some(variant) = info.variant(variant_name) {
-                            if variant.fields.is_empty() {
-                                return TypedPattern::EnumVariant {
-                                    enum_name: enum_name.clone(),
-                                    variant: variant_name.clone(),
-                                    fields: Vec::new(),
-                                };
+                    if self.enums.contains_key(enum_name) {
+                        let base = strip_receiver(scrutinee);
+                        let same_enum = matches!(
+                            base,
+                            Ty::Enum(name) | Ty::Generic(name, _) if name == enum_name
+                        );
+                        if !same_enum {
+                            self.error(
+                                "SAQ1004",
+                                format!(
+                                    "pattern `{}::{variant_name}` cannot match a value of type `{}`",
+                                    enum_name,
+                                    scrutinee.display()
+                                ),
+                                path.span,
+                            );
+                            return TypedPattern::Wildcard;
+                        }
+                        if let Some(info) = self.enums.get(enum_name) {
+                            if let Some(variant) = info.variant(variant_name) {
+                                if variant.fields.is_empty() {
+                                    return TypedPattern::EnumVariant {
+                                        enum_name: enum_name.clone(),
+                                        variant: variant_name.clone(),
+                                        fields: Vec::new(),
+                                    };
+                                }
                             }
                         }
                     }
                 }
                 if path.segments.len() == 1 {
-                    if let Ty::Enum(enum_name) = scrutinee {
+                    let base = strip_receiver(scrutinee);
+                    if let Ty::Enum(enum_name) = base {
                         if self
                             .enums
                             .get(enum_name)
@@ -8694,6 +9356,23 @@ impl TypeChecker {
                 if path.segments.len() == 2 {
                     let enum_name = path.segments[0].name.clone();
                     let variant_name = path.segments[1].name.clone();
+                    let base = strip_receiver(scrutinee);
+                    if self.enums.contains_key(&enum_name)
+                        && !matches!(
+                            base,
+                            Ty::Enum(name) | Ty::Generic(name, _) if name == &enum_name
+                        )
+                    {
+                        self.error(
+                            "SAQ1004",
+                            format!(
+                                "pattern `{enum_name}::{variant_name}` cannot match a value of type `{}`",
+                                scrutinee.display()
+                            ),
+                            *span,
+                        );
+                        return TypedPattern::Wildcard;
+                    }
                     if let Some(info) = self.enums.get(&enum_name).cloned() {
                         if let Some(variant) = info.variant(&variant_name).cloned() {
                             if elems.len() != variant.fields.len() {
@@ -8746,6 +9425,23 @@ impl TypeChecker {
                 if path.segments.len() == 2 {
                     let enum_name = path.segments[0].name.clone();
                     let variant_name = path.segments[1].name.clone();
+                    let base = strip_receiver(scrutinee);
+                    if self.enums.contains_key(&enum_name)
+                        && !matches!(
+                            base,
+                            Ty::Enum(name) | Ty::Generic(name, _) if name == &enum_name
+                        )
+                    {
+                        self.error(
+                            "SAQ1004",
+                            format!(
+                                "pattern `{enum_name}::{variant_name}` cannot match a value of type `{}`",
+                                scrutinee.display()
+                            ),
+                            *span,
+                        );
+                        return TypedPattern::Wildcard;
+                    }
                     if let Some(info) = self.enums.get(&enum_name).cloned() {
                         if let Some(variant) = info.variant(&variant_name).cloned() {
                             let type_args = match scrutinee {
@@ -8800,6 +9496,22 @@ impl TypeChecker {
                     }
                 }
                 let name = path.as_string();
+                let base = strip_receiver(scrutinee);
+                if !matches!(
+                    base,
+                    Ty::Struct(struct_name) | Ty::Generic(struct_name, _)
+                        if struct_name == &name
+                ) {
+                    self.error(
+                        "SAQ1004",
+                        format!(
+                            "struct pattern `{name}` cannot match a value of type `{}`",
+                            scrutinee.display()
+                        ),
+                        *span,
+                    );
+                    return TypedPattern::Wildcard;
+                }
                 let Some(info) = self.structs.get(&name).cloned() else {
                     self.error("SAQ1007", format!("unknown struct `{name}`"), *span);
                     return TypedPattern::Wildcard;
@@ -8875,9 +9587,55 @@ impl TypeChecker {
                 }
                 TypedPattern::Or(typed)
             }
-            Pattern::Tuple(_, span) => {
-                self.error("SAQ1014", "tuple patterns are not supported yet", *span);
-                TypedPattern::Wildcard
+            Pattern::Tuple(items, span) => {
+                let base = strip_receiver(scrutinee);
+                let Some(name) = (match base {
+                    Ty::Struct(name) => Some(name.clone()),
+                    _ => None,
+                }) else {
+                    self.error(
+                        "SAQ1004",
+                        format!(
+                            "tuple pattern cannot match a value of type `{}`",
+                            scrutinee.display()
+                        ),
+                        *span,
+                    );
+                    return TypedPattern::Wildcard;
+                };
+                let Some(info) = self.structs.get(&name).cloned() else {
+                    self.error("SAQ1007", format!("unknown struct `{name}`"), *span);
+                    return TypedPattern::Wildcard;
+                };
+                if items.len() != info.fields.len() {
+                    self.error(
+                        "SAQ1005",
+                        format!(
+                            "tuple pattern for `{}` expects {} value(s), found {}",
+                            scrutinee.display(),
+                            info.fields.len(),
+                            items.len()
+                        ),
+                        *span,
+                    );
+                    return TypedPattern::Wildcard;
+                }
+                let fields = items
+                    .iter()
+                    .enumerate()
+                    .map(|(index, pattern)| {
+                        let field_ty = info
+                            .fields
+                            .get(index)
+                            .map(|field| field.ty.clone())
+                            .unwrap_or(Ty::Error);
+                        (
+                            index.to_string(),
+                            self.check_pattern_with_bindings(pattern, &field_ty, shared),
+                        )
+                    })
+                    .collect();
+                TypedPattern::Struct { name, fields }
             }
         }
     }
@@ -9850,6 +10608,7 @@ impl TypeChecker {
             expr.kind,
             TypedExprKind::Local(_)
                 | TypedExprKind::Field { .. }
+                | TypedExprKind::Index { .. }
                 | TypedExprKind::Unary {
                     op: UnOp::Deref,
                     ..
@@ -9864,7 +10623,15 @@ impl TypeChecker {
                 .get(id.0 as usize)
                 .map(|local| local.mutable)
                 .unwrap_or(false),
-            TypedExprKind::Field { base, .. } => self.is_mutable_place(base),
+            TypedExprKind::Field { base, .. } => {
+                matches!(
+                    base.ty,
+                    Ty::Ref { mutable: true, .. } | Ty::Ptr { mutable: true, .. }
+                ) || self.is_mutable_place(base)
+            }
+            TypedExprKind::Index { base, .. } => {
+                self.slice_element(&base.ty).is_none() && self.is_mutable_place(base)
+            }
             TypedExprKind::Unary {
                 op: UnOp::Deref,
                 expr,
@@ -11028,6 +11795,21 @@ fn multi_shot_value_ty(ty: &Ty) -> bool {
     )
 }
 
+fn struct_layout(attrs: &[Attribute]) -> StructLayout {
+    for attr in attrs {
+        if attr.name != "repr" {
+            continue;
+        }
+        if attr.args.iter().any(|arg| arg == "packed") {
+            return StructLayout::Packed;
+        }
+        if attr.args.iter().any(|arg| arg == "C") {
+            return StructLayout::C;
+        }
+    }
+    StructLayout::Default
+}
+
 fn generic_names(params: &[GenericParam]) -> Vec<String> {
     params
         .iter()
@@ -11090,6 +11872,117 @@ fn type_key(ty: &Ty) -> String {
     ty.display()
 }
 
+/// Path-sensitive "does this block always leave the function?" analysis.
+///
+/// The old checker only asked whether *any* `return` appeared, which accepted
+/// functions whose conditional return left other paths falling off the end.
+fn block_definitely_returns(block: &TypedBlock) -> bool {
+    if block.stmts.iter().any(stmt_definitely_returns) {
+        return true;
+    }
+    block
+        .tail
+        .as_ref()
+        .is_some_and(|tail| expr_definitely_returns(tail))
+}
+
+fn stmt_definitely_returns(stmt: &TypedStmt) -> bool {
+    match stmt {
+        TypedStmt::Return(..) => true,
+        TypedStmt::Expr(expr) => expr_definitely_returns(expr),
+        // `loop { ... }` without a break never falls through to the next
+        // statement.  Network futures such as `stream_next` rely on this.
+        TypedStmt::Loop { body, .. } => !block_contains_break(body),
+        _ => false,
+    }
+}
+
+fn block_contains_break(block: &TypedBlock) -> bool {
+    block.stmts.iter().any(stmt_contains_break)
+        || block
+            .tail
+            .as_ref()
+            .is_some_and(|tail| expr_contains_break(tail))
+}
+
+fn stmt_contains_break(stmt: &TypedStmt) -> bool {
+    match stmt {
+        TypedStmt::Break(_) => true,
+        TypedStmt::Expr(expr) => expr_contains_break(expr),
+        TypedStmt::While { body, .. } => block_contains_break(body),
+        TypedStmt::Loop { body, .. } => block_contains_break(body),
+        TypedStmt::For { body, .. } => block_contains_break(body),
+        TypedStmt::Return(Some(expr), _) => expr_contains_break(expr),
+        _ => false,
+    }
+}
+
+fn expr_contains_break(expr: &TypedExpr) -> bool {
+    match &expr.kind {
+        TypedExprKind::Break => true,
+        TypedExprKind::Block(block) => block_contains_break(block),
+        TypedExprKind::If {
+            then_block,
+            else_branch,
+            ..
+        } => {
+            block_contains_break(then_block)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|branch| expr_contains_break(branch))
+        }
+        TypedExprKind::Match { arms, .. } => arms.iter().any(|arm| expr_contains_break(&arm.body)),
+        TypedExprKind::Binary { lhs, rhs, .. } => {
+            expr_contains_break(lhs) || expr_contains_break(rhs)
+        }
+        TypedExprKind::Unary { expr, .. }
+        | TypedExprKind::Cast { expr }
+        | TypedExprKind::Await { expr }
+        | TypedExprKind::Field { base: expr, .. } => expr_contains_break(expr),
+        TypedExprKind::Return(Some(expr)) => expr_contains_break(expr),
+        _ => false,
+    }
+}
+
+fn expr_definitely_returns(expr: &TypedExpr) -> bool {
+    match &expr.kind {
+        TypedExprKind::Return(_) => true,
+        TypedExprKind::Builtin { name, .. } if name == "exit" => true,
+        TypedExprKind::Block(block) => block_definitely_returns(block),
+        TypedExprKind::If {
+            then_block,
+            else_branch,
+            ..
+        } => {
+            block_definitely_returns(then_block)
+                && else_branch
+                    .as_ref()
+                    .is_some_and(|branch| expr_definitely_returns(branch))
+        }
+        TypedExprKind::Match { arms, .. } => {
+            !arms.is_empty() && arms.iter().all(|arm| expr_definitely_returns(&arm.body))
+        }
+        _ => matches!(expr.ty, Ty::Never),
+    }
+}
+
+fn type_contains_projection(ty: &Ty) -> bool {
+    match ty {
+        Ty::Param(name) => name == "Self" || name.contains("::"),
+        Ty::Array(inner, _) | Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } | Ty::Task(inner) => {
+            type_contains_projection(inner)
+        }
+        Ty::Generic(_, args) => args.iter().any(type_contains_projection),
+        Ty::Fn { params, ret } => {
+            params.iter().any(type_contains_projection) || type_contains_projection(ret)
+        }
+        Ty::Dyn { bindings, .. } => bindings
+            .values()
+            .any(|binding| type_contains_projection(&binding.ty)),
+        _ => false,
+    }
+}
+
 fn strip_receiver(mut ty: &Ty) -> &Ty {
     loop {
         match ty {
@@ -11099,7 +11992,7 @@ fn strip_receiver(mut ty: &Ty) -> &Ty {
     }
 }
 
-fn ty_has_type_param(ty: &Ty) -> bool {
+pub(crate) fn ty_has_type_param(ty: &Ty) -> bool {
     match ty {
         Ty::Param(_) => true,
         Ty::Array(inner, _) | Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } | Ty::Task(inner) => {
@@ -11120,6 +12013,36 @@ fn struct_name_of(ty: &Ty) -> Option<String> {
         Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => struct_name_of(inner),
         _ => None,
     }
+}
+
+fn type_supports_equality(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Unit
+            | Ty::Bool
+            | Ty::I8
+            | Ty::I16
+            | Ty::I32
+            | Ty::I64
+            | Ty::I128
+            | Ty::U8
+            | Ty::U16
+            | Ty::U32
+            | Ty::U64
+            | Ty::U128
+            | Ty::Usize
+            | Ty::Isize
+            | Ty::F32
+            | Ty::F64
+            | Ty::Char
+            | Ty::String
+            | Ty::Str
+            | Ty::Ref { .. }
+            | Ty::Ptr { .. }
+            | Ty::Fn { .. }
+            | Ty::Never
+            | Ty::Error
+    )
 }
 
 fn compatible(expected: &Ty, found: &Ty) -> bool {
@@ -11443,6 +12366,14 @@ fn builtin_signature(name: &str) -> Option<FnSig> {
         "file_open" => (vec![Ty::String, Ty::String], Ty::U64),
         "file_try_read_line" => (vec![Ty::U64], Ty::I32),
         "file_line" => (vec![Ty::U64], Ty::String),
+        "string_free" => (vec![Ty::String], Ty::Unit),
+        "string_free_ref" => (
+            vec![Ty::Ref {
+                mutable: false,
+                inner: Box::new(Ty::String),
+            }],
+            Ty::Unit,
+        ),
         "file_write_line" => (vec![Ty::U64, Ty::String], Ty::I32),
         "file_flush" => (vec![Ty::U64], Ty::I32),
         "file_free" => (vec![Ty::U64], Ty::Unit),
@@ -11450,6 +12381,16 @@ fn builtin_signature(name: &str) -> Option<FnSig> {
         "fs_exists" => (vec![Ty::String], Ty::Bool),
         "str_len" => (vec![Ty::String], Ty::I32),
         "str_eq" => (vec![Ty::String, Ty::String], Ty::Bool),
+        "str_eq_ref" => (
+            vec![
+                Ty::Ref {
+                    mutable: false,
+                    inner: Box::new(Ty::String),
+                },
+                Ty::String,
+            ],
+            Ty::Bool,
+        ),
         "assert_eq_i32" => (vec![Ty::I32, Ty::I32], Ty::Unit),
         "panic" => (vec![Ty::String], Ty::Never),
         "exit" => (vec![Ty::I32], Ty::Never),
@@ -11533,6 +12474,119 @@ fn typed_pattern_is_catch_all(pattern: &TypedPattern) -> bool {
     }
 }
 
+/// Whether a pattern covers every possible payload value for one enum variant.
+///
+/// We intentionally stay conservative: a payload pattern is irrefutable only
+/// when it is a wildcard, a binding, or an `|` alternative containing one.
+/// Literal patterns such as `E::Only(0)` therefore do not count as covering
+/// `E::Only`, which keeps exhaustive checking sound without full range analysis.
+fn pattern_is_irrefutable(pattern: &TypedPattern) -> bool {
+    match pattern {
+        TypedPattern::Wildcard | TypedPattern::Binding(_) => true,
+        TypedPattern::Or(alternatives) => alternatives.iter().any(pattern_is_irrefutable),
+        TypedPattern::Struct { fields, .. } => fields
+            .iter()
+            .all(|(_, field)| pattern_is_irrefutable(field)),
+        _ => false,
+    }
+}
+
+fn collect_variant_field_patterns<'a>(
+    patterns: &[&'a TypedPattern],
+    enum_name: &str,
+    variant_name: &str,
+    fields: &mut Vec<Vec<&'a TypedPattern>>,
+) -> bool {
+    let mut found = false;
+    for pattern in patterns {
+        match pattern {
+            TypedPattern::EnumVariant {
+                enum_name: pattern_enum,
+                variant,
+                fields: field_patterns,
+            } if pattern_enum == enum_name && variant == variant_name => {
+                found = true;
+                for (index, field) in field_patterns.iter().enumerate() {
+                    if index >= fields.len() {
+                        fields.push(Vec::new());
+                    }
+                    fields[index].push(field);
+                }
+            }
+            TypedPattern::Or(alternatives) => {
+                let refs: Vec<&TypedPattern> = alternatives.iter().collect();
+                let collected =
+                    collect_variant_field_patterns(&refs, enum_name, variant_name, fields);
+                found |= collected;
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+fn patterns_cover_type(
+    patterns: &[&TypedPattern],
+    ty: &Ty,
+    enums: &BTreeMap<String, EnumInfo>,
+    depth: usize,
+) -> bool {
+    if depth > 16
+        || patterns
+            .iter()
+            .any(|pattern| pattern_is_irrefutable(pattern))
+    {
+        return true;
+    }
+    match ty {
+        Ty::Bool => {
+            let mut seen = (false, false);
+            for pattern in patterns {
+                collect_typed_bool_patterns(pattern, &mut seen);
+            }
+            seen.0 && seen.1
+        }
+        Ty::Enum(name) | Ty::Generic(name, _) => {
+            let Some(info) = enums.get(name) else {
+                return false;
+            };
+            info.variants.iter().all(|variant| {
+                let mut fields: Vec<Vec<&TypedPattern>> =
+                    (0..variant.fields.len()).map(|_| Vec::new()).collect();
+                let found =
+                    collect_variant_field_patterns(patterns, name, &variant.name, &mut fields);
+                if !found {
+                    return false;
+                }
+                variant.fields.iter().enumerate().all(|(index, field_ty)| {
+                    patterns_cover_type(&fields[index], field_ty, enums, depth + 1)
+                })
+            })
+        }
+        // Struct payloads need field-level aggregation; wildcard/binding is
+        // required until that analysis is implemented.
+        _ => false,
+    }
+}
+
+fn match_arms_cover_variant(
+    arms: &[&TypedPattern],
+    enum_name: &str,
+    variant: &VariantInfo,
+    enums: &BTreeMap<String, EnumInfo>,
+) -> bool {
+    let mut fields: Vec<Vec<&TypedPattern>> =
+        (0..variant.fields.len()).map(|_| Vec::new()).collect();
+    if !collect_variant_field_patterns(arms, enum_name, &variant.name, &mut fields) {
+        return false;
+    }
+    variant
+        .fields
+        .iter()
+        .enumerate()
+        .all(|(index, field_ty)| patterns_cover_type(&fields[index], field_ty, enums, 0))
+}
+
 fn collect_typed_bool_patterns(pattern: &TypedPattern, seen: &mut (bool, bool)) {
     match pattern {
         TypedPattern::Bool(value) => {
@@ -11597,6 +12651,28 @@ fn parse_int_literal_u128(raw: &str) -> Option<u128> {
         .find(|ch: char| !ch.is_digit(radix))
         .unwrap_or(digits.len());
     if end == 0 {
+        return None;
+    }
+    // The lexer consumes trailing alphanumerics as a possible integer suffix.
+    // Only a known suffix may follow the digits; silently truncating `0b102`
+    // or `123abc` hides a typo and changes the program's meaning.
+    let suffix = &digits[end..];
+    if !suffix.is_empty()
+        && !matches!(
+            suffix,
+            "i8" | "i16"
+                | "i32"
+                | "i64"
+                | "i128"
+                | "isize"
+                | "u8"
+                | "u16"
+                | "u32"
+                | "u64"
+                | "u128"
+                | "usize"
+        )
+    {
         return None;
     }
     u128::from_str_radix(&digits[..end], radix).ok()

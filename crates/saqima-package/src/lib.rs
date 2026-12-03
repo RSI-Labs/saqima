@@ -22,12 +22,13 @@ pub use publisher::{
     PUBLISHER_STORE_SCHEMA,
 };
 pub use resolver::{
-    resolve_manifest, PackageSignature, RegistryArtifact, RegistryIndex, RegistryPackage,
+    path_dependency_roots, resolve_manifest, PackageSignature, RegistryArtifact, RegistryIndex,
+    RegistryPackage,
 };
 use saqima_common::ContentHash;
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
-pub use signing::PackageSigner;
+pub use signing::{PackageSigner, PackageTrustStore};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -214,6 +215,11 @@ pub struct LockedPackage {
     pub interface_hash: Option<ContentHash>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub dependencies: BTreeMap<String, String>,
+    /// Publisher key resolved when the lockfile was created. When present,
+    /// offline verification must bind the package signature to this key
+    /// instead of trusting whatever key the package embeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher_public_key: Option<String>,
 }
 
 impl Default for Lockfile {
@@ -355,6 +361,7 @@ mod tests {
                 source_hash: None,
                 interface_hash: None,
                 dependencies: BTreeMap::new(),
+                publisher_public_key: None,
             }],
         };
         let encoded = lockfile.to_toml().unwrap();

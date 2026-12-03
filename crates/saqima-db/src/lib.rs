@@ -2129,15 +2129,18 @@ impl Database {
             self.conn.execute(
                 "UPDATE build_actions
                  SET waiters = waiters + 1,
-                     payload = COALESCE(?2, payload),
+                     -- A deduplicated action must keep its original payload;
+                     -- clients can poll the payload and an unauthenticated
+                     -- second queue must not replace the source being built.
+                     payload = COALESCE(payload, ?2),
                      required_capabilities = ?3,
                      min_cpus = ?4,
                      min_memory_mb = ?5,
                      require_sandbox = ?6,
                      max_threads = ?7,
                      priority = MAX(priority, ?8),
-                     callback_url = COALESCE(?9, callback_url),
-                     callback_token = CASE WHEN ?9 IS NOT NULL THEN ?10 ELSE callback_token END,
+                     callback_url = CASE WHEN state = 'failed' THEN ?9 ELSE callback_url END,
+                     callback_token = CASE WHEN state = 'failed' THEN ?10 ELSE callback_token END,
                      state = CASE WHEN state = 'failed' THEN 'queued' ELSE state END,
                      error = CASE WHEN state = 'failed' THEN NULL ELSE error END,
                      worker_id = CASE WHEN state = 'failed' THEN NULL ELSE worker_id END,

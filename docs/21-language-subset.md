@@ -130,17 +130,16 @@ saq run examples/features.sqi
   `result`). Locals and child tasks live in the heap-allocated state object.
 - `await` on another async call suspends the parent when the child is pending;
   `await yield_now()` is a one-shot suspension point.
-- A synchronous caller blocks through an inline poll loop. No task queue,
-  cancellation or threaded executor exists yet.
+- A synchronous caller blocks through an inline poll loop. `spawn` uses a
+  work-stealing executor with `cancel`, structured `scope` and `Send` checks.
 
 ## Known gaps
 
-1. Nested enum payloads and `std.*` type checking.
-2. Explicit lifetime parameters, higher-ranked lifetimes and two-phase borrows.
-3. Nested enum payloads in codegen.
-4. Answer-type polymorphism and the process model; escaping continuations and aggregate continuation values.
-5. A fully independent canonical IR type system.
-6. Debugger, workspace index and cancellation in the LSP.
-7. Durable publisher account/rotation logs, cross-registry key distribution, and interface-signature provenance.
+1. Two-phase borrows and some advanced NLL edge cases.
+2. Answer-type polymorphism, aggregate continuation values and escaping continuations for multi-shot effects.
+3. A fully independent canonical IR type system.
+4. Incremental LSP document sync and type-directed rename for shadowed locals.
+5. Cross-registry publisher-key/trust-root distribution and interface-signature provenance.
+6. Language-completeness items: tuple/slice/range expressions, `HashMap`, Git/path dependency resolution, and manifest/lockfile resolution in plain `saq build`.
 
 The roadmap in [`14-roadmap.md`](14-roadmap.md) tracks these.

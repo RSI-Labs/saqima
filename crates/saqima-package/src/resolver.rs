@@ -1,9 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 
-use saqima_common::ContentHash;
+use saqima_common::{hash_str, ContentHash};
 
 use crate::{DependencySpec, LockedPackage, Lockfile, Manifest, PackageError};
 
@@ -249,6 +251,10 @@ pub fn resolve_manifest(
             source_hash: package.source_hash,
             interface_hash: package.interface_hash,
             dependencies,
+            publisher_public_key: package
+                .signature
+                .as_ref()
+                .map(|signature| signature.public_key.clone()),
         });
     }
     packages.sort_by(|a, b| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
@@ -320,6 +326,131 @@ fn solve(
     }
 
     Ok(false)
+}
+
+fn clone_git_dependency(
+    url: &str,
+    tag: Option<&str>,
+    rev: Option<&str>,
+    destination: &Path,
+) -> Result<(), PackageError> {
+    if let Some(parent) = destination.parent() {
+        std::fs::create_dir_all(parent).map_err(|source| PackageError::Io {
+            path: parent.display().to_string(),
+            source,
+        })?;
+    }
+    let _ = std::fs::remove_dir_all(destination);
+    let mut command = Command::new("git");
+    command
+        .arg("clone")
+        .arg("--quiet")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    if let Some(tag) = tag {
+        command.arg("--branch").arg(tag).arg("--depth").arg("1");
+    }
+    command.arg(url).arg(destination);
+    let output = command.output().map_err(|source| PackageError::Io {
+        path: format!("git clone {url}"),
+        source,
+    })?;
+    if !output.status.success() {
+        return Err(PackageError::Invalid(format!(
+            "git clone `{url}` failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    if let Some(rev) = rev {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(destination)
+            .arg("checkout")
+            .arg("--quiet")
+            .arg(rev)
+            .output()
+            .map_err(|source| PackageError::Io {
+                path: format!("git checkout {rev}"),
+                source,
+            })?;
+        if !output.status.success() {
+            return Err(PackageError::Invalid(format!(
+                "git checkout `{rev}` failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve local `path = "..."` dependencies recursively and return the
+/// directories that should be added to a project's module search roots.
+pub fn path_dependency_roots(manifest_path: &Path) -> Result<Vec<PathBuf>, PackageError> {
+    let mut roots = Vec::new();
+    let mut visited = BTreeSet::new();
+    collect_path_dependency_roots(manifest_path, &mut roots, &mut visited)?;
+    roots.sort();
+    roots.dedup();
+    Ok(roots)
+}
+
+fn collect_path_dependency_roots(
+    manifest_path: &Path,
+    roots: &mut Vec<PathBuf>,
+    visited: &mut BTreeSet<PathBuf>,
+) -> Result<(), PackageError> {
+    let canonical = manifest_path
+        .canonicalize()
+        .unwrap_or_else(|_| manifest_path.to_path_buf());
+    if !visited.insert(canonical) {
+        return Ok(());
+    }
+    let manifest = Manifest::load(manifest_path)?;
+    let base = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    for (name, spec) in &manifest.dependencies {
+        let DependencySpec::Detailed(detail) = spec else {
+            continue;
+        };
+        let root = if let Some(url) = detail.git.as_deref() {
+            let key = ContentHash::new(hash_str(&format!(
+                "git:{}:{:?}:{:?}",
+                url, detail.tag, detail.rev
+            )))
+            .to_hex();
+            let checkout = base.join(".saqima").join("git").join(key);
+            if !checkout.join("saqima.toml").is_file() {
+                clone_git_dependency(url, detail.tag.as_deref(), detail.rev.as_deref(), &checkout)?;
+            }
+            checkout
+        } else {
+            let Some(path) = detail.path.as_deref() else {
+                continue;
+            };
+            base.join(path)
+        };
+        let dependency_manifest = root.join("saqima.toml");
+        if !dependency_manifest.is_file() {
+            return Err(PackageError::Invalid(format!(
+                "path dependency `{name}` has no saqima.toml at {}",
+                dependency_manifest.display()
+            )));
+        }
+        let dependency = Manifest::load(&dependency_manifest)?;
+        if let Some(requirement) = detail.version.as_deref() {
+            let requirement = VersionReq::parse(requirement)
+                .map_err(|_| PackageError::InvalidRequirement(requirement.to_string()))?;
+            let version = Version::parse(&dependency.package.version)
+                .map_err(|_| PackageError::InvalidVersion(dependency.package.version.clone()))?;
+            if !requirement.matches(&version) {
+                return Err(PackageError::Invalid(format!(
+                    "path dependency `{name}` version {} does not satisfy `{requirement}`",
+                    dependency.package.version
+                )));
+            }
+        }
+        roots.push(root.canonicalize().unwrap_or(root));
+        collect_path_dependency_roots(&dependency_manifest, roots, visited)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

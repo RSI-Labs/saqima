@@ -10,7 +10,7 @@
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use saqima_common::{canonical_json, ContentHash};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::resolver::{PackageSignature, RegistryIndex, RegistryPackage};
 use crate::PackageError;
@@ -140,6 +140,73 @@ impl PackageSigner {
     }
 }
 
+/// Publisher name -> Ed25519 public key pins used by offline verification.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageTrustStore {
+    #[serde(default)]
+    pub publishers: std::collections::BTreeMap<String, String>,
+}
+
+impl PackageTrustStore {
+    pub fn parse(value: &str) -> Result<Self, PackageError> {
+        let store: Self = toml::from_str(value)?;
+        for (publisher, key) in &store.publishers {
+            validate_publisher(publisher)?;
+            decode_hex(key).map_err(|error| {
+                PackageError::Signature(format!(
+                    "trust store has an invalid key for publisher `{publisher}`: {error}"
+                ))
+            })?;
+        }
+        Ok(store)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.publishers.is_empty()
+    }
+
+    pub fn verify_package(
+        &self,
+        package: &RegistryPackage,
+        require: bool,
+    ) -> Result<(), PackageError> {
+        package.verify_signature(require)?;
+        if self.publishers.is_empty() {
+            return Ok(());
+        }
+        let Some(signature) = &package.signature else {
+            return Err(PackageError::Signature(format!(
+                "package `{} {}` is unsigned but a publisher trust store is in use",
+                package.name, package.version
+            )));
+        };
+        let Some(pinned) = self.publishers.get(&signature.publisher) else {
+            return Err(PackageError::Signature(format!(
+                "publisher `{}` is not present in the trust store",
+                signature.publisher
+            )));
+        };
+        if pinned != &signature.public_key {
+            return Err(PackageError::Signature(format!(
+                "package `{} {}` publisher key {} does not match the trusted key for `{}`",
+                package.name, package.version, signature.public_key, signature.publisher
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn verify_index(
+        &self,
+        index: &RegistryIndex,
+        require: bool,
+    ) -> Result<usize, PackageError> {
+        for package in &index.packages {
+            self.verify_package(package, require)?;
+        }
+        Ok(index.packages.len())
+    }
+}
+
 impl RegistryPackage {
     pub fn is_signed(&self) -> bool {
         self.signature.is_some()
@@ -187,6 +254,36 @@ impl RegistryPackage {
                     self.name, self.version, signature.publisher
                 ))
             })
+    }
+}
+
+impl RegistryPackage {
+    /// Verify a package and, when the lockfile/trust store carries a pinned
+    /// publisher key, require the embedded signature to use exactly that key.
+    /// This prevents a package from switching to a different self-signed key
+    /// while keeping the same publisher name.
+    pub fn verify_signature_with_pin(
+        &self,
+        require: bool,
+        pinned_public_key: Option<&str>,
+    ) -> Result<(), PackageError> {
+        self.verify_signature(require)?;
+        let Some(pinned) = pinned_public_key else {
+            return Ok(());
+        };
+        let Some(signature) = &self.signature else {
+            return Err(PackageError::Signature(format!(
+                "package `{} {}` is unsigned but the lockfile pins publisher `{}`",
+                self.name, self.version, pinned
+            )));
+        };
+        if signature.public_key != pinned {
+            return Err(PackageError::Signature(format!(
+                "package `{} {}` publisher key {} does not match the pinned key {}",
+                self.name, self.version, signature.public_key, pinned
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -309,6 +406,40 @@ mod tests {
         };
         assert_eq!(index.verify_signatures(true).unwrap(), 1);
         assert_eq!(index.signed_count(), 1);
+    }
+
+    #[test]
+    fn trust_store_binds_a_publisher_name_to_a_key() {
+        let signer = signer();
+        let mut package = package();
+        signer.sign_package(&mut package).unwrap();
+        let key = signer.public_key_hex();
+
+        let trusted =
+            PackageTrustStore::parse(&format!("[publishers]\nalice = \"{key}\"\n")).unwrap();
+        trusted.verify_package(&package, true).unwrap();
+        trusted
+            .verify_index(
+                &RegistryIndex {
+                    packages: vec![package.clone()],
+                },
+                true,
+            )
+            .unwrap();
+
+        let other = PackageSigner::from_seed("alice", [8u8; 32])
+            .unwrap()
+            .public_key_hex();
+        let wrong =
+            PackageTrustStore::parse(&format!("[publishers]\nalice = \"{other}\"\n")).unwrap();
+        assert!(wrong.verify_package(&package, true).is_err());
+
+        let unknown =
+            PackageTrustStore::parse(&format!("[publishers]\nbob = \"{key}\"\n")).unwrap();
+        assert!(unknown.verify_package(&package, true).is_err());
+
+        let empty = PackageTrustStore::default();
+        empty.verify_package(&package, true).unwrap();
     }
 
     #[test]

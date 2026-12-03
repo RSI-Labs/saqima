@@ -7,10 +7,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -49,6 +50,24 @@ impl Default for RegistryPolicy {
     }
 }
 
+/// Resource bounds for the in-memory artifact blob store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegistryLimits {
+    /// Maximum size of one uploaded blob.
+    pub max_blob_bytes: usize,
+    /// Maximum total size of all retained blobs.
+    pub max_total_blob_bytes: usize,
+}
+
+impl Default for RegistryLimits {
+    fn default() -> Self {
+        Self {
+            max_blob_bytes: 512 * 1024 * 1024,
+            max_total_blob_bytes: 4 * 1024 * 1024 * 1024,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PublisherPolicy {
     pub pinned: BTreeMap<String, String>,
@@ -64,6 +83,8 @@ pub struct RegistryState {
     /// Durable accounts, pinned keys and the transparency log.
     publisher_store: Option<Arc<Mutex<PublisherStore>>>,
     blobs: Arc<RwLock<BTreeMap<String, Vec<u8>>>>,
+    blob_bytes: Arc<AtomicU64>,
+    limits: RegistryLimits,
 }
 
 pub fn router(index: RegistryIndex) -> Router {
@@ -74,6 +95,11 @@ pub fn router_with_policy(index: RegistryIndex, policy: RegistryPolicy) -> Route
     router_with_publisher_store(index, policy, None).expect("registry router without a store")
 }
 
+pub fn router_with_limits(index: RegistryIndex, limits: RegistryLimits) -> Router {
+    router_with_publisher_store_and_limits(index, RegistryPolicy::default(), None, limits)
+        .expect("registry router without a store")
+}
+
 /// Build a registry with an optional durable publisher store. The store path is
 /// opened at startup, seeded from preconfigured pins/revocations, and saved on
 /// every account/key change.
@@ -81,6 +107,20 @@ pub fn router_with_publisher_store(
     index: RegistryIndex,
     policy: RegistryPolicy,
     publisher_store: Option<PathBuf>,
+) -> anyhow::Result<Router> {
+    router_with_publisher_store_and_limits(
+        index,
+        policy,
+        publisher_store,
+        RegistryLimits::default(),
+    )
+}
+
+pub fn router_with_publisher_store_and_limits(
+    index: RegistryIndex,
+    policy: RegistryPolicy,
+    publisher_store: Option<PathBuf>,
+    limits: RegistryLimits,
 ) -> anyhow::Result<Router> {
     let publishers = PublisherPolicy {
         pinned: policy.pinned.clone(),
@@ -121,6 +161,8 @@ pub fn router_with_publisher_store(
         publishers: Arc::new(RwLock::new(publishers)),
         publisher_store,
         blobs: Arc::new(RwLock::new(BTreeMap::new())),
+        blob_bytes: Arc::new(AtomicU64::new(0)),
+        limits,
     };
     Ok(Router::new()
         .route("/health", get(health))
@@ -134,6 +176,7 @@ pub fn router_with_publisher_store(
         .route("/v1/blobs/{hash}", put(put_blob).get(get_blob))
         .route("/v1/publisher-accounts", get(list_publisher_accounts))
         .route("/v1/publishers/transparency", get(transparency_log))
+        .layer(DefaultBodyLimit::max(limits.max_blob_bytes.max(1)))
         .with_state(state))
 }
 
@@ -362,7 +405,12 @@ fn authorize_admin(state: &RegistryState, headers: &HeaderMap) -> Result<(), Reg
         .as_deref()
         .filter(|token| !token.is_empty())
     else {
-        return Ok(());
+        // Failing closed prevents an unauthenticated deployment from letting
+        // anyone rewrite publisher pins, rotate keys or revoke publishers.
+        return Err(RegistryError {
+            status: StatusCode::FORBIDDEN,
+            message: "registry admin token is not configured".to_string(),
+        });
     };
     let provided = headers
         .get(header::AUTHORIZATION)
@@ -592,11 +640,37 @@ async fn put_blob(
             message: format!("blob hash mismatch: path {expected}, body {actual}"),
         });
     }
+    if body.len() > state.limits.max_blob_bytes {
+        return Err(RegistryError {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            message: format!(
+                "blob is {} bytes, limit is {}",
+                body.len(),
+                state.limits.max_blob_bytes
+            ),
+        });
+    }
+    let key = expected.to_hex();
     let mut blobs = state.blobs.write().map_err(|_| RegistryError {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: "blob lock poisoned".to_string(),
     })?;
-    blobs.insert(expected.to_hex(), body.to_vec());
+    let existing = blobs.get(&key).map_or(0, Vec::len) as u64;
+    let retained = state.blob_bytes.load(Ordering::Relaxed);
+    let next = retained
+        .saturating_sub(existing)
+        .saturating_add(body.len() as u64);
+    if next > state.limits.max_total_blob_bytes as u64 {
+        return Err(RegistryError {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            message: format!(
+                "blob store would retain {next} bytes, limit is {}",
+                state.limits.max_total_blob_bytes
+            ),
+        });
+    }
+    blobs.insert(key, body.to_vec());
+    state.blob_bytes.store(next, Ordering::Relaxed);
     Ok(StatusCode::CREATED)
 }
 
@@ -1026,6 +1100,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_endpoints_fail_closed_without_a_configured_token() {
+        let app = router(index());
+        let pin_body = serde_json::json!({ "public_key": signer().public_key_hex() });
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/publishers/alice/pin")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&pin_body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
     async fn admin_pin_and_revoke_require_a_token() {
         let policy = RegistryPolicy {
             admin_token: Some("admin-secret".to_string()),
@@ -1149,6 +1241,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn blob_store_enforces_per_blob_and_total_limits() {
+        let app = router_with_limits(
+            index(),
+            RegistryLimits {
+                max_blob_bytes: 4,
+                max_total_blob_bytes: 6,
+            },
+        );
+        let put = |bytes: &'static [u8]| {
+            let app = app.clone();
+            async move {
+                let hash = ContentHash::new(hash_bytes(bytes));
+                app.oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri(format!("/v1/blobs/{hash}"))
+                        .body(Body::from(bytes))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+            }
+        };
+
+        let first = b"1234";
+        assert_eq!(put(first).await, StatusCode::CREATED);
+        // Re-uploading the same immutable blob must not consume quota twice.
+        assert_eq!(put(first).await, StatusCode::CREATED);
+        assert_eq!(put(b"12345").await, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(put(b"56").await, StatusCode::CREATED);
+        assert_eq!(put(b"7").await, StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]

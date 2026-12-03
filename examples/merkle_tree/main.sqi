@@ -1,0 +1,169 @@
+module example.merkle_tree;
+
+// Deterministic Merkle-tree benchmark: build a full binary tree of 2^n leaves,
+// then verify a large sample of leaf paths against the root. The hash is a
+// 32-bit FNV-1a for leaves and a 32-bit avalanche mix for internal nodes. Both
+// the Saqima and Rust versions use exactly the same arithmetic.
+#[ffi(C)]
+unsafe extern "C" fn getenv(name: String) -> u64;
+
+struct U32Buf {
+ ptr: u64,
+ len: i32,
+ cap: i32,
+}
+
+fn u32_buf_new() -> U32Buf {
+ U32Buf { ptr: 0, len: 0, cap: 0 }
+}
+
+impl U32Buf {
+ fn reserve(&mut self, count: i32) -> bool {
+  if count <= self.cap {
+   return true;
+  }
+  var want = self.cap;
+  if want == 0 {
+   want = 64;
+  }
+  while want < count {
+   want = want * 2;
+  }
+  let fresh = if self.ptr == (0 as u64) {
+   unsafe {
+    alloc((want as i64) * 4)
+   }
+  } else {
+   unsafe {
+    realloc(self.ptr, (want as i64) * 4)
+   }
+  };
+  if fresh == (0 as u64) {
+   return false;
+  }
+  self.ptr = fresh;
+  self.cap = want;
+  true
+ }
+
+ fn resize(&mut self, count: i32) -> bool {
+  if !self.reserve(count) {
+   return false;
+  }
+  self.len = count;
+  true
+ }
+
+ fn get(&self, index: i32) -> u32 {
+  unsafe {
+   ptr_load_i32(self.ptr + (index as u64) * 4) as u32
+  }
+ }
+
+ fn set(&mut self, index: i32, value: u32) {
+  unsafe {
+   ptr_store_i32(self.ptr + (index as u64) * 4, value as i32);
+  };
+ }
+
+ fn push(&mut self, value: u32) -> bool {
+  if !self.reserve(self.len + 1) {
+   return false;
+  }
+  self.set(self.len, value);
+  self.len = self.len + 1;
+  true
+ }
+
+ fn free(self) {
+  if self.ptr != (0 as u64) {
+   unsafe {
+    dealloc(self.ptr);
+   }
+  }
+ }
+}
+
+fn leaf_hash(index: u32) -> u32 {
+ var hash: u32 = 2166136261;
+ var offset: u32 = 0;
+ while offset < 32 {
+  let byte = (index * 31 + offset * 17) & 255;
+  hash = (hash ^ byte) * 16777619;
+  offset = offset + 1;
+ }
+ hash
+}
+
+fn mix(left: u32, right: u32) -> u32 {
+ var hash = left ^ (right * 0x9e3779b9);
+ hash = hash ^ (hash >> 16);
+ hash = hash * 0x85ebca6b;
+ hash = hash ^ (hash >> 13);
+ hash = hash * 0xc2b2ae35;
+ hash ^ (hash >> 16)
+}
+
+fn build_tree(leaves: i32) -> U32Buf {
+ var tree = u32_buf_new();
+ let _ = tree.resize(leaves * 2);
+ var index = 0;
+ while index < leaves {
+  tree.set(leaves + index, leaf_hash(index as u32));
+  index = index + 1;
+ }
+ var node = leaves - 1;
+ while node >= 1 {
+  let left = tree.get(node * 2);
+  let right = tree.get(node * 2 + 1);
+  tree.set(node, mix(left, right));
+  node = node - 1;
+ }
+ tree
+}
+
+fn verify_leaf(tree: &U32Buf, leaves: i32, leaf: i32, root: u32) -> bool {
+ var index = leaves + leaf;
+ var hash = tree.get(index);
+ while index > 1 {
+  let sibling = tree.get(index ^ 1);
+  if index % 2 == 0 {
+   hash = mix(hash, sibling);
+  } else {
+   hash = mix(sibling, hash);
+  }
+  index = index / 2;
+ }
+ hash == root
+}
+
+fn main() -> i32 {
+ let leaves: i32 = 1 << 22;
+ var checks: i32 = 4_000_000;
+ if unsafe {
+  getenv("MERKLE_BUILD_ONLY")
+ } != (0 as u64) {
+  checks = 0;
+ }
+ let tree = build_tree(leaves);
+ let root = tree.get(1);
+ let tampered_ok = verify_leaf(&tree, leaves, 0, root ^ 1);
+ var valid = 0;
+ var check = 0;
+ let mask = (leaves - 1) as u32;
+ while check < checks {
+  let leaf = ((check as u32) * 2654435761) & mask;
+  if verify_leaf(&tree, leaves, leaf as i32, root) {
+   valid = valid + 1;
+  }
+  check = check + 1;
+ }
+ println_i64(root as i64);
+ println_i32(valid);
+ tree.free();
+ if valid == checks && !tampered_ok {
+  0
+ } else {
+  1
+ }
+}

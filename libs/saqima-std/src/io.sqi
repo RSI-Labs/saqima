@@ -20,9 +20,18 @@ impl Line {
  pub fn is_eof(&self) -> bool {
   self.status == 2
  }
+
+ /// Release the owned line text. Consumes the line; safe to omit but then the
+ /// backing allocation is retained for the process lifetime.
+ pub fn free(self) {
+  if self.status == 1 {
+   unsafe { string_free_ref(&self.text) };
+  }
+ }
 }
 
 /// A line-oriented file handle.
+#[non_copy]
 pub struct File {
  ptr: u64,
 }

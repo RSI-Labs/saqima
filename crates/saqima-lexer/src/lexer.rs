@@ -425,6 +425,12 @@ impl<'a> Lexer<'a> {
                         }
                     }
                 }
+                if digits == 0 {
+                    return Err(LexError::new(
+                        "`\\u{...}` escape needs at least one hex digit",
+                        Span::new(escape_start, self.pos),
+                    ));
+                }
                 char::from_u32(value).ok_or_else(|| {
                     LexError::new(
                         "invalid Unicode scalar in `\\u{...}` escape",

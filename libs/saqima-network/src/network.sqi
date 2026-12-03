@@ -551,6 +551,7 @@ pub fn now_ns() -> i64 {
 }
 
 /// A handle to a deadline in the runtime's cooperative monotonic timer queue.
+#[non_copy]
 pub struct Timer {
  ptr: u64,
 }
@@ -653,6 +654,7 @@ pub fn monotonic_now_ns() -> i64 {
 /// ticks every `period_ms`. Missed ticks are delivered as a burst (the schedule
 /// is not reset when a tick is late). The interval owns no timer between ticks,
 /// so it is lightweight to keep in task state.
+#[non_copy]
 pub struct Interval {
  period_ns: i64,
  next_ns: i64,
@@ -3289,10 +3291,18 @@ impl TcpLine {
  pub fn is_timeout(&self) -> bool {
   self.status == 3
  }
+
+ /// Release the owned line text.
+ pub fn free(self) {
+  if self.status == 1 {
+   unsafe { string_free_ref(&self.line) };
+  }
+ }
 }
 
 /// A nonblocking TCP listener.
 /// A blocking reactor readiness primitive for a TCP stream.
+#[non_copy]
 pub struct TcpListener {
  ptr: u64,
 }
@@ -3341,6 +3351,7 @@ impl TcpListener {
 }
 
 /// A nonblocking TCP stream with line-oriented helpers.
+#[non_copy]
 pub struct TcpStream {
  ptr: u64,
 }
@@ -3597,42 +3608,42 @@ impl TcpStream {
 }
 
 /// Free-function async accept for cross-module use.
-pub async fn tcp_accept(listener: TcpListener) -> TcpStream {
+pub async fn tcp_accept(listener: &TcpListener) -> TcpStream {
  listener.accept().await
 }
 
 /// Free-function async line read for cross-module use.
-pub async fn tcp_read_line(stream: TcpStream) -> TcpLine {
+pub async fn tcp_read_line(stream: &TcpStream) -> TcpLine {
  stream.read_line().await
 }
 
 /// Free-function async line write for cross-module use.
-pub async fn tcp_write_line(stream: TcpStream, line: String) -> bool {
+pub async fn tcp_write_line(stream: &TcpStream, line: String) -> bool {
  stream.write_line(line).await
 }
 
 /// Free-function async line read with timeout for cross-module use.
-pub async fn tcp_read_line_timeout(stream: TcpStream, ms: i32) -> TcpLine {
+pub async fn tcp_read_line_timeout(stream: &TcpStream, ms: i32) -> TcpLine {
  stream.read_line_timeout(ms).await
 }
 
 /// Free-function async line write with timeout for cross-module use.
-pub async fn tcp_write_line_timeout(stream: TcpStream, line: String, ms: i32) -> i32 {
+pub async fn tcp_write_line_timeout(stream: &TcpStream, line: String, ms: i32) -> i32 {
  stream.write_line_timeout(line, ms).await
 }
 
 /// Free-function raw byte read for cross-module use.
-pub async fn tcp_read_bytes(stream: TcpStream, buffer: &ByteBuf) -> i32 {
+pub async fn tcp_read_bytes(stream: &TcpStream, buffer: &ByteBuf) -> i32 {
  stream.read_bytes_into(buffer).await
 }
 
 /// Free-function raw byte write for cross-module use.
-pub async fn tcp_write_bytes(stream: TcpStream, buffer: &ByteBuf) -> bool {
+pub async fn tcp_write_bytes(stream: &TcpStream, buffer: &ByteBuf) -> bool {
  stream.write_bytes(buffer).await
 }
 
 /// Free-function TCP half-close for cross-module use.
-pub fn tcp_shutdown_write(stream: TcpStream) -> bool {
+pub fn tcp_shutdown_write(stream: &TcpStream) -> bool {
  stream.shutdown_write()
 }
 
@@ -3664,9 +3675,18 @@ impl UdpPacket {
  pub fn is_timeout(&self) -> bool {
   self.status == 3
  }
+
+ /// Release the owned payload and peer host.
+ pub fn free(self) {
+  if self.status == 1 {
+   unsafe { string_free_ref(&self.line) };
+   unsafe { string_free_ref(&self.host) };
+  }
+ }
 }
 
 /// A nonblocking UDP socket.
+#[non_copy]
 pub struct UdpSocket {
  ptr: u64,
 }
@@ -3882,32 +3902,32 @@ impl UdpSocket {
 }
 
 /// Free-function async UDP receive for cross-module use.
-pub async fn udp_recv_from(socket: UdpSocket) -> UdpPacket {
+pub async fn udp_recv_from(socket: &UdpSocket) -> UdpPacket {
  socket.recv_from().await
 }
 
 /// Free-function async UDP send for cross-module use.
-pub async fn udp_send_to(socket: UdpSocket, host: String, port: i32, line: String) -> bool {
+pub async fn udp_send_to(socket: &UdpSocket, host: String, port: i32, line: String) -> bool {
  socket.send_to(host, port, line).await
 }
 
 /// Free-function async UDP receive with timeout for cross-module use.
-pub async fn udp_recv_from_timeout(socket: UdpSocket, ms: i32) -> UdpPacket {
+pub async fn udp_recv_from_timeout(socket: &UdpSocket, ms: i32) -> UdpPacket {
  socket.recv_from_timeout(ms).await
 }
 
 /// Free-function async UDP send with timeout for cross-module use.
-pub async fn udp_send_to_timeout(socket: UdpSocket, host: String, port: i32, line: String, ms: i32) -> i32 {
+pub async fn udp_send_to_timeout(socket: &UdpSocket, host: String, port: i32, line: String, ms: i32) -> i32 {
  socket.send_to_timeout(host, port, line, ms).await
 }
 
 /// Free-function raw datagram receive for cross-module use.
-pub async fn udp_recv_bytes(socket: UdpSocket, buffer: &ByteBuf) -> i32 {
+pub async fn udp_recv_bytes(socket: &UdpSocket, buffer: &ByteBuf) -> i32 {
  socket.recv_from_bytes(buffer).await
 }
 
 /// Free-function raw datagram send for cross-module use.
-pub async fn udp_send_bytes(socket: UdpSocket, host: String, port: i32, buffer: &ByteBuf) -> bool {
+pub async fn udp_send_bytes(socket: &UdpSocket, host: String, port: i32, buffer: &ByteBuf) -> bool {
  socket.send_bytes_to(host, port, buffer).await
 }
 
@@ -3931,9 +3951,17 @@ impl FileLine {
  pub fn is_eof(&self) -> bool {
   self.status == 2
  }
+
+ /// Release the owned line text.
+ pub fn free(self) {
+  if self.status == 1 {
+   unsafe { string_free_ref(&self.line) };
+  }
+ }
 }
 
 /// A line-oriented async file handle.
+#[non_copy]
 pub struct File {
  ptr: u64,
 }
@@ -4080,22 +4108,22 @@ impl File {
 }
 
 /// Free-function async file line read for cross-module use.
-pub async fn read_file_line(file: File) -> FileLine {
+pub async fn read_file_line(file: &File) -> FileLine {
  file.read_line().await
 }
 
 /// Free-function async file line write for cross-module use.
-pub async fn write_file_line(file: File, line: String) -> bool {
+pub async fn write_file_line(file: &File, line: String) -> bool {
  file.write_line(line).await
 }
 
 /// Free-function raw file byte read for cross-module use.
-pub async fn read_file_bytes(file: File, buffer: &ByteBuf) -> i32 {
+pub async fn read_file_bytes(file: &File, buffer: &ByteBuf) -> i32 {
  file.read_bytes_into(buffer).await
 }
 
 /// Free-function raw file byte write for cross-module use.
-pub async fn write_file_bytes(file: File, buffer: &ByteBuf) -> bool {
+pub async fn write_file_bytes(file: &File, buffer: &ByteBuf) -> bool {
  file.write_bytes(buffer).await
 }
 
@@ -4130,9 +4158,17 @@ impl UnixLine {
  pub fn is_timeout(&self) -> bool {
   self.status == 3
  }
+
+ /// Release the owned line text.
+ pub fn free(self) {
+  if self.status == 1 {
+   unsafe { string_free_ref(&self.line) };
+  }
+ }
 }
 
 /// A nonblocking Unix-domain listener.
+#[non_copy]
 pub struct UnixListener {
  ptr: u64,
 }
@@ -4177,6 +4213,7 @@ impl UnixListener {
 }
 
 /// A nonblocking Unix-domain stream with line-oriented helpers.
+#[non_copy]
 pub struct UnixStream {
  ptr: u64,
 }
@@ -4432,42 +4469,42 @@ impl UnixStream {
 }
 
 /// Free-function async Unix accept for cross-module use.
-pub async fn unix_accept(listener: UnixListener) -> UnixStream {
+pub async fn unix_accept(listener: &UnixListener) -> UnixStream {
  listener.accept().await
 }
 
 /// Free-function async Unix line read for cross-module use.
-pub async fn unix_read_line(stream: UnixStream) -> UnixLine {
+pub async fn unix_read_line(stream: &UnixStream) -> UnixLine {
  stream.read_line().await
 }
 
 /// Free-function async Unix line write for cross-module use.
-pub async fn unix_write_line(stream: UnixStream, line: String) -> bool {
+pub async fn unix_write_line(stream: &UnixStream, line: String) -> bool {
  stream.write_line(line).await
 }
 
 /// Free-function async Unix line read with timeout for cross-module use.
-pub async fn unix_read_line_timeout(stream: UnixStream, ms: i32) -> UnixLine {
+pub async fn unix_read_line_timeout(stream: &UnixStream, ms: i32) -> UnixLine {
  stream.read_line_timeout(ms).await
 }
 
 /// Free-function async Unix line write with timeout for cross-module use.
-pub async fn unix_write_line_timeout(stream: UnixStream, line: String, ms: i32) -> i32 {
+pub async fn unix_write_line_timeout(stream: &UnixStream, line: String, ms: i32) -> i32 {
  stream.write_line_timeout(line, ms).await
 }
 
 /// Free-function raw Unix byte read for cross-module use.
-pub async fn unix_read_bytes(stream: UnixStream, buffer: &ByteBuf) -> i32 {
+pub async fn unix_read_bytes(stream: &UnixStream, buffer: &ByteBuf) -> i32 {
  stream.read_bytes_into(buffer).await
 }
 
 /// Free-function raw Unix byte write for cross-module use.
-pub async fn unix_write_bytes(stream: UnixStream, buffer: &ByteBuf) -> bool {
+pub async fn unix_write_bytes(stream: &UnixStream, buffer: &ByteBuf) -> bool {
  stream.write_bytes(buffer).await
 }
 
 /// Free-function Unix half-close for cross-module use.
-pub fn unix_shutdown_write(stream: UnixStream) -> bool {
+pub fn unix_shutdown_write(stream: &UnixStream) -> bool {
  stream.shutdown_write()
 }
 
@@ -4486,6 +4523,13 @@ impl ProcessLine {
 
  pub fn is_closed(&self) -> bool {
   self.status == 2
+ }
+
+ /// Release the owned line text.
+ pub fn free(self) {
+  if self.status == 1 {
+   unsafe { string_free_ref(&self.line) };
+  }
  }
 }
 
@@ -4521,6 +4565,7 @@ pub fn spawn_process_vectors(program: String, argv: ProcessVector, cwd: String, 
 }
 
 /// A spawned child process with piped stdio.
+#[non_copy]
 pub struct Child {
  ptr: u64,
 }
@@ -4906,77 +4951,77 @@ impl Child {
 }
 
 /// Free-function async process line read for cross-module use.
-pub async fn process_read_line(child: Child) -> ProcessLine !{Process} {
+pub async fn process_read_line(child: &Child) -> ProcessLine !{Process} {
  child.read_line().await
 }
 
 /// Free-function async process line write for cross-module use.
-pub async fn process_write_line(child: Child, line: String) -> bool !{Process} {
+pub async fn process_write_line(child: &Child, line: String) -> bool !{Process} {
  child.write_line(line).await
 }
 
 /// Free-function async process wait for cross-module use.
-pub async fn process_wait(child: Child) -> i32 !{Process} {
+pub async fn process_wait(child: &Child) -> i32 !{Process} {
  child.wait().await
 }
 
 /// Free-function signal send for cross-module use.
-pub fn process_send_signal(child: Child, sig: i32) -> bool !{Process} {
+pub fn process_send_signal(child: &Child, sig: i32) -> bool !{Process} {
  child.signal(sig)
 }
 
 /// Free-function process-group signal send for cross-module use.
-pub fn process_send_signal_group(child: Child, sig: i32) -> bool !{Process} {
+pub fn process_send_signal_group(child: &Child, sig: i32) -> bool !{Process} {
  child.signal_group(sig)
 }
 
 /// Free-function PTY resize for cross-module use.
-pub fn process_pty_resize(child: Child, rows: i32, cols: i32) -> bool !{Process} {
+pub fn process_pty_resize(child: &Child, rows: i32, cols: i32) -> bool !{Process} {
  child.set_pty_size(rows, cols)
 }
 
 /// Free-function PTY size query for cross-module use.
-pub fn process_pty_size(child: Child) -> PtySize !{Process} {
+pub fn process_pty_size(child: &Child) -> PtySize !{Process} {
  child.pty_size()
 }
 
 /// Free-function timeout wait for cross-module use.
-pub async fn process_wait_timeout(child: Child, ms: i32) -> ProcessStatus !{Process} {
+pub async fn process_wait_timeout(child: &Child, ms: i32) -> ProcessStatus !{Process} {
  child.wait_timeout(ms).await
 }
 
 /// Free-function signal-and-wait for cross-module use.
-pub async fn process_signal_and_wait(child: Child, sig: i32, ms: i32) -> ProcessStatus !{Process} {
+pub async fn process_signal_and_wait(child: &Child, sig: i32, ms: i32) -> ProcessStatus !{Process} {
  child.signal_and_wait(sig, ms).await
 }
 
 /// Free-function PTY check for cross-module use.
-pub fn process_has_pty(child: Child) -> bool !{Process} {
+pub fn process_has_pty(child: &Child) -> bool !{Process} {
  child.is_pty()
 }
 
 /// Free-function async stderr read for cross-module use.
-pub async fn process_read_stderr_line(child: Child) -> ProcessLine !{Process} {
+pub async fn process_read_stderr_line(child: &Child) -> ProcessLine !{Process} {
  child.read_stderr_line().await
 }
 
 /// Free-function raw process stdout read for cross-module use.
-pub async fn process_read_bytes(child: Child, buffer: &ByteBuf) -> i32 !{Process} {
+pub async fn process_read_bytes(child: &Child, buffer: &ByteBuf) -> i32 !{Process} {
  child.read_bytes_into(buffer).await
 }
 
 /// Free-function raw process stderr read for cross-module use.
-pub async fn process_read_stderr_bytes(child: Child, buffer: &ByteBuf) -> i32 !{Process} {
+pub async fn process_read_stderr_bytes(child: &Child, buffer: &ByteBuf) -> i32 !{Process} {
  child.read_stderr_bytes_into(buffer).await
 }
 
 /// Free-function raw process stdin write for cross-module use.
-pub async fn process_write_bytes(child: Child, buffer: &ByteBuf) -> bool !{Process} {
+pub async fn process_write_bytes(child: &Child, buffer: &ByteBuf) -> bool !{Process} {
  child.write_bytes(buffer).await
 }
 
 /// Free-function raw process stdin flush for cross-module use.
-pub fn process_flush_bytes(child: Child) -> i32 !{Process} {
+pub fn process_flush_bytes(child: &Child) -> i32 !{Process} {
  child.flush_bytes()
 }
 
@@ -5400,7 +5445,7 @@ async fn tcp_normal_read_wakes_from_reactor() {
  let listener = tcp_listen("127.0.0.1", 0);
  let port = listener.port();
  let client = tcp_connect("127.0.0.1", port).await;
- let server = tcp_accept(listener).await;
+ let server = tcp_accept(&listener).await;
  let before = io_park_count();
  let task = spawn(normal_tcp_reader(server));
  while io_park_count() <= before {
@@ -5454,7 +5499,7 @@ async fn unix_normal_read_wakes_from_reactor() {
  let _ = remove_file("/tmp/saqima-network-unix-reactor-normal.sock");
  let listener = unix_listen("/tmp/saqima-network-unix-reactor-normal.sock");
  let client = unix_connect("/tmp/saqima-network-unix-reactor-normal.sock").await;
- let server = unix_accept(listener).await;
+ let server = unix_accept(&listener).await;
  let before = io_park_count();
  let task = spawn(normal_unix_reader(server));
  while io_park_count() <= before {
@@ -5511,7 +5556,7 @@ async fn tcp_timeout_wakes_from_reactor() {
  let listener = tcp_listen("127.0.0.1", 0);
  let port = listener.port();
  let client = tcp_connect("127.0.0.1", port).await;
- let server = tcp_accept(listener).await;
+ let server = tcp_accept(&listener).await;
  let parks_before = io_park_count();
  let wakes_before = io_wake_count();
  let reader = spawn(reactor_tcp_reader(server));
@@ -5545,7 +5590,7 @@ async fn tcp_timeout_reactor_deadline_wakes() {
  let listener = tcp_listen("127.0.0.1", 0);
  let port = listener.port();
  let client = tcp_connect("127.0.0.1", port).await;
- let server = tcp_accept(listener).await;
+ let server = tcp_accept(&listener).await;
  let parks_before = io_park_count();
  let wakes_before = io_wake_count();
  let task = spawn(reactor_timeout_reader(server));
@@ -6337,7 +6382,7 @@ async fn tcp_connect_timeout_success() {
  let port = listener.port();
  let client = tcp_connect_timeout("127.0.0.1", port, 1000).await;
  assert(client.is_valid());
- let server = tcp_accept(listener).await;
+ let server = tcp_accept(&listener).await;
  assert(server.is_valid());
  client.free();
  server.free();
@@ -6356,7 +6401,7 @@ async fn tcp_read_line_timeout_expires() {
  let listener = tcp_listen("127.0.0.1", 0);
  let port = listener.port();
  let client = tcp_connect("127.0.0.1", port).await;
- let server = tcp_accept(listener).await;
+ let server = tcp_accept(&listener).await;
  let timed = server.read_line_timeout(5).await;
  assert(timed.is_timeout());
  assert(client.write_line("hello").await);
@@ -6373,8 +6418,7 @@ async fn tcp_write_line_timeout_expires() {
  let listener = tcp_listen("127.0.0.1", 0);
  let port = listener.port();
  let client = tcp_connect("127.0.0.1", port).await;
- let server = tcp_accept(listener).await;
- let _ = server;
+ let server = tcp_accept(&listener).await;
  var timed_out = false;
  var i = 0;
  while !timed_out && i < 16384 {
@@ -6395,7 +6439,7 @@ async fn tcp_byte_roundtrip_and_half_close() {
  let listener = tcp_listen("127.0.0.1", 0);
  let port = listener.port();
  let client = tcp_connect("127.0.0.1", port).await;
- let server = tcp_accept(listener).await;
+ let server = tcp_accept(&listener).await;
  let outbound = byte_buf_from_string("hello");
  assert(client.write_bytes(&outbound));
  assert(client.shutdown_write());
@@ -6428,7 +6472,7 @@ async fn tcp_byte_large_write_reuses_read_buffer() {
  let listener = tcp_listen("127.0.0.1", 0);
  let port = listener.port();
  let client = tcp_connect("127.0.0.1", port).await;
- let server = tcp_accept(listener).await;
+ let server = tcp_accept(&listener).await;
  let large = byte_buf(8192);
  assert(large.resize(8192));
  var i = 0;
@@ -6759,7 +6803,7 @@ async fn unix_connect_timeout_success() {
  assert(listener.is_valid());
  let client = unix_connect_timeout("/tmp/saqima-network-unix-timeout.sock", 1000).await;
  assert(client.is_valid());
- let server = unix_accept(listener).await;
+ let server = unix_accept(&listener).await;
  assert(server.is_valid());
  client.free();
  server.free();
@@ -6780,11 +6824,11 @@ async fn unix_read_line_timeout_expires() {
  let _ = remove_file("/tmp/saqima-network-unix-read-timeout.sock");
  let listener = unix_listen("/tmp/saqima-network-unix-read-timeout.sock");
  let client = unix_connect_timeout("/tmp/saqima-network-unix-read-timeout.sock", 1000).await;
- let server = unix_accept(listener).await;
- let timed = unix_read_line_timeout(server, 5).await;
+ let server = unix_accept(&listener).await;
+ let timed = unix_read_line_timeout(&server, 5).await;
  assert(timed.is_timeout());
- assert(unix_write_line(client, "hello").await);
- let line = unix_read_line_timeout(server, 1000).await;
+ assert(unix_write_line(&client, "hello").await);
+ let line = unix_read_line_timeout(&server, 1000).await;
  let line_ok = line.is_line();
  let text_ok = string_eq(line.line, "hello");
  assert(line_ok);
@@ -6800,11 +6844,11 @@ async fn unix_write_line_timeout_expires() {
  let _ = remove_file("/tmp/saqima-network-unix-write-timeout.sock");
  let listener = unix_listen("/tmp/saqima-network-unix-write-timeout.sock");
  let client = unix_connect_timeout("/tmp/saqima-network-unix-write-timeout.sock", 1000).await;
- let server = unix_accept(listener).await;
+ let server = unix_accept(&listener).await;
  var timed_out = false;
  var i = 0;
  while !timed_out && i < 16384 {
-  let status = unix_write_line_timeout(client, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 1);
+  let status = unix_write_line_timeout(&client, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 1);
   if status == 0 {
    timed_out = true;
   }
@@ -6822,7 +6866,7 @@ async fn unix_byte_roundtrip_and_half_close() {
  let _ = remove_file("/tmp/saqima-network-unix-bytes.sock");
  let listener = unix_listen("/tmp/saqima-network-unix-bytes.sock");
  let client = unix_connect("/tmp/saqima-network-unix-bytes.sock").await;
- let server = unix_accept(listener).await;
+ let server = unix_accept(&listener).await;
  let outbound = byte_buf_from_string("hello");
  assert(client.write_bytes(&outbound));
  assert(client.shutdown_write());
@@ -6851,11 +6895,11 @@ async fn unix_loopback_line() {
  assert(listener.is_valid());
  let client = unix_connect("/tmp/saqima-network-unix-basic.sock").await;
  assert(client.is_valid());
- let server = unix_accept(listener).await;
+ let server = unix_accept(&listener).await;
  assert(server.is_valid());
- let sent = unix_write_line(client, "hello").await;
+ let sent = unix_write_line(&client, "hello").await;
  assert(sent);
- let line = unix_read_line(server).await;
+ let line = unix_read_line(&server).await;
  let line_ok = line.is_line();
  let text_ok = string_eq(line.line, "hello");
  assert(line_ok);
@@ -6954,10 +6998,10 @@ async fn udp_recv_from_timeout_expires() {
  let a = udp_bind("127.0.0.1", 0);
  let b = udp_bind("127.0.0.1", 0);
  let b_port = b.port();
- let empty = udp_recv_from_timeout(b, 5).await;
+ let empty = udp_recv_from_timeout(&b, 5).await;
  assert(empty.is_timeout());
- assert(udp_send_to(a, "127.0.0.1", b_port, "late").await);
- let packet = udp_recv_from_timeout(b, 1000).await;
+ assert(udp_send_to(&a, "127.0.0.1", b_port, "late").await);
+ let packet = udp_recv_from_timeout(&b, 1000).await;
  let packet_ok = packet.is_packet();
  let text_ok = string_eq(packet.line, "late");
  assert(packet_ok);
@@ -6971,9 +7015,9 @@ async fn udp_send_to_timeout_success() {
  let a = udp_bind("127.0.0.1", 0);
  let b = udp_bind("127.0.0.1", 0);
  let b_port = b.port();
- let status = udp_send_to_timeout(a, "127.0.0.1", b_port, "fast", 1000).await;
+ let status = udp_send_to_timeout(&a, "127.0.0.1", b_port, "fast", 1000).await;
  assert_eq_i32(status, 1);
- let packet = udp_recv_from_timeout(b, 1000).await;
+ let packet = udp_recv_from_timeout(&b, 1000).await;
  let packet_ok = packet.is_packet();
  let text_ok = string_eq(packet.line, "fast");
  assert(packet_ok);
@@ -7024,9 +7068,9 @@ async fn udp_loopback_line() {
  assert(b.is_valid());
  let a_port = a.port();
  let b_port = b.port();
- let sent = udp_send_to(a, "127.0.0.1", b_port, "ping").await;
+ let sent = udp_send_to(&a, "127.0.0.1", b_port, "ping").await;
  assert(sent);
- let packet = udp_recv_from(b).await;
+ let packet = udp_recv_from(&b).await;
  let packet_ok = packet.is_packet();
  let peer_port = packet.port;
  let text_ok = string_eq(packet.line, "ping");
@@ -7043,14 +7087,14 @@ async fn udp_reply_line() {
  let b = udp_bind("127.0.0.1", 0);
  let a_port = a.port();
  let b_port = b.port();
- assert(udp_send_to(a, "127.0.0.1", b_port, "ping").await);
- let request = udp_recv_from(b).await;
+ assert(udp_send_to(&a, "127.0.0.1", b_port, "ping").await);
+ let request = udp_recv_from(&b).await;
  let request_ok = request.is_packet();
  let request_text = string_eq(request.line, "ping");
  assert(request_ok);
  assert(request_text);
- assert(udp_send_to(b, "127.0.0.1", a_port, "pong").await);
- let reply = udp_recv_from(a).await;
+ assert(udp_send_to(&b, "127.0.0.1", a_port, "pong").await);
+ let reply = udp_recv_from(&a).await;
  let reply_ok = reply.is_packet();
  let reply_text = string_eq(reply.line, "pong");
  assert(reply_ok);

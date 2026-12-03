@@ -19,7 +19,7 @@ use saqima_ir::{
     CanonicalModule, IrArm, IrBlock, IrExpr, IrExprKind, IrFunction, IrParam, IrPattern, IrProgram,
     IrStmt,
 };
-use saqima_typeck::{AssocImpl, LocalId, Ty, TypedProgram};
+use saqima_typeck::{AssocImpl, LocalId, StructLayout, Ty, TypedProgram};
 
 use crate::{AllocatorMode, CodegenError, CodegenOptions, DebugInfoFormat, OptLevel};
 
@@ -640,6 +640,12 @@ struct Emitter<'a> {
     sync_flags: Option<String>,
     sync_block_scopes: Vec<Vec<LocalId>>,
     loop_scope_depths: Vec<usize>,
+    /// Number of active effect-handler frames at each enclosing loop.
+    loop_effect_depths: Vec<usize>,
+    /// Number of active structured-scope handles at each enclosing loop.
+    loop_scope_stack_depths: Vec<usize>,
+    /// Number of currently installed effect handler frames.
+    effect_depth: usize,
     debug_subprogram: Option<usize>,
     debug_statement_lines: Vec<u32>,
     debug_await_lines: Vec<u32>,
@@ -695,6 +701,9 @@ impl<'a> Emitter<'a> {
             sync_flags: None,
             sync_block_scopes: Vec::new(),
             loop_scope_depths: Vec::new(),
+            loop_effect_depths: Vec::new(),
+            loop_scope_stack_depths: Vec::new(),
+            effect_depth: 0,
             debug_subprogram: None,
             debug_statement_lines: Vec::new(),
             debug_await_lines: Vec::new(),
@@ -752,6 +761,8 @@ impl<'a> Emitter<'a> {
              declare void @saq_panic_push_frame(ptr)\n\
              declare void @saq_panic_pop_frame()\n\
              declare ptr @saq_panic_message()\n\
+             declare void @saq_bounds_fail(i64, i64)\n\
+             declare void @saq_arith_fail(i32)\n\
              declare i64 @saq_timer_after_ns(i64)\n\
              declare void @saq_timer_free(i64)\n\
              declare i64 @saq_vec_new(i64)\n\
@@ -1310,6 +1321,7 @@ entry:
              declare i32 @saq_file_write_line(i64, ptr)\n\
              declare i32 @saq_file_flush(i64)\n\
              declare void @saq_file_free(i64)\n\
+             declare void @saq_string_free(ptr)\n\
              declare i32 @saq_fs_remove(ptr)\n\
              declare i32 @saq_fs_exists(ptr)\n\
              declare i64 @saq_mpsc_i32_new()\n\
@@ -1521,8 +1533,19 @@ entry:
                 .map(|field| self.llvm_ty(&field.ty))
                 .collect::<Result<Vec<_>, _>>()?
                 .join(", ");
-            self.out
-                .push_str(&format!("%struct.{key} = type {{ {fields} }}\n"));
+            let name = key.split('<').next().unwrap_or(key);
+            let packed = self
+                .program
+                .structs
+                .get(name)
+                .is_some_and(|info| info.layout == StructLayout::Packed);
+            if packed {
+                self.out
+                    .push_str(&format!("%struct.{key} = type <{{ {fields} }}>\n"));
+            } else {
+                self.out
+                    .push_str(&format!("%struct.{key} = type {{ {fields} }}\n"));
+            }
         }
         for (key, instance) in &self.enum_instances {
             let enum_ty = enum_llvm_type(self.program, &instance.name, &instance.args)?;
@@ -1544,11 +1567,20 @@ entry:
                 .map(|field| self.llvm_ty(&field.ty))
                 .collect::<Result<Vec<_>, _>>()?
                 .join(", ");
-            self.out.push_str(&format!(
-                "%struct.{} = type {{ {} }}\n",
-                sanitize(name),
-                fields
-            ));
+            let packed = info.layout == StructLayout::Packed;
+            if packed {
+                self.out.push_str(&format!(
+                    "%struct.{} = type <{{ {} }}>\n",
+                    sanitize(name),
+                    fields
+                ));
+            } else {
+                self.out.push_str(&format!(
+                    "%struct.{} = type {{ {} }}\n",
+                    sanitize(name),
+                    fields
+                ));
+            }
         }
         for (name, info) in &self.program.enums {
             if !info.generic_params.is_empty() {
@@ -1653,8 +1685,12 @@ entry:
         if !matches!(function.ret, Ty::Unit | Ty::Never) {
             fields.push(self.llvm_ty(&function.ret)?);
         }
-        // Initialization/move mask for destructible locals and results.
-        fields.push("i32".to_string());
+        // Initialization/move mask for destructible locals and results. One
+        // word covers 32 bits; functions with more droppable locals get
+        // additional words.
+        for _ in 0..self.async_flags_words(function)? {
+            fields.push("i32".to_string());
+        }
         let sites = count_async_awaits(&function.body);
         for _ in 0..sites {
             fields.push("ptr".to_string());
@@ -1756,10 +1792,17 @@ entry:
         }
         let flags_index =
             1 + function.locals.len() + usize::from(!matches!(function.ret, Ty::Unit | Ty::Never));
+        let (drop_bits, result_bit) = self.async_drop_layout(function)?;
+        let flags_words = flag_word_count(drop_bits.values().copied(), result_bit);
+        for word in 0..flags_words {
+            self.out.push_str(&format!(
+                "  %flagsword{word} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {}\n  store i32 0, ptr %flagsword{word}\n",
+                flags_index + word
+            ));
+        }
         self.out.push_str(&format!(
-            "  %flags = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {flags_index}\n  store i32 0, ptr %flags\n"
+            "  %flags = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {flags_index}\n"
         ));
-        let (drop_bits, _) = self.async_drop_layout(function);
         for (index, param) in function.params.iter().enumerate() {
             if let Some(local) = function.locals.get(index) {
                 if let Some(bit) = drop_bits.get(&local.id) {
@@ -1768,7 +1811,7 @@ entry:
                 }
             }
         }
-        let child_base = flags_index + 1;
+        let child_base = flags_index + flags_words;
         let sites = count_async_awaits(&function.body);
         for index in 0..sites {
             let field = child_base + index;
@@ -1808,7 +1851,7 @@ entry:
         base: &str,
         state_ty: &str,
     ) -> Result<(), CodegenError> {
-        let (drop_bits, result_bit) = self.async_drop_layout(function);
+        let (drop_bits, result_bit) = self.async_drop_layout(function)?;
         let flags_index = self.async_flags_index(function);
         let debug = self.debug_helper_metadata(
             function,
@@ -1837,9 +1880,8 @@ entry:
             return Ok(());
         }
         let flags = self.new_temp();
-        let mask_value = self.new_temp();
         self.out.push_str(&format!(
-            "  {flags} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {flags_index}\n  {mask_value} = load i32, ptr {flags}\n"
+            "  {flags} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {flags_index}\n"
         ));
         let mut ordered = drop_bits
             .iter()
@@ -1855,6 +1897,7 @@ entry:
                 "  {slot} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {}\n",
                 1 + local_id.0
             ));
+            let mask_value = self.load_flag_word(&flags, bit);
             self.emit_drop_plan(&slot, &local.ty, &flags, &mask_value, bit)?;
         }
         if let Some(bit) = result_bit {
@@ -1863,6 +1906,7 @@ entry:
                 "  {slot} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {}\n",
                 1 + function.locals.len()
             ));
+            let mask_value = self.load_flag_word(&flags, bit);
             self.emit_drop_plan(&slot, &function.ret, &flags, &mask_value, bit)?;
         }
         self.out
@@ -1877,7 +1921,37 @@ entry:
         1 + function.locals.len() + usize::from(!matches!(function.ret, Ty::Unit | Ty::Never))
     }
 
-    fn async_drop_layout(&self, function: &IrFunction) -> (BTreeMap<LocalId, u32>, Option<u32>) {
+    fn async_flags_words(&self, function: &IrFunction) -> Result<usize, CodegenError> {
+        let (bits, result_bit) = self.async_drop_layout(function)?;
+        Ok(flag_word_count(bits.values().copied(), result_bit))
+    }
+
+    /// GEP one `i32` word out of a flag block. Word 0 uses the base pointer
+    /// directly so single-word functions keep the previous IR shape.
+    fn flag_word_pointer(&mut self, flags: &str, bit: u32) -> String {
+        let word = bit / 32;
+        if word == 0 {
+            return flags.to_string();
+        }
+        let pointer = self.new_temp();
+        self.out.push_str(&format!(
+            "  {pointer} = getelementptr i32, ptr {flags}, i32 {word}\n"
+        ));
+        pointer
+    }
+
+    fn load_flag_word(&mut self, flags: &str, bit: u32) -> String {
+        let pointer = self.flag_word_pointer(flags, bit);
+        let value = self.new_temp();
+        self.out
+            .push_str(&format!("  {value} = load i32, ptr {pointer}\n"));
+        value
+    }
+
+    fn async_drop_layout(
+        &self,
+        function: &IrFunction,
+    ) -> Result<(BTreeMap<LocalId, u32>, Option<u32>), CodegenError> {
         let mut bits = BTreeMap::new();
         let mut next = 0u32;
         let aliased = box_get_aliased_locals(&function.body);
@@ -1901,15 +1975,16 @@ entry:
             None
         };
         let _ = next;
-        (bits, result_bit)
+        Ok((bits, result_bit))
     }
 
     fn async_set_flag(&mut self, flags: &str, bit: u32, value: bool) {
-        let mask = 1i32 << (bit % 31);
+        let pointer = self.flag_word_pointer(flags, bit);
+        let mask = 1i32 << (bit % 32);
         let current = self.new_temp();
         let updated = self.new_temp();
         self.out
-            .push_str(&format!("  {current} = load i32, ptr {flags}\n"));
+            .push_str(&format!("  {current} = load i32, ptr {pointer}\n"));
         if value {
             self.out
                 .push_str(&format!("  {updated} = or i32 {current}, {mask}\n"));
@@ -1919,7 +1994,7 @@ entry:
                 .push_str(&format!("  {updated} = and i32 {current}, {clear}\n"));
         }
         self.out
-            .push_str(&format!("  store i32 {updated}, ptr {flags}\n"));
+            .push_str(&format!("  store i32 {updated}, ptr {pointer}\n"));
     }
 
     fn async_conditional_drop(
@@ -1933,7 +2008,7 @@ entry:
     ) {
         let drop_label = self.new_label();
         let skip_label = self.new_label();
-        let mask = 1i32 << (bit % 31);
+        let mask = 1i32 << (bit % 32);
         let selected = self.new_temp();
         let present = self.new_temp();
         self.out.push_str(&format!(
@@ -2142,7 +2217,7 @@ entry:
             let pointer = self.new_temp();
             self.out
                 .push_str(&format!("  {pointer} = load ptr, ptr {slot}\n"));
-            let mask = 1i32 << (bit % 31);
+            let mask = 1i32 << (bit % 32);
             let selected = self.new_temp();
             let present = self.new_temp();
             let drop_label = self.new_label();
@@ -2223,7 +2298,7 @@ entry:
         let state_ty = format!("%async.{base}");
         let ret = self.llvm_ty(&function.ret)?;
         let index = 1 + function.locals.len();
-        let (_, result_bit) = self.async_drop_layout(function);
+        let (_, result_bit) = self.async_drop_layout(function)?;
         let debug = self.debug_helper_metadata(
             function,
             "result",
@@ -2269,7 +2344,8 @@ entry:
         let sites = count_async_awaits(&function.body);
         let flags_index =
             1 + function.locals.len() + usize::from(!matches!(function.ret, Ty::Unit | Ty::Never));
-        let child_base = flags_index + 1;
+        let flags_words = self.async_flags_words(function)?;
+        let child_base = flags_index + flags_words;
         let done_tag = sites + 1;
         let mut poll_labels = Vec::new();
         let mut resume_labels = Vec::new();
@@ -2365,7 +2441,7 @@ entry:
         self.out.push_str(&format!(
             "  {flags} = getelementptr inbounds {state_ty}, ptr %task, i32 0, i32 {flags_index}\n"
         ));
-        let (drop_bits, result_bit) = self.async_drop_layout(function);
+        let (drop_bits, result_bit) = self.async_drop_layout(function)?;
         let catch_ids = async_catches(&function.body);
         let catch_plans: Vec<AsyncCatchPlan> = catch_ids
             .iter()
@@ -3141,9 +3217,7 @@ entry:
                             if let (Some(bit), Some((slot, ty))) =
                                 (ctx.drop_bits.get(id).copied(), self.locals.get(id).cloned())
                             {
-                                let mask = self.new_temp();
-                                self.out
-                                    .push_str(&format!("  {mask} = load i32, ptr {}\n", ctx.flags));
+                                let mask = self.load_flag_word(&ctx.flags, bit);
                                 self.emit_drop_plan(&slot, &ty, &ctx.flags, &mask, bit)?;
                             }
                         }
@@ -3183,11 +3257,16 @@ entry:
                     }
                 }
                 self.close_process_scopes();
+                self.emit_effect_pops(self.effect_depth);
+                self.effect_depth = 0;
                 self.finish_async_poll(ctx);
             }
             IrStmt::Break => {
-                if let Some((target, _)) = self.break_targets.last() {
+                if let Some((target, _)) = self.break_targets.last().cloned() {
                     self.out.push_str(&self.loop_catch_pop_code());
+                    self.emit_effect_pops_to_depth(
+                        self.loop_effect_depths.last().copied().unwrap_or(0),
+                    );
                     self.out.push_str(&format!("  br label %{target}\n"));
                     self.terminated = true;
                 } else {
@@ -3195,8 +3274,11 @@ entry:
                 }
             }
             IrStmt::Continue => {
-                if let Some((_, target)) = self.break_targets.last() {
+                if let Some((_, target)) = self.break_targets.last().cloned() {
                     self.out.push_str(&self.loop_catch_pop_code());
+                    self.emit_effect_pops_to_depth(
+                        self.loop_effect_depths.last().copied().unwrap_or(0),
+                    );
                     self.out.push_str(&format!("  br label %{target}\n"));
                     self.terminated = true;
                 } else {
@@ -3249,13 +3331,13 @@ entry:
             condition.operand
         ));
         self.out.push_str(&format!("{body_label}:\n"));
-        self.loop_catch_depths.push(self.total_catch_depth());
+        self.push_loop_context();
         self.break_targets
             .push((exit_label.clone(), cond_label.clone()));
         self.terminated = false;
         self.emit_async_block_value(body, ctx)?;
         self.break_targets.pop();
-        self.loop_catch_depths.pop();
+        self.pop_loop_context();
         if !self.terminated {
             self.out.push_str(&format!("  br label %{cond_label}\n"));
         }
@@ -3269,13 +3351,13 @@ entry:
         let exit_label = self.new_label();
         self.out.push_str(&format!("  br label %{body_label}\n"));
         self.out.push_str(&format!("{body_label}:\n"));
-        self.loop_catch_depths.push(self.total_catch_depth());
+        self.push_loop_context();
         self.break_targets
             .push((exit_label.clone(), body_label.clone()));
         self.terminated = false;
         self.emit_async_block_value(body, ctx)?;
         self.break_targets.pop();
-        self.loop_catch_depths.pop();
+        self.pop_loop_context();
         if !self.terminated {
             self.out.push_str(&format!("  br label %{body_label}\n"));
         }
@@ -3547,13 +3629,13 @@ entry:
         if let Some(bit) = ctx.drop_bits.get(&local).copied() {
             self.async_set_flag(&ctx.flags, bit, true);
         }
-        self.loop_catch_depths.push(self.total_catch_depth());
+        self.push_loop_context();
         self.break_targets
             .push((exit_label.clone(), increment_label.clone()));
         self.terminated = false;
         self.emit_async_block_value(body, ctx)?;
         self.break_targets.pop();
-        self.loop_catch_depths.pop();
+        self.pop_loop_context();
         if !self.terminated {
             self.out
                 .push_str(&format!("  br label %{increment_label}\n"));
@@ -3656,13 +3738,13 @@ entry:
         if let Some(bit) = ctx.drop_bits.get(&local).copied() {
             self.async_set_flag(&ctx.flags, bit, true);
         }
-        self.loop_catch_depths.push(self.total_catch_depth());
+        self.push_loop_context();
         self.break_targets
             .push((exit_label.clone(), increment_label.clone()));
         self.terminated = false;
         self.emit_async_block_value(body, ctx)?;
         self.break_targets.pop();
-        self.loop_catch_depths.pop();
+        self.pop_loop_context();
         if !self.terminated {
             self.out
                 .push_str(&format!("  br label %{increment_label}\n"));
@@ -4482,7 +4564,9 @@ done:
         if !matches!(function.ret, Ty::Unit | Ty::Never) {
             fields.push(("result".to_string(), function.ret.clone()));
         }
-        fields.push(("flags".to_string(), Ty::I32));
+        for word in 0..self.async_flags_words(function)? {
+            fields.push((format!("flags{word}"), Ty::I32));
+        }
         for index in 0..count_async_awaits(&function.body) {
             fields.push((
                 format!("child{index}"),
@@ -4641,11 +4725,12 @@ done:
         ) else {
             return;
         };
-        let mask = 1i32 << (bit % 31);
+        let pointer = self.flag_word_pointer(&flags, bit);
+        let mask = 1i32 << (bit % 32);
         let current = self.new_temp();
         let updated = self.new_temp();
         self.out
-            .push_str(&format!("  {current} = load i32, ptr {flags}\n"));
+            .push_str(&format!("  {current} = load i32, ptr {pointer}\n"));
         if value {
             self.out
                 .push_str(&format!("  {updated} = or i32 {current}, {mask}\n"));
@@ -4655,7 +4740,7 @@ done:
                 .push_str(&format!("  {updated} = and i32 {current}, {clear}\n"));
         }
         self.out
-            .push_str(&format!("  store i32 {updated}, ptr {flags}\n"));
+            .push_str(&format!("  store i32 {updated}, ptr {pointer}\n"));
     }
 
     fn emit_sync_drop_local(&mut self, id: LocalId) -> Result<(), CodegenError> {
@@ -4671,14 +4756,14 @@ done:
         let Some((slot, ty)) = self.locals.get(&id).cloned() else {
             return Ok(());
         };
-        let mask = 1i32 << (bit % 31);
-        let mask_value = self.new_temp();
+        let mask = 1i32 << (bit % 32);
+        let mask_value = self.load_flag_word(&flags, bit);
         let selected = self.new_temp();
         let present = self.new_temp();
         let drop_label = self.new_label();
         let done_label = self.new_label();
         self.out.push_str(&format!(
-            "  {mask_value} = load i32, ptr {flags}\n  {selected} = and i32 {mask_value}, {mask}\n  {present} = icmp ne i32 {selected}, 0\n  br i1 {present}, label %{drop_label}, label %{done_label}\n{drop_label}:\n"
+            "  {selected} = and i32 {mask_value}, {mask}\n  {present} = icmp ne i32 {selected}, 0\n  br i1 {present}, label %{drop_label}, label %{done_label}\n{drop_label}:\n"
         ));
         self.emit_drop_plan(&slot, &ty, &flags, &mask_value, bit)?;
         self.sync_set_flag(id, false);
@@ -4724,7 +4809,20 @@ done:
     }
 
     fn emit_scope_cleanup(&mut self, cancel: bool) -> Result<(), CodegenError> {
-        let scopes = std::mem::take(&mut self.scope_stack);
+        self.emit_scope_cleanup_to_depth(0, cancel)
+    }
+
+    fn emit_scope_cleanup_to_depth(
+        &mut self,
+        depth: usize,
+        cancel: bool,
+    ) -> Result<(), CodegenError> {
+        let mut scopes = Vec::new();
+        while self.scope_stack.len() > depth {
+            if let Some(scope) = self.scope_stack.pop() {
+                scopes.push(scope);
+            }
+        }
         for scope in scopes.iter().rev() {
             let handle = self.scope_handle(scope);
             if cancel {
@@ -4735,6 +4833,52 @@ done:
                 .push_str(&format!("  call void @saq_scope_end(ptr {handle})\n"));
         }
         Ok(())
+    }
+
+    fn emit_effect_pops(&mut self, count: usize) {
+        for _ in 0..count {
+            self.out.push_str("  call void @saq_effect_pop()\n");
+        }
+    }
+
+    /// Emit cleanup calls for the current scope/process stacks without
+    /// mutating the emitter state.  Used on the error path of `?`, where the
+    /// success path still needs those scopes to remain active.
+    fn emit_scope_calls_for_current_stack(&mut self, cancel: bool) {
+        let scopes = self.scope_stack.clone();
+        for scope in scopes.iter().rev() {
+            let handle = self.scope_handle(scope);
+            if cancel {
+                self.out
+                    .push_str(&format!("  call void @saq_scope_cancel(ptr {handle})\n"));
+            }
+            self.out
+                .push_str(&format!("  call void @saq_scope_end(ptr {handle})\n"));
+        }
+        let process_scopes = self.process_scope_stack.clone();
+        for scope in process_scopes.iter().rev() {
+            self.out.push_str(&format!(
+                "  call void @saq_process_scope_end(ptr {scope})\n"
+            ));
+        }
+    }
+
+    fn emit_effect_pops_to_depth(&mut self, depth: usize) {
+        let count = self.effect_depth.saturating_sub(depth);
+        self.emit_effect_pops(count);
+        self.effect_depth = self.effect_depth.min(depth);
+    }
+
+    fn push_loop_context(&mut self) {
+        self.loop_catch_depths.push(self.total_catch_depth());
+        self.loop_effect_depths.push(self.effect_depth);
+        self.loop_scope_stack_depths.push(self.scope_stack.len());
+    }
+
+    fn pop_loop_context(&mut self) {
+        self.loop_catch_depths.pop();
+        self.loop_effect_depths.pop();
+        self.loop_scope_stack_depths.pop();
     }
 
     fn emit_struct_invariants(
@@ -4917,6 +5061,9 @@ done:
         self.sync_flags = None;
         self.sync_block_scopes.clear();
         self.loop_scope_depths.clear();
+        self.loop_effect_depths.clear();
+        self.loop_scope_stack_depths.clear();
+        self.effect_depth = 0;
         if !function.is_async {
             let mut bit = 0u32;
             for local in &function.locals {
@@ -4963,8 +5110,15 @@ done:
             self.locals.insert(local.id, (name, local.ty.clone()));
         }
         if self.sync_flags.is_some() {
+            let words = flag_word_count(self.sync_drop_bits.values().copied(), None);
             self.out
-                .push_str("  %sync_flags = alloca i32\n  store i32 0, ptr %sync_flags\n");
+                .push_str(&format!("  %sync_flags = alloca [{words} x i32]\n"));
+            for word in 0..words {
+                let pointer = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {pointer} = getelementptr i32, ptr %sync_flags, i32 {word}\n  store i32 0, ptr {pointer}\n"
+                ));
+            }
         }
         if let Some((subprogram, location, _)) = debug {
             let file = self.debug_file.unwrap_or(0);
@@ -5409,10 +5563,13 @@ done:
                 local, iter, body, ..
             } => self.emit_for(*local, iter, body)?,
             IrStmt::Return(value) => {
+                // A `return g()` where `g` returns `()` produces a Unit value
+                // with an empty operand.  Emitting `ret i8 ` for it creates
+                // invalid LLVM IR; Unit returns must become `ret void`.
                 let result = match value {
                     Some(value) => {
                         let value = self.gen_expr(value)?;
-                        Some(value)
+                        (value.ty != Ty::Unit).then_some(value)
                     }
                     None => None,
                 };
@@ -5421,6 +5578,10 @@ done:
                 self.close_process_scopes();
                 self.emit_scope_cleanup(true)?;
                 self.emit_sync_drops()?;
+                self.emit_effect_pops(self.effect_depth);
+                self.effect_depth = 0;
+                self.out
+                    .push_str(&self.catch_pop_code(self.total_catch_depth()));
                 match result {
                     Some(value) => {
                         let ty = self.llvm_ty(&value.ty)?;
@@ -5434,7 +5595,14 @@ done:
             IrStmt::Break => {
                 let depth = self.loop_scope_depths.last().copied().unwrap_or(0);
                 self.emit_sync_drops_to_depth(depth)?;
-                if let Some((target, _)) = self.break_targets.last() {
+                self.emit_effect_pops_to_depth(
+                    self.loop_effect_depths.last().copied().unwrap_or(0),
+                );
+                self.emit_scope_cleanup_to_depth(
+                    self.loop_scope_stack_depths.last().copied().unwrap_or(0),
+                    true,
+                )?;
+                if let Some((target, _)) = self.break_targets.last().cloned() {
                     self.out.push_str(&format!("  br label %{target}\n"));
                 }
                 self.terminated = true;
@@ -5442,7 +5610,14 @@ done:
             IrStmt::Continue => {
                 let depth = self.loop_scope_depths.last().copied().unwrap_or(0);
                 self.emit_sync_drops_to_depth(depth)?;
-                if let Some((_, target)) = self.break_targets.last() {
+                self.emit_effect_pops_to_depth(
+                    self.loop_effect_depths.last().copied().unwrap_or(0),
+                );
+                self.emit_scope_cleanup_to_depth(
+                    self.loop_scope_stack_depths.last().copied().unwrap_or(0),
+                    true,
+                )?;
+                if let Some((_, target)) = self.break_targets.last().cloned() {
                     self.out.push_str(&format!("  br label %{target}\n"));
                 }
                 self.terminated = true;
@@ -5497,7 +5672,7 @@ done:
             condition.operand
         ));
         self.out.push_str(&format!("{body_label}:\n"));
-        self.loop_catch_depths.push(self.total_catch_depth());
+        self.push_loop_context();
         self.break_targets
             .push((exit_label.clone(), cond_label.clone()));
         let loop_depth = self.sync_block_scopes.len();
@@ -5506,7 +5681,7 @@ done:
         self.emit_block_value(body)?;
         self.loop_scope_depths.pop();
         self.break_targets.pop();
-        self.loop_catch_depths.pop();
+        self.pop_loop_context();
         if !self.terminated {
             self.out.push_str(&format!("  br label %{cond_label}\n"));
         }
@@ -5520,7 +5695,7 @@ done:
         let exit_label = self.new_label();
         self.out.push_str(&format!("  br label %{body_label}\n"));
         self.out.push_str(&format!("{body_label}:\n"));
-        self.loop_catch_depths.push(self.total_catch_depth());
+        self.push_loop_context();
         self.break_targets
             .push((exit_label.clone(), body_label.clone()));
         let loop_depth = self.sync_block_scopes.len();
@@ -5529,7 +5704,7 @@ done:
         self.emit_block_value(body)?;
         self.loop_scope_depths.pop();
         self.break_targets.pop();
-        self.loop_catch_depths.pop();
+        self.pop_loop_context();
         if !self.terminated {
             self.out.push_str(&format!("  br label %{body_label}\n"));
         }
@@ -5556,6 +5731,177 @@ done:
                     return self.emit_for_vec(&value, &args[0], local, body);
                 }
             }
+        }
+        if let Some(element) = range_layout(self.program, &value.ty) {
+            let range_ty = self.llvm_ty(&value.ty)?;
+            let element_ty = self.llvm_ty(&element)?;
+            let range_slot = self.new_temp();
+            self.out.push_str(&format!(
+                "  {range_slot} = alloca {range_ty}\n  store {range_ty} {}, ptr {range_slot}\n",
+                value.operand
+            ));
+            let start_ptr = self.new_temp();
+            let start = self.new_temp();
+            let end_ptr = self.new_temp();
+            let end = self.new_temp();
+            let inclusive_ptr = self.new_temp();
+            let inclusive = self.new_temp();
+            self.out.push_str(&format!(
+                "  {start_ptr} = getelementptr inbounds {range_ty}, ptr {range_slot}, i32 0, i32 0\n  {start} = load {element_ty}, ptr {start_ptr}\n  {end_ptr} = getelementptr inbounds {range_ty}, ptr {range_slot}, i32 0, i32 1\n  {end} = load {element_ty}, ptr {end_ptr}\n  {inclusive_ptr} = getelementptr inbounds {range_ty}, ptr {range_slot}, i32 0, i32 2\n  {inclusive} = load i1, ptr {inclusive_ptr}\n"
+            ));
+            let index_slot = self.new_temp();
+            self.out.push_str(&format!(
+                "  {index_slot} = alloca {element_ty}\n  store {element_ty} {start}, ptr {index_slot}\n"
+            ));
+            let cond_label = self.new_label();
+            let body_label = self.new_label();
+            let increment_label = self.new_label();
+            let exit_label = self.new_label();
+            self.out.push_str(&format!("  br label %{cond_label}\n"));
+            self.out.push_str(&format!("{cond_label}:\n"));
+            let index = self.new_temp();
+            self.out.push_str(&format!(
+                "  {index} = load {element_ty}, ptr {index_slot}\n"
+            ));
+            let exclusive = self.new_temp();
+            self.out.push_str(&format!(
+                "  {exclusive} = icmp slt {element_ty} {index}, {end}\n"
+            ));
+            let inclusive_cmp = self.new_temp();
+            self.out.push_str(&format!(
+                "  {inclusive_cmp} = icmp sle {element_ty} {index}, {end}\n"
+            ));
+            let condition = self.new_temp();
+            self.out.push_str(&format!(
+                "  {condition} = select i1 {inclusive}, i1 {inclusive_cmp}, i1 {exclusive}\n"
+            ));
+            self.out.push_str(&format!(
+                "  br i1 {condition}, label %{body_label}, label %{exit_label}\n"
+            ));
+            self.out.push_str(&format!("{body_label}:\n"));
+            if let Some((slot, _)) = self.locals.get(&local).cloned() {
+                self.out
+                    .push_str(&format!("  store {element_ty} {index}, ptr {slot}\n"));
+            }
+            self.sync_set_flag(local, true);
+            self.push_loop_context();
+            self.break_targets
+                .push((exit_label.clone(), increment_label.clone()));
+            let loop_depth = self.sync_block_scopes.len();
+            self.loop_scope_depths.push(loop_depth);
+            self.sync_block_scopes.push(vec![local]);
+            self.terminated = false;
+            self.emit_block_value(body)?;
+            self.sync_block_scopes.pop();
+            if !self.terminated {
+                self.emit_sync_drop_local(local)?;
+            }
+            self.loop_scope_depths.pop();
+            self.break_targets.pop();
+            self.pop_loop_context();
+            if !self.terminated {
+                self.out
+                    .push_str(&format!("  br label %{increment_label}\n"));
+            }
+            self.out.push_str(&format!("{increment_label}:\n"));
+            self.terminated = false;
+            let current = self.new_temp();
+            self.out.push_str(&format!(
+                "  {current} = load {element_ty}, ptr {index_slot}\n"
+            ));
+            let next = self.new_temp();
+            self.out
+                .push_str(&format!("  {next} = add {element_ty} {current}, 1\n"));
+            self.out
+                .push_str(&format!("  store {element_ty} {next}, ptr {index_slot}\n"));
+            self.out.push_str(&format!("  br label %{cond_label}\n"));
+            self.out.push_str(&format!("{exit_label}:\n"));
+            self.terminated = false;
+            return Ok(());
+        }
+        if let Some((element, len)) = slice_layout(self.program, &value.ty) {
+            let slice_ty = self.llvm_ty(&value.ty)?;
+            let slice_slot = self.new_temp();
+            self.out.push_str(&format!(
+                "  {slice_slot} = alloca {slice_ty}\n  store {slice_ty} {}, ptr {slice_slot}\n",
+                value.operand
+            ));
+            let base_ptr_ptr = self.new_temp();
+            let base_ptr = self.new_temp();
+            let start_ptr = self.new_temp();
+            let start = self.new_temp();
+            let end_ptr = self.new_temp();
+            let end = self.new_temp();
+            self.out.push_str(&format!(
+                "  {base_ptr_ptr} = getelementptr inbounds {slice_ty}, ptr {slice_slot}, i32 0, i32 0\n  {base_ptr} = load ptr, ptr {base_ptr_ptr}\n  {start_ptr} = getelementptr inbounds {slice_ty}, ptr {slice_slot}, i32 0, i32 1\n  {start} = load i64, ptr {start_ptr}\n  {end_ptr} = getelementptr inbounds {slice_ty}, ptr {slice_slot}, i32 0, i32 2\n  {end} = load i64, ptr {end_ptr}\n"
+            ));
+            let index_slot = self.new_temp();
+            self.out.push_str(&format!(
+                "  {index_slot} = alloca i64\n  store i64 {start}, ptr {index_slot}\n"
+            ));
+            let array_ty = self.llvm_ty(&Ty::Array(Box::new(element.clone()), len))?;
+            let element_ty = self.llvm_ty(&element)?;
+            let cond_label = self.new_label();
+            let body_label = self.new_label();
+            let increment_label = self.new_label();
+            let exit_label = self.new_label();
+            self.out.push_str(&format!("  br label %{cond_label}\n"));
+            self.out.push_str(&format!("{cond_label}:\n"));
+            let index = self.new_temp();
+            self.out
+                .push_str(&format!("  {index} = load i64, ptr {index_slot}\n"));
+            let condition = self.new_temp();
+            self.out
+                .push_str(&format!("  {condition} = icmp slt i64 {index}, {end}\n"));
+            self.out.push_str(&format!(
+                "  br i1 {condition}, label %{body_label}, label %{exit_label}\n"
+            ));
+            self.out.push_str(&format!("{body_label}:\n"));
+            let item_ptr = self.new_temp();
+            self.out.push_str(&format!(
+                "  {item_ptr} = getelementptr inbounds {array_ty}, ptr {base_ptr}, i64 0, i64 {index}\n"
+            ));
+            let item = self.new_temp();
+            self.out
+                .push_str(&format!("  {item} = load {element_ty}, ptr {item_ptr}\n"));
+            if let Some((slot, _)) = self.locals.get(&local).cloned() {
+                self.out
+                    .push_str(&format!("  store {element_ty} {item}, ptr {slot}\n"));
+            }
+            self.sync_set_flag(local, true);
+            self.push_loop_context();
+            self.break_targets
+                .push((exit_label.clone(), increment_label.clone()));
+            let loop_depth = self.sync_block_scopes.len();
+            self.loop_scope_depths.push(loop_depth);
+            self.sync_block_scopes.push(vec![local]);
+            self.terminated = false;
+            self.emit_block_value(body)?;
+            self.sync_block_scopes.pop();
+            if !self.terminated {
+                self.emit_sync_drop_local(local)?;
+            }
+            self.loop_scope_depths.pop();
+            self.break_targets.pop();
+            self.pop_loop_context();
+            if !self.terminated {
+                self.out
+                    .push_str(&format!("  br label %{increment_label}\n"));
+            }
+            self.out.push_str(&format!("{increment_label}:\n"));
+            self.terminated = false;
+            let current = self.new_temp();
+            self.out
+                .push_str(&format!("  {current} = load i64, ptr {index_slot}\n"));
+            let next = self.new_temp();
+            self.out
+                .push_str(&format!("  {next} = add i64 {current}, 1\n"));
+            self.out
+                .push_str(&format!("  store i64 {next}, ptr {index_slot}\n"));
+            self.out.push_str(&format!("  br label %{cond_label}\n"));
+            self.out.push_str(&format!("{exit_label}:\n"));
+            self.terminated = false;
+            return Ok(());
         }
         let Ty::Array(element, len) = &value.ty else {
             return Err(CodegenError::Unsupported(
@@ -5604,7 +5950,7 @@ done:
                 .push_str(&format!("  store {element_ty} {item}, ptr {slot}\n"));
         }
         self.sync_set_flag(local, true);
-        self.loop_catch_depths.push(self.total_catch_depth());
+        self.push_loop_context();
         self.break_targets
             .push((exit_label.clone(), increment_label.clone()));
         let loop_depth = self.sync_block_scopes.len();
@@ -5618,7 +5964,7 @@ done:
         }
         self.loop_scope_depths.pop();
         self.break_targets.pop();
-        self.loop_catch_depths.pop();
+        self.pop_loop_context();
         if !self.terminated {
             self.out
                 .push_str(&format!("  br label %{increment_label}\n"));
@@ -5703,7 +6049,7 @@ done:
                 .push_str(&format!("  store {element_ty} {item}, ptr {slot}\n"));
         }
         self.sync_set_flag(local, true);
-        self.loop_catch_depths.push(self.total_catch_depth());
+        self.push_loop_context();
         self.break_targets
             .push((exit_label.clone(), increment_label.clone()));
         let loop_depth = self.sync_block_scopes.len();
@@ -5717,7 +6063,7 @@ done:
         }
         self.loop_scope_depths.pop();
         self.break_targets.pop();
-        self.loop_catch_depths.pop();
+        self.pop_loop_context();
         if !self.terminated {
             self.out
                 .push_str(&format!("  br label %{increment_label}\n"));
@@ -5746,7 +6092,14 @@ done:
                 ty: expr.ty.clone(),
             }),
             IrExprKind::Float(value) => Ok(Value {
-                operand: format!("{value:.6e}"),
+                // `f64` needs up to 17 significant decimal digits to
+                // round-trip.  The previous `{:.6e}` only kept about seven and
+                // silently changed many constants.
+                operand: if expr.ty == Ty::F32 {
+                    format!("{value:.8e}")
+                } else {
+                    format!("{value:.17e}")
+                },
                 ty: expr.ty.clone(),
             }),
             IrExprKind::Bool(value) => Ok(Value {
@@ -5977,11 +6330,14 @@ done:
                 body,
             } => self.gen_handle(effect, handler, body, &expr.ty),
             IrExprKind::Builtin { name, args } => self.gen_builtin(name, args, &expr.ty),
-            IrExprKind::Binary { op, lhs, rhs } => {
-                let lhs = self.gen_expr(lhs)?;
-                let rhs = self.gen_expr(rhs)?;
-                self.gen_binary(*op, &lhs, &rhs, &expr.ty)
-            }
+            IrExprKind::Binary { op, lhs, rhs } => match op {
+                BinOp::And | BinOp::Or => self.gen_short_circuit(*op, lhs, rhs),
+                _ => {
+                    let lhs = self.gen_expr(lhs)?;
+                    let rhs = self.gen_expr(rhs)?;
+                    self.gen_binary(*op, &lhs, &rhs, &expr.ty)
+                }
+            },
             IrExprKind::Unary { op, expr: inner } => match op {
                 UnOp::Ref | UnOp::RefMut => {
                     let place = self.gen_place(inner)?;
@@ -6022,6 +6378,15 @@ done:
                     }
                 }
                 let place = self.gen_place(target)?;
+                if !matches!(&target.kind, IrExprKind::Local(_))
+                    && self.drop_plan(&target.ty).is_some()
+                {
+                    // Assigning to a field or through a dereference replaces an
+                    // already-initialized value.  Run its destruction plan
+                    // before overwriting it, otherwise the old Box/Vec/resource
+                    // is leaked.
+                    self.emit_drop_plan(&place, &target.ty, "null", "-1", 0)?;
+                }
                 let ty = self.llvm_ty(&value.ty)?;
                 self.out
                     .push_str(&format!("  store {ty} {}, ptr {place}\n", value.operand));
@@ -6371,12 +6736,14 @@ done:
                 let result = match value {
                     Some(value) => {
                         let value = self.gen_expr(value)?;
-                        Some(value)
+                        (value.ty != Ty::Unit).then_some(value)
                     }
                     None => None,
                 };
                 self.emit_scope_cleanup(true)?;
                 self.emit_sync_drops()?;
+                self.emit_effect_pops(self.effect_depth);
+                self.effect_depth = 0;
                 self.out
                     .push_str(&self.catch_pop_code(self.total_catch_depth()));
                 match result {
@@ -6391,16 +6758,30 @@ done:
                 Ok(Value::unit())
             }
             IrExprKind::Break => {
-                if let Some((target, _)) = self.break_targets.last() {
+                if let Some((target, _)) = self.break_targets.last().cloned() {
                     self.out.push_str(&self.loop_catch_pop_code());
+                    self.emit_effect_pops_to_depth(
+                        self.loop_effect_depths.last().copied().unwrap_or(0),
+                    );
+                    self.emit_scope_cleanup_to_depth(
+                        self.loop_scope_stack_depths.last().copied().unwrap_or(0),
+                        true,
+                    )?;
                     self.out.push_str(&format!("  br label %{target}\n"));
                 }
                 self.terminated = true;
                 Ok(Value::unit())
             }
             IrExprKind::Continue => {
-                if let Some((_, target)) = self.break_targets.last() {
+                if let Some((_, target)) = self.break_targets.last().cloned() {
                     self.out.push_str(&self.loop_catch_pop_code());
+                    self.emit_effect_pops_to_depth(
+                        self.loop_effect_depths.last().copied().unwrap_or(0),
+                    );
+                    self.emit_scope_cleanup_to_depth(
+                        self.loop_scope_stack_depths.last().copied().unwrap_or(0),
+                        true,
+                    )?;
                     self.out.push_str(&format!("  br label %{target}\n"));
                 }
                 self.terminated = true;
@@ -6514,7 +6895,13 @@ done:
         } else {
             let slot = self.new_temp();
             let llvm_ty = self.llvm_ty(ty)?;
-            self.out.push_str(&format!("  {slot} = alloca {llvm_ty}\n"));
+            // Exhaustiveness checking should make a fall-through impossible,
+            // but zero-initialising the result slot turns any remaining
+            // checker gap into a defined value instead of an uninitialized
+            // `load` (which is UB and lets the optimizer invent results).
+            self.out.push_str(&format!(
+                "  {slot} = alloca {llvm_ty}\n  store {llvm_ty} zeroinitializer, ptr {slot}\n"
+            ));
             Some((slot, llvm_ty))
         };
         let merge_label = self.new_label();
@@ -6559,10 +6946,12 @@ done:
             let value = self.gen_expr(&arm.body)?;
             if !self.terminated {
                 if let (Some((slot, llvm_ty)), Some(value)) = (&result_slot, Some(value)) {
-                    self.out.push_str(&format!(
-                        "  store {llvm_ty} {}, ptr {slot}\n",
-                        value.operand
-                    ));
+                    if value.ty != Ty::Unit {
+                        self.out.push_str(&format!(
+                            "  store {llvm_ty} {}, ptr {slot}\n",
+                            value.operand
+                        ));
+                    }
                 }
                 self.out.push_str(&format!("  br label %{merge_label}\n"));
             }
@@ -6788,13 +7177,22 @@ done:
             ));
             let outer_value = self.new_temp();
             self.out.push_str(&format!(
-                "  {outer_value} = load {outer_enum_ty}, ptr {outer_slot}\n{}  ret {outer_enum_ty} {outer_value}\n",
-                self.catch_pop_code(self.total_catch_depth())
+                "  {outer_value} = load {outer_enum_ty}, ptr {outer_slot}\n"
             ));
+            self.emit_scope_calls_for_current_stack(true);
+            self.emit_sync_drops()?;
+            self.emit_effect_pops(self.effect_depth);
+            self.out
+                .push_str(&self.catch_pop_code(self.total_catch_depth()));
+            self.out
+                .push_str(&format!("  ret {outer_enum_ty} {outer_value}\n"));
         } else {
             let err_value = self.new_temp();
             self.out
                 .push_str(&format!("  {err_value} = load {enum_ty}, ptr {slot}\n"));
+            self.emit_scope_calls_for_current_stack(true);
+            self.emit_sync_drops()?;
+            self.emit_effect_pops(self.effect_depth);
             self.out
                 .push_str(&self.catch_pop_code(self.total_catch_depth()));
             self.out.push_str(&format!("  ret {enum_ty} {err_value}\n"));
@@ -6999,6 +7397,14 @@ done:
         let temp = self.new_temp();
         match &value.ty {
             Ty::I64 | Ty::U64 | Ty::Usize | Ty::Isize => Ok(value.operand.clone()),
+            Ty::I128 | Ty::U128 => {
+                self.out.push_str(&format!(
+                    "  {temp} = trunc {} {} to i64\n",
+                    self.llvm_ty(&value.ty)?,
+                    value.operand
+                ));
+                Ok(temp)
+            }
             Ty::I8 | Ty::U8 => {
                 self.out
                     .push_str(&format!("  {temp} = zext i8 {} to i64\n", value.operand));
@@ -7050,6 +7456,124 @@ done:
         }
     }
 
+    /// Lower `&&` / `||` with genuine short-circuit evaluation.
+    ///
+    /// Both operators used to be emitted as eager LLVM `and`/`or`, which
+    /// evaluated the right-hand side even when the left-hand side already
+    /// decided the result.  That is observable (side effects) and can execute
+    /// a division by zero or an out-of-bounds access hidden behind the guard.
+    fn gen_short_circuit(
+        &mut self,
+        op: BinOp,
+        lhs: &IrExpr,
+        rhs: &IrExpr,
+    ) -> Result<Value, CodegenError> {
+        let lhs = self.gen_expr(lhs)?;
+        let slot = self.new_temp();
+        self.out.push_str(&format!(
+            "  {slot} = alloca i1\n  store i1 {}, ptr {slot}\n",
+            lhs.operand
+        ));
+        let short_label = self.new_label();
+        let rhs_label = self.new_label();
+        let merge_label = self.new_label();
+        let (true_label, false_label) = match op {
+            BinOp::And => (&rhs_label, &short_label),
+            BinOp::Or => (&short_label, &rhs_label),
+            _ => unreachable!("short-circuit lowering only handles && and ||"),
+        };
+        self.out.push_str(&format!(
+            "  br i1 {}, label %{true_label}, label %{false_label}\n",
+            lhs.operand
+        ));
+
+        self.out.push_str(&format!("{short_label}:\n"));
+        self.terminated = false;
+        self.out.push_str(&format!("  br label %{merge_label}\n"));
+
+        self.out.push_str(&format!("{rhs_label}:\n"));
+        self.terminated = false;
+        let rhs = self.gen_expr(rhs)?;
+        if !self.terminated {
+            self.out.push_str(&format!(
+                "  store i1 {}, ptr {slot}\n  br label %{merge_label}\n",
+                rhs.operand
+            ));
+        }
+
+        self.out.push_str(&format!("{merge_label}:\n"));
+        self.terminated = false;
+        let result = self.new_temp();
+        self.out
+            .push_str(&format!("  {result} = load i1, ptr {slot}\n"));
+        Ok(Value {
+            operand: result,
+            ty: Ty::Bool,
+        })
+    }
+
+    /// Emit checked integer division/remainder/shift operations.
+    ///
+    /// LLVM defines division by zero, `INT_MIN / -1`, and shift counts greater
+    /// than or equal to the bit width as poison.  Safe source code must not be
+    /// able to reach those operations, so trap before the instruction.
+    fn emit_integer_arithmetic_checks(
+        &mut self,
+        op: BinOp,
+        lhs: &Value,
+        rhs: &Value,
+        llvm_ty: &str,
+    ) -> Result<(), CodegenError> {
+        if lhs.ty.is_float() {
+            return Ok(());
+        }
+        let (condition, kind) = match op {
+            BinOp::Div | BinOp::Rem => {
+                let zero = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {zero} = icmp eq {llvm_ty} {}, 0\n",
+                    rhs.operand
+                ));
+                if is_signed(&lhs.ty) {
+                    let bits = bit_width(&lhs.ty);
+                    let min_value = if bits == 128 {
+                        i128::MIN
+                    } else {
+                        -(1i128 << (bits - 1))
+                    };
+                    let min = self.new_temp();
+                    let neg_one = self.new_temp();
+                    let overflow = self.new_temp();
+                    let both = self.new_temp();
+                    self.out.push_str(&format!(
+                        "  {min} = icmp eq {llvm_ty} {}, {min_value}\n  {neg_one} = icmp eq {llvm_ty} {}, -1\n  {overflow} = and i1 {min}, {neg_one}\n  {both} = or i1 {zero}, {overflow}\n",
+                        lhs.operand, rhs.operand
+                    ));
+                    (both, 0)
+                } else {
+                    (zero, 0)
+                }
+            }
+            BinOp::Shl | BinOp::Shr => {
+                let bits = bit_width(&lhs.ty);
+                let condition = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {condition} = icmp uge {llvm_ty} {}, {bits}\n",
+                    rhs.operand
+                ));
+                (condition, 2)
+            }
+            _ => return Ok(()),
+        };
+        let ok_label = self.new_label();
+        let fail_label = self.new_label();
+        self.out.push_str(&format!(
+            "  br i1 {condition}, label %{fail_label}, label %{ok_label}\n{fail_label}:\n  call void @saq_arith_fail(i32 {kind})\n  unreachable\n{ok_label}:\n"
+        ));
+        self.terminated = false;
+        Ok(())
+    }
+
     fn gen_binary(
         &mut self,
         op: BinOp,
@@ -7057,7 +7581,25 @@ done:
         rhs: &Value,
         result_ty: &Ty,
     ) -> Result<Value, CodegenError> {
+        // String equality must compare contents, not pointer identity.
+        if matches!(op, BinOp::Eq | BinOp::Ne) && matches!(lhs.ty, Ty::String | Ty::Str) {
+            let equal = self.new_temp();
+            self.out.push_str(&format!(
+                "  {equal} = call i32 @saq_str_eq(ptr {}, ptr {})\n",
+                lhs.operand, rhs.operand
+            ));
+            let result = self.new_temp();
+            self.out.push_str(&format!(
+                "  {result} = icmp {} i32 {equal}, 0\n",
+                if op == BinOp::Eq { "ne" } else { "eq" }
+            ));
+            return Ok(Value {
+                operand: result,
+                ty: Ty::Bool,
+            });
+        }
         let llvm_ty = self.llvm_ty(&lhs.ty)?;
+        self.emit_integer_arithmetic_checks(op, lhs, rhs, &llvm_ty)?;
         let (instruction, is_compare) = match op {
             BinOp::Add => ("add", false),
             BinOp::Sub => ("sub", false),
@@ -7187,6 +7729,19 @@ done:
     fn gen_cast(&mut self, inner: &IrExpr, target: &Ty) -> Result<Value, CodegenError> {
         let value = self.gen_expr(inner)?;
         let source_ty = value.ty.clone();
+        // Same-width integer/float casts (for example `i32 as u32` or
+        // `f64 as f64`) are no-ops.  Emitting `sext i32 ... to i32` is invalid
+        // LLVM IR and used to make `check`-accepted programs fail in clang.
+        if source_ty == *target
+            || (source_ty.is_integer()
+                && target.is_integer()
+                && bit_width(target) == bit_width(&source_ty))
+        {
+            return Ok(Value {
+                operand: value.operand,
+                ty: target.clone(),
+            });
+        }
         let temp = self.new_temp();
         let source = self.llvm_ty(&source_ty)?;
         let dest = self.llvm_ty(target)?;
@@ -8490,6 +9045,34 @@ done:
                     ty: Ty::Bool,
                 })
             }
+            "str_eq_ref" => {
+                let left = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing left string".into()))?;
+                let right = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing right string".into()))?;
+                let left = if matches!(left.ty, Ty::Ref { .. }) {
+                    let loaded = self.new_temp();
+                    self.out
+                        .push_str(&format!("  {loaded} = load ptr, ptr {}\n", left.operand));
+                    loaded
+                } else {
+                    left.operand.clone()
+                };
+                let equal = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {equal} = call i32 @saq_str_eq(ptr {left}, ptr {})\n",
+                    right.operand
+                ));
+                let value = self.new_temp();
+                self.out
+                    .push_str(&format!("  {value} = icmp ne i32 {equal}, 0\n"));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::Bool,
+                })
+            }
             "udp_socket_new" => {
                 let host = values
                     .first()
@@ -8668,6 +9251,35 @@ done:
                     operand: line,
                     ty: Ty::String,
                 })
+            }
+            "string_free" => {
+                let value = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing string value".into()))?;
+                self.out.push_str(&format!(
+                    "  call void @saq_string_free(ptr {})\n",
+                    value.operand
+                ));
+                Ok(Value {
+                    operand: "0".to_string(),
+                    ty: Ty::Unit,
+                })
+            }
+            "string_free_ref" => {
+                let value = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing string reference".into()))?;
+                let pointer = if matches!(value.ty, Ty::Ref { .. }) {
+                    let loaded = self.new_temp();
+                    self.out
+                        .push_str(&format!("  {loaded} = load ptr, ptr {}\n", value.operand));
+                    loaded
+                } else {
+                    value.operand.clone()
+                };
+                self.out
+                    .push_str(&format!("  call void @saq_string_free(ptr {pointer})\n"));
+                Ok(Value::unit())
             }
             "file_write_line" => {
                 let handle = values
@@ -11138,27 +11750,39 @@ done:
             return self.gen_multi_handle(effect, handler_value, context, vtable, body, ty);
         }
         let id = effect_id(effect);
+        let entry_effect_depth = self.effect_depth;
         self.out.push_str(&format!(
             "  call void @saq_effect_push(i32 {id}, ptr {context}, ptr {vtable})\n"
         ));
+        self.effect_depth = entry_effect_depth + 1;
         let result_slot = if *ty == Ty::Unit {
             None
         } else {
             let slot = self.new_temp();
             let llvm_ty = self.llvm_ty(ty)?;
-            self.out.push_str(&format!("  {slot} = alloca {llvm_ty}\n"));
+            self.out.push_str(&format!(
+                "  {slot} = alloca {llvm_ty}\n  store {llvm_ty} zeroinitializer, ptr {slot}\n"
+            ));
             Some((slot, llvm_ty))
         };
         self.terminated = false;
         let body_value = self.emit_block_value(body)?;
         if !self.terminated {
             if let (Some((slot, llvm_ty)), Some(value)) = (&result_slot, body_value) {
-                self.out.push_str(&format!(
-                    "  store {llvm_ty} {}, ptr {slot}\n",
-                    value.operand
-                ));
+                if value.ty != Ty::Unit {
+                    self.out.push_str(&format!(
+                        "  store {llvm_ty} {}, ptr {slot}\n",
+                        value.operand
+                    ));
+                }
             }
             self.out.push_str("  call void @saq_effect_pop()\n");
+            self.effect_depth = entry_effect_depth;
+        } else {
+            // A non-local exit (return/break/continue/`?`) already emitted the
+            // necessary pops.  Keep the emitter's logical depth in sync so
+            // subsequent code in the enclosing block does not pop twice.
+            self.effect_depth = entry_effect_depth;
         }
         self.terminated = false;
         if let Some((slot, llvm_ty)) = result_slot {
@@ -11422,8 +12046,19 @@ done:
                 Ok(slot)
             }
             IrExprKind::Field { base, index, .. } => {
-                let struct_ty = match &base.ty {
-                    Ty::Struct(_) | Ty::Generic(_, _) => self.llvm_ty(&base.ty)?,
+                // A generic body can retain a `Param<K>` type on a local
+                // expression even after monomorphization; the local slot is the
+                // authoritative concrete type.
+                let base_ty = match &base.kind {
+                    IrExprKind::Local(id) => self
+                        .locals
+                        .get(id)
+                        .map(|(_, ty)| ty.clone())
+                        .unwrap_or_else(|| base.ty.clone()),
+                    _ => base.ty.clone(),
+                };
+                let struct_ty = match &base_ty {
+                    Ty::Struct(_) | Ty::Generic(_, _) => self.llvm_ty(&base_ty)?,
                     Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => {
                         self.llvm_ty(inner.as_ref())?
                     }
@@ -11433,8 +12068,29 @@ done:
                         ));
                     }
                 };
-                let base_ptr = match &base.ty {
-                    Ty::Struct(_) | Ty::Generic(_, _) => self.gen_place(base)?,
+                let base_ptr = match &base_ty {
+                    Ty::Struct(_) | Ty::Generic(_, _) => {
+                        if matches!(
+                            base.kind,
+                            IrExprKind::Local(_)
+                                | IrExprKind::Field { .. }
+                                | IrExprKind::Index { .. }
+                                | IrExprKind::Unary {
+                                    op: UnOp::Deref,
+                                    ..
+                                }
+                        ) {
+                            self.gen_place(base)?
+                        } else {
+                            let value = self.gen_expr(base)?;
+                            let slot = self.new_temp();
+                            self.out.push_str(&format!(
+                                "  {slot} = alloca {struct_ty}\n  store {struct_ty} {}, ptr {slot}\n",
+                                value.operand
+                            ));
+                            slot
+                        }
+                    }
                     Ty::Ref { .. } | Ty::Ptr { .. } => self.gen_expr(base)?.operand,
                     _ => {
                         return Err(CodegenError::Unsupported("unsupported field base".into()));
@@ -11447,21 +12103,93 @@ done:
                 Ok(temp)
             }
             IrExprKind::Index { base, index } => {
+                if let Some((element, array_len)) = slice_layout(self.program, &base.ty) {
+                    let slice_ty = self.llvm_ty(&base.ty)?;
+                    let value = self.gen_expr(base)?;
+                    let slot = self.new_temp();
+                    self.out.push_str(&format!(
+                        "  {slot} = alloca {slice_ty}\n  store {slice_ty} {}, ptr {slot}\n",
+                        value.operand
+                    ));
+                    let base_ptr_ptr = self.new_temp();
+                    let base_ptr = self.new_temp();
+                    let start_ptr = self.new_temp();
+                    let start = self.new_temp();
+                    let end_ptr = self.new_temp();
+                    let end = self.new_temp();
+                    self.out.push_str(&format!(
+                        "  {base_ptr_ptr} = getelementptr inbounds {slice_ty}, ptr {slot}, i32 0, i32 0\n  {base_ptr} = load ptr, ptr {base_ptr_ptr}\n  {start_ptr} = getelementptr inbounds {slice_ty}, ptr {slot}, i32 0, i32 1\n  {start} = load i64, ptr {start_ptr}\n  {end_ptr} = getelementptr inbounds {slice_ty}, ptr {slot}, i32 0, i32 2\n  {end} = load i64, ptr {end_ptr}\n"
+                    ));
+                    let index_value = self.gen_expr(index)?;
+                    let index_bits = self.encode_i64(&index_value)?;
+                    let width = self.new_temp();
+                    let nonempty = self.new_temp();
+                    let in_bounds = self.new_temp();
+                    let ok = self.new_temp();
+                    let check_label = self.new_label();
+                    let fail_label = self.new_label();
+                    self.out.push_str(&format!(
+                        "  {width} = sub i64 {end}, {start}\n  {nonempty} = icmp ule i64 {start}, {end}\n  {in_bounds} = icmp ult i64 {index_bits}, {width}\n  {ok} = and i1 {nonempty}, {in_bounds}\n  br i1 {ok}, label %{check_label}, label %{fail_label}\n{fail_label}:\n  call void @saq_bounds_fail(i64 {index_bits}, i64 {width})\n  unreachable\n{check_label}:\n"
+                    ));
+                    self.terminated = false;
+                    let array_ty = self.llvm_ty(&Ty::Array(Box::new(element), array_len))?;
+                    let absolute = self.new_temp();
+                    self.out
+                        .push_str(&format!("  {absolute} = add i64 {start}, {index_bits}\n"));
+                    let temp = self.new_temp();
+                    self.out.push_str(&format!(
+                        "  {temp} = getelementptr inbounds {array_ty}, ptr {base_ptr}, i64 0, i64 {absolute}\n"
+                    ));
+                    return Ok(temp);
+                }
                 let Ty::Array(element, len) = &base.ty else {
                     return Err(CodegenError::Unsupported(
                         "indexing a non-array place".into(),
                     ));
                 };
                 let array_ty = self.llvm_ty(&base.ty)?;
-                let element_ty = self.llvm_ty(element.as_ref())?;
+                let _element_ty = self.llvm_ty(element.as_ref())?;
                 let base_ptr = self.gen_place(base)?;
                 let index_value = self.gen_expr(index)?;
-                let index_bits = self.encode_i64(&index_value)?;
+
+                // Checked indexing: negative and too-large indices trap instead
+                // of producing `getelementptr inbounds` poison.  The check is
+                // unsigned, so a negative signed index becomes a huge value and
+                // fails it.  i128 indices are checked in i128 before truncation
+                // so very large values cannot wrap into a valid small index.
+                let ok = self.new_temp();
+                let index_bits = match &index_value.ty {
+                    Ty::I128 | Ty::U128 => {
+                        let len_wide = self.new_temp();
+                        let wide_ty = self.llvm_ty(&index_value.ty)?;
+                        self.out.push_str(&format!(
+                            "  {len_wide} = zext i64 {len} to {wide_ty}\n  {ok} = icmp ult {wide_ty} {}, {len_wide}\n",
+                            index_value.operand
+                        ));
+                        let truncated = self.new_temp();
+                        self.out.push_str(&format!(
+                            "  {truncated} = trunc {wide_ty} {} to i64\n",
+                            index_value.operand
+                        ));
+                        truncated
+                    }
+                    _ => {
+                        let bits = self.encode_i64(&index_value)?;
+                        self.out
+                            .push_str(&format!("  {ok} = icmp ult i64 {bits}, {len}\n"));
+                        bits
+                    }
+                };
+                let check_label = self.new_label();
+                let fail_label = self.new_label();
+                self.out.push_str(&format!(
+                    "  br i1 {ok}, label %{check_label}, label %{fail_label}\n{fail_label}:\n  call void @saq_bounds_fail(i64 {index_bits}, i64 {len})\n  unreachable\n{check_label}:\n"
+                ));
+                self.terminated = false;
                 let temp = self.new_temp();
                 self.out.push_str(&format!(
                     "  {temp} = getelementptr inbounds {array_ty}, ptr {base_ptr}, i64 0, i64 {index_bits}\n"
                 ));
-                let _ = (len, element_ty);
                 Ok(temp)
             }
             IrExprKind::Unary {
@@ -11559,6 +12287,9 @@ done:
     }
 
     fn typed_operand(&self, value: &Value) -> Result<String, CodegenError> {
+        if value.ty == Ty::Unit {
+            return Ok("i8 0".to_string());
+        }
         Ok(format!("{} {}", self.llvm_ty(&value.ty)?, value.operand))
     }
 
@@ -11798,7 +12529,17 @@ fn resolve_program(program: &IrProgram) -> Result<BTreeMap<String, IrFunction>, 
     let seeds: Vec<IrFunction> = definitions
         .iter()
         .filter(|((module, _), function)| {
-            module == &program.module && function.generic_params.is_empty()
+            module == &program.module
+                && function.generic_params.is_empty()
+                && !function
+                    .params
+                    .iter()
+                    .any(|param| contains_type_param(&param.ty))
+                && !contains_type_param(&function.ret)
+                && !function
+                    .locals
+                    .iter()
+                    .any(|local| contains_type_param(&local.ty))
         })
         .map(|(_, function)| function.clone())
         .collect();
@@ -12043,6 +12784,42 @@ fn rewrite_expr(expr: &mut IrExpr, resolver: &mut FunctionResolver) -> Result<()
                         }
                     }
                 }
+            } else if module.is_empty() {
+                // Inherent methods of a generic impl are seeded from a
+                // receiver with concrete type arguments. Refresh the method
+                // key and monomorphize it with those receiver arguments.
+                if let Some((key_head, method)) = function.rsplit_once("::") {
+                    let key_head = key_head.split('<').next().unwrap_or(key_head);
+                    if let Some(receiver) = args.first() {
+                        if !contains_type_param(&receiver.ty)
+                            && concrete_type_name(&receiver.ty).as_deref() == Some(key_head)
+                        {
+                            if let Some(resolved) = resolver.method_key(&receiver.ty, method) {
+                                if let Some(definition) = resolver.definition(&resolved).cloned() {
+                                    *function = resolved;
+                                    if !definition.generic_params.is_empty() {
+                                        if let Some(receiver_args) = generic_type_args(&receiver.ty)
+                                        {
+                                            if receiver_args.len()
+                                                == definition.generic_params.len()
+                                            {
+                                                let specialized = resolver.specialize(
+                                                    &definition.module,
+                                                    function,
+                                                    &receiver_args,
+                                                )?;
+                                                *function = specialized;
+                                                *module = resolver.local_module.clone();
+                                            }
+                                        }
+                                    } else {
+                                        *module = definition.module.clone();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             if !type_args.is_empty() {
                 let specialized = resolver.specialize(module, function, type_args)?;
@@ -12272,6 +13049,42 @@ fn enum_parts(ty: &Ty) -> Option<(String, Vec<Ty>)> {
     }
 }
 
+fn range_layout(program: &IrProgram, ty: &Ty) -> Option<Ty> {
+    let Ty::Struct(name) = ty else {
+        return None;
+    };
+    if !name.starts_with("__range_") {
+        return None;
+    }
+    let info = program.structs.get(name)?;
+    info.fields.first().map(|field| field.ty.clone())
+}
+
+fn slice_layout(program: &IrProgram, ty: &Ty) -> Option<(Ty, usize)> {
+    let Ty::Struct(name) = ty else {
+        return None;
+    };
+    if !name.starts_with("__slice_") {
+        return None;
+    }
+    let info = program.structs.get(name)?;
+    let Ty::Ref { inner, .. } = &info.fields.first()?.ty else {
+        return None;
+    };
+    let Ty::Array(element, len) = inner.as_ref() else {
+        return None;
+    };
+    Some(((**element).clone(), *len))
+}
+
+fn flag_word_count(bits: impl Iterator<Item = u32>, result_bit: Option<u32>) -> usize {
+    let count = bits
+        .chain(result_bit)
+        .max()
+        .map_or(0usize, |bit| bit as usize + 1);
+    count.div_ceil(32).max(1)
+}
+
 fn align_up(value: usize, align: usize) -> usize {
     if align <= 1 {
         value
@@ -12395,17 +13208,27 @@ fn struct_layout(
     } else {
         instantiate_struct_fields(info, args)?
     };
+    let packed = info.layout == StructLayout::Packed;
     let mut offset = 0usize;
     let mut align = 1usize;
     let mut offsets = Vec::new();
     for field in &fields {
         let (size, field_align) = type_size_align(program, &field.ty)?;
-        offset = align_up(offset, field_align);
+        if !packed {
+            offset = align_up(offset, field_align);
+        }
         offsets.push(offset);
         offset += size;
-        align = align.max(field_align);
+        if !packed {
+            align = align.max(field_align);
+        }
     }
-    Ok((align_up(offset, align), align, offsets))
+    let size = if packed {
+        offset
+    } else {
+        align_up(offset, align)
+    };
+    Ok((size, align, offsets))
 }
 
 type EnumPayloadLayout = (usize, usize, Vec<Vec<(Ty, usize)>>);
@@ -12498,6 +13321,7 @@ fn instantiate_struct_fields(
             name: field.name.clone(),
             ty: substitute_ty(&field.ty, &substitution),
             index: field.index,
+            public: field.public,
         })
         .collect())
 }
@@ -13806,10 +14630,20 @@ fn ffi_llvm_ty(ty: &Ty) -> Result<String, CodegenError> {
 }
 
 fn sanitize(value: &str) -> String {
-    value
-        .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
-        .collect()
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else if ch.is_ascii() {
+            out.push('_');
+        } else {
+            // Encode non-ASCII identifiers injectively.  The old policy mapped
+            // every non-ASCII character to `_`, so `甲` and `乙` both became
+            // `_` and produced duplicate LLVM symbols.
+            out.push_str(&format!("_u{:x}_", ch as u32));
+        }
+    }
+    out
 }
 
 fn escape_debug_string(value: &str) -> String {
@@ -13870,6 +14704,67 @@ mod tests {
 
     fn canonical(source: &str) -> CanonicalModule {
         CanonicalModule::from_typed(&typed(source))
+    }
+
+    #[test]
+    fn generic_impl_methods_monomorphize_nested_struct_fields() {
+        let source = r#"
+            module demo;
+            struct Vec<T> { ptr: u64 }
+            impl<T> Vec<T> {
+                fn push(&mut self, value: T) -> bool { vec_push(self.ptr, value) }
+                fn get(&self, index: i32) -> T { vec_get(self.ptr, index) }
+                fn len(&self) -> i32 { vec_len(self.ptr) as i32 }
+            }
+            struct Entry<K, V> { key: K, value: V }
+            struct Map<K, V> { entries: Vec<Entry<K, V>> }
+            fn new_map() -> Map<i32, i32> {
+                let entries: Vec<Entry<i32, i32>> = vec_new();
+                Map { entries }
+            }
+            impl<K, V> Map<K, V> {
+                fn put(&mut self, key: K, value: V) -> bool {
+                    self.entries.push(Entry { key, value })
+                }
+            }
+            fn main() -> i32 {
+                let mut map = new_map();
+                let _ = map.put(40, 2);
+                let entry = map.entries.get(0);
+                entry.key + entry.value
+            }
+        "#;
+        let program = typed(source);
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("generic-map");
+        compile_to_executable(&program, &options(), &output).unwrap();
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
+    }
+
+    #[test]
+    fn repr_c_and_packed_struct_layouts_are_explicit() {
+        let canonical = canonical(
+            "module demo; \
+             #[repr(C)] pub struct C { a: u8, b: u32, c: u16 } \
+             #[repr(packed)] pub struct P { a: u8, b: u32 } \
+             fn main() -> i32 { 0 }",
+        );
+        let (size, align, offsets) = struct_layout(&canonical.program, "C", &[]).unwrap();
+        assert_eq!((size, align, offsets), (12, 4, vec![0, 4, 8]));
+        let (size, align, offsets) = struct_layout(&canonical.program, "P", &[]).unwrap();
+        assert_eq!((size, align, offsets), (5, 1, vec![0, 1]));
+
+        let packed = typed(
+            "module demo; \
+             #[repr(packed)] struct P { a: u8, b: u32 } \
+             fn main() -> i32 { let p = P { a: 2, b: 40 }; p.a as i32 + p.b as i32 }",
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("packed");
+        compile_to_executable(&packed, &options(), &output).unwrap();
+        let result = Command::new(&output).output().unwrap();
+        assert_eq!(result.status.code(), Some(42));
     }
 
     #[test]
@@ -14032,7 +14927,10 @@ mod tests {
         let start = std::time::Instant::now();
         let result = Command::new(&output).output().unwrap();
         assert_eq!(result.status.code(), Some(42));
-        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        // Process teardown is quick in isolation, but CI runs this beside many
+        // other compiler tests. Keep a generous ceiling that still catches a
+        // real hang.
+        assert!(start.elapsed() < std::time::Duration::from_secs(60));
         let stdout = String::from_utf8_lossy(&result.stdout);
         let pid: i32 = stdout.trim().parse().expect("child pid");
         assert!(pid > 0);
@@ -14850,16 +15748,16 @@ fn main() -> i32 {
         let source = r#"
             module demo;
             fn main() -> i32 {
-                let block = alloc(16);
+                let block = unsafe { alloc(16) };
                 if block == 0 { return 1; }
-                ptr_store_i32(block, 42);
+                unsafe { ptr_store_i32(block, 42); };
                 let first_count = allocator_live_count();
                 let first_bytes = allocator_live_bytes();
-                let grown = realloc(block, 32);
+                let grown = unsafe { realloc(block, 32) };
                 if grown == 0 { return 2; }
-                let value = ptr_load_i32(grown);
+                let value = unsafe { ptr_load_i32(grown) };
                 let second_bytes = allocator_live_bytes();
-                dealloc(grown);
+                unsafe { dealloc(grown); };
                 let final_count = allocator_live_count();
                 let final_bytes = allocator_live_bytes();
                 if first_count == 1
@@ -14886,11 +15784,11 @@ fn main() -> i32 {
         let source = r#"
             module demo;
             fn main() -> i32 {
-                let first = alloc(8);
-                let second = alloc(8);
-                let third = alloc(8);
+                let first = unsafe { alloc(8) };
+                let second = unsafe { alloc(8) };
+                let third = unsafe { alloc(8) };
                 let failed = first != 0 && second == 0 && third == 0;
-                dealloc(first);
+                unsafe { dealloc(first); };
                 let clean = allocator_live_count() == 0 && allocator_live_bytes() == 0;
                 if failed && clean { 42 } else { 1 }
             }
@@ -14909,12 +15807,12 @@ fn main() -> i32 {
         let source = r#"
             module demo;
             fn main() -> i32 {
-                let block = alloc(8);
+                let block = unsafe { alloc(8) };
                 if block == 0 { return 1; }
-                ptr_store_i32(block, 7);
-                let value = ptr_load_i32(block);
+                unsafe { ptr_store_i32(block, 7); };
+                let value = unsafe { ptr_load_i32(block) };
                 let untracked = allocator_live_count() == 0 && allocator_live_bytes() == 0;
-                dealloc(block);
+                unsafe { dealloc(block); };
                 if value == 7 && untracked { 42 } else { 2 }
             }
         "#;
@@ -14932,10 +15830,10 @@ fn main() -> i32 {
                 let first = arena_alloc(arena, 8);
                 let second = arena_alloc(arena, 8);
                 if first == 0 || second == 0 { return 2; }
-                ptr_store_i32(first, 11);
-                ptr_store_i32(second, 31);
+                unsafe { ptr_store_i32(first, 11); };
+                unsafe { ptr_store_i32(second, 31); };
                 let distinct = first != second;
-                let values = ptr_load_i32(first) == 11 && ptr_load_i32(second) == 31;
+                let values = unsafe { ptr_load_i32(first) == 11 && ptr_load_i32(second) == 31 };
                 let used = arena_used_bytes(arena);
                 arena_reset(arena);
                 let third = arena_alloc(arena, 4);

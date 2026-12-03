@@ -201,6 +201,173 @@ fn builds_and_runs_std_collections_module() {
 }
 
 #[test]
+fn builds_and_runs_std_generic_hash_map() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../libs/saqima-std/src/collections.sqi");
+    std::fs::copy(library, dir.path().join("collections.sqi")).unwrap();
+    let core =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../libs/saqima-std/src/core.sqi");
+    std::fs::copy(core, dir.path().join("core.sqi")).unwrap();
+    std::fs::write(
+        dir.path().join("main.sqi"),
+        r#"
+        module app.main;
+        import collections;
+
+        fn hash_key(value: &i32) -> i64 {
+            let raw = *value;
+            (raw as i64) * 2654435761
+        }
+
+        fn eq_key(left: &i32, right: &i32) -> bool {
+            *left == *right
+        }
+
+        fn main() -> i32 {
+            let mut map: HashMap<i32, i32> = hash_map_new_i32();
+            let _ = map.insert(1, 10, hash_key, eq_key);
+            let _ = map.insert(2, 20, hash_key, eq_key);
+            let _ = map.insert(1, 11, hash_key, eq_key);
+            let one = 1;
+            let two = 2;
+            let a = match map.get(&one, hash_key, eq_key) {
+                Option::Some(value) => value,
+                Option::None => 0,
+            };
+            let b = match map.get(&two, hash_key, eq_key) {
+                Option::Some(value) => value,
+                Option::None => 0,
+            };
+            let removed = match map.remove(&two, hash_key, eq_key) {
+                Option::Some(value) => value,
+                Option::None => 0,
+            };
+            let missing = match map.get(&two, hash_key, eq_key) {
+                Option::Some(_) => false,
+                Option::None => true,
+            };
+            let ok = a == 11 && b == 20 && removed == 20 && missing && map.len() == 1;
+            map.free();
+            if ok { 42 } else { 1 }
+        }
+        "#,
+    )
+    .unwrap();
+    let project = Project::load(dir.path()).unwrap();
+    let output = dir.path().join("app");
+    let checked = project.build(&output, &options()).unwrap();
+    assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+    let result = Command::new(&output).output().unwrap();
+    assert_eq!(
+        result.status.code(),
+        Some(42),
+        "stderr: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn builds_and_runs_std_hash_map_i32() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../libs/saqima-std/src/collections.sqi");
+    std::fs::copy(library, dir.path().join("collections.sqi")).unwrap();
+    let core =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../libs/saqima-std/src/core.sqi");
+    std::fs::copy(core, dir.path().join("core.sqi")).unwrap();
+    std::fs::write(
+        dir.path().join("main.sqi"),
+        r#"
+        module app.main;
+        import collections;
+
+        fn main() -> i32 {
+            let mut map = hash_map_i32_new();
+            let _ = map.insert(1, 10);
+            let _ = map.insert(2, 20);
+            let _ = map.insert(1, 11);
+            let a = match map.get(1) { Option::Some(value) => value, Option::None => 0 };
+            let b = match map.get(2) { Option::Some(value) => value, Option::None => 0 };
+            let replaced = a == 11 && b == 20;
+            let removed = match map.remove(2) {
+                Option::Some(value) => value,
+                Option::None => 0,
+            };
+            let missing = match map.get(2) { Option::Some(_) => false, Option::None => true };
+            let flags = replaced && removed == 20 && missing
+                && !map.contains_key(2)
+                && map.len() == 1;
+            map.clear();
+            let cleared = map.is_empty();
+            map.free();
+            if flags && cleared { 42 } else { 1 }
+        }
+        "#,
+    )
+    .unwrap();
+    let project = Project::load(dir.path()).unwrap();
+    let output = dir.path().join("app");
+    let checked = project.build(&output, &options()).unwrap();
+    assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+    let result = Command::new(&output).output().unwrap();
+    assert_eq!(
+        result.status.code(),
+        Some(42),
+        "stderr: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn builds_and_runs_a_user_defined_iterator() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../libs/saqima-std/src/collections.sqi");
+    std::fs::copy(library, dir.path().join("collections.sqi")).unwrap();
+    let core =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../libs/saqima-std/src/core.sqi");
+    std::fs::copy(core, dir.path().join("core.sqi")).unwrap();
+    std::fs::write(
+        dir.path().join("main.sqi"),
+        r#"
+        module app.main;
+        import collections;
+
+        struct Countdown { next_value: i32 }
+
+        impl Iterator for Countdown {
+            type Item = i32;
+            fn next(&mut self) -> Option<i32> {
+                if self.next_value <= 0 {
+                    return Option::None;
+                }
+                let value = self.next_value;
+                self.next_value = self.next_value - 1;
+                Option::Some(value)
+            }
+        }
+
+        fn main() -> i32 {
+            let countdown = Countdown { next_value: 3 };
+            var sum = 0;
+            for value in countdown {
+                sum = sum + value;
+            }
+            sum
+        }
+        "#,
+    )
+    .unwrap();
+    let project = Project::load(dir.path()).unwrap();
+    let output = dir.path().join("app");
+    let checked = project.build(&output, &options()).unwrap();
+    assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+    let result = Command::new(&output).output().unwrap();
+    assert_eq!(result.status.code(), Some(6));
+}
+
+#[test]
 fn builds_and_runs_std_generic_vec_module() {
     let dir = tempfile::tempdir().unwrap();
     let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -790,4 +957,135 @@ fn builds_and_runs_std_io_module() {
     assert!(checked.is_ok(), "{:?}", checked.diagnostics);
     let result = Command::new(&output).output().unwrap();
     assert_eq!(result.status.code(), Some(42));
+}
+
+#[test]
+fn compiled_file_line_owns_and_releases_its_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let library =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../libs/saqima-std/src/io.sqi");
+    std::fs::copy(library, dir.path().join("io.sqi")).unwrap();
+    std::fs::write(
+        dir.path().join("main.sqi"),
+        r#"
+        module app.main;
+        import io;
+
+        async fn main() -> i32 {
+            let writer = open("owned-lines.txt", "w");
+            let _ = writer.write_line("owned").await;
+            writer.close();
+
+            let reader = open("owned-lines.txt", "r");
+            let line = reader.read_line().await;
+            let content_ok = line.is_line() && str_eq_ref(&line.text, "owned");
+            let before = allocator_live_count();
+            line.free();
+            let after = allocator_live_count();
+            reader.close();
+            println_i64(before);
+            println_i64(after);
+            if content_ok && before == 1 && after == 0 { 42 } else { 2 }
+        }
+        "#,
+    )
+    .unwrap();
+    let project = Project::load(dir.path()).unwrap();
+    let mut options = options();
+    options.allocator.mode = AllocatorMode::Tracking;
+    let output = dir.path().join("owned-line");
+    let checked = project.build(&output, &options).unwrap();
+    assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+    let result = Command::new(&output)
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        result.status.code(),
+        Some(42),
+        "stderr: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "1\n0\n");
+}
+
+#[test]
+fn compiled_file_lines_survive_ring_reuse_and_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let library =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../libs/saqima-std/src/io.sqi");
+    std::fs::copy(library, dir.path().join("io.sqi")).unwrap();
+    std::fs::write(
+        dir.path().join("stable-lines.txt"),
+        "line-1\nline-2\nline-3\nline-4\nline-5\nline-6\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("main.sqi"),
+        r#"
+        module app.main;
+        import io;
+
+        async fn main() -> i32 {
+            let reader = open("stable-lines.txt", "r");
+            if !reader.is_valid() {
+                return 1;
+            }
+            // More reads than the runtime line-ring has slots.
+            let first = reader.read_line().await;
+            let first_ok = first.is_line();
+            let first_text = first.text;
+            let second = reader.read_line().await;
+            let second_ok = second.is_line();
+            let second_text = second.text;
+            let third = reader.read_line().await;
+            let third_text = third.text;
+            let fourth = reader.read_line().await;
+            let fourth_text = fourth.text;
+            let fifth = reader.read_line().await;
+            let fifth_text = fifth.text;
+            let sixth = reader.read_line().await;
+            let sixth_ok = sixth.is_line();
+            let sixth_text = sixth.text;
+            reader.close();
+
+            // Churn the allocator so a freed handle buffer is likely reused.
+            var i = 0;
+            while i < 8 {
+                let churn = open("stable-lines.txt", "r");
+                if churn.is_valid() {
+                    let _ = churn.read_line().await;
+                    churn.close();
+                }
+                i = i + 1;
+            }
+
+            let ok = first_ok
+                && second_ok
+                && sixth_ok
+                && str_eq(first_text, "line-1")
+                && str_eq(second_text, "line-2")
+                && str_eq(third_text, "line-3")
+                && str_eq(fourth_text, "line-4")
+                && str_eq(fifth_text, "line-5")
+                && str_eq(sixth_text, "line-6");
+            if ok { 42 } else { 2 }
+        }
+        "#,
+    )
+    .unwrap();
+    let project = Project::load(dir.path()).unwrap();
+    let output = dir.path().join("app");
+    let checked = project.build(&output, &options()).unwrap();
+    assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+    let result = Command::new(&output)
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        result.status.code(),
+        Some(42),
+        "stderr: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
 }

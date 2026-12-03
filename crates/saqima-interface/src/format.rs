@@ -249,6 +249,26 @@ pub fn format_expr_summary(expr: &Expr) -> String {
         Expr::Path(path) => format_path(path),
         Expr::Unary { op, expr, .. } => format!("{}{}", unop(op), format_expr_summary(expr)),
         Expr::Paren(expr, _) => format!("({})", format_expr_summary(expr)),
+        Expr::Binary { op, lhs, rhs, .. } => format!(
+            "({} {} {})",
+            format_expr_summary(lhs),
+            op.as_str(),
+            format_expr_summary(rhs)
+        ),
+        Expr::Cast { expr, ty, .. } => {
+            format!("({} as {})", format_expr_summary(expr), format_type(ty))
+        }
+        Expr::Call { callee, args, .. } => format!(
+            "{}({})",
+            format_expr_summary(callee),
+            args.iter()
+                .map(format_expr_summary)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Expr::Field { base, field, .. } => {
+            format!("{}.{}", format_expr_summary(base), field.name)
+        }
         _ => "_".to_string(),
     }
 }

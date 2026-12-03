@@ -103,7 +103,7 @@ Status values:
 | Part XVII | diagnostics/LSP/agent interface | docs/03, 11, crates/saqima-lsp | diagnostics, JSON-RPC, formatting, lint quick fixes, definition/completion/rename, hover/signature help, semantic tokens, workspace index/references and cooperative mid-request cancellation done; completion resolve pending |
 | Part XVIII | runtime/platform | docs/10, crates/saqima-runtime | block_on plus generated-runtime executor, poll reactor/timer, panic strategy and allocator interface (system/tracking, fail-after, arena, hooks) done |
 | Part XIX | versioning | docs/05, crates/saqima-common | constants done |
-| Part XX | testing/conformance | docs/13 | 986 workspace tests; conformance matrix and remaining gaps tracked in docs/13 and docs/20 |
+| Part XX | testing/conformance | docs/13 | 1055 workspace tests; conformance matrix and remaining gaps tracked in docs/13 and docs/20 |
 | Part XXI | example program | examples/hello.sqi | subset done |
 | Part XXII | roadmap | docs/14 | done |
 | Part XXIII | decisions/deferred | docs/16 | done |

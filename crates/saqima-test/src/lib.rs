@@ -369,7 +369,8 @@ fn run_one(
         .functions
         .get(&test.name)
         .expect("validated test function");
-    let hermetic = !function.is_async && function.effects.is_empty();
+    let hermetic =
+        !function.is_async && function.effects.is_empty() && function_is_hermetic(function);
     let cache_key = ContentHash::new(hash_str(&format!(
         "test-v1:{}:{}:{}:{}:{}",
         checked.source_hash,
@@ -457,6 +458,41 @@ fn run_one(
     outcome
 }
 
+/// Conservative hermeticity check.
+///
+/// Declared effects are not yet attached to builtins such as `file_open` or
+/// `fs_exists`.  Serializing the typed body and rejecting any known
+/// environment/IO/allocator builtin prevents a stale cached test result from
+/// being reused after the file system or allocator state changes.
+fn function_is_hermetic(function: &saqima_typeck::TypedFunction) -> bool {
+    const IMPURE_MARKERS: &[&str] = &[
+        "\"file_",
+        "\"fs_",
+        "\"process_",
+        "\"tcp_",
+        "\"udp_",
+        "\"unix_",
+        "\"wait_io\"",
+        "\"timer_",
+        "\"timer_sleep_ms\"",
+        "\"alloc\"",
+        "\"dealloc\"",
+        "\"realloc\"",
+        "\"ptr_load_",
+        "\"ptr_store_",
+        "\"arena_",
+        "\"executor_",
+        "\"blocking_pool_",
+        "\"waker_",
+        "\"task_park\"",
+        "\"yield_now\"",
+    ];
+    let Ok(json) = serde_json::to_string(function) else {
+        return false;
+    };
+    !IMPURE_MARKERS.iter().any(|marker| json.contains(marker))
+}
+
 fn render_diagnostics(diagnostics: &[Diagnostic]) -> String {
     diagnostics
         .iter()
@@ -525,6 +561,29 @@ mod tests {
         assert!(second.is_ok());
         assert_eq!(second.passed, 2);
         assert_eq!(second.cached, 2);
+    }
+
+    #[test]
+    fn tests_reading_the_filesystem_are_not_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let source = format!(
+            r#"
+            module demo.tests;
+            #[test]
+            fn marker_exists() {{ assert(fs_exists("{}")); }}
+            "#,
+            marker.display()
+        );
+        let options = options(Some(dir.path().join("cache")));
+        let first = run_source(&source, "tests.sqi", &options).unwrap();
+        assert!(!first.is_ok(), "missing marker should fail");
+        assert_eq!(first.cached, 0);
+
+        std::fs::write(&marker, b"present").unwrap();
+        let second = run_source(&source, "tests.sqi", &options).unwrap();
+        assert!(second.is_ok(), "{:?}", second.outcomes);
+        assert_eq!(second.cached, 0, "filesystem-dependent tests must re-run");
     }
 
     #[test]

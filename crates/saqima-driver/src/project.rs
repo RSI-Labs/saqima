@@ -375,6 +375,30 @@ impl ProjectCheck {
             .all(|diagnostic| !diagnostic.is_error())
     }
 
+    /// Lower every checked module to LLVM IR without linking. This keeps
+    /// `saq check <project>` aligned with what `saq build` can actually emit.
+    pub fn codegen_preflight(&self) -> Vec<Diagnostic> {
+        let mut diagnostics = Vec::new();
+        let options = CodegenOptions::default();
+        for module in &self.modules {
+            let Some(program) = &module.program else {
+                continue;
+            };
+            let canonical = CanonicalModule::from_typed(program);
+            if let Err(error) = emit_llvm_ir_from_canonical(&canonical, &options) {
+                diagnostics.push(Diagnostic::error(
+                    "SAQ3001",
+                    format!(
+                        "codegen preflight failed for module `{}`: {error}",
+                        module.name
+                    ),
+                    Span::empty(0),
+                ));
+            }
+        }
+        diagnostics
+    }
+
     pub fn module(&self, name: &str) -> Option<&ProjectModuleCheck> {
         self.modules.iter().find(|module| module.name == name)
     }
@@ -392,10 +416,21 @@ pub struct Project {
 
 impl Project {
     pub fn load(root: impl AsRef<Path>) -> Result<Self, ProjectError> {
+        Self::load_with_extra_roots(root, &[])
+    }
+
+    /// Load the root project plus source roots supplied by path dependencies.
+    pub fn load_with_extra_roots(
+        root: impl AsRef<Path>,
+        extra_roots: &[PathBuf],
+    ) -> Result<Self, ProjectError> {
         let root = root.as_ref().to_path_buf();
         let mut paths = Vec::new();
         let mut seen = BTreeSet::new();
         collect_sqi_files(&root, &mut paths, &mut seen)?;
+        for extra in extra_roots {
+            collect_sqi_files(extra, &mut paths, &mut seen)?;
+        }
         paths.sort();
 
         let mut modules = BTreeMap::new();
@@ -2876,9 +2911,9 @@ mod tests {
                 let listener = tcp_listen("127.0.0.1", 0);
                 let port = listener.port();
                 let client = tcp_connect("127.0.0.1", port).await;
-                let server = tcp_accept(listener).await;
-                let client_ok = tcp_write_line(client, "ping").await;
-                let line = tcp_read_line(server).await;
+                let server = tcp_accept(&listener).await;
+                let client_ok = tcp_write_line(&client, "ping").await;
+                let line = tcp_read_line(&server).await;
                 let line_ok = line.is_line();
                 let text_ok = string_eq(line.line, "ping");
                 let tcp_line_ok = line_ok && text_ok;
@@ -2920,7 +2955,7 @@ mod tests {
             import network;
 
             async fn tcp_reader(stream: TcpStream) -> i32 {
-                let line = tcp_read_line(stream).await;
+                let line = tcp_read_line(&stream).await;
                 let line_ok = line.is_line();
                 let text_ok = string_eq(line.line, "normal");
                 if line_ok && text_ok { 42 } else { 1 }
@@ -2935,11 +2970,11 @@ mod tests {
                 let listener = tcp_listen("127.0.0.1", 0);
                 let port = listener.port();
                 let client = tcp_connect("127.0.0.1", port).await;
-                let server = tcp_accept(listener).await;
+                let server = tcp_accept(&listener).await;
                 let reader = spawn(tcp_reader(server));
                 while io_park_count() <= parks_before {
                 }
-                let written = tcp_write_line(client, "normal").await;
+                let written = tcp_write_line(&client, "normal").await;
                 var read_value = -1;
                 while read_value < 0 {
                     read_value = task_try_result_i32(&reader) as i32;
@@ -2989,7 +3024,7 @@ mod tests {
             import network;
 
             async fn tcp_reader(stream: TcpStream) -> i32 {
-                let line = tcp_read_line_timeout(stream, 1000).await;
+                let line = tcp_read_line_timeout(&stream, 1000).await;
                 let line_ok = line.is_line();
                 let text_ok = string_eq(line.line, "reactor");
                 stream.free();
@@ -2997,7 +3032,7 @@ mod tests {
             }
 
             async fn tcp_writer(stream: TcpStream) -> i32 {
-                let ok = tcp_write_line(stream, "reactor").await;
+                let ok = tcp_write_line(&stream, "reactor").await;
                 stream.free();
                 if ok { 0 } else { 1 }
             }
@@ -3013,7 +3048,7 @@ mod tests {
                 let listener = tcp_listen("127.0.0.1", 0);
                 let port = listener.port();
                 let client = tcp_connect("127.0.0.1", port).await;
-                let server = tcp_accept(listener).await;
+                let server = tcp_accept(&listener).await;
                 let reader = spawn(tcp_reader(server));
                 while io_park_count() <= parks_before {
                 }
@@ -4386,7 +4421,7 @@ mod tests {
             module app.main;
             import network;
 
-            async fn read_line_retry(child: Child) -> ProcessLine !{Process} {
+            async fn read_line_retry(child: &Child) -> ProcessLine !{Process} {
                 var line = ProcessLine { status: 0, line: "" };
                 var attempts = 0;
                 while line.status == 0 && attempts < 1000 {
@@ -4402,10 +4437,10 @@ mod tests {
             async fn main() -> i32 !{Process} {
                 let child = spawn_process_pty_argv("/bin/sh", "-c
 sleep 0.1; stty size", "", "");
-                let set_ok = process_pty_resize(child, 30, 100);
-                let size = process_pty_size(child);
+                let set_ok = process_pty_resize(&child, 30, 100);
+                let size = process_pty_size(&child);
                 let size_ok = size.is_valid() && size.rows == 30 && size.cols == 100;
-                let line = read_line_retry(child).await;
+                let line = read_line_retry(&child).await;
                 let line_ok = line.is_line();
                 let text_ok = string_eq(line.line, "30 100");
                 let _ = child.wait_timeout(1000).await;
@@ -4414,11 +4449,11 @@ sleep 0.1; stty size", "", "");
                 let group = spawn_process_argv("/bin/sh", "-c
 trap 'echo shell-term' TERM; sleep 30; echo code=$?", "", "");
                 sleep_ms(100).await;
-                let sent = process_send_signal_group(group, 15);
-                let first = read_line_retry(group).await;
+                let sent = process_send_signal_group(&group, 15);
+                let first = read_line_retry(&group).await;
                 let first_line_ok = first.is_line();
                 let first_ok = first_line_ok && string_eq(first.line, "shell-term");
-                let second = read_line_retry(group).await;
+                let second = read_line_retry(&group).await;
                 let second_line_ok = second.is_line();
                 let second_ok = second_line_ok && string_eq(second.line, "code=143");
                 let status = group.wait_timeout(1000).await;
@@ -4460,17 +4495,17 @@ trap 'echo shell-term' TERM; sleep 30; echo code=$?", "", "");
             async fn main() -> i32 !{Process} {
                 let child = spawn_process_pty("/bin/cat", "");
                 let pty_ok = child.is_valid() && child.is_pty();
-                let sent = process_write_line(child, "driver-pty").await;
-                let line = process_read_line(child).await;
+                let sent = process_write_line(&child, "driver-pty").await;
+                let line = process_read_line(&child).await;
                 let line_ok = line.is_line();
                 let text_ok = string_eq(line.line, "driver-pty");
-                let pty_status = process_signal_and_wait(child, 15, 1000).await;
+                let pty_status = process_signal_and_wait(&child, 15, 1000).await;
                 let pty_signal_ok = pty_status.is_signaled() && pty_status.signal == 15;
                 child.free();
 
                 let sleeper = spawn_process("/bin/sleep", "30");
-                let send_ok = process_send_signal(sleeper, 15);
-                let sleep_status = process_wait_timeout(sleeper, 1000).await;
+                let send_ok = process_send_signal(&sleeper, 15);
+                let sleep_status = process_wait_timeout(&sleeper, 1000).await;
                 let wait_ok = sleep_status.is_signaled() && sleep_status.signal == 15;
                 sleeper.free();
 
@@ -4504,14 +4539,14 @@ trap 'echo shell-term' TERM; sleep 30; echo code=$?", "", "");
             import network;
 
             async fn stdout_reader(child: Child) -> i32 !{Process} {
-                let line = process_read_line(child).await;
+                let line = process_read_line(&child).await;
                 let line_ok = line.is_line();
                 let text_ok = string_eq(line.line, "process");
                 if line_ok && text_ok { 42 } else { 1 }
             }
 
             async fn stderr_reader(child: Child) -> i32 !{Process} {
-                let line = process_read_stderr_line(child).await;
+                let line = process_read_stderr_line(&child).await;
                 let line_ok = line.is_line();
                 let text_ok = string_eq(line.line, "process-error");
                 if line_ok && text_ok { 42 } else { 1 }
@@ -4569,29 +4604,29 @@ sleep 0.05; printf process-error >&2", "", "");
                 let writer = open_file("/tmp/saqima-network-driver-fs-bytes.bin", "w");
                 let payload = byte_buf(4);
                 let built = payload.push(0) && payload.push(1) && payload.push(254) && payload.push(255);
-                let file_written = write_file_bytes(writer, &payload);
+                let file_written = write_file_bytes(&writer, &payload);
                 writer.free();
                 let reader = open_file("/tmp/saqima-network-driver-fs-bytes.bin", "r");
                 let file_in = byte_buf(8);
-                let file_len = read_file_bytes(reader, &file_in);
+                let file_len = read_file_bytes(&reader, &file_in);
                 let file_bytes = file_in.get(0) == 0 && file_in.get(1) == 1 && file_in.get(2) == 254 && file_in.get(3) == 255;
-                let file_eof = read_file_bytes(reader, &file_in) == 0;
+                let file_eof = read_file_bytes(&reader, &file_in) == 0;
                 reader.free();
                 let _ = remove_file("/tmp/saqima-network-driver-fs-bytes.bin");
 
                 let child = spawn_process("/bin/cat", "");
-                let process_written = process_write_bytes(child, &payload);
+                let process_written = process_write_bytes(&child, &payload);
                 child.close_stdin();
                 let process_in = byte_buf(8);
-                let process_len = process_read_bytes(child, &process_in);
+                let process_len = process_read_bytes(&child, &process_in);
                 let process_bytes = process_in.get(0) == 0 && process_in.get(1) == 1 && process_in.get(2) == 254 && process_in.get(3) == 255;
-                let process_eof = process_read_bytes(child, &process_in) == 0;
-                let process_status = process_wait(child).await;
+                let process_eof = process_read_bytes(&child, &process_in) == 0;
+                let process_status = process_wait(&child).await;
                 child.free();
 
                 let err_child = spawn_process("/bin/cat", "/tmp/saqima-network-driver-missing-file");
                 let stderr_buf = byte_buf(256);
-                let stderr_len = process_read_stderr_bytes(err_child, &stderr_buf);
+                let stderr_len = process_read_stderr_bytes(&err_child, &stderr_buf);
                 let stderr_ok = stderr_len > 0 && stderr_buf.get(0) != -1;
                 stderr_buf.free();
                 err_child.free();
@@ -4630,19 +4665,19 @@ sleep 0.05; printf process-error >&2", "", "");
                 let listener = tcp_listen("127.0.0.1", 0);
                 let port = listener.port();
                 let client = tcp_connect("127.0.0.1", port).await;
-                let server = tcp_accept(listener).await;
+                let server = tcp_accept(&listener).await;
                 let outbound = byte_buf_from_string("hello");
-                let tcp_sent = tcp_write_bytes(client, &outbound);
-                let tcp_closed = tcp_shutdown_write(client);
+                let tcp_sent = tcp_write_bytes(&client, &outbound);
+                let tcp_closed = tcp_shutdown_write(&client);
                 let inbound = byte_buf(16);
-                let tcp_len = tcp_read_bytes(server, &inbound);
+                let tcp_len = tcp_read_bytes(&server, &inbound);
                 let tcp_text = inbound.get(0) == 104 && inbound.get(4) == 111;
-                let tcp_eof = tcp_read_bytes(server, &inbound) == 0;
+                let tcp_eof = tcp_read_bytes(&server, &inbound) == 0;
                 let reply = byte_buf(2);
                 let pushed = reply.push(7) && reply.push(255);
-                let reply_sent = tcp_write_bytes(server, &reply);
+                let reply_sent = tcp_write_bytes(&server, &reply);
                 let reply_in = byte_buf(2);
-                let reply_len = tcp_read_bytes(client, &reply_in);
+                let reply_len = tcp_read_bytes(&client, &reply_in);
                 let reply_ok = reply_in.get(0) == 7 && reply_in.get(1) == 255;
                 outbound.free();
                 inbound.free();
@@ -4656,9 +4691,9 @@ sleep 0.05; printf process-error >&2", "", "");
                 let b = udp_bind("127.0.0.1", 0);
                 let b_port = b.port();
                 let datagram = byte_buf_from_string("udp-bytes");
-                let udp_sent = udp_send_bytes(a, "127.0.0.1", b_port, &datagram);
+                let udp_sent = udp_send_bytes(&a, "127.0.0.1", b_port, &datagram);
                 let datagram_in = byte_buf(16);
-                let udp_len = udp_recv_bytes(b, &datagram_in);
+                let udp_len = udp_recv_bytes(&b, &datagram_in);
                 let udp_text = datagram_in.get(0) == 117 && datagram_in.get(8) == 115;
                 datagram.free();
                 datagram_in.free();
@@ -4668,14 +4703,14 @@ sleep 0.05; printf process-error >&2", "", "");
                 let _ = remove_file("/tmp/saqima-network-driver-bytes.sock");
                 let unix_listener = unix_listen("/tmp/saqima-network-driver-bytes.sock");
                 let unix_client = unix_connect("/tmp/saqima-network-driver-bytes.sock").await;
-                let unix_server = unix_accept(unix_listener).await;
+                let unix_server = unix_accept(&unix_listener).await;
                 let unix_out = byte_buf_from_string("unix");
-                let unix_sent = unix_write_bytes(unix_client, &unix_out);
-                let unix_closed = unix_shutdown_write(unix_client);
+                let unix_sent = unix_write_bytes(&unix_client, &unix_out);
+                let unix_closed = unix_shutdown_write(&unix_client);
                 let unix_in = byte_buf(8);
-                let unix_len = unix_read_bytes(unix_server, &unix_in);
+                let unix_len = unix_read_bytes(&unix_server, &unix_in);
                 let unix_text = unix_in.get(0) == 117 && unix_in.get(3) == 120;
-                let unix_eof = unix_read_bytes(unix_server, &unix_in) == 0;
+                let unix_eof = unix_read_bytes(&unix_server, &unix_in) == 0;
                 unix_out.free();
                 unix_in.free();
                 unix_client.free();
@@ -4716,10 +4751,10 @@ sleep 0.05; printf process-error >&2", "", "");
                 let a = udp_bind("127.0.0.1", 0);
                 let b = udp_bind("127.0.0.1", 0);
                 let b_port = b.port();
-                let empty = udp_recv_from_timeout(b, 5).await;
+                let empty = udp_recv_from_timeout(&b, 5).await;
                 let udp_timed = empty.is_timeout();
-                let udp_sent = udp_send_to_timeout(a, "127.0.0.1", b_port, "ping", 1000).await == 1;
-                let request = udp_recv_from_timeout(b, 1000).await;
+                let udp_sent = udp_send_to_timeout(&a, "127.0.0.1", b_port, "ping", 1000).await == 1;
+                let request = udp_recv_from_timeout(&b, 1000).await;
                 let request_ok = request.is_packet();
                 let request_text = string_eq(request.line, "ping");
                 a.free();
@@ -4728,12 +4763,12 @@ sleep 0.05; printf process-error >&2", "", "");
                 let _ = remove_file("/tmp/saqima-network-driver-unix-timeout.sock");
                 let listener = unix_listen("/tmp/saqima-network-driver-unix-timeout.sock");
                 let client = unix_connect_timeout("/tmp/saqima-network-driver-unix-timeout.sock", 1000).await;
-                let server = unix_accept(listener).await;
+                let server = unix_accept(&listener).await;
                 let unix_connected = client.is_valid() && server.is_valid();
-                let unix_timed = unix_read_line_timeout(server, 5).await;
+                let unix_timed = unix_read_line_timeout(&server, 5).await;
                 let read_timed = unix_timed.is_timeout();
-                let sent = unix_write_line(client, "hello").await;
-                let line = unix_read_line_timeout(server, 1000).await;
+                let sent = unix_write_line(&client, "hello").await;
+                let line = unix_read_line_timeout(&server, 1000).await;
                 let line_kind_ok = line.is_line();
                 let line_text_ok = string_eq(line.line, "hello");
                 let line_ok = line_kind_ok && line_text_ok;
@@ -4745,11 +4780,11 @@ sleep 0.05; printf process-error >&2", "", "");
                 let _ = remove_file("/tmp/saqima-network-driver-unix-sink.sock");
                 let sink_listener = unix_listen("/tmp/saqima-network-driver-unix-sink.sock");
                 let sink_client = unix_connect_timeout("/tmp/saqima-network-driver-unix-sink.sock", 1000).await;
-                let sink_server = unix_accept(sink_listener).await;
+                let sink_server = unix_accept(&sink_listener).await;
                 var write_timed_out = false;
                 var i = 0;
                 while !write_timed_out && i < 16384 {
-                    let status = unix_write_line_timeout(sink_client, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 1);
+                    let status = unix_write_line_timeout(&sink_client, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 1);
                     if status == 0 {
                         write_timed_out = true;
                     }
@@ -4795,12 +4830,12 @@ sleep 0.05; printf process-error >&2", "", "");
                 let listener = tcp_listen("127.0.0.1", 0);
                 let port = listener.port();
                 let client = tcp_connect_timeout("127.0.0.1", port, 1000).await;
-                let server = tcp_accept(listener).await;
+                let server = tcp_accept(&listener).await;
                 let connected = client.is_valid() && server.is_valid();
-                let timed = tcp_read_line_timeout(server, 5).await;
+                let timed = tcp_read_line_timeout(&server, 5).await;
                 let timed_ok = timed.is_timeout();
-                let sent = tcp_write_line(client, "hello").await;
-                let line = tcp_read_line_timeout(server, 1000).await;
+                let sent = tcp_write_line(&client, "hello").await;
+                let line = tcp_read_line_timeout(&server, 1000).await;
                 let line_kind_ok = line.is_line();
                 let line_text_ok = string_eq(line.line, "hello");
                 let line_ok = line_kind_ok && line_text_ok;
@@ -4811,11 +4846,11 @@ sleep 0.05; printf process-error >&2", "", "");
                 let sink_listener = tcp_listen("127.0.0.1", 0);
                 let sink_port = sink_listener.port();
                 let sink_client = tcp_connect_timeout("127.0.0.1", sink_port, 1000).await;
-                let sink_server = tcp_accept(sink_listener).await;
+                let sink_server = tcp_accept(&sink_listener).await;
                 var write_timed_out = false;
                 var i = 0;
                 while !write_timed_out && i < 4096 {
-                    let status = tcp_write_line_timeout(sink_client, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 1);
+                    let status = tcp_write_line_timeout(&sink_client, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 1);
                     if status == 0 {
                         write_timed_out = true;
                     }
@@ -5626,11 +5661,11 @@ sleep 0.05; printf process-error >&2", "", "");
 
             async fn main() -> i32 !{Process} {
                 let printf = spawn_process_argv("/usr/bin/printf", "[%s]\na b", "", "");
-                let printf_line = process_read_line(printf).await;
+                let printf_line = process_read_line(&printf).await;
                 let printf_has_line = printf_line.is_line();
                 let printf_text = printf_line.line;
                 let printf_ok = printf_has_line && string_eq(printf_text, "[a b]");
-                let printf_status = process_wait(printf).await;
+                let printf_status = process_wait(&printf).await;
                 printf.free();
 
                 let stderr_child = spawn_process_argv(
@@ -5639,19 +5674,19 @@ sleep 0.05; printf process-error >&2", "", "");
                     "",
                     ""
                 );
-                let error_line = process_read_stderr_line(stderr_child).await;
+                let error_line = process_read_stderr_line(&stderr_child).await;
                 let error_has_line = error_line.is_line();
                 let error_text = error_line.line;
                 let stderr_ok = error_has_line && string_eq(error_text, "boom");
-                let stderr_status = process_wait(stderr_child).await;
+                let stderr_status = process_wait(&stderr_child).await;
                 stderr_child.free();
 
                 let pwd = spawn_process_argv("/bin/pwd", "", "/", "");
-                let pwd_line = process_read_line(pwd).await;
+                let pwd_line = process_read_line(&pwd).await;
                 let pwd_has_line = pwd_line.is_line();
                 let pwd_text = pwd_line.line;
                 let cwd_ok = pwd_has_line && string_eq(pwd_text, "/");
-                let pwd_status = process_wait(pwd).await;
+                let pwd_status = process_wait(&pwd).await;
                 pwd.free();
 
                 let env = spawn_process_argv(
@@ -5660,15 +5695,15 @@ sleep 0.05; printf process-error >&2", "", "");
                     "",
                     "SAQ_PROCESS_TEST=works"
                 );
-                let env_line = process_read_line(env).await;
+                let env_line = process_read_line(&env).await;
                 let env_has_line = env_line.is_line();
                 let env_text = env_line.line;
                 let env_ok = env_has_line && string_eq(env_text, "SAQ_PROCESS_TEST=works");
-                let env_status = process_wait(env).await;
+                let env_status = process_wait(&env).await;
                 env.free();
 
                 let missing = spawn_process_argv("/no/such/saqima-program", "", "", "");
-                let missing_status = process_wait(missing).await;
+                let missing_status = process_wait(&missing).await;
                 missing.free();
 
                 if printf_ok
@@ -5713,12 +5748,12 @@ sleep 0.05; printf process-error >&2", "", "");
                 let listener = tcp_listen("127.0.0.1", 0);
                 let port = listener.port();
                 let client = tcp_connect_timeout("127.0.0.1", port, 1000).await;
-                let server = tcp_accept(listener).await;
+                let server = tcp_accept(&listener).await;
                 let no_data = !server.wait_readable(5);
                 let writable = client.wait_writable(1000);
-                let sent = tcp_write_line(client, "reactor").await;
+                let sent = tcp_write_line(&client, "reactor").await;
                 let readable = server.wait_readable(1000);
-                let line = tcp_read_line(server).await;
+                let line = tcp_read_line(&server).await;
                 let line_has = line.is_line();
                 let line_text = line.line;
                 let line_ok = line_has && string_eq(line_text, "reactor");
@@ -5786,9 +5821,9 @@ sleep 0.05; printf process-error >&2", "", "");
                 let _ = argv.push("line1\nline2");
                 let empty_env = new_process_vector();
                 let printf = spawn_process_vectors("/usr/bin/printf", argv, "", empty_env);
-                let first = process_read_line(printf).await;
-                let second = process_read_line(printf).await;
-                let printf_status = process_wait(printf).await;
+                let first = process_read_line(&printf).await;
+                let second = process_read_line(&printf).await;
+                let printf_status = process_wait(&printf).await;
                 printf.free();
                 let first_has_line = first.is_line();
                 let first_text = first.line;
@@ -5803,9 +5838,9 @@ sleep 0.05; printf process-error >&2", "", "");
                 let env = new_process_vector();
                 let _ = env.push("SAQ_VECTOR_ENV=works");
                 let env_child = spawn_process_vectors("/usr/bin/env", new_process_vector(), "", env);
-                let env_line = process_read_line(env_child).await;
-                let path_line = process_read_line(env_child).await;
-                let env_status = process_wait(env_child).await;
+                let env_line = process_read_line(&env_child).await;
+                let path_line = process_read_line(&env_child).await;
+                let env_status = process_wait(&env_child).await;
                 env_child.free();
                 let env_has_line = env_line.is_line();
                 let env_text = env_line.line;
@@ -5844,7 +5879,7 @@ sleep 0.05; printf process-error >&2", "", "");
 
             async fn main() -> i32 !{Process} {
                 let failed = spawn_process("/usr/bin/false", "");
-                let status = process_wait(failed).await;
+                let status = process_wait(&failed).await;
                 let code = failed.exit_code();
                 let normal_signal = failed.termination_signal();
                 failed.free();
@@ -5899,19 +5934,19 @@ sleep 0.05; printf process-error >&2", "", "");
 
             async fn main() -> i32 !{Process} {
                 let echo = spawn_process("/bin/echo", "hello");
-                let line = process_read_line(echo).await;
+                let line = process_read_line(&echo).await;
                 let echo_line_ok = line.is_line();
                 let echo_text_ok = string_eq(line.line, "hello");
-                let echo_status = process_wait(echo).await;
+                let echo_status = process_wait(&echo).await;
                 echo.free();
 
                 let cat = spawn_process("/bin/cat", "");
-                let wrote = process_write_line(cat, "world").await;
+                let wrote = process_write_line(&cat, "world").await;
                 cat.close_stdin();
-                let cat_line = process_read_line(cat).await;
+                let cat_line = process_read_line(&cat).await;
                 let cat_line_ok = cat_line.is_line();
                 let cat_text_ok = string_eq(cat_line.line, "world");
-                let cat_status = process_wait(cat).await;
+                let cat_status = process_wait(&cat).await;
                 cat.free();
 
                 var ok = 1;
@@ -5951,9 +5986,9 @@ sleep 0.05; printf process-error >&2", "", "");
                 let _ = remove_file("/tmp/saqima-network-unix-driver.sock");
                 let listener = unix_listen("/tmp/saqima-network-unix-driver.sock");
                 let client = unix_connect("/tmp/saqima-network-unix-driver.sock").await;
-                let server = unix_accept(listener).await;
-                let sent = unix_write_line(client, "hello").await;
-                let line = unix_read_line(server).await;
+                let server = unix_accept(&listener).await;
+                let sent = unix_write_line(&client, "hello").await;
+                let line = unix_read_line(&server).await;
                 let line_ok = line.is_line();
                 let text_ok = string_eq(line.line, "hello");
                 client.free();
@@ -6169,10 +6204,10 @@ sleep 0.05; printf process-error >&2", "", "");
             async fn main() -> i32 {
                 let _ = remove_file("/tmp/saqima-network-fs-driver.txt");
                 let writer = open_file("/tmp/saqima-network-fs-driver.txt", "w");
-                let wrote = write_file_line(writer, "hello").await;
+                let wrote = write_file_line(&writer, "hello").await;
                 writer.free();
                 let reader = open_file("/tmp/saqima-network-fs-driver.txt", "r");
-                let line = read_file_line(reader).await;
+                let line = read_file_line(&reader).await;
                 let line_ok = line.is_line();
                 let text_ok = string_eq(line.line, "hello");
                 reader.free();
@@ -6207,14 +6242,14 @@ sleep 0.05; printf process-error >&2", "", "");
                 let b = udp_bind("127.0.0.1", 0);
                 let a_port = a.port();
                 let b_port = b.port();
-                let sent = udp_send_to(a, "127.0.0.1", b_port, "ping").await;
-                let packet = udp_recv_from(b).await;
+                let sent = udp_send_to(&a, "127.0.0.1", b_port, "ping").await;
+                let packet = udp_recv_from(&b).await;
                 let packet_ok = packet.is_packet();
                 let peer_port = packet.port;
                 let text_ok = string_eq(packet.line, "ping");
                 let port_ok = peer_port == a_port;
-                let reply = udp_send_to(b, "127.0.0.1", a_port, "pong").await;
-                let back = udp_recv_from(a).await;
+                let reply = udp_send_to(&b, "127.0.0.1", a_port, "pong").await;
+                let back = udp_recv_from(&a).await;
                 let back_ok = back.is_packet();
                 let back_text = string_eq(back.line, "pong");
                 a.free();

@@ -1342,7 +1342,7 @@ async fn dashboard(State(state): State<AppState>) -> Result<Html<String>, ApiErr
         .map(|action| {
             format!(
                 "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                html_escape(&action.action_key[..action.action_key.len().min(16)]),
+                html_escape(&action.action_key.chars().take(16).collect::<String>(),),
                 html_escape(&action.state),
                 html_escape(action.worker_id.as_deref().unwrap_or("-")),
                 action.waiters
@@ -1663,6 +1663,7 @@ async fn metrics(State(state): State<AppState>) -> Result<Response, ApiError> {
 
 async fn register_client(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(request): Json<RegisterClientRequest>,
 ) -> Result<(StatusCode, Json<RegisterClientResponse>), ApiError> {
     let root_path = request.root_path.trim();
@@ -1696,6 +1697,15 @@ async fn register_client(
             "invalid_capability",
             "outbound_only clients must not advertise an inbound endpoint",
         ));
+    }
+    if let Some(endpoint) = endpoint {
+        // A remote endpoint makes the manager perform a server-side request,
+        // so a non-loopback endpoint must prove it holds the inventory token.
+        // Loopback inventory is the supported local-client path and still gets
+        // the bearer token during reconcile.
+        if !endpoint_is_loopback(endpoint) {
+            authorize_client_inventory(&state, &headers)?;
+        }
     }
     if request.mounted_paths.len() > 64 {
         return Err(ApiError::bad_request(
@@ -1847,12 +1857,6 @@ async fn put_artifact(
             ));
         }
     }
-    let cas = state.cas.clone();
-    let bytes = body.clone();
-    tokio::task::spawn_blocking(move || cas.put_verified(expected, &bytes))
-        .await
-        .map_err(|error| ApiError::internal(format!("artifact write failed: {error}")))??;
-
     let now = now_unix();
     let kind = query
         .kind
@@ -1871,15 +1875,18 @@ async fn put_artifact(
     if let Some(cost) = query.recompute_cost_ms {
         artifact = artifact.with_recompute_cost(cost);
     }
-    if let Some(action_key) = query.action_key.as_deref().map(str::trim) {
-        if !action_key.is_empty() {
-            if action_key.len() > 1024 {
+    let mut action_key = query.action_key.as_deref().map(str::trim);
+    if let Some(key) = action_key {
+        if key.is_empty() {
+            action_key = None;
+        } else {
+            if key.len() > 1024 {
                 return Err(ApiError::bad_request(
                     "invalid_action_key",
                     "action_key must be at most 1024 characters",
                 ));
             }
-            artifact = artifact.with_action_key(action_key.to_string());
+            artifact = artifact.with_action_key(key.to_string());
         }
     }
     for hash in [&query.interface_hash, &query.source_hash]
@@ -1913,6 +1920,55 @@ async fn put_artifact(
             ));
         }
     }
+    // An artifact carrying an action key is a worker-published build result.
+    // Validate it before touching the CAS so a malformed request cannot leave
+    // an orphan object that GC can never discover.  Keep the database guard in
+    // its own block: it is not Send and must not be alive across an await.
+    {
+        let db = lock_db(&state)?;
+        if let Some(key) = action_key {
+            // Local clients may publish a binary named by a project action key
+            // without a queued remote action.  There is no waiter to poison in
+            // that case.
+            if let Some(action) = db.action(key)? {
+                if action.state == "done" {
+                    let already = db
+                        .find_artifact_by_action_key(key, Some(&artifact.kind))?
+                        .is_some_and(|existing| existing.content_hash == expected.to_hex());
+                    if !already {
+                        return Err(ApiError::conflict(
+                            "action_already_completed",
+                            format!(
+                                "action `{key}` is already complete; its artifact is immutable"
+                            ),
+                        ));
+                    }
+                }
+                if let Some(payload) = action.payload.as_deref() {
+                    if let Ok(spec) = serde_json::from_str::<serde_json::Value>(payload) {
+                        if let Some(source) = spec.get("source").and_then(|value| value.as_str()) {
+                            let expected_source = ContentHash::new(hash_bytes(source.as_bytes()));
+                            if query.source_hash.as_deref()
+                                != Some(expected_source.to_hex().as_str())
+                            {
+                                return Err(ApiError::conflict(
+                                    "artifact_source_mismatch",
+                                    format!(
+                                        "artifact source_hash does not match the queued action source ({expected_source})"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let cas = state.cas.clone();
+    let bytes = body.clone();
+    tokio::task::spawn_blocking(move || cas.put_verified(expected, &bytes))
+        .await
+        .map_err(|error| ApiError::internal(format!("artifact write failed: {error}")))??;
     let mut db = lock_db(&state)?;
     db.upsert_artifact(&artifact)?;
     let qualified = query.target.is_some()
@@ -2113,6 +2169,12 @@ async fn add_root(
         ));
     }
     let mut db = lock_db(&state)?;
+    if request.kind == RootKind::Repo && db.client(&request.owner_id)?.is_none() {
+        return Err(ApiError::bad_request(
+            "invalid_root_owner",
+            "repository roots require a registered client owner",
+        ));
+    }
     if db.artifact(&request.artifact_id)?.is_none() {
         return Err(ApiError::not_found(
             "artifact_not_found",
@@ -2326,14 +2388,13 @@ async fn complete_action(
     let now = now_unix();
     let mut db = lock_db(&state)?;
     let Some(Json(request)) = request else {
-        // Legacy completion path without a worker lease or artifact proof.
-        db.complete_action(&key, now)?;
-        let action = db
-            .action(&key)?
-            .ok_or_else(|| ApiError::not_found("action_not_found", format!("action `{key}`")))?;
-        drop(db);
-        schedule_callback(&state, &action);
-        return Ok(Json(action));
+        // Completion used to have an unauthenticated body-less legacy path
+        // that could mark any queued/running action done.  Require the leased
+        // worker protocol and an artifact proof instead.
+        return Err(ApiError::bad_request(
+            "worker_id_required",
+            "completion requires the worker completion body",
+        ));
     };
     let Some(worker_id) = request.worker_id else {
         return Err(ApiError::bad_request(
@@ -3274,6 +3335,42 @@ fn deliver_callback_once(url: &str, token: Option<&str>, payload: &str) -> Resul
         .map_err(|error| error.to_string())
 }
 
+fn endpoint_is_loopback(url: &str) -> bool {
+    let host = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .unwrap_or(url)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let host = host.rsplit_once(':').map(|(host, _)| host).unwrap_or(host);
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1")
+}
+
+fn authorize_client_inventory(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    let Some(expected) = state
+        .config
+        .client_inventory_token
+        .as_deref()
+        .filter(|token| !token.is_empty())
+    else {
+        return Ok(());
+    };
+    let provided = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::trim)
+        .unwrap_or_default();
+    if constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+        Ok(())
+    } else {
+        Err(ApiError::unauthorized(
+            "client inventory token is missing or invalid",
+        ))
+    }
+}
+
 fn authorize_worker(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
     let Some(expected) = state
         .config
@@ -3490,7 +3587,11 @@ fn run_gc_once(
 ) -> Result<GcResponse, ApiError> {
     let (report, purged_objects) = {
         let mut db = lock_db(state)?;
-        db.expire_leases(now)?;
+        // `apply: false` is a preview.  It must not expire leases, trash
+        // artifacts or purge CAS objects.
+        if apply {
+            db.expire_leases(now)?;
+        }
         let max_cache_bytes = target_bytes.or(runtime_limits(state)?.max_cache_bytes);
         let cache_bytes = if max_cache_bytes.is_some() {
             state.cas.total_size().unwrap_or(0)
@@ -3508,7 +3609,7 @@ fn run_gc_once(
         };
         let mut purged_objects = 0;
         let immediate = quota_pressure || !state.config.trash_enabled;
-        if purge_trash || immediate || max_cache_bytes.is_some() {
+        if apply && (purge_trash || immediate || max_cache_bytes.is_some()) {
             let grace = if immediate {
                 0
             } else {
@@ -3764,8 +3865,14 @@ fn refresh_client_reports(
                     .timeout(std::time::Duration::from_secs(2))
                     .build();
                 let mut request = agent.get(&inventory_url);
+                // Never send the manager's inventory bearer token to an
+                // arbitrary remote endpoint: client registration is currently
+                // unauthenticated, so a malicious client could exfiltrate it.
+                // Local inventory endpoints can still authenticate.
                 if let Some(token) = config.client_inventory_token.as_deref() {
-                    request = request.set("authorization", &format!("Bearer {token}"));
+                    if endpoint_is_loopback(base) {
+                        request = request.set("authorization", &format!("Bearer {token}"));
+                    }
                 }
                 match request.call() {
                     Ok(response) => match response.into_string() {
@@ -4045,6 +4152,75 @@ mod tests {
         };
         let state = AppState::new(config).unwrap();
         (dir, state)
+    }
+
+    async fn complete_test_action(app: &Router, action_key: &str) -> Response {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/workers")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"kind":"remote","endpoint":"http://worker"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let worker_record: RegisterWorkerResponse = body_json(response).await;
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/workers/{}/claim", worker_record.worker_id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let bytes = b"callback-test-artifact";
+        let hash = ContentHash::new(hash_bytes(bytes)).to_hex();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!(
+                        "/v1/artifacts/{hash}?kind=binary&action_key={action_key}"
+                    ))
+                    .body(Body::from(bytes.as_slice()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/actions/{action_key}/complete"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "worker_id": worker_record.worker_id,
+                            "success": true,
+                            "content_hash": hash,
+                            "kind": "binary",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
     }
 
     fn test_state_with_limits(max_actions_per_host: Option<u32>) -> (tempfile::TempDir, AppState) {
@@ -4501,6 +4677,33 @@ mod tests {
         assert!(body.contains("Fetch artifact"));
         assert!(body.contains("Recent runtime logs"));
 
+        // Dashboard truncation must count characters rather than bytes; a
+        // multi-byte action key used to panic while slicing the string.
+        let long_key = "构建缓存".repeat(8);
+        let queue_body = serde_json::json!({ "action_key": long_key });
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/actions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&queue_body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains("构建缓存构建缓存构建缓存构建"));
+
         let response = app
             .clone()
             .oneshot(
@@ -4547,6 +4750,40 @@ mod tests {
         let monitor: serde_json::Value = body_json(response).await;
         assert_eq!(monitor["status"], "ok");
         assert!(monitor["cas_bytes"].is_number());
+    }
+
+    #[tokio::test]
+    async fn deduplicated_action_payload_cannot_be_replaced() {
+        let (_dir, state) = test_state();
+        let app = router(state);
+        let original = r#"{"action_key":"payload-lock","payload":"ORIGINAL"}"#;
+        let attacker = r#"{"action_key":"payload-lock","payload":"ATTACKER"}"#;
+        for body in [original, attacker] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/actions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED);
+        }
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/actions/payload-lock")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let action: ActionRecord = body_json(response).await;
+        assert_eq!(action.payload.as_deref(), Some("ORIGINAL"));
     }
 
     #[tokio::test]
@@ -4623,8 +4860,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let action: ActionRecord = body_json(response).await;
-        assert_eq!(action.state, "done");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -5567,16 +5803,7 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::CREATED);
 
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/actions/callback-action/complete")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response = complete_test_action(&app, "callback-action").await;
         assert_eq!(response.status(), StatusCode::OK);
 
         let mut delivered = false;
@@ -5640,16 +5867,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::CREATED);
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/actions/authenticated-callback/complete")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response = complete_test_action(&app, "authenticated-callback").await;
         assert_eq!(response.status(), StatusCode::OK);
         for _ in 0..100 {
             if captured.lock().unwrap().is_some() {
@@ -5681,16 +5899,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::CREATED);
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/actions/durable-callback/complete")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response = complete_test_action(&app, "durable-callback").await;
         assert_eq!(response.status(), StatusCode::OK);
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let reopened = AppState::new(config).unwrap();
@@ -5741,16 +5950,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::CREATED);
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/actions/unreachable/complete")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response = complete_test_action(&app, "unreachable").await;
         assert_eq!(response.status(), StatusCode::OK);
     }
 
@@ -6826,9 +7026,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn non_loopback_client_endpoints_require_the_inventory_token() {
+        let (_dir, mut state) = test_state();
+        let mut config = (*state.config).clone();
+        config.client_inventory_token = Some("secret".to_string());
+        state.config = Arc::new(config);
+        let app = router(state.clone());
+        let register = |authorization: Option<&'static str>| {
+            let app = app.clone();
+            async move {
+                let mut request = Request::builder()
+                    .method("POST")
+                    .uri("/v1/clients")
+                    .header("content-type", "application/json");
+                if let Some(value) = authorization {
+                    request = request.header("authorization", value);
+                }
+                app.oneshot(
+                    request
+                        .body(Body::from(
+                            r#"{"kind":"remote","root_path":"/repo","endpoint":"http://192.0.2.10:9"}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+            }
+        };
+        assert_eq!(register(None).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            register(Some("Bearer wrong")).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(register(Some("Bearer secret")).await, StatusCode::CREATED);
+
+        // Loopback inventory endpoints are the supported local path and do
+        // not require the outbound bearer token to be presented on register.
+        let app = router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/clients")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"kind":"remote","root_path":"/repo","endpoint":"http://127.0.0.1:9"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+
+    #[tokio::test]
     async fn repo_roots_never_expire() {
         let (_dir, state) = test_state();
         let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/clients")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"kind":"native","root_path":"/tmp/saqima-repo-root"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let client: RegisterClientResponse = body_json(response).await;
         let artifact = put_test_artifact(&app, b"repo-root", "object", "").await;
         let response = app
             .oneshot(
@@ -6837,8 +7107,8 @@ mod tests {
                     .uri("/v1/roots")
                     .header("content-type", "application/json")
                     .body(Body::from(format!(
-                        r#"{{"kind":"repo","owner_id":"client-1","artifact_id":"{}","ttl_secs":1}}"#,
-                        artifact.id
+                        r#"{{"kind":"repo","owner_id":"{}","artifact_id":"{}","ttl_secs":1}}"#,
+                        client.client_id, artifact.id
                     )))
                     .unwrap(),
             )

@@ -1,0 +1,636 @@
+module example.lisp_parser;
+
+// Input is read whole with open/lseek/read, and the rendered s-expressions are
+// built in one packed byte buffer and written with a single write(2). This is
+// the same I/O shape as the Rust port: size the file, read it once, parse,
+// build the output in memory, write it once.
+//
+// Saqima 0.1 has no u8 pointer load/store builtin, so Bytes packs four source
+// bytes into one i32 word and extracts them with shifts. The target is
+// little-endian (macOS/aarch64 here).
+#[ffi(C)]
+unsafe extern "C" fn open(path: String, flags: i32, mode: i32) -> i32;
+
+#[ffi(C)]
+unsafe extern "C" fn close(fd: i32) -> i32;
+
+#[ffi(C)]
+unsafe extern "C" fn read(fd: i32, buffer: u64, count: i64) -> i64;
+
+#[ffi(C)]
+unsafe extern "C" fn write(fd: i32, buffer: u64, count: i64) -> i64;
+
+#[ffi(C)]
+unsafe extern "C" fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+
+#[ffi(C)]
+unsafe extern "C" fn fflush(stream: u64) -> i32;
+
+#[ffi(C)]
+unsafe extern "C" fn getenv(name: String) -> u64;
+
+struct Bytes {
+ ptr: u64,
+ len: i32,
+ cap: i32,
+}
+
+fn bytes_new() -> Bytes {
+ Bytes { ptr: 0, len: 0, cap: 0 }
+}
+
+impl Bytes {
+ fn reserve(&mut self, bytes: i32) -> bool {
+  var want = bytes;
+  if want % 4 != 0 {
+   want = want + (4 - want % 4);
+  }
+  if want <= self.cap {
+   return true;
+  }
+  let fresh = if self.ptr == (0 as u64) {
+   unsafe {
+    alloc(want as i64)
+   }
+  } else {
+   unsafe {
+    realloc(self.ptr, want as i64)
+   }
+  };
+  if fresh == (0 as u64) {
+   return false;
+  }
+  self.ptr = fresh;
+  self.cap = want;
+  true
+ }
+
+ fn push(&mut self, value: i32) -> bool {
+  if self.len == self.cap {
+   let next = if self.cap == 0 {
+    64
+   } else {
+    self.cap * 2
+   };
+   if !self.reserve(next) {
+    return false;
+   }
+  }
+  let word_index = self.len / 4;
+  let shift = (self.len % 4) * 8;
+  var word = 0;
+  if shift != 0 {
+   word = unsafe {
+    ptr_load_i32(self.ptr + (word_index as u64) * 4)
+   };
+  }
+  word = word | ((value & 255) << shift);
+  unsafe {
+   ptr_store_i32(self.ptr + (word_index as u64) * 4, word);
+  };
+  self.len = self.len + 1;
+  true
+ }
+
+ fn get(&self, index: i32) -> i32 {
+  let word = unsafe {
+   ptr_load_i32(self.ptr + ((index / 4) as u64) * 4)
+  };
+  (word >> ((index % 4) * 8)) & 255
+ }
+
+ fn free(self) {
+  if self.ptr != (0 as u64) {
+   unsafe {
+    dealloc(self.ptr);
+   }
+  }
+ }
+}
+
+struct Stats {
+ atoms: i32,
+ lists: i32,
+ quotes: i32,
+ depth: i32,
+ max_depth: i32,
+}
+
+fn stats_new() -> Stats {
+ Stats { atoms: 0, lists: 0, quotes: 0, depth: 0, max_depth: 0 }
+}
+
+impl Stats {
+ fn atom(&mut self) {
+  self.atoms = self.atoms + 1;
+ }
+
+ fn enter_list(&mut self) {
+  self.lists = self.lists + 1;
+  self.depth = self.depth + 1;
+  if self.depth > self.max_depth {
+   self.max_depth = self.depth;
+  }
+ }
+
+ fn leave_list(&mut self) {
+  self.depth = self.depth - 1;
+ }
+
+ fn quote(&mut self) {
+  self.quotes = self.quotes + 1;
+ }
+}
+
+enum Token {
+ LParen,
+ RParen,
+ Quote,
+ Number(i32),
+ Symbol(i32, i32),
+ Text(i32, i32),
+ Eof,
+ Error(i32),
+}
+
+enum SExpr {
+ Nil,
+ Number(i32),
+ Symbol(i32, i32),
+ Text(i32, i32),
+ Quote(Box<SExpr>),
+ Cons(Box<SExpr>, Box<SExpr>),
+ Error(i32),
+}
+
+fn expr_is_error(expr: &SExpr) -> bool {
+ match expr {
+  SExpr::Error(_) => true,
+  _ => false,
+ }
+}
+
+fn expr_error_code(expr: &SExpr) -> i32 {
+ match expr {
+  SExpr::Error(code) => code,
+  _ => 0,
+ }
+}
+
+struct Lexer {
+ data: u64,
+ len: i32,
+ pos: i32,
+ tokens: i32,
+}
+
+fn lexer_new(source: &Bytes) -> Lexer {
+ Lexer { data: source.ptr, len: source.len, pos: 0, tokens: 0 }
+}
+
+impl Lexer {
+ fn char_at(&mut self, index: i32) -> i32 {
+  let word = unsafe {
+   ptr_load_i32(self.data + ((index / 4) as u64) * 4)
+  };
+  (word >> ((index % 4) * 8)) & 255
+ }
+
+ fn is_delimiter(ch: i32) -> bool {
+  ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 40 || ch == 41 || ch == 39 || ch == 59 || ch == 34
+ }
+
+ fn skip_space(&mut self) {
+  var running = true;
+  while running && self.pos < self.len {
+   let ch = self.char_at(self.pos);
+   if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+    self.pos = self.pos + 1;
+   } else if ch == 59 {
+    while self.pos < self.len && self.char_at(self.pos) != 10 {
+     self.pos = self.pos + 1;
+    }
+   } else {
+    running = false;
+   }
+  }
+ }
+
+ fn lex_number(&mut self) -> Token {
+  var negative = false;
+  if self.char_at(self.pos) == 45 {
+   negative = true;
+   self.pos = self.pos + 1;
+  }
+  var value = 0;
+  while self.pos < self.len {
+   let ch = self.char_at(self.pos);
+   if ch >= 48 && ch <= 57 {
+    value = value * 10 + (ch - 48);
+    self.pos = self.pos + 1;
+   } else {
+    break;
+   }
+  }
+  if negative {
+   Token::Number(-value)
+  } else {
+   Token::Number(value)
+  }
+ }
+
+ fn lex_symbol(&mut self) -> Token {
+  let start = self.pos;
+  while self.pos < self.len && !Lexer::is_delimiter(self.char_at(self.pos)) {
+   self.pos = self.pos + 1;
+  }
+  Token::Symbol(start, self.pos)
+ }
+
+ fn lex_text(&mut self) -> Token {
+  self.pos = self.pos + 1;
+  let start = self.pos;
+  var closed = false;
+  while self.pos < self.len {
+   let ch = self.char_at(self.pos);
+   if ch == 92 && self.pos + 1 < self.len {
+    self.pos = self.pos + 2;
+   } else if ch == 34 {
+    closed = true;
+    break;
+   } else {
+    self.pos = self.pos + 1;
+   }
+  }
+  if !closed {
+   return Token::Error(4);
+  }
+  let end = self.pos;
+  self.pos = self.pos + 1;
+  Token::Text(start, end)
+ }
+
+ fn next_token(&mut self) -> Token {
+  self.skip_space();
+  if self.pos >= self.len {
+   return Token::Eof;
+  }
+  self.tokens = self.tokens + 1;
+  let ch = self.char_at(self.pos);
+  if ch == 40 {
+   self.pos = self.pos + 1;
+   Token::LParen
+  } else if ch == 41 {
+   self.pos = self.pos + 1;
+   Token::RParen
+  } else if ch == 39 {
+   self.pos = self.pos + 1;
+   Token::Quote
+  } else if ch == 34 {
+   self.lex_text()
+  } else if ch >= 48 && ch <= 57 {
+   self.lex_number()
+  } else if ch == 45 && self.pos + 1 < self.len {
+   let next = self.char_at(self.pos + 1);
+   if next >= 48 && next <= 57 {
+    self.lex_number()
+   } else {
+    self.lex_symbol()
+   }
+  } else {
+   self.lex_symbol()
+  }
+ }
+}
+
+fn parse_program(lexer: &mut Lexer, stats: &mut Stats) -> SExpr {
+ let token = lexer.next_token();
+ match token {
+  Token::Eof => SExpr::Nil,
+  Token::RParen => SExpr::Error(2),
+  Token::Error(code) => SExpr::Error(code),
+  _ => {
+   let head = parse_token(token, lexer, stats);
+   if expr_is_error(&head) {
+    return head;
+   }
+   let tail = parse_program(lexer, stats);
+   if expr_is_error(&tail) {
+    return tail;
+   }
+   SExpr::Cons(box_new(head), box_new(tail))
+  },
+ }
+}
+
+fn parse_expr(lexer: &mut Lexer, stats: &mut Stats) -> SExpr {
+ let token = lexer.next_token();
+ parse_token(token, lexer, stats)
+}
+
+fn parse_token(token: Token, lexer: &mut Lexer, stats: &mut Stats) -> SExpr {
+ match token {
+  Token::LParen => parse_list(lexer, stats, true),
+  Token::RParen => SExpr::Error(2),
+  Token::Quote => {
+   let inner = parse_expr(lexer, stats);
+   if expr_is_error(&inner) {
+    return inner;
+   }
+   stats.quote();
+   SExpr::Quote(box_new(inner))
+  },
+  Token::Number(value) => {
+   stats.atom();
+   SExpr::Number(value)
+  },
+  Token::Symbol(start, end) => {
+   stats.atom();
+   SExpr::Symbol(start, end)
+  },
+  Token::Text(start, end) => {
+   stats.atom();
+   SExpr::Text(start, end)
+  },
+  Token::Eof => SExpr::Error(1),
+  Token::Error(code) => SExpr::Error(code),
+ }
+}
+
+fn parse_list(lexer: &mut Lexer, stats: &mut Stats, top: bool) -> SExpr {
+ if top {
+  stats.enter_list();
+ }
+ let token = lexer.next_token();
+ match token {
+  Token::RParen => {
+   if top {
+    stats.leave_list();
+   }
+   SExpr::Nil
+  },
+  Token::Eof => SExpr::Error(1),
+  Token::Error(code) => SExpr::Error(code),
+  _ => {
+   let head = parse_token(token, lexer, stats);
+   if expr_is_error(&head) {
+    return head;
+   }
+   let tail = parse_list(lexer, stats, false);
+   if expr_is_error(&tail) {
+    return tail;
+   }
+   let result = SExpr::Cons(box_new(head), box_new(tail));
+   if top {
+    stats.leave_list();
+   }
+   result
+  },
+ }
+}
+
+fn emit(out: &mut Bytes, ch: i32) {
+ let _ = out.push(ch);
+}
+
+fn emit_positive(out: &mut Bytes, value: i32) {
+ if value >= 10 {
+  emit_positive(out, value / 10);
+ }
+ emit(out, 48 + value % 10);
+}
+
+fn emit_i32(out: &mut Bytes, value: i32) {
+ if value < 0 {
+  emit(out, 45);
+  emit_positive(out, 0 - value);
+ } else {
+  emit_positive(out, value);
+ }
+}
+
+fn print_expr(expr: SExpr, source: &Bytes, out: &mut Bytes) {
+ match expr {
+  SExpr::Nil => {
+   emit(out, 40);
+   emit(out, 41);
+  },
+  SExpr::Number(value) => emit_i32(out, value),
+  SExpr::Symbol(start, end) => {
+   var index = start;
+   while index < end {
+    emit(out, source.get(index));
+    index = index + 1;
+   }
+  },
+  SExpr::Text(start, end) => {
+   emit(out, 34);
+   var index = start;
+   while index < end {
+    emit(out, source.get(index));
+    index = index + 1;
+   }
+   emit(out, 34);
+  },
+  SExpr::Quote(inner) => {
+   emit(out, 39);
+   print_expr(box_take(inner), source, out);
+  },
+  SExpr::Cons(head, tail) => {
+   emit(out, 40);
+   print_expr(box_take(head), source, out);
+   print_tail(box_take(tail), source, out);
+   emit(out, 41);
+  },
+  SExpr::Error(code) => {
+   emit(out, 101);
+   emit(out, 114);
+   emit(out, 114);
+   emit(out, 111);
+   emit(out, 114);
+   emit(out, 32);
+   emit_i32(out, code);
+  },
+ }
+}
+
+fn print_tail(rest: SExpr, source: &Bytes, out: &mut Bytes) {
+ match rest {
+  SExpr::Nil => {},
+  SExpr::Cons(head, tail) => {
+   emit(out, 32);
+   print_expr(box_take(head), source, out);
+   print_tail(box_take(tail), source, out);
+  },
+  other => {
+   emit(out, 32);
+   emit(out, 46);
+   emit(out, 32);
+   print_expr(other, source, out);
+  },
+ }
+}
+
+fn print_forms(forms: SExpr, source: &Bytes, out: &mut Bytes) {
+ match forms {
+  SExpr::Nil => {},
+  SExpr::Cons(head, tail) => {
+   print_expr(box_take(head), source, out);
+   emit(out, 10);
+   print_forms(box_take(tail), source, out);
+  },
+  other => {
+   print_expr(other, source, out);
+   emit(out, 10);
+  },
+ }
+}
+
+fn open_input() -> i32 {
+ var fd = unsafe {
+  open("examples/lisp_parser/sample.lisp", 0, 0)
+ };
+ if fd < 0 {
+  fd = unsafe {
+   open("sample.lisp", 0, 0)
+  };
+ }
+ if fd < 0 {
+  fd = unsafe {
+   open("/dev/stdin", 0, 0)
+  };
+ }
+ fd
+}
+
+fn read_fd(fd: i32) -> Bytes {
+ var source = bytes_new();
+ let size = unsafe {
+  lseek(fd, 0, 2)
+ };
+ if size > 0 {
+  let _ = source.reserve(size as i32);
+  let _ = unsafe {
+   lseek(fd, 0, 0)
+  };
+  var done = false;
+  while !done {
+   let got = unsafe {
+    read(fd, source.ptr + (source.len as u64), size - (source.len as i64))
+   };
+   if got <= 0 {
+    done = true;
+   } else {
+    source.len = source.len + (got as i32);
+   }
+  }
+ } else {
+  var done = false;
+  while !done {
+   if !source.reserve(source.len + 65536) {
+    done = true;
+   } else {
+    let got = unsafe {
+     read(fd, source.ptr + (source.len as u64), 65536)
+    };
+    if got <= 0 {
+     done = true;
+    } else {
+     source.len = source.len + (got as i32);
+    }
+   }
+  }
+ }
+ source
+}
+
+fn write_all(fd: i32, data: &Bytes) {
+ var offset = 0;
+ while offset < data.len {
+  let wrote = unsafe {
+   write(fd, data.ptr + (offset as u64), (data.len - offset) as i64)
+  };
+  if wrote <= 0 {
+   return;
+  }
+  offset = offset + (wrote as i32);
+ }
+}
+
+fn discard_expr(expr: SExpr) {
+ match expr {
+  SExpr::Quote(inner) => discard_expr(box_take(inner)),
+  SExpr::Cons(head, tail) => {
+   discard_expr(box_take(head));
+   discard_expr(box_take(tail));
+  },
+  _ => {},
+ }
+}
+
+fn discard_forms(forms: SExpr) {
+ match forms {
+  SExpr::Cons(head, tail) => {
+   discard_expr(box_take(head));
+   discard_forms(box_take(tail));
+  },
+  _ => {},
+ }
+}
+
+fn main() -> i32 {
+ let fd = open_input();
+ if fd < 0 {
+  println_str("lisp_parser: cannot open input");
+  return 2;
+ }
+ var source = read_fd(fd);
+ let _ = unsafe {
+  close(fd)
+ };
+ if source.len == 0 {
+  println_str("lisp_parser: empty input");
+  source.free();
+  return 3;
+ }
+ var lexer = lexer_new(&source);
+ var stats = stats_new();
+ let program = parse_program(&mut lexer, &mut stats);
+ let code = expr_error_code(&program);
+ if code != 0 {
+  print_str("lisp_parser: parse error ");
+  println_i32(code);
+  source.free();
+  return 1;
+ }
+ let quiet = unsafe {
+  getenv("LISP_QUIET")
+ } != (0 as u64);
+ if quiet {
+  discard_forms(program);
+ } else {
+  println_str("=== parsed s-expressions ===");
+  let _ = unsafe {
+   fflush(0)
+  };
+  var output = bytes_new();
+  print_forms(program, &source, &mut output);
+  write_all(1, &output);
+  output.free();
+  print_str("tokens: ");
+  println_i32(lexer.tokens);
+  print_str("atoms: ");
+  println_i32(stats.atoms);
+  print_str("lists: ");
+  println_i32(stats.lists);
+  print_str("quotes: ");
+  println_i32(stats.quotes);
+  print_str("max depth: ");
+  println_i32(stats.max_depth);
+  let _ = unsafe {
+   fflush(0)
+  };
+ }
+ source.free();
+ 0
+}

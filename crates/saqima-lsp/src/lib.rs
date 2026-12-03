@@ -457,12 +457,7 @@ impl LanguageServer {
         let offset = symbols::offset_at(&source, line, character);
         let (name, _) = symbols::identifier_at(&source, offset)?;
         let definition = index.resolve(&name, offset)?;
-        let scope = if definition.local {
-            definition.scope
-        } else {
-            None
-        };
-        let occurrences = symbols::occurrences(&source, &name, scope);
+        let occurrences = symbols::definition_occurrences(&source, &name, definition, &index);
         if occurrences.is_empty() {
             return None;
         }
@@ -576,6 +571,37 @@ fn lsp_position(message: &Value, pointer: &str) -> (usize, usize) {
         .and_then(Value::as_u64)
         .unwrap_or(0) as usize;
     (line, character)
+}
+
+/// Apply LSP `contentChanges`. A change without `range` is a full replacement;
+/// changes with a range are incremental and applied in order.
+fn apply_content_changes(source: &mut String, changes: &[Value]) {
+    for change in changes {
+        let Some(text) = change.get("text").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(range) = change.get("range") else {
+            *source = text.to_string();
+            continue;
+        };
+        let start = position_offset(source, range.get("start"));
+        let end = position_offset(source, range.get("end"));
+        if start <= end && end <= source.len() {
+            source.replace_range(start..end, text);
+        }
+    }
+}
+
+fn position_offset(source: &str, position: Option<&Value>) -> usize {
+    let Some(position) = position else {
+        return source.len();
+    };
+    let line = position.get("line").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let character = position
+        .get("character")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    symbols::offset_at(source, line, character)
 }
 
 fn span_to_range(source: &str, span: saqima_common::Span) -> Value {
@@ -721,7 +747,10 @@ pub fn run_loop<R: BufRead + Send, W: Write>(
                             "id": id,
                             "result": {
                                 "capabilities": {
-                                    "textDocumentSync": 1,
+                                    "textDocumentSync": {
+                                        "openClose": true,
+                                        "change": 2
+                                    },
                                     "hoverProvider": true,
                                     "definitionProvider": true,
                                     "referencesProvider": true,
@@ -788,12 +817,14 @@ pub fn run_loop<R: BufRead + Send, W: Write>(
                             .pointer("/textDocument/uri")
                             .and_then(Value::as_str)
                             .unwrap_or_default();
-                        let text = params
-                            .pointer("/contentChanges/0/text")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        server.set_document(uri, text);
-                        publish_diagnostics(server, writer, uri, text)?;
+                        let mut text = server.document(uri).unwrap_or_default();
+                        if let Some(changes) =
+                            params.get("contentChanges").and_then(Value::as_array)
+                        {
+                            apply_content_changes(&mut text, changes);
+                        }
+                        server.set_document(uri, &text);
+                        publish_diagnostics(server, writer, uri, &text)?;
                     }
                 }
                 Some("textDocument/hover") => {
@@ -1406,6 +1437,47 @@ mod tests {
             .expect("local rename");
         let edits = edit["changes"][uri].as_array().unwrap();
         assert_eq!(edits.len(), 2);
+    }
+
+    #[test]
+    fn rename_does_not_touch_shadowed_locals() {
+        let source = "module demo;\nfn main() -> i32 {\n    let value = 1;\n    { let value = 2; value }\n    value\n}\n";
+        let server = LanguageServer::new();
+        let uri = "file:///shadow.sqi";
+        server.set_document(uri, source);
+        let (line, character) = position_of(source, "value = 2", 0);
+        let edit = server
+            .rename(uri, line, character, "inner")
+            .expect("inner rename");
+        let edits = edit["changes"][uri].as_array().unwrap();
+        assert_eq!(edits.len(), 2, "shadowed rename edits: {edits:?}");
+        assert!(edits.iter().all(|edit| edit["newText"] == "inner"));
+    }
+
+    #[test]
+    fn incremental_did_change_applies_ranges_in_order() {
+        let mut source = "let value = 1;\nlet other = 2;".to_string();
+        let changes = vec![
+            json!({
+                "range": {
+                    "start": { "line": 0, "character": 4 },
+                    "end": { "line": 0, "character": 9 }
+                },
+                "text": "answer"
+            }),
+            json!({
+                "range": {
+                    "start": { "line": 1, "character": 4 },
+                    "end": { "line": 1, "character": 9 }
+                },
+                "text": "result"
+            }),
+        ];
+        apply_content_changes(&mut source, &changes);
+        assert_eq!(source, "let answer = 1;\nlet result = 2;");
+
+        apply_content_changes(&mut source, &[json!({ "text": "let final_value = 3;\n" })]);
+        assert_eq!(source, "let final_value = 3;\n");
     }
 
     #[test]

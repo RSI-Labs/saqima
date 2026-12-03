@@ -1,0 +1,8 @@
+---
+triple:          'arm64-apple-darwin'
+binary-path:     'examples/hello'
+relocations:
+  - { offset: 0x1A, size: 0x8, addend: 0x0, symName: _saq_example_hello_add, symObjAddr: 0x27C, symBinAddr: 0x100000904, symSize: 0x28 }
+  - { offset: 0x27, size: 0x8, addend: 0x0, symName: _saq_example_hello_add, symObjAddr: 0x27C, symBinAddr: 0x100000904, symSize: 0x28 }
+  - { offset: 0x6F, size: 0x8, addend: 0x0, symName: _saq_example_hello_main, symObjAddr: 0x2A4, symBinAddr: 0x10000092C, symSize: 0x18 }
+...

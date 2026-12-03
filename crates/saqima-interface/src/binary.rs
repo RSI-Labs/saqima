@@ -165,6 +165,7 @@ fn write_item(writer: &mut Writer, item: &InterfaceItem, format_minor: u32) {
                 LayoutMode::Opaque => 0,
                 LayoutMode::Frozen => 1,
                 LayoutMode::Packed => 2,
+                LayoutMode::C => 3,
             });
             writer.strings(generics);
             writer.u32(fields.len() as u32);
@@ -244,10 +245,13 @@ fn write_item(writer: &mut Writer, item: &InterfaceItem, format_minor: u32) {
                 writer.strings(assoc_types);
             }
         }
-        InterfaceItem::Const { name, ty } => {
+        InterfaceItem::Const { name, ty, value } => {
             writer.u8(6);
             writer.str(name);
             writer.str(ty);
+            if format_minor >= 2 {
+                writer.opt_str(value.as_deref());
+            }
         }
         InterfaceItem::TypeAlias { name, ty } => {
             writer.u8(7);
@@ -265,6 +269,7 @@ fn read_item(reader: &mut Reader<'_>, format_minor: u32) -> Result<InterfaceItem
                 0 => LayoutMode::Opaque,
                 1 => LayoutMode::Frozen,
                 2 => LayoutMode::Packed,
+                3 => LayoutMode::C,
                 _ => return Err("invalid struct layout tag".to_string()),
             };
             let generics = reader.strings()?;
@@ -351,6 +356,11 @@ fn read_item(reader: &mut Reader<'_>, format_minor: u32) -> Result<InterfaceItem
         6 => InterfaceItem::Const {
             name: reader.str()?,
             ty: reader.str()?,
+            value: if format_minor >= 2 {
+                reader.opt_str()?
+            } else {
+                None
+            },
         },
         7 => InterfaceItem::TypeAlias {
             name: reader.str()?,

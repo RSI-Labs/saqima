@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 986
+total tests: 1055
 ```
 
 Coverage includes:
@@ -577,7 +577,7 @@ a task cannot accidentally depend on a parent thread's handler.
 
 The executor supports global shutdown and task-level async drop, plus
 user-defined async destructors for live parameters, locals and results (section 4ag).
-Structured-concurrency scopes and `Send` checking are still pending.
+Structured-concurrency scopes and `Send` checking are implemented and covered by the task/scope conformance tests.
 
 ## 4k. Stackful multi-shot continuations
 
@@ -4501,7 +4501,7 @@ joining, executor shutdown would cancel it at the yield point.
 ```text
 async fn read(resource: &Resource) -> i32 { ... }
 spawn(read(&resource))
-Error[SAQ1034]: spawned task argument of type `&Resource` is not `Send`
+Error[SAQ1055]: spawned task argument of type `&Resource` is not `Send`
 ```
 
 Primitives, `String`, arrays of `Send`, `Task`, and structs/enums with `Send`
@@ -10056,11 +10056,10 @@ $ cargo test -p saqima-driver --test syntax_conformance -- --nocapture
 conformance inventory: 192 cases
 test result: ok. 13 passed; 0 failed; 0 ignored
 
-$ cargo test --workspace
-exit=0; 982 passed (three previously ignored gap tests now run)
-$ ./scripts/check.sh
+$ cargo test --workspace --lib --bins --tests
+exit=0; 1055 passed / 0 failed (57 test binaries)
+$ cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings
 check_exit=0
-total_tests=986
 ```
 
 Limitations: exhaustiveness currently covers enum and bool scrutinees; integer
