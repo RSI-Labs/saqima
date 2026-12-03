@@ -16012,11 +16012,11 @@ fn main() -> i32 {
         let source = r#"
             module demo;
             fn main() -> i32 {
-                let block = alloc(4);
+                let block = unsafe { alloc(4) };
                 if block == 0 { return 1; }
-                ptr_store_i32(block, 42);
-                let value = ptr_load_i32(block) as u32;
-                dealloc(block);
+                unsafe { ptr_store_i32(block, 42); };
+                let value = unsafe { ptr_load_i32(block) } as u32;
+                unsafe { dealloc(block); };
                 if value == 42 { 42 } else { 1 }
             }
         "#;
@@ -16039,11 +16039,11 @@ fn main() -> i32 {
         let source = r#"
             module demo;
             fn main() -> i32 {
-                let block = alloc(8);
+                let block = unsafe { alloc(8) };
                 if block == 0 { return 1; }
-                ptr_store_i32_at(block, 1, 42);
-                let value = ptr_load_i32_at(block, 1);
-                dealloc(block);
+                unsafe { ptr_store_i32_at(block, 1, 42); };
+                let value = unsafe { ptr_load_i32_at(block, 1) };
+                unsafe { dealloc(block); };
                 value
             }
         "#;
