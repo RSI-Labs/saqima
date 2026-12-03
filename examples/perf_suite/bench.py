@@ -125,7 +125,7 @@ def main() -> None:
                 "build",
                 str(SAQIMA_SOURCE),
                 "--optimization",
-                "o3",
+                "release",
                 "--output",
                 str(saq_bin),
             ],

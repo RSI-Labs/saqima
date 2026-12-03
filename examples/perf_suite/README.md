@@ -44,8 +44,8 @@ cargo build -p saqima-cli
 python3 examples/perf_suite/bench.py
 ```
 
-The script builds the Saqima suite with `--optimization o3` and the Rust suite
-with `cargo build --release`. It runs every case 7 times after a warm-up and
+The script builds the Saqima suite with `--optimization release` (now O3) and
+the Rust suite with `cargo build --release`. It runs every case 7 times after a warm-up and
 reports median CPU time and peak RSS.
 
 Select one case manually:
@@ -63,20 +63,20 @@ macOS / aarch64, 7 measured runs per case after a warm-up, CPU medians:
 
 | Case | Saqima CPU | Rust CPU | Saqima/Rust CPU | Saqima RSS | Rust RSS |
 |---|---:|---:|---:|---:|---:|
-| heapsort | 230.4 ms | 264.1 ms | 0.87x | 9.1 MiB | 9.2 MiB |
-| matrix-multiply | 98.2 ms | 101.1 ms | 0.97x | 4.4 MiB | 4.6 MiB |
-| graph-bfs | 120.0 ms | 127.2 ms | 0.94x | 33.5 MiB | 33.6 MiB |
-| edit-distance | 203.1 ms | 207.5 ms | 0.98x | 1.6 MiB | 1.7 MiB |
-| hash-table | 93.3 ms | 82.7 ms | 1.13x | 48.7 MiB | 48.8 MiB |
-| prime-sieve | 489.5 ms | 527.6 ms | 0.93x | 13.4 MiB | 13.5 MiB |
-| rle-compress | 73.1 ms | 78.5 ms | 0.93x | 70.4 MiB | 68.5 MiB |
-| crc32 | 226.1 ms | 208.7 ms | 1.08x | 62.5 MiB | 62.6 MiB |
-| binary-search | 468.6 ms | 369.3 ms | 1.27x | 5.3 MiB | 5.4 MiB |
-| mandelbrot-fixed | 94.9 ms | 94.9 ms | 1.00x | 1.4 MiB | 1.5 MiB |
+| heapsort | 186.4 ms | 172.2 ms | 1.08x | 9.1 MiB | 9.2 MiB |
+| matrix-multiply | 94.1 ms | 94.7 ms | 0.99x | 4.5 MiB | 4.6 MiB |
+| graph-bfs | 110.9 ms | 110.6 ms | 1.00x | 33.5 MiB | 33.6 MiB |
+| edit-distance | 193.8 ms | 193.4 ms | 1.00x | 1.6 MiB | 1.7 MiB |
+| hash-table | 75.3 ms | 71.2 ms | 1.06x | 48.7 MiB | 48.8 MiB |
+| prime-sieve | 447.1 ms | 481.0 ms | 0.93x | 13.4 MiB | 13.5 MiB |
+| rle-compress | 66.7 ms | 71.6 ms | 0.93x | 68.4 MiB | 70.5 MiB |
+| crc32 | 211.1 ms | 195.0 ms | 1.08x | 62.5 MiB | 62.6 MiB |
+| binary-search | 396.9 ms | 247.4 ms | 1.60x | 5.3 MiB | 5.4 MiB |
+| mandelbrot-fixed | 90.9 ms | 91.0 ms | 1.00x | 1.4 MiB | 1.5 MiB |
 
 - Ratio < 1.0 means Saqima used less CPU time.
-- Geometric mean of the per-case CPU ratios: **1.00x**
-- Total CPU over all ten cases: **Saqima 2097 ms, Rust 2061 ms (1.02x)**
+- Geometric mean of the per-case CPU ratios: **1.06x**
+- Total CPU over all ten cases: **Saqima 1873.2 ms, Rust 1727.9 ms (1.08x)**
 - All ten checksums matched exactly.
 - Peak RSS was within about 0.1-2 MiB for every case; the algorithm's data
   structure dominates memory on both sides.
@@ -86,11 +86,12 @@ macOS / aarch64, 7 measured runs per case after a warm-up, CPU medians:
 The important result is not "one language always wins". It is that after the
 pointer-lowering fix, Saqima is competitive across all ten domains:
 
-- dense loops, graph traversal, DP, matrix math, hashing and compression are
+- dense loops, graph traversal, DP, matrix math and fixed-point numeric code are
   effectively at parity
-- Saqima is faster on the heapsort and sieve cases, which are dominated by raw
-  array accesses and branchy integer work
-- Rust is faster on hash-table probing, CRC and binary search in this run
+- Saqima is faster on the prime sieve and RLE workloads in this run
+- Rust is faster on hash-table probing, CRC and especially binary search
+- Per-case ratios move by several percent between runs on a busy machine; the
+  total is a better stability signal than any single row
 
 There is a deliberate safety difference: Saqima's `U32Buf` uses unchecked raw
 pointer access, while the Rust implementation uses safe `Vec` indexing with
@@ -99,5 +100,7 @@ favor. Replacing Rust's hot indexing with `get_unchecked` would make that case
 more equal but less idiomatic and less safe.
 
 The suite is compute-bound, with only one checksum line of output, so it does
-not hide differences behind I/O. Different runs and machines will vary, but the
-checksums and memory footprint are stable.
+not hide differences behind I/O. Small private leaf functions are now marked
+`alwaysinline` by the backend, so the Saqima timings no longer depend on manual
+source inlining. Different runs and machines will vary, but the checksums and
+memory footprint are stable.
