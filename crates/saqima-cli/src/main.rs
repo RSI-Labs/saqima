@@ -2411,6 +2411,7 @@ fn run_build(
         )],
         None => Vec::new(),
     };
+    codegen_flags.push(format!("opt-level:{}", options.opt_level.as_str()));
     if options.thin_lto {
         codegen_flags.push("thin-lto".to_string());
     }
@@ -2769,8 +2770,8 @@ fn parse_opt_level(value: &str) -> Result<OptLevel> {
     match value {
         "debug" | "o0" | "0" => Ok(OptLevel::O0),
         "o1" | "1" => Ok(OptLevel::O1),
-        "release" | "o2" | "2" => Ok(OptLevel::O2),
-        "o3" | "3" => Ok(OptLevel::O3),
+        "o2" | "2" => Ok(OptLevel::O2),
+        "release" | "o3" | "3" => Ok(OptLevel::O3),
         "os" | "s" => Ok(OptLevel::Os),
         "oz" | "z" => Ok(OptLevel::Oz),
         other => anyhow::bail!("unknown optimization profile `{other}`"),
@@ -5085,7 +5086,7 @@ fn run_action_key(path: &PathBuf, action: ActionArg, optimization: &str) -> Resu
         target: compiler.fingerprint.target.triple.clone(),
         ..CodegenOptions::default()
     };
-    let mut codegen_flags = Vec::new();
+    let mut codegen_flags = vec![format!("opt-level:{}", options.opt_level.as_str())];
     if options.debug_info {
         if let Some(program) = &output.typed {
             let source = std::fs::read_to_string(path)?;
@@ -6406,7 +6407,13 @@ fn main() -> i32 {
         let compiler = Compiler::new();
         let checked = compiler.check_path(&source_path).unwrap();
         let action_key = compiler
-            .action_key(ActionKind::Codegen, &checked, "release", &[], &[])
+            .action_key(
+                ActionKind::Codegen,
+                &checked,
+                "release",
+                &[],
+                &[format!("opt-level:{}", OptLevel::O3.as_str())],
+            )
             .unwrap()
             .content_hash()
             .to_hex();
@@ -6514,7 +6521,7 @@ fn main() -> i32 {
     #[test]
     fn optimization_profiles_map_to_backend_levels() {
         assert_eq!(parse_opt_level("debug").unwrap(), OptLevel::O0);
-        assert_eq!(parse_opt_level("release").unwrap(), OptLevel::O2);
+        assert_eq!(parse_opt_level("release").unwrap(), OptLevel::O3);
         assert_eq!(parse_opt_level("o3").unwrap(), OptLevel::O3);
         assert!(parse_opt_level("fastest").is_err());
     }
