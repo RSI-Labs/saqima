@@ -1,0 +1,628 @@
+module example.perf_suite;
+
+// Ten small, deterministic workloads used to compare Saqima and Rust across
+// sorting, matrix math, graph traversal, dynamic programming, hashing, number
+// theory, compression, checksums, search and fixed-point numeric code.
+//
+// CASE selects the workload (0..9). It is read through getenv/atoi so the
+// benchmark can use one binary per language.
+#[ffi(C)]
+unsafe extern "C" fn getenv(name: String) -> u64;
+
+#[ffi(C)]
+unsafe extern "C" fn atoi(value: u64) -> i32;
+
+struct U32Buf {
+ ptr: u64,
+ len: i32,
+ cap: i32,
+}
+
+fn u32_buf_new() -> U32Buf {
+ U32Buf { ptr: 0, len: 0, cap: 0 }
+}
+
+impl U32Buf {
+ // All accessors take `&mut self` so they can be called both on owned buffers
+ // and on `&mut U32Buf` parameters without an implicit &mut-to-& reborrow.
+ fn reserve(&mut self, count: i32) -> bool {
+  if count <= self.cap {
+   return true;
+  }
+  var want = self.cap;
+  if want == 0 {
+   want = 64;
+  }
+  while want < count {
+   want = want * 2;
+  }
+  let fresh = if self.ptr == (0 as u64) {
+   unsafe {
+    alloc((want as i64) * 4)
+   }
+  } else {
+   unsafe {
+    realloc(self.ptr, (want as i64) * 4)
+   }
+  };
+  if fresh == (0 as u64) {
+   return false;
+  }
+  self.ptr = fresh;
+  self.cap = want;
+  true
+ }
+
+ fn resize(&mut self, count: i32) -> bool {
+  if !self.reserve(count) {
+   return false;
+  }
+  self.len = count;
+  true
+ }
+
+ fn get(&mut self, index: i32) -> u32 {
+  unsafe {
+   ptr_load_i32(self.ptr + (index as u64) * 4) as u32
+  }
+ }
+
+ fn set(&mut self, index: i32, value: u32) {
+  unsafe {
+   ptr_store_i32(self.ptr + (index as u64) * 4, value as i32);
+  };
+ }
+
+ fn push(&mut self, value: u32) -> bool {
+  if !self.reserve(self.len + 1) {
+   return false;
+  }
+  self.set(self.len, value);
+  self.len = self.len + 1;
+  true
+ }
+
+ fn free(self) {
+  if self.ptr != (0 as u64) {
+   unsafe {
+    dealloc(self.ptr);
+   }
+  }
+ }
+}
+
+struct Rng {
+ state: u32,
+}
+
+fn rng_new(seed: u32) -> Rng {
+ Rng { state: seed }
+}
+
+impl Rng {
+ fn next(&mut self) -> u32 {
+  self.state = self.state * 1664525 + 1013904223;
+  self.state
+ }
+}
+
+fn sift_down(data: &mut U32Buf, root: i32, end: i32) {
+ var node = root;
+ var running = true;
+ while running {
+  let child = node * 2 + 1;
+  if child > end {
+   running = false;
+  } else {
+   var swap = child;
+   if child + 1 <= end && data.get(child) < data.get(child + 1) {
+    swap = child + 1;
+   }
+   let node_value = data.get(node);
+   let swap_value = data.get(swap);
+   if node_value < swap_value {
+    data.set(node, swap_value);
+    data.set(swap, node_value);
+    node = swap;
+   } else {
+    running = false;
+   }
+  }
+ }
+}
+
+fn case_sort() -> u32 {
+ let count: i32 = 2_000_000;
+ var data = u32_buf_new();
+ let _ = data.resize(count);
+ var rng = rng_new(12345);
+ var index = 0;
+ while index < count {
+  data.set(index, rng.next());
+  index = index + 1;
+ }
+ var start = count / 2 - 1;
+ while start >= 0 {
+  sift_down(&mut data, start, count - 1);
+  start = start - 1;
+ }
+ var end = count - 1;
+ while end > 0 {
+  let first = data.get(0);
+  let last = data.get(end);
+  data.set(0, last);
+  data.set(end, first);
+  sift_down(&mut data, 0, end - 1);
+  end = end - 1;
+ }
+ var checksum: u32 = 0;
+ index = 0;
+ while index < count {
+  checksum = checksum ^ data.get(index);
+  index = index + 1;
+ }
+ data.free();
+ checksum
+}
+
+fn case_matrix() -> u32 {
+ let size: i32 = 512;
+ let cells = size * size;
+ var left = u32_buf_new();
+ var right = u32_buf_new();
+ var out = u32_buf_new();
+ let _ = left.resize(cells);
+ let _ = right.resize(cells);
+ let _ = out.resize(cells);
+ var rng = rng_new(2222);
+ var index = 0;
+ while index < cells {
+  left.set(index, rng.next() % 1000);
+  right.set(index, rng.next() % 1000);
+  index = index + 1;
+ }
+ var row = 0;
+ while row < size {
+  var column = 0;
+  while column < size {
+   var sum: u32 = 0;
+   var inner = 0;
+   while inner < size {
+    sum = sum + left.get(row * size + inner) * right.get(inner * size + column);
+    inner = inner + 1;
+   }
+   out.set(row * size + column, sum % 1000000007);
+   column = column + 1;
+  }
+  row = row + 1;
+ }
+ var checksum: u32 = 0;
+ index = 0;
+ while index < cells {
+  checksum = checksum ^ out.get(index);
+  index = index + 1;
+ }
+ left.free();
+ right.free();
+ out.free();
+ checksum
+}
+
+fn case_bfs() -> u32 {
+ let width: i32 = 2048;
+ let height: i32 = 2048;
+ let count = width * height;
+ var distance = u32_buf_new();
+ var queue = u32_buf_new();
+ let _ = distance.resize(count);
+ let _ = queue.resize(count);
+ var visited: u32 = 0;
+ var round = 0;
+ while round < 8 {
+  var index = 0;
+  while index < count {
+   distance.set(index, 0xffffffff);
+   index = index + 1;
+  }
+  distance.set(0, 0);
+  queue.set(0, 0);
+  var head = 0;
+  var tail = 1;
+  while head < tail {
+   let node = queue.get(head) as i32;
+   head = head + 1;
+   let x = node % width;
+   let depth = distance.get(node) + 1;
+   if x > 0 {
+    let next = node - 1;
+    if distance.get(next) == 0xffffffff {
+     distance.set(next, depth);
+     queue.set(tail, next as u32);
+     tail = tail + 1;
+    }
+   }
+   if x + 1 < width {
+    let next = node + 1;
+    if distance.get(next) == 0xffffffff {
+     distance.set(next, depth);
+     queue.set(tail, next as u32);
+     tail = tail + 1;
+    }
+   }
+   if node >= width {
+    let next = node - width;
+    if distance.get(next) == 0xffffffff {
+     distance.set(next, depth);
+     queue.set(tail, next as u32);
+     tail = tail + 1;
+    }
+   }
+   if node + width < count {
+    let next = node + width;
+    if distance.get(next) == 0xffffffff {
+     distance.set(next, depth);
+     queue.set(tail, next as u32);
+     tail = tail + 1;
+    }
+   }
+  }
+  index = 0;
+  while index < count {
+   if distance.get(index) != 0xffffffff {
+    visited = visited + 1;
+   }
+   index = index + 1;
+  }
+  round = round + 1;
+ }
+ distance.free();
+ queue.free();
+ visited
+}
+
+fn case_dp() -> u32 {
+ let size: i32 = 8192;
+ var first = u32_buf_new();
+ var second = u32_buf_new();
+ let _ = first.resize(size);
+ let _ = second.resize(size);
+ var rng = rng_new(3333);
+ var index = 0;
+ while index < size {
+  first.set(index, rng.next() % 4);
+  second.set(index, rng.next() % 4);
+  index = index + 1;
+ }
+ var previous = u32_buf_new();
+ var current = u32_buf_new();
+ let _ = previous.resize(size + 1);
+ let _ = current.resize(size + 1);
+ var column = 0;
+ while column <= size {
+  previous.set(column, column as u32);
+  column = column + 1;
+ }
+ var row = 1;
+ while row <= size {
+  current.set(0, row as u32);
+  column = 1;
+  while column <= size {
+   var best = previous.get(column - 1);
+   if first.get(row - 1) != second.get(column - 1) {
+    best = best + 1;
+   }
+   let delete = previous.get(column) + 1;
+   if delete < best {
+    best = delete;
+   }
+   let insert = current.get(column - 1) + 1;
+   if insert < best {
+    best = insert;
+   }
+   current.set(column, best);
+   column = column + 1;
+  }
+  let temporary = previous;
+  previous = current;
+  current = temporary;
+  row = row + 1;
+ }
+ let answer = previous.get(size);
+ first.free();
+ second.free();
+ previous.free();
+ current.free();
+ answer
+}
+
+fn case_hash() -> u32 {
+ let keys: i32 = 4_000_000;
+ let slots: i32 = 1 << 23;
+ let mask = (slots - 1) as u32;
+ var table = u32_buf_new();
+ let _ = table.resize(slots);
+ var index = 0;
+ while index < slots {
+  table.set(index, 0);
+  index = index + 1;
+ }
+ var key_buf = u32_buf_new();
+ let _ = key_buf.resize(keys);
+ var rng = rng_new(4444);
+ index = 0;
+ while index < keys {
+  let key = rng.next() | 1;
+  key_buf.set(index, key);
+  var slot = ((key * 2654435761) & mask) as i32;
+  while table.get(slot) != 0 {
+   slot = (slot + 1) & (slots - 1);
+  }
+  table.set(slot, key);
+  index = index + 1;
+ }
+ var found = 0;
+ index = 0;
+ while index < keys {
+  let key = key_buf.get(index);
+  var slot = ((key * 2654435761) & mask) as i32;
+  var entry = table.get(slot);
+  while entry != 0 && entry != key {
+   slot = (slot + 1) & (slots - 1);
+   entry = table.get(slot);
+  }
+  if entry == key {
+   found = found + 1;
+  }
+  index = index + 1;
+ }
+ table.free();
+ key_buf.free();
+ found as u32
+}
+
+fn case_sieve() -> u32 {
+ let limit: i32 = 100_000_000;
+ let words = (limit + 31) / 32;
+ var bits = u32_buf_new();
+ let _ = bits.resize(words + 1);
+ var index = 0;
+ while index < words + 1 {
+  bits.set(index, 0xffffffff);
+  index = index + 1;
+ }
+ let first_word = bits.get(0);
+ bits.set(0, first_word & 0xfffffffc);
+ var candidate = 2;
+ while candidate * candidate <= limit {
+  let word = candidate / 32;
+  let mask: u32 = (1 as u32) << ((candidate % 32) as u32);
+  if (bits.get(word) & mask) != 0 {
+   var multiple = candidate * candidate;
+   while multiple <= limit {
+    let slot = multiple / 32;
+    let clear: u32 = (1 as u32) << ((multiple % 32) as u32);
+    let current = bits.get(slot);
+    bits.set(slot, current & (clear ^ 0xffffffff));
+    multiple = multiple + candidate;
+   }
+  }
+  candidate = candidate + 1;
+ }
+ var primes = 0;
+ candidate = 2;
+ while candidate <= limit {
+  let word = candidate / 32;
+  let mask: u32 = (1 as u32) << ((candidate % 32) as u32);
+  if (bits.get(word) & mask) != 0 {
+   primes = primes + 1;
+  }
+  candidate = candidate + 1;
+ }
+ bits.free();
+ primes as u32
+}
+
+fn case_rle() -> u32 {
+ let count: i32 = 16_000_000;
+ var data = u32_buf_new();
+ let _ = data.resize(count);
+ var rng = rng_new(5555);
+ var index = 0;
+ var value: u32 = 0;
+ while index < count {
+  let run = 1 + (rng.next() % 64) as i32;
+  var offset = 0;
+  while offset < run && index < count {
+   data.set(index, value);
+   index = index + 1;
+   offset = offset + 1;
+  }
+  value = value + 1;
+ }
+ var total: u32 = 0;
+ var round = 0;
+ while round < 4 {
+  var encoded = u32_buf_new();
+  index = 0;
+  while index < count {
+   let item = data.get(index);
+   var run = 1;
+   while index + run < count && data.get(index + run) == item {
+    run = run + 1;
+   }
+   let _ = encoded.push(run as u32);
+   let _ = encoded.push(item);
+   index = index + run;
+  }
+  var checksum: u32 = 0;
+  var cursor = 0;
+  while cursor < encoded.len {
+   let run = encoded.get(cursor) as i32;
+   let item = encoded.get(cursor + 1);
+   var offset = 0;
+   while offset < run {
+    checksum = checksum ^ item;
+    offset = offset + 1;
+   }
+   cursor = cursor + 2;
+  }
+  let length = encoded.len;
+  encoded.free();
+  total = total + checksum + (length as u32) + (round as u32);
+  round = round + 1;
+ }
+ data.free();
+ total
+}
+
+fn case_crc() -> u32 {
+ var table = u32_buf_new();
+ let _ = table.resize(256);
+ var index = 0;
+ while index < 256 {
+  var value = index as u32;
+  var bit = 0;
+  while bit < 8 {
+   if (value & 1) != 0 {
+    value = 0xedb88320 ^ (value >> 1);
+   } else {
+    value = value >> 1;
+   }
+   bit = bit + 1;
+  }
+  table.set(index, value);
+  index = index + 1;
+ }
+ let words: i32 = 16_000_000;
+ var data = u32_buf_new();
+ let _ = data.resize(words);
+ var rng = rng_new(6666);
+ index = 0;
+ while index < words {
+  data.set(index, rng.next());
+  index = index + 1;
+ }
+ var crc: u32 = 0xffffffff;
+ index = 0;
+ while index < words {
+  let word = data.get(index);
+  var byte = 0;
+  while byte < 4 {
+   let value: u32 = (word >> ((byte * 8) as u32)) & 255;
+   crc = table.get(((crc ^ value) & 255) as i32) ^ (crc >> 8);
+   byte = byte + 1;
+  }
+  index = index + 1;
+ }
+ crc = crc ^ 0xffffffff;
+ table.free();
+ data.free();
+ crc
+}
+
+fn case_search() -> u32 {
+ let count: i32 = 1_000_000;
+ var data = u32_buf_new();
+ let _ = data.resize(count);
+ var index = 0;
+ while index < count {
+  data.set(index, (index as u32) * 2);
+  index = index + 1;
+ }
+ let queries: i32 = 3_000_000;
+ var rng = rng_new(7777);
+ var found = 0;
+ var query = 0;
+ while query < queries {
+  let needle = rng.next() % (count as u32 * 2);
+  var low = 0;
+  var high = count - 1;
+  var hit = false;
+  while low <= high {
+   let middle = (low + high) / 2;
+   let value = data.get(middle);
+   if value == needle {
+    hit = true;
+    low = high + 1;
+   } else if value < needle {
+    low = middle + 1;
+   } else {
+    high = middle - 1;
+   }
+  }
+  if hit {
+   found = found + 1;
+  }
+  query = query + 1;
+ }
+ data.free();
+ found as u32
+}
+
+fn case_mandelbrot() -> u32 {
+ let width: i32 = 2048;
+ let height: i32 = 2048;
+ let max_iter: i32 = 100;
+ var checksum: u32 = 0;
+ var y = 0;
+ while y < height {
+  let ci: i64 = (y as i64) * 2 - 1024;
+  var x = 0;
+  while x < width {
+   let cr: i64 = (x as i64) * 3 - 2048;
+   var zr: i64 = 0;
+   var zi: i64 = 0;
+   var iteration = 0;
+   while iteration < max_iter {
+    let zr2 = (zr * zr) >> 10;
+    let zi2 = (zi * zi) >> 10;
+    if zr2 + zi2 > 4194304 {
+     break;
+    }
+    zi = ((2 * zr * zi) >> 10) + ci;
+    zr = zr2 - zi2 + cr;
+    iteration = iteration + 1;
+   }
+   checksum = checksum ^ (iteration as u32);
+   x = x + 1;
+  }
+  y = y + 1;
+ }
+ checksum
+}
+
+fn main() -> i32 {
+ let raw = unsafe {
+  getenv("CASE")
+ };
+ var case = 0;
+ if raw != (0 as u64) {
+  case = unsafe {
+   atoi(raw)
+  };
+ }
+ var checksum: u32 = 0;
+ if case == 0 {
+  checksum = case_sort();
+ } else if case == 1 {
+  checksum = case_matrix();
+ } else if case == 2 {
+  checksum = case_bfs();
+ } else if case == 3 {
+  checksum = case_dp();
+ } else if case == 4 {
+  checksum = case_hash();
+ } else if case == 5 {
+  checksum = case_sieve();
+ } else if case == 6 {
+  checksum = case_rle();
+ } else if case == 7 {
+  checksum = case_crc();
+ } else if case == 8 {
+  checksum = case_search();
+ } else {
+  checksum = case_mandelbrot();
+ }
+ println_i64(checksum as i64);
+ 0
+}
