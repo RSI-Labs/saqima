@@ -414,7 +414,19 @@ an optional `fail_after` limit. The generated `@main` calls
 `saq_allocator_configure(i32 mode, i64 fail_after)` before the entry function.
 Allocation builtins lower to `saq_alloc`/`saq_dealloc`/`saq_realloc`, with raw
 handles passed as `i64`; arena builtins call the `saq_arena_*` runtime table.
-`ptr_store_i32`/`ptr_load_i32` lower through `inttoptr` to the runtime helpers.
+`ptr_store_i32`/`ptr_load_i32` lower through `inttoptr` to direct LLVM
+`store`/`load` instructions. The indexed forms
+`ptr_store_i32_at`/`ptr_load_i32_at` lower to an `inttoptr` base plus an
+`inbounds getelementptr`, which gives LLVM usable array-bounds/addressing
+information and enables vectorization. They are unsafe raw accesses; the
+pointer must be non-null and properly aligned, like a Rust raw-pointer
+dereference.
+
+Small private leaf functions (no calls, no contracts, non-public, non-async,
+and at most 512 IR nodes) are emitted with `alwaysinline`. This keeps hot
+helpers such as hash rounds and buffer accessors visible to LLVM's loop
+vectorizer instead of relying on source-level manual inlining. `release`
+selects `-O3`; `o2` remains available for users who want the older profile.
 
 ### Generic vectors
 

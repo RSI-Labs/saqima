@@ -30,7 +30,7 @@ impl I32Vec {
 
     /// Read an element. The index must satisfy `0 <= index < len`.
     pub fn get(&self, index: i32) -> i32 {
-        unsafe { ptr_load_i32(self.ptr + (index as u64) * 4) }
+        unsafe { ptr_load_i32_at(self.ptr, index) }
     }
 
     /// Write an element. Returns false for an out-of-range index.
@@ -38,7 +38,7 @@ impl I32Vec {
         if index < 0 || index >= self.len {
             return false;
         }
-        unsafe { ptr_store_i32(self.ptr + (index as u64) * 4, value); };
+        unsafe { ptr_store_i32_at(self.ptr, index, value); };
         true
     }
 
@@ -53,7 +53,7 @@ impl I32Vec {
             self.ptr = resized;
             self.cap = next;
         }
-        unsafe { ptr_store_i32(self.ptr + (self.len as u64) * 4, value); };
+        unsafe { ptr_store_i32_at(self.ptr, self.len, value); };
         self.len = self.len + 1;
         true
     }
@@ -64,7 +64,7 @@ impl I32Vec {
             return 0;
         }
         self.len = self.len - 1;
-        unsafe { ptr_load_i32(self.ptr + (self.len as u64) * 4) }
+        unsafe { ptr_load_i32_at(self.ptr, self.len) }
     }
 
     /// Drop every element while keeping the allocated buffer.
@@ -122,7 +122,7 @@ impl I32Queue {
         if self.len == 0 {
             return 0;
         }
-        unsafe { ptr_load_i32(self.ptr + (self.head as u64) * 4) }
+        unsafe { ptr_load_i32_at(self.ptr, self.head) }
     }
 
     /// Append a value. The queue compacts or grows when the tail reaches the
@@ -145,7 +145,7 @@ impl I32Queue {
                 var index = 0;
                 while index < self.len {
                     let source = self.ptr + ((self.head + index) as u64) * 4;
-                    unsafe { ptr_store_i32(fresh + (index as u64) * 4, ptr_load_i32(source)); };
+                    unsafe { ptr_store_i32_at(fresh, index, ptr_load_i32(source)); };
                     index = index + 1;
                 }
                 unsafe { dealloc(self.ptr); };
@@ -154,7 +154,7 @@ impl I32Queue {
                 self.head = 0;
             }
         }
-        unsafe { ptr_store_i32(self.ptr + ((self.head + self.len) as u64) * 4, value); };
+        unsafe { ptr_store_i32_at(self.ptr, self.head + self.len, value); };
         self.len = self.len + 1;
         true
     }
@@ -164,7 +164,7 @@ impl I32Queue {
         if self.len == 0 {
             return 0;
         }
-        let value = unsafe { ptr_load_i32(self.ptr + (self.head as u64) * 4) };
+        let value = unsafe { ptr_load_i32_at(self.ptr, self.head) };
         self.head = self.head + 1;
         self.len = self.len - 1;
         if self.len == 0 {

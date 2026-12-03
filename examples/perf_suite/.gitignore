@@ -1,0 +1,6 @@
+/main
+/main.dSYM/
+/main.ll
+/main.*.c
+/rust/target/
+__pycache__/

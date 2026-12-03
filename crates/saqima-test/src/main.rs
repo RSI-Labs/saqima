@@ -39,7 +39,7 @@ fn main() -> ExitCode {
                 cache_root = Some(PathBuf::from(value));
             }
             "--no-cache" => cache_root = None,
-            "--release" => optimization = OptLevel::O2,
+            "--release" => optimization = OptLevel::O3,
             "--list" => list = true,
             "--json" => json = true,
             "-h" | "--help" => {

@@ -329,9 +329,15 @@ saq_allocator_set_hooks(alloc, free, realloc)
 saq_alloc(size) / saq_dealloc(pointer) / saq_realloc(pointer, size)
 saq_allocator_live_bytes() / saq_allocator_live_count()
 saq_ptr_store_i32(pointer, value) / saq_ptr_load_i32(pointer)
+# indexed builtins emit getelementptr + load/store directly
 saq_arena_new() / saq_arena_alloc(arena, size) / saq_arena_used_bytes(arena)
 saq_arena_reset(arena) / saq_arena_free(arena)
 ```
+
+The `saq_ptr_*` exports remain for runtime/FFI compatibility. Generated code
+lowers `ptr_store_i32`/`ptr_load_i32` directly to LLVM `store`/`load`
+instructions, so ordinary Saqima code does not pay a runtime call for each
+access. Null and unaligned pointers are invalid in these unsafe builtins.
 
 Tracking mode detects invalid or double frees through the allocation magic and
 aborts. System mode performs no bookkeeping and reports zero live values.

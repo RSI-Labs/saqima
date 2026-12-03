@@ -414,6 +414,143 @@ fn clang_binary() -> String {
     std::env::var("SAQ_CLANG").unwrap_or_else(|_| "clang".to_string())
 }
 
+/// Whether a function is a small leaf function that is safe to force-inline.
+///
+/// The backend otherwise leaves inlining entirely to LLVM's cost model.  Small
+/// leaf helpers (hash rounds, buffer getters, arithmetic kernels) are exactly
+/// the functions that need to be visible to loop vectorization, but their
+/// generated IR can be just expensive enough that LLVM keeps them out of line.
+/// Marking only non-public, non-async, contract-free leaf functions avoids
+/// recursion and cross-module ABI surprises.
+fn should_always_inline(function: &IrFunction) -> bool {
+    const MAX_WEIGHT: usize = 512;
+    if function.is_public
+        || function.is_async
+        || function.is_ffi_export
+        || function.ffi_contract.is_some()
+        || function.plugin.is_some()
+        || !function.generic_params.is_empty()
+        || !function.requires.is_empty()
+        || !function.ensures.is_empty()
+    {
+        return false;
+    }
+    let mut weight = 0usize;
+    if ir_block_has_call(&function.body, &mut weight) {
+        return false;
+    }
+    weight <= MAX_WEIGHT
+}
+
+fn ir_block_has_call(block: &IrBlock, weight: &mut usize) -> bool {
+    for statement in &block.stmts {
+        *weight += 1;
+        if ir_stmt_has_call(statement, weight) {
+            return true;
+        }
+    }
+    block
+        .tail
+        .as_deref()
+        .is_some_and(|tail| ir_expr_has_call(tail, weight))
+}
+
+fn ir_stmt_has_call(statement: &IrStmt, weight: &mut usize) -> bool {
+    match statement {
+        IrStmt::Let { init, .. } => init
+            .as_ref()
+            .is_some_and(|value| ir_expr_has_call(value, weight)),
+        IrStmt::Expr(expr) | IrStmt::Return(Some(expr)) => ir_expr_has_call(expr, weight),
+        IrStmt::While { cond, body } => {
+            ir_expr_has_call(cond, weight) || ir_block_has_call(body, weight)
+        }
+        IrStmt::Loop { body } => ir_block_has_call(body, weight),
+        IrStmt::For { iter, body, .. } => {
+            ir_expr_has_call(iter, weight) || ir_block_has_call(body, weight)
+        }
+        IrStmt::Return(None) | IrStmt::Break | IrStmt::Continue => false,
+    }
+}
+
+fn ir_expr_has_call(expr: &IrExpr, weight: &mut usize) -> bool {
+    *weight += 1;
+    match &expr.kind {
+        IrExprKind::Call { .. }
+        | IrExprKind::IndirectCall { .. }
+        | IrExprKind::DynamicCall { .. }
+        | IrExprKind::EffectCall { .. } => true,
+        IrExprKind::Builtin { args, .. } => args.iter().any(|arg| ir_expr_has_call(arg, weight)),
+        IrExprKind::Binary { lhs, rhs, .. } => {
+            ir_expr_has_call(lhs, weight) || ir_expr_has_call(rhs, weight)
+        }
+        IrExprKind::Unary { expr, .. }
+        | IrExprKind::Cast { expr }
+        | IrExprKind::Await { expr }
+        | IrExprKind::CancelTask { task: expr }
+        | IrExprKind::Try { expr, .. }
+        | IrExprKind::DynCoerce { expr, .. } => ir_expr_has_call(expr, weight),
+        IrExprKind::Assign { target, value } => {
+            ir_expr_has_call(target, weight) || ir_expr_has_call(value, weight)
+        }
+        IrExprKind::Field { base, .. } => ir_expr_has_call(base, weight),
+        IrExprKind::Index { base, index } => {
+            ir_expr_has_call(base, weight) || ir_expr_has_call(index, weight)
+        }
+        IrExprKind::Array(items) | IrExprKind::EnumInit { fields: items, .. } => {
+            items.iter().any(|item| ir_expr_has_call(item, weight))
+        }
+        IrExprKind::StructInit { fields, .. } => fields
+            .iter()
+            .any(|(_, value)| ir_expr_has_call(value, weight)),
+        IrExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            ir_expr_has_call(cond, weight)
+                || ir_block_has_call(then_block, weight)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(|branch| ir_expr_has_call(branch, weight))
+        }
+        IrExprKind::Match { scrutinee, arms } => {
+            ir_expr_has_call(scrutinee, weight)
+                || arms.iter().any(|arm| {
+                    arm.guard
+                        .as_ref()
+                        .is_some_and(|guard| ir_expr_has_call(guard, weight))
+                        || ir_expr_has_call(&arm.body, weight)
+                })
+        }
+        IrExprKind::Block(block) | IrExprKind::Scope { block } | IrExprKind::Process { block } => {
+            ir_block_has_call(block, weight)
+        }
+        IrExprKind::HandleEffect { handler, body, .. } => {
+            ir_expr_has_call(handler, weight) || ir_block_has_call(body, weight)
+        }
+        IrExprKind::Catch { body, handler, .. } => {
+            ir_block_has_call(body, weight) || ir_block_has_call(handler, weight)
+        }
+        IrExprKind::SpawnTask { call, .. } => ir_expr_has_call(call, weight),
+        IrExprKind::Resume { value } => ir_expr_has_call(value, weight),
+        IrExprKind::Return(value) => value
+            .as_deref()
+            .is_some_and(|value| ir_expr_has_call(value, weight)),
+        IrExprKind::Unit
+        | IrExprKind::Int(_)
+        | IrExprKind::Float(_)
+        | IrExprKind::Bool(_)
+        | IrExprKind::Char(_)
+        | IrExprKind::Str(_)
+        | IrExprKind::Local(_)
+        | IrExprKind::Function(_)
+        | IrExprKind::GenericFunction { .. }
+        | IrExprKind::Break
+        | IrExprKind::Continue
+        | IrExprKind::Error => false,
+    }
+}
+
 fn opt_flag(opt: OptLevel) -> String {
     format!("-O{}", opt.as_str())
 }
@@ -5099,8 +5236,14 @@ done:
         let dbg = debug
             .map(|(subprogram, _, _)| format!(" !dbg !{subprogram}"))
             .unwrap_or_default();
-        self.out
-            .push_str(&format!("define {ret_ty} @{symbol}({params}){dbg} {{\n"));
+        let inline = if should_always_inline(function) {
+            " alwaysinline"
+        } else {
+            ""
+        };
+        self.out.push_str(&format!(
+            "define {ret_ty} @{symbol}({params}){inline}{dbg} {{\n"
+        ));
         self.out.push_str("entry:\n");
 
         for local in &function.locals {
@@ -7742,9 +7885,9 @@ done:
                 ty: target.clone(),
             });
         }
-        let temp = self.new_temp();
         let source = self.llvm_ty(&source_ty)?;
         let dest = self.llvm_ty(target)?;
+        let temp = self.new_temp();
         let instruction = match (&source_ty, target) {
             (a, b) if a.is_integer() && b.is_integer() => {
                 if bit_width(b) < bit_width(a) {
@@ -11175,6 +11318,45 @@ done:
                     ty: Ty::U64,
                 })
             }
+            "ptr_store_i32_at" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing base pointer".into()))?;
+                let index = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing index".into()))?;
+                let value = values
+                    .get(2)
+                    .ok_or_else(|| CodegenError::Unsupported("missing value".into()))?;
+                let pointer = self.new_temp();
+                let index64 = self.new_temp();
+                let element = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {pointer} = inttoptr i64 {} to ptr\n  {index64} = sext i32 {} to i64\n  {element} = getelementptr inbounds i32, ptr {pointer}, i64 {index64}\n  store i32 {}, ptr {element}\n",
+                    handle.operand, index.operand, value.operand
+                ));
+                Ok(Value::unit())
+            }
+            "ptr_load_i32_at" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing base pointer".into()))?;
+                let index = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing index".into()))?;
+                let pointer = self.new_temp();
+                let index64 = self.new_temp();
+                let element = self.new_temp();
+                let value = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {pointer} = inttoptr i64 {} to ptr\n  {index64} = sext i32 {} to i64\n  {element} = getelementptr inbounds i32, ptr {pointer}, i64 {index64}\n  {value} = load i32, ptr {element}\n",
+                    handle.operand, index.operand
+                ));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::I32,
+                })
+            }
             "ptr_store_i32" => {
                 let handle = values
                     .first()
@@ -11183,8 +11365,13 @@ done:
                     .get(1)
                     .ok_or_else(|| CodegenError::Unsupported("missing value".into()))?;
                 let pointer = self.new_temp();
+                // The builtin is only reachable inside `unsafe`; like Rust's
+                // raw-pointer dereference, a null pointer is invalid. Emitting
+                // a direct store keeps the access visible to LLVM's inliner,
+                // alias analysis and loop vectorizer instead of forcing an
+                // opaque runtime call.
                 self.out.push_str(&format!(
-                    "  {pointer} = inttoptr i64 {} to ptr\n  call void @saq_ptr_store_i32(ptr {pointer}, i32 {})\n",
+                    "  {pointer} = inttoptr i64 {} to ptr\n  store i32 {}, ptr {pointer}\n",
                     handle.operand, value.operand
                 ));
                 Ok(Value::unit())
@@ -11196,7 +11383,7 @@ done:
                 let pointer = self.new_temp();
                 let value = self.new_temp();
                 self.out.push_str(&format!(
-                    "  {pointer} = inttoptr i64 {} to ptr\n  {value} = call i32 @saq_ptr_load_i32(ptr {pointer})\n",
+                    "  {pointer} = inttoptr i64 {} to ptr\n  {value} = load i32, ptr {pointer}\n",
                     handle.operand
                 ));
                 Ok(Value {
@@ -15818,6 +16005,89 @@ fn main() -> i32 {
         "#;
         let (code, stdout) = run_with_options(source, &options());
         assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn pointer_i32_builtins_lower_to_direct_loads_and_stores() {
+        let source = r#"
+            module demo;
+            fn main() -> i32 {
+                let block = alloc(4);
+                if block == 0 { return 1; }
+                ptr_store_i32(block, 42);
+                let value = ptr_load_i32(block) as u32;
+                dealloc(block);
+                if value == 42 { 42 } else { 1 }
+            }
+        "#;
+        let program = typed(source);
+        let ir = emit_llvm_ir(&program, &options()).unwrap();
+        assert!(
+            !ir.contains("call void @saq_ptr_store_i32"),
+            "ptr_store_i32 should not call the runtime helper:\n{ir}"
+        );
+        assert!(
+            !ir.contains("call i32 @saq_ptr_load_i32"),
+            "ptr_load_i32 should not call the runtime helper:\n{ir}"
+        );
+        assert!(ir.contains("load i32, ptr"), "missing direct load:\n{ir}");
+        assert!(ir.contains("store i32"), "missing direct store:\n{ir}");
+    }
+
+    #[test]
+    fn indexed_pointer_builtins_use_gep() {
+        let source = r#"
+            module demo;
+            fn main() -> i32 {
+                let block = alloc(8);
+                if block == 0 { return 1; }
+                ptr_store_i32_at(block, 1, 42);
+                let value = ptr_load_i32_at(block, 1);
+                dealloc(block);
+                value
+            }
+        "#;
+        let program = typed(source);
+        let ir = emit_llvm_ir(&program, &options()).unwrap();
+        assert!(
+            ir.contains("getelementptr inbounds i32"),
+            "indexed pointer access should use GEP:\n{ir}"
+        );
+        let (code, stdout) = run_with_options(source, &options());
+        assert_eq!(code, 42, "stdout={stdout}");
+    }
+
+    #[test]
+    fn small_private_leaf_functions_get_alwaysinline() {
+        let source = r#"
+            module demo;
+            fn leaf(value: i32) -> i32 {
+                value * 3 + 1
+            }
+            fn recursive(value: i32) -> i32 {
+                if value <= 1 { 1 } else { value * recursive(value - 1) }
+            }
+            pub fn public_leaf(value: i32) -> i32 {
+                value + 2
+            }
+            fn main() -> i32 {
+                leaf(1) + recursive(3) + public_leaf(4)
+            }
+        "#;
+        let program = typed(source);
+        let ir = emit_llvm_ir(&program, &options()).unwrap();
+        assert!(
+            ir.contains("define i32 @saq_demo_leaf(i32 %arg0) alwaysinline"),
+            "small private leaf should be alwaysinline:\n{ir}"
+        );
+        assert!(
+            !ir.contains("define i32 @saq_demo_recursive(i32 %arg0) alwaysinline"),
+            "recursive function must not be alwaysinline:\n{ir}"
+        );
+        assert!(
+            !ir.contains("define i32 @saq_demo_public_leaf(i32 %arg0) alwaysinline"),
+            "public function must not be alwaysinline:\n{ir}"
+        );
     }
 
     #[test]
