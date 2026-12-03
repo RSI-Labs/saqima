@@ -373,8 +373,13 @@ impl Parser {
                     }
                 }
                 TokenKind::Shr => {
-                    // A lexer token `>>` closes two nested type-argument lists.
-                    depth = depth.saturating_sub(2);
+                    // `>>` can close two nested type-argument lists, but not
+                    // when only one `<` is open: that is an ordinary shift in
+                    // a comparison such as `index < words { ... crc >> 8 }`.
+                    if depth < 2 {
+                        return false;
+                    }
+                    depth -= 2;
                     if depth == 0 {
                         return matches!(
                             self.tokens
@@ -382,6 +387,13 @@ impl Parser {
                                 .map(|token| &token.kind),
                             Some(TokenKind::LParen) | Some(TokenKind::LBrace)
                         );
+                    }
+                }
+                TokenKind::LBrace | TokenKind::RBrace | TokenKind::Semicolon => {
+                    // A comparison condition reaches a block/semicolon before
+                    // any closing type-argument list; do not scan past it.
+                    if depth > 0 {
+                        return false;
                     }
                 }
                 _ => {}
@@ -2935,6 +2947,24 @@ mod tests {
                     n if n > 0 => n,
                     _ => 0,
                 }
+            }
+        "#;
+        let output = parse_module(source);
+        assert!(output.errors.is_empty(), "{:?}", output.errors);
+    }
+
+    #[test]
+    fn comparison_blocks_are_not_mistaken_for_generic_arguments() {
+        let source = r#"
+            module demo;
+            fn main() -> i32 {
+                var index = 0;
+                let words = 4;
+                while index < words {
+                    let value = index >> 1;
+                    index = index + value + 1;
+                }
+                index
             }
         "#;
         let output = parse_module(source);
