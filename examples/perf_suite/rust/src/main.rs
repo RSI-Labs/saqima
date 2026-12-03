@@ -340,7 +340,7 @@ fn case_search() -> u32 {
         let mut high = count as isize - 1;
         let mut hit = false;
         while low <= high {
-            let middle = (low + high) / 2;
+            let middle = (low + high) >> 1;
             let value = data[middle as usize];
             if value == needle {
                 hit = true;
@@ -527,10 +527,10 @@ fn case_convolution() -> u32 {
         *value = rng.next() % 1000;
     }
     let mut checksum = 0u32;
-    for index in 0..count {
+    let limit = count - kernel_len + 1;
+    for index in 0..limit {
         let mut sum = 0u32;
-        let taps = kernel_len.min(count - index);
-        for tap in 0..taps {
+        for tap in 0..kernel_len {
             sum += data[index + tap] * kernel[tap];
         }
         checksum ^= sum;

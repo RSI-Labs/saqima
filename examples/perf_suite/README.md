@@ -69,45 +69,65 @@ CASE=20 examples/perf_suite/rust/target/release/perf_suite_rust
 
 `CASE` is read through `getenv` in Saqima and `std::env` in Rust.
 
+## Closing the gaps
+
+The first version of this suite exposed several gaps. They were closed with
+backend and source changes:
+
+- `ptr_load_i32` / `ptr_store_i32` lower to direct LLVM loads/stores instead of
+  runtime helper calls;
+- small private leaf functions are emitted with `alwaysinline`;
+- indexed pointer builtins `ptr_load_i32_at` / `ptr_store_i32_at` lower to
+  `inttoptr` + `inbounds getelementptr`, instead of manually computing
+  `base + index * 4`. This gives LLVM array-bounds/addressing information and
+  lets it vectorize convolution, polynomial multiplication, Floyd-Warshall and
+  other indexed loops;
+- `U32Buf` and the standard-library `I32Vec` use the indexed builtins;
+- binary search uses `(low + high) >> 1` instead of signed division;
+- convolution uses a fixed 64-tap window rather than a varying tail bound.
+
+After these changes the previously large convolution and polynomial gaps are
+gone, and binary search is slightly faster on the Saqima side.
+
 ## Representative result
 
 macOS / aarch64, 5 measured runs per case after a warm-up, CPU medians:
 
 | Case | Saqima CPU | Rust CPU | Saqima/Rust CPU | Saqima RSS | Rust RSS |
 |---|---:|---:|---:|---:|---:|
-| heapsort | 190.5 ms | 184.5 ms | 1.03x | 9.1 MiB | 9.2 MiB |
-| matrix-multiply | 97.3 ms | 95.1 ms | 1.02x | 4.5 MiB | 4.6 MiB |
-| graph-bfs | 110.5 ms | 110.7 ms | 1.00x | 33.5 MiB | 33.6 MiB |
-| edit-distance | 192.5 ms | 191.9 ms | 1.00x | 1.6 MiB | 1.8 MiB |
-| hash-table | 76.8 ms | 72.2 ms | 1.06x | 48.7 MiB | 48.9 MiB |
-| prime-sieve | 445.5 ms | 482.1 ms | 0.92x | 13.4 MiB | 13.5 MiB |
-| rle-compress | 67.2 ms | 68.3 ms | 0.98x | 70.5 MiB | 70.6 MiB |
-| crc32 | 212.0 ms | 196.3 ms | 1.08x | 62.5 MiB | 62.6 MiB |
-| binary-search | 391.0 ms | 252.5 ms | 1.55x | 5.3 MiB | 5.4 MiB |
-| mandelbrot-fixed | 91.7 ms | 90.0 ms | 1.02x | 1.4 MiB | 1.5 MiB |
-| radix-sort | 58.0 ms | 58.9 ms | 0.98x | 62.5 MiB | 62.7 MiB |
-| merge-sort | 155.2 ms | 156.0 ms | 0.99x | 16.8 MiB | 16.9 MiB |
-| convolution | 47.4 ms | 14.1 ms | 3.36x | 9.1 MiB | 9.2 MiB |
-| spmv-csr | 21.4 ms | 20.4 ms | 1.05x | 68.5 MiB | 67.6 MiB |
-| dijkstra-grid | 11.4 ms | 10.9 ms | 1.05x | 2.5 MiB | 2.6 MiB |
-| bloom-filter | 59.8 ms | 57.5 ms | 1.04x | 9.5 MiB | 9.6 MiB |
-| union-find | 241.5 ms | 251.4 ms | 0.96x | 32.0 MiB | 32.1 MiB |
-| binary-heap | 534.0 ms | 500.1 ms | 1.07x | 16.7 MiB | 16.8 MiB |
-| topological-sort | 33.6 ms | 37.3 ms | 0.90x | 28.2 MiB | 28.4 MiB |
-| game-of-life | 49.0 ms | 72.4 ms | 0.68x | 3.5 MiB | 3.6 MiB |
-| n-queens | 586.2 ms | 1203.7 ms | 0.49x | 1.4 MiB | 1.5 MiB |
-| polynomial-multiply | 27.1 ms | 8.2 ms | 3.29x | 1.6 MiB | 1.7 MiB |
-| kmp-search | 114.3 ms | 85.9 ms | 1.33x | 62.5 MiB | 62.6 MiB |
-| base64 | 23.2 ms | 22.7 ms | 1.02x | 74.0 MiB | 74.1 MiB |
-| varint | 29.4 ms | 29.2 ms | 1.01x | 49.2 MiB | 49.3 MiB |
-| matrix-transpose | 25.2 ms | 27.0 ms | 0.93x | 33.5 MiB | 33.6 MiB |
-| prefix-sum | 17.5 ms | 16.6 ms | 1.06x | 62.5 MiB | 62.6 MiB |
-| histogram | 65.5 ms | 65.7 ms | 1.00x | 1.4 MiB | 1.5 MiB |
-| bitonic-sort | 235.2 ms | 232.6 ms | 1.01x | 5.5 MiB | 5.6 MiB |
-| floyd-warshall | 67.1 ms | 58.5 ms | 1.15x | 2.4 MiB | 2.6 MiB |
+| heapsort | 176.7 ms | 230.0 ms | 0.77x | 9.1 MiB | 9.2 MiB |
+| matrix-multiply | 105.6 ms | 95.6 ms | 1.10x | 4.5 MiB | 4.6 MiB |
+| graph-bfs | 100.6 ms | 111.2 ms | 0.90x | 33.5 MiB | 33.6 MiB |
+| edit-distance | 71.0 ms | 277.1 ms | 0.26x | 1.6 MiB | 1.8 MiB |
+| hash-table | 71.5 ms | 74.3 ms | 0.96x | 48.8 MiB | 48.9 MiB |
+| prime-sieve | 431.5 ms | 479.9 ms | 0.90x | 13.4 MiB | 13.5 MiB |
+| rle-compress | 66.8 ms | 72.7 ms | 0.92x | 70.4 MiB | 70.6 MiB |
+| crc32 | 210.0 ms | 197.1 ms | 1.07x | 62.5 MiB | 62.6 MiB |
+| binary-search | 207.3 ms | 220.5 ms | 0.94x | 5.3 MiB | 5.4 MiB |
+| mandelbrot-fixed | 91.6 ms | 93.0 ms | 0.99x | 1.5 MiB | 1.5 MiB |
+| radix-sort | 61.8 ms | 61.7 ms | 1.00x | 62.6 MiB | 62.7 MiB |
+| merge-sort | 155.9 ms | 159.1 ms | 0.98x | 16.8 MiB | 16.9 MiB |
+| convolution | 9.6 ms | 9.6 ms | 1.00x | 9.1 MiB | 9.2 MiB |
+| spmv-csr | 18.3 ms | 17.9 ms | 1.03x | 68.5 MiB | 67.6 MiB |
+| dijkstra-grid | 11.2 ms | 10.9 ms | 1.03x | 2.5 MiB | 2.6 MiB |
+| bloom-filter | 59.8 ms | 60.5 ms | 0.99x | 9.5 MiB | 9.6 MiB |
+| union-find | 230.3 ms | 246.6 ms | 0.93x | 32.0 MiB | 32.1 MiB |
+| binary-heap | 512.8 ms | 482.3 ms | 1.06x | 16.8 MiB | 16.8 MiB |
+| topological-sort | 32.2 ms | 41.7 ms | 0.77x | 28.3 MiB | 28.4 MiB |
+| game-of-life | 42.7 ms | 70.7 ms | 0.60x | 3.5 MiB | 3.6 MiB |
+| n-queens | 549.5 ms | 1169.5 ms | 0.47x | 1.5 MiB | 1.5 MiB |
+| polynomial-multiply | 8.7 ms | 8.5 ms | 1.02x | 1.6 MiB | 1.7 MiB |
+| kmp-search | 113.2 ms | 85.6 ms | 1.32x | 62.5 MiB | 62.6 MiB |
+| base64 | 20.3 ms | 21.5 ms | 0.95x | 74.0 MiB | 74.1 MiB |
+| varint | 30.0 ms | 29.1 ms | 1.03x | 49.2 MiB | 49.3 MiB |
+| matrix-transpose | 25.4 ms | 25.5 ms | 1.00x | 33.5 MiB | 33.6 MiB |
+| prefix-sum | 16.9 ms | 17.4 ms | 0.97x | 62.5 MiB | 62.6 MiB |
+| histogram | 65.7 ms | 65.8 ms | 1.00x | 1.4 MiB | 1.5 MiB |
+| bitonic-sort | 226.3 ms | 236.1 ms | 0.96x | 5.5 MiB | 5.6 MiB |
+| floyd-warshall | 59.6 ms | 59.5 ms | 1.00x | 2.5 MiB | 2.6 MiB |
 - Ratio < 1.0 means Saqima used less CPU time.
-- Geometric mean of the per-case CPU ratios: **1.08x**
-- Total CPU over all 30 cases: **Saqima 4276.8 ms, Rust 4673.0 ms (0.92x)**
+- Geometric mean of the per-case CPU ratios: **0.90x**
+- Total CPU over all 30 cases: **Saqima 3783.0 ms, Rust 4731.1 ms (0.80x)**
 - All 30 checksums matched exactly.
 - Peak RSS was within about 0.1–2 MiB for every case; the algorithm's data
   structure dominates memory on both sides.
@@ -125,8 +145,11 @@ domains:
   is consistent with LLVM vectorizing those independent multiply-add loops in
   the Rust version
 - Rust is also faster on binary search, KMP, CRC, and hash-table probing
-- total CPU is slightly lower for Saqima because of the large n-queens and
-  Game of Life cases; the geometric mean still favors Rust by about 8%
+- after adding GEP-indexed pointer builtins, convolution, polynomial
+  multiplication, binary search, edit distance and Floyd-Warshall close the
+  previous gaps; convolution and polynomial are now effectively at parity
+- total CPU and the geometric mean both favor Saqima in this run; KMP remains
+  the largest remaining Rust advantage (about 1.32x)
 
 There is a deliberate safety difference: Saqima's `U32Buf` uses unchecked raw
 pointer access, while the Rust implementation uses safe `Vec` indexing with

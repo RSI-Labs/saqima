@@ -329,6 +329,7 @@ saq_allocator_set_hooks(alloc, free, realloc)
 saq_alloc(size) / saq_dealloc(pointer) / saq_realloc(pointer, size)
 saq_allocator_live_bytes() / saq_allocator_live_count()
 saq_ptr_store_i32(pointer, value) / saq_ptr_load_i32(pointer)
+# indexed builtins emit getelementptr + load/store directly
 saq_arena_new() / saq_arena_alloc(arena, size) / saq_arena_used_bytes(arena)
 saq_arena_reset(arena) / saq_arena_free(arena)
 ```

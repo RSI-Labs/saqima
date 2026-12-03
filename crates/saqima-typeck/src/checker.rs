@@ -11295,6 +11295,8 @@ fn builtin_signature(name: &str) -> Option<FnSig> {
         "realloc" => (vec![Ty::U64, Ty::I64], Ty::U64),
         "ptr_store_i32" => (vec![Ty::U64, Ty::I32], Ty::Unit),
         "ptr_load_i32" => (vec![Ty::U64], Ty::I32),
+        "ptr_store_i32_at" => (vec![Ty::U64, Ty::I32, Ty::I32], Ty::Unit),
+        "ptr_load_i32_at" => (vec![Ty::U64, Ty::I32], Ty::I32),
         "allocator_live_bytes" | "allocator_live_count" => (Vec::new(), Ty::I64),
         "arena_new" => (Vec::new(), Ty::U64),
         "arena_alloc" => (vec![Ty::U64, Ty::I64], Ty::U64),

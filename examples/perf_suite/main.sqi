@@ -64,13 +64,13 @@ impl U32Buf {
 
  fn get(&mut self, index: i32) -> u32 {
   unsafe {
-   ptr_load_i32(self.ptr + (index as u64) * 4) as u32
+   ptr_load_i32_at(self.ptr, index) as u32
   }
  }
 
  fn set(&mut self, index: i32, value: u32) {
   unsafe {
-   ptr_store_i32(self.ptr + (index as u64) * 4, value as i32);
+   ptr_store_i32_at(self.ptr, index, value as i32);
   };
  }
 
@@ -540,7 +540,7 @@ fn case_search() -> u32 {
   var high = count - 1;
   var hit = false;
   while low <= high {
-   let middle = (low + high) / 2;
+   let middle = (low + high) >> 1;
    let value = data.get(middle);
    if value == needle {
     hit = true;
@@ -808,11 +808,12 @@ fn case_convolution() -> u32 {
   index = index + 1;
  }
  var checksum: u32 = 0;
+ let limit = count - kernel_len + 1;
  index = 0;
- while index < count {
+ while index < limit {
   var sum: u32 = 0;
   var tap = 0;
-  while tap < kernel_len && index + tap < count {
+  while tap < kernel_len {
    sum = sum + data.get(index + tap) * kernel.get(tap);
    tap = tap + 1;
   }

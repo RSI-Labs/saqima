@@ -10714,6 +10714,45 @@ done:
                     ty: Ty::U64,
                 })
             }
+            "ptr_store_i32_at" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing base pointer".into()))?;
+                let index = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing index".into()))?;
+                let value = values
+                    .get(2)
+                    .ok_or_else(|| CodegenError::Unsupported("missing value".into()))?;
+                let pointer = self.new_temp();
+                let index64 = self.new_temp();
+                let element = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {pointer} = inttoptr i64 {} to ptr\n  {index64} = sext i32 {} to i64\n  {element} = getelementptr inbounds i32, ptr {pointer}, i64 {index64}\n  store i32 {}, ptr {element}\n",
+                    handle.operand, index.operand, value.operand
+                ));
+                Ok(Value::unit())
+            }
+            "ptr_load_i32_at" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing base pointer".into()))?;
+                let index = values
+                    .get(1)
+                    .ok_or_else(|| CodegenError::Unsupported("missing index".into()))?;
+                let pointer = self.new_temp();
+                let index64 = self.new_temp();
+                let element = self.new_temp();
+                let value = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {pointer} = inttoptr i64 {} to ptr\n  {index64} = sext i32 {} to i64\n  {element} = getelementptr inbounds i32, ptr {pointer}, i64 {index64}\n  {value} = load i32, ptr {element}\n",
+                    handle.operand, index.operand
+                ));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::I32,
+                })
+            }
             "ptr_store_i32" => {
                 let handle = values
                     .first()
@@ -15103,6 +15142,29 @@ fn main() -> i32 {
         );
         assert!(ir.contains("load i32, ptr"), "missing direct load:\n{ir}");
         assert!(ir.contains("store i32"), "missing direct store:\n{ir}");
+    }
+
+    #[test]
+    fn indexed_pointer_builtins_use_gep() {
+        let source = r#"
+            module demo;
+            fn main() -> i32 {
+                let block = alloc(8);
+                if block == 0 { return 1; }
+                ptr_store_i32_at(block, 1, 42);
+                let value = ptr_load_i32_at(block, 1);
+                dealloc(block);
+                value
+            }
+        "#;
+        let program = typed(source);
+        let ir = emit_llvm_ir(&program, &options()).unwrap();
+        assert!(
+            ir.contains("getelementptr inbounds i32"),
+            "indexed pointer access should use GEP:\n{ir}"
+        );
+        let (code, stdout) = run_with_options(source, &options());
+        assert_eq!(code, 42, "stdout={stdout}");
     }
 
     #[test]
