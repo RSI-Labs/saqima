@@ -418,6 +418,12 @@ handles passed as `i64`; arena builtins call the `saq_arena_*` runtime table.
 `store`/`load` instructions. They are unsafe raw accesses; the pointer must be
 non-null and properly aligned, like a Rust raw-pointer dereference.
 
+Small private leaf functions (no calls, no contracts, non-public, non-async,
+and at most 512 IR nodes) are emitted with `alwaysinline`. This keeps hot
+helpers such as hash rounds and buffer accessors visible to LLVM's loop
+vectorizer instead of relying on source-level manual inlining. `release`
+selects `-O3`; `o2` remains available for users who want the older profile.
+
 ### Generic vectors
 
 `std.collections::Vec<T>` is a `{ u64 }` handle wrapper around the runtime's
