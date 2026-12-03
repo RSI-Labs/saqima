@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Run the ten-workload Saqima/Rust performance suite.
+"""Run the 30-workload Saqima/Rust performance suite.
 
-Each workload is selected with CASE=0..9. The script builds both release
+Each workload is selected with CASE=0..29. The script builds both release
 binaries, verifies every checksum, then reports median CPU time and peak RSS for
 each workload.
 
@@ -39,6 +39,26 @@ CASES = [
     (7, "crc32"),
     (8, "binary-search"),
     (9, "mandelbrot-fixed"),
+    (10, "radix-sort"),
+    (11, "merge-sort"),
+    (12, "convolution"),
+    (13, "spmv-csr"),
+    (14, "dijkstra-grid"),
+    (15, "bloom-filter"),
+    (16, "union-find"),
+    (17, "binary-heap"),
+    (18, "topological-sort"),
+    (19, "game-of-life"),
+    (20, "n-queens"),
+    (21, "polynomial-multiply"),
+    (22, "kmp-search"),
+    (23, "base64"),
+    (24, "varint"),
+    (25, "matrix-transpose"),
+    (26, "prefix-sum"),
+    (27, "histogram"),
+    (28, "bitonic-sort"),
+    (29, "floyd-warshall"),
 ]
 
 
@@ -172,7 +192,7 @@ def main() -> None:
         f"({saqima_total / rust_total:.2f}x)"
     )
     print(f"runs per case: {args.runs} after one warm-up")
-    print("all 10 checksums matched")
+    print(f"all {len(CASES)} checksums matched")
 
     shutil.rmtree(work, ignore_errors=True)
 
