@@ -8279,6 +8279,8 @@ impl TypeChecker {
                 | "realloc"
                 | "ptr_load_i32"
                 | "ptr_store_i32"
+                | "ptr_load_i32_at"
+                | "ptr_store_i32_at"
                 | "ptr_load_i64"
                 | "ptr_store_i64"
                 | "ptr_load_u8"
