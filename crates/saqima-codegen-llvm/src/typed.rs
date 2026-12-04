@@ -748,6 +748,8 @@ struct DropPlan {
     enum_variants: Vec<Vec<(usize, Ty)>>,
     /// `Box<T>` payload: drop `T`, then deallocate the allocation.
     boxed: Option<Ty>,
+    /// Array payload: `(length, element type)`; elements are dropped in a loop.
+    array: Option<(usize, Ty)>,
 }
 
 #[derive(Clone)]
@@ -792,6 +794,8 @@ struct Emitter<'a> {
     sync_drop_bits: BTreeMap<LocalId, u32>,
     sync_flags: Option<String>,
     sync_block_scopes: Vec<Vec<LocalId>>,
+    async_block_scopes: Vec<Vec<LocalId>>,
+    async_loop_scope_depths: Vec<usize>,
     loop_scope_depths: Vec<usize>,
     /// Number of active effect-handler frames at each enclosing loop.
     loop_effect_depths: Vec<usize>,
@@ -853,6 +857,8 @@ impl<'a> Emitter<'a> {
             sync_drop_bits: BTreeMap::new(),
             sync_flags: None,
             sync_block_scopes: Vec::new(),
+            async_block_scopes: Vec::new(),
+            async_loop_scope_depths: Vec::new(),
             loop_scope_depths: Vec::new(),
             loop_effect_depths: Vec::new(),
             loop_scope_stack_depths: Vec::new(),
@@ -924,6 +930,7 @@ impl<'a> Emitter<'a> {
              declare i32 @saq_vec_set(i64, i64, ptr)\n\
              declare i32 @saq_vec_pop_into(i64, ptr)\n\
              declare i64 @saq_vec_len(i64)\n\
+             declare i64 @saq_vec_data(i64)\n\
              declare i64 @saq_vec_capacity(i64)\n\
              declare void @saq_vec_clear(i64)\n\
              declare void @saq_vec_truncate(i64, i64)\n\
@@ -2232,8 +2239,21 @@ entry:
                     fields: Vec::new(),
                     enum_variants: Vec::new(),
                     boxed: Some(args[0].clone()),
+                    array: None,
                 });
             }
+        }
+        if let Ty::Array(element, len) = ty {
+            if self.drop_plan(element).is_some() {
+                return Some(DropPlan {
+                    method: None,
+                    fields: Vec::new(),
+                    enum_variants: Vec::new(),
+                    boxed: None,
+                    array: Some((*len, (**element).clone())),
+                });
+            }
+            return None;
         }
         let method = self.custom_drop_method(ty);
         let mut fields = Vec::new();
@@ -2271,6 +2291,7 @@ entry:
                 fields,
                 enum_variants,
                 boxed: None,
+                array: None,
             })
         }
     }
@@ -2396,6 +2417,30 @@ entry:
         }
         if let Some((drop_symbol, is_async)) = plan.method {
             self.async_conditional_drop(flags, mask_value, bit, slot, &drop_symbol, is_async);
+        }
+        if let Some((len, element_ty)) = plan.array {
+            let array_ty = self.llvm_ty(ty)?;
+            let index_slot = self.new_temp();
+            let cond_label = self.new_label();
+            let body_label = self.new_label();
+            let exit_label = self.new_label();
+            self.out.push_str(&format!(
+                "  {index_slot} = alloca i64\n  store i64 0, ptr {index_slot}\n  br label %{cond_label}\n{cond_label}:\n"
+            ));
+            let index = self.new_temp();
+            let condition = self.new_temp();
+            self.out.push_str(&format!(
+                "  {index} = load i64, ptr {index_slot}\n  {condition} = icmp ult i64 {index}, {len}\n  br i1 {condition}, label %{body_label}, label %{exit_label}\n{body_label}:\n"
+            ));
+            let element_slot = self.new_temp();
+            self.out.push_str(&format!(
+                "  {element_slot} = getelementptr inbounds {array_ty}, ptr {slot}, i64 0, i64 {index}\n"
+            ));
+            self.emit_drop_plan(&element_slot, &element_ty, flags, mask_value, bit)?;
+            let next = self.new_temp();
+            self.out.push_str(&format!(
+                "  {next} = add i64 {index}, 1\n  store i64 {next}, ptr {index_slot}\n  br label %{cond_label}\n{exit_label}:\n"
+            ));
         }
         for (index, field_ty) in plan.fields {
             if self.drop_plan(&field_ty).is_none() {
@@ -3416,6 +3461,7 @@ entry:
             }
             IrStmt::Break => {
                 if let Some((target, _)) = self.break_targets.last().cloned() {
+                    self.emit_async_loop_exit_drops(ctx)?;
                     self.out.push_str(&self.loop_catch_pop_code());
                     self.emit_effect_pops_to_depth(
                         self.loop_effect_depths.last().copied().unwrap_or(0),
@@ -3428,6 +3474,7 @@ entry:
             }
             IrStmt::Continue => {
                 if let Some((_, target)) = self.break_targets.last().cloned() {
+                    self.emit_async_loop_exit_drops(ctx)?;
                     self.out.push_str(&self.loop_catch_pop_code());
                     self.emit_effect_pops_to_depth(
                         self.loop_effect_depths.last().copied().unwrap_or(0),
@@ -3444,11 +3491,54 @@ entry:
         Ok(())
     }
 
+    fn emit_async_scope_drops(
+        &mut self,
+        locals: &[LocalId],
+        ctx: &AsyncCtx,
+    ) -> Result<(), CodegenError> {
+        for id in locals.iter().rev() {
+            let Some(bit) = ctx.drop_bits.get(id).copied() else {
+                continue;
+            };
+            let Some((slot, ty)) = self.locals.get(id).cloned() else {
+                continue;
+            };
+            let mask = self.load_flag_word(&ctx.flags, bit);
+            self.emit_drop_plan(&slot, &ty, &ctx.flags, &mask, bit)?;
+            self.async_set_flag(&ctx.flags, bit, false);
+        }
+        Ok(())
+    }
+
+    fn emit_async_loop_exit_drops(&mut self, ctx: &AsyncCtx) -> Result<(), CodegenError> {
+        let depth = self
+            .async_loop_scope_depths
+            .last()
+            .copied()
+            .unwrap_or_default();
+        let locals = self
+            .async_block_scopes
+            .get(depth..)
+            .unwrap_or_default()
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
+        self.emit_async_scope_drops(&locals, ctx)
+    }
+
     fn emit_async_block_value(
         &mut self,
         block: &IrBlock,
         ctx: &mut AsyncCtx,
     ) -> Result<Option<Value>, CodegenError> {
+        let mut declared = Vec::new();
+        for stmt in &block.stmts {
+            if let IrStmt::Let { local, .. } = stmt {
+                declared.push(*local);
+            }
+        }
+        self.async_block_scopes.push(declared.clone());
         for stmt in &block.stmts {
             if self.terminated {
                 break;
@@ -3459,11 +3549,17 @@ entry:
             self.attach_statement_debug(debug_start, debug_line);
         }
         if self.terminated {
+            self.async_block_scopes.pop();
             return Ok(None);
         }
         if let Some(tail) = &block.tail {
-            return Ok(Some(self.emit_async_expr_value(tail, ctx)?));
+            let value = self.emit_async_expr_value(tail, ctx)?;
+            self.emit_async_scope_drops(&declared, ctx)?;
+            self.async_block_scopes.pop();
+            return Ok(Some(value));
         }
+        self.emit_async_scope_drops(&declared, ctx)?;
+        self.async_block_scopes.pop();
         Ok(None)
     }
 
@@ -3487,8 +3583,11 @@ entry:
         self.push_loop_context();
         self.break_targets
             .push((exit_label.clone(), cond_label.clone()));
+        self.async_loop_scope_depths
+            .push(self.async_block_scopes.len());
         self.terminated = false;
         self.emit_async_block_value(body, ctx)?;
+        self.async_loop_scope_depths.pop();
         self.break_targets.pop();
         self.pop_loop_context();
         if !self.terminated {
@@ -3507,8 +3606,11 @@ entry:
         self.push_loop_context();
         self.break_targets
             .push((exit_label.clone(), body_label.clone()));
+        self.async_loop_scope_depths
+            .push(self.async_block_scopes.len());
         self.terminated = false;
         self.emit_async_block_value(body, ctx)?;
+        self.async_loop_scope_depths.pop();
         self.break_targets.pop();
         self.pop_loop_context();
         if !self.terminated {
@@ -3630,7 +3732,9 @@ entry:
             }
         };
         let mut scrutinee_value = self.emit_async_expr_value(scrutinee, ctx)?;
+        let mut borrow_bindings = false;
         if let Ty::Ref { inner, .. } = &scrutinee_value.ty {
+            borrow_bindings = true;
             let loaded = self.new_temp();
             let inner_llvm = self.llvm_ty(inner)?;
             self.out.push_str(&format!(
@@ -3667,23 +3771,40 @@ entry:
                 self.out.push_str(&format!("{}:\n", test_labels[index]));
                 self.terminated = false;
             }
+            let mut unbound = Vec::new();
             self.emit_pattern_check(
                 &arm.pattern,
                 &scrutinee_slot,
                 &scrutinee_value.ty,
                 &arm_labels[index],
                 &next_label,
+                !borrow_bindings,
+                &mut unbound,
+                arm.guard.is_some(),
             )?;
             self.out.push_str(&format!("{}:\n", arm_labels[index]));
             self.terminated = false;
+            let mut bindings = std::collections::BTreeSet::new();
+            ir_declared_pattern(&arm.pattern, &mut bindings);
+            let bindings = bindings.into_iter().collect::<Vec<_>>();
+            self.async_block_scopes.push(bindings.clone());
             if let Some(guard) = &arm.guard {
                 let guard_value = self.emit_async_expr_value(guard, ctx)?;
                 let guard_body = self.new_label();
+                let guard_fail = self.new_label();
                 self.out.push_str(&format!(
-                    "  br i1 {}, label %{guard_body}, label %{next_label}\n{guard_body}:\n",
+                    "  br i1 {}, label %{guard_body}, label %{guard_fail}\n{guard_fail}:\n",
                     guard_value.operand
                 ));
+                self.clear_pattern_bindings(&bindings);
+                self.out
+                    .push_str(&format!("  br label %{next_label}\n{guard_body}:\n"));
                 self.terminated = false;
+            }
+            for (place, ty) in &unbound {
+                if self.drop_plan(ty).is_some() {
+                    self.emit_drop_plan(place, ty, "null", "-1", 0)?;
+                }
             }
             let value = self.emit_async_expr_value(&arm.body, ctx)?;
             if !self.terminated {
@@ -3693,8 +3814,10 @@ entry:
                         value.operand
                     ));
                 }
+                self.emit_async_scope_drops(&bindings, ctx)?;
                 self.out.push_str(&format!("  br label %{merge_label}\n"));
             }
+            self.async_block_scopes.pop();
             catch_all = matches!(arm.pattern, IrPattern::Wildcard | IrPattern::Binding(_))
                 && arm.guard.is_none();
         }
@@ -3785,8 +3908,11 @@ entry:
         self.push_loop_context();
         self.break_targets
             .push((exit_label.clone(), increment_label.clone()));
+        self.async_loop_scope_depths
+            .push(self.async_block_scopes.len());
         self.terminated = false;
         self.emit_async_block_value(body, ctx)?;
+        self.async_loop_scope_depths.pop();
         self.break_targets.pop();
         self.pop_loop_context();
         if !self.terminated {
@@ -3894,8 +4020,11 @@ entry:
         self.push_loop_context();
         self.break_targets
             .push((exit_label.clone(), increment_label.clone()));
+        self.async_loop_scope_depths
+            .push(self.async_block_scopes.len());
         self.terminated = false;
         self.emit_async_block_value(body, ctx)?;
+        self.async_loop_scope_depths.pop();
         self.break_targets.pop();
         self.pop_loop_context();
         if !self.terminated {
@@ -4866,6 +4995,30 @@ done:
         self.new_metadata(format!(
             "!DIBasicType(name: \"{name}\", size: {size}, encoding: {encoding})"
         ))
+    }
+
+    /// A failed guard returns ownership to the scrutinee for the next arm;
+    /// clear the binding flags without running destructors.
+    fn clear_pattern_bindings(&mut self, locals: &[LocalId]) {
+        for id in locals {
+            self.sync_set_flag(*id, false);
+            if let Some(bit) = self.active_drop_bits.get(id).copied() {
+                if let Some(flags) = self.active_drop_flags.clone() {
+                    self.async_set_flag(&flags, bit, false);
+                }
+            }
+        }
+    }
+
+    /// Pattern bindings take ownership of the matched payload. Mark the local
+    /// droppable so the arm cleanup (sync or async) can release it.
+    fn mark_pattern_binding(&mut self, id: LocalId) {
+        self.sync_set_flag(id, true);
+        if let Some(bit) = self.active_drop_bits.get(&id).copied() {
+            if let Some(flags) = self.active_drop_flags.clone() {
+                self.async_set_flag(&flags, bit, true);
+            }
+        }
     }
 
     fn sync_set_flag(&mut self, id: LocalId, value: bool) {
@@ -5998,8 +6151,24 @@ done:
             self.out.push_str(&format!(
                 "  {index_slot} = alloca i64\n  store i64 {start}, ptr {index_slot}\n"
             ));
-            let array_ty = self.llvm_ty(&Ty::Array(Box::new(element.clone()), len))?;
             let element_ty = self.llvm_ty(&element)?;
+            let array_ty = match len {
+                Some(len) => self.llvm_ty(&Ty::Array(Box::new(element.clone()), len))?,
+                None => element_ty.clone(),
+            };
+            let data_ptr = if len.is_none() {
+                let handle = self.new_temp();
+                let data = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {handle} = load i64, ptr {base_ptr}\n  {data} = call i64 @saq_vec_data(i64 {handle})\n"
+                ));
+                let ptr = self.new_temp();
+                self.out
+                    .push_str(&format!("  {ptr} = inttoptr i64 {data} to ptr\n"));
+                ptr
+            } else {
+                base_ptr.clone()
+            };
             let cond_label = self.new_label();
             let body_label = self.new_label();
             let increment_label = self.new_label();
@@ -6017,9 +6186,15 @@ done:
             ));
             self.out.push_str(&format!("{body_label}:\n"));
             let item_ptr = self.new_temp();
-            self.out.push_str(&format!(
-                "  {item_ptr} = getelementptr inbounds {array_ty}, ptr {base_ptr}, i64 0, i64 {index}\n"
-            ));
+            if len.is_some() {
+                self.out.push_str(&format!(
+                    "  {item_ptr} = getelementptr inbounds {array_ty}, ptr {data_ptr}, i64 0, i64 {index}\n"
+                ));
+            } else {
+                self.out.push_str(&format!(
+                    "  {item_ptr} = getelementptr inbounds {element_ty}, ptr {data_ptr}, i64 {index}\n"
+                ));
+            }
             let item = self.new_temp();
             self.out
                 .push_str(&format!("  {item} = load {element_ty}, ptr {item_ptr}\n"));
@@ -6563,7 +6738,7 @@ done:
                 let temp = self.new_temp();
                 self.out
                     .push_str(&format!("  {temp} = load {ty}, ptr {place}\n"));
-                self.async_clear_place_root(expr);
+                self.clear_moved_place(expr, &place)?;
                 Ok(Value {
                     operand: temp,
                     ty: expr.ty.clone(),
@@ -6618,6 +6793,85 @@ done:
                 let struct_ty = self.llvm_ty(&expr.ty)?;
                 self.out
                     .push_str(&format!("  {slot} = alloca {struct_ty}\n"));
+                if name.starts_with("__slice_") && instantiated.len() == 3 {
+                    let field_expr = |field: &str| {
+                        fields
+                            .iter()
+                            .find(|(name, _)| name == field)
+                            .map(|(_, value)| value)
+                            .ok_or_else(|| {
+                                CodegenError::Unsupported(format!("missing slice field `{field}`"))
+                            })
+                    };
+                    let base_expr = field_expr("base")?;
+                    let start_expr = field_expr("start")?;
+                    let end_expr = field_expr("end")?;
+                    let base_value = self.gen_expr(base_expr)?;
+                    let start_value = self.gen_expr(start_expr)?;
+                    let end_value = self.gen_expr(end_expr)?;
+                    let start_bits = self.encode_i64(&start_value)?;
+                    let end_bits = self.encode_i64(&end_value)?;
+                    // Slice construction must not create a view past the
+                    // backing storage; otherwise `getelementptr inbounds`
+                    // through the slice is undefined behaviour even when the
+                    // slice-relative index is in range.
+                    let capacity = match &instantiated[0].ty {
+                        Ty::Ref { inner, .. } => match inner.as_ref() {
+                            Ty::Array(_, len) => len.to_string(),
+                            Ty::Generic(vec, args) if vec == "Vec" && args.len() == 1 => {
+                                let handle = self.new_temp();
+                                let value = self.new_temp();
+                                self.out.push_str(&format!(
+                                    "  {handle} = load i64, ptr {}\n  {value} = call i64 @saq_vec_len(i64 {handle})\n",
+                                    base_value.operand
+                                ));
+                                value
+                            }
+                            other => {
+                                return Err(CodegenError::Unsupported(format!(
+                                    "cannot slice `{}`",
+                                    other.display()
+                                )))
+                            }
+                        },
+                        other => {
+                            return Err(CodegenError::Unsupported(format!(
+                                "cannot slice `{}`",
+                                other.display()
+                            )))
+                        }
+                    };
+                    let ordered = self.new_temp();
+                    let bounded = self.new_temp();
+                    let ok = self.new_temp();
+                    let continue_label = self.new_label();
+                    let fail_label = self.new_label();
+                    self.out.push_str(&format!(
+                        "  {ordered} = icmp ule i64 {start_bits}, {end_bits}\n  {bounded} = icmp ule i64 {end_bits}, {capacity}\n  {ok} = and i1 {ordered}, {bounded}\n  br i1 {ok}, label %{continue_label}, label %{fail_label}\n{fail_label}:\n  call void @saq_bounds_fail(i64 {end_bits}, i64 {capacity})\n  unreachable\n{continue_label}:\n"
+                    ));
+                    self.terminated = false;
+                    let base_ty = self.llvm_ty(&instantiated[0].ty)?;
+                    let base_ptr = self.new_temp();
+                    self.out.push_str(&format!(
+                        "  {base_ptr} = getelementptr inbounds {struct_ty}, ptr {slot}, i32 0, i32 0\n  store {base_ty} {}, ptr {base_ptr}\n",
+                        base_value.operand
+                    ));
+                    let start_ptr = self.new_temp();
+                    self.out.push_str(&format!(
+                        "  {start_ptr} = getelementptr inbounds {struct_ty}, ptr {slot}, i32 0, i32 1\n  store i64 {start_bits}, ptr {start_ptr}\n"
+                    ));
+                    let end_ptr = self.new_temp();
+                    self.out.push_str(&format!(
+                        "  {end_ptr} = getelementptr inbounds {struct_ty}, ptr {slot}, i32 0, i32 2\n  store i64 {end_bits}, ptr {end_ptr}\n"
+                    ));
+                    let temp = self.new_temp();
+                    self.out
+                        .push_str(&format!("  {temp} = load {struct_ty}, ptr {slot}\n"));
+                    return Ok(Value {
+                        operand: temp,
+                        ty: expr.ty.clone(),
+                    });
+                }
                 for field in &instantiated {
                     let Some((_, value)) = fields.iter().find(|(name, _)| name == &field.name)
                     else {
@@ -6962,7 +7216,7 @@ done:
         let then_label = self.new_label();
         let else_label = self.new_label();
         let merge_label = self.new_label();
-        let result_slot = if *ty == Ty::Unit {
+        let result_slot = if matches!(ty, Ty::Unit | Ty::Never) {
             None
         } else {
             let slot = self.new_temp();
@@ -7031,7 +7285,9 @@ done:
             return Ok(Value::unit());
         }
         let mut scrutinee_value = self.gen_expr(scrutinee)?;
+        let mut borrow_bindings = false;
         if let Ty::Ref { inner, .. } = &scrutinee_value.ty {
+            borrow_bindings = true;
             let loaded = self.new_temp();
             let inner_llvm = self.llvm_ty(inner)?;
             self.out.push_str(&format!(
@@ -7049,7 +7305,7 @@ done:
             "  {scrutinee_slot} = alloca {scrutinee_ty}\n  store {scrutinee_ty} {}, ptr {scrutinee_slot}\n",
             scrutinee_value.operand
         ));
-        let result_slot = if *ty == Ty::Unit {
+        let result_slot = if matches!(ty, Ty::Unit | Ty::Never) {
             None
         } else {
             let slot = self.new_temp();
@@ -7084,23 +7340,40 @@ done:
                 self.out.push_str(&format!("{}:\n", test_labels[index]));
                 self.terminated = false;
             }
+            let mut unbound = Vec::new();
             self.emit_pattern_check(
                 &arm.pattern,
                 &scrutinee_slot,
                 &scrutinee_value.ty,
                 &arm_labels[index],
                 &next_label,
+                !borrow_bindings,
+                &mut unbound,
+                arm.guard.is_some(),
             )?;
             self.out.push_str(&format!("{}:\n", arm_labels[index]));
             self.terminated = false;
+            let mut bindings = std::collections::BTreeSet::new();
+            ir_declared_pattern(&arm.pattern, &mut bindings);
+            let bindings = bindings.into_iter().collect::<Vec<_>>();
+            self.sync_block_scopes.push(bindings.clone());
             if let Some(guard) = &arm.guard {
                 let guard_value = self.gen_expr(guard)?;
                 let guard_body = self.new_label();
+                let guard_fail = self.new_label();
                 self.out.push_str(&format!(
-                    "  br i1 {}, label %{guard_body}, label %{next_label}\n{guard_body}:\n",
+                    "  br i1 {}, label %{guard_body}, label %{guard_fail}\n{guard_fail}:\n",
                     guard_value.operand
                 ));
+                self.clear_pattern_bindings(&bindings);
+                self.out
+                    .push_str(&format!("  br label %{next_label}\n{guard_body}:\n"));
                 self.terminated = false;
+            }
+            for (place, ty) in &unbound {
+                if self.drop_plan(ty).is_some() {
+                    self.emit_drop_plan(place, ty, "null", "-1", 0)?;
+                }
             }
             let value = self.gen_expr(&arm.body)?;
             if !self.terminated {
@@ -7112,8 +7385,10 @@ done:
                         ));
                     }
                 }
+                self.emit_sync_scope_drops(&bindings)?;
                 self.out.push_str(&format!("  br label %{merge_label}\n"));
             }
+            self.sync_block_scopes.pop();
             catch_all = matches!(arm.pattern, IrPattern::Wildcard | IrPattern::Binding(_))
                 && arm.guard.is_none();
         }
@@ -7374,6 +7649,7 @@ done:
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_pattern_check(
         &mut self,
         pattern: &IrPattern,
@@ -7381,9 +7657,15 @@ done:
         ty: &Ty,
         success: &str,
         failure: &str,
+        own_bindings: bool,
+        unbound: &mut Vec<(String, Ty)>,
+        defer_unbound: bool,
     ) -> Result<(), CodegenError> {
         match pattern {
             IrPattern::Wildcard => {
+                if own_bindings && self.drop_plan(ty).is_some() {
+                    unbound.push((place.to_string(), ty.clone()));
+                }
                 self.out.push_str(&format!("  br label %{success}\n"));
             }
             IrPattern::Binding(local) => {
@@ -7394,6 +7676,9 @@ done:
                         .push_str(&format!("  {value} = load {llvm_ty}, ptr {place}\n"));
                     self.out
                         .push_str(&format!("  store {llvm_ty} {value}, ptr {slot}\n"));
+                    if own_bindings {
+                        self.mark_pattern_binding(*local);
+                    }
                 }
                 self.out.push_str(&format!("  br label %{success}\n"));
             }
@@ -7468,7 +7753,25 @@ done:
                     };
                     checks.push((field_pattern, field_ty.clone(), *offset));
                 }
-                self.emit_nested_pattern_checks(&checks, &payload_base, success, failure)?;
+                for (field_index, (field_ty, offset)) in
+                    offsets.iter().enumerate().skip(fields.len())
+                {
+                    let _ = field_index;
+                    let field_ptr = self.new_temp();
+                    self.out.push_str(&format!(
+                        "  {field_ptr} = getelementptr inbounds i8, ptr {payload_base}, i64 {offset}\n"
+                    ));
+                    unbound.push((field_ptr, field_ty.clone()));
+                }
+                self.emit_nested_pattern_checks(
+                    &checks,
+                    &payload_base,
+                    success,
+                    failure,
+                    own_bindings,
+                    unbound,
+                    defer_unbound,
+                )?;
             }
             IrPattern::Struct { name, fields } => {
                 let info =
@@ -7485,18 +7788,34 @@ done:
                     instantiate_struct_fields(&info, &args)?
                 };
                 let (_, _, offsets) = struct_layout(self.program, name, &args)?;
+                let struct_ty = self.llvm_ty(ty)?;
                 let mut checks = Vec::new();
                 for (index, field) in field_defs.iter().enumerate() {
                     let Some((_, pattern)) = fields
                         .iter()
                         .find(|(field_name, _)| field_name == &field.name)
                     else {
+                        if own_bindings && self.drop_plan(&field.ty).is_some() {
+                            let field_ptr = self.new_temp();
+                            self.out.push_str(&format!(
+                                "  {field_ptr} = getelementptr inbounds {struct_ty}, ptr {place}, i32 0, i32 {index}\n"
+                            ));
+                            unbound.push((field_ptr, field.ty.clone()));
+                        }
                         continue;
                     };
                     let offset = offsets.get(index).copied().unwrap_or(0);
                     checks.push((pattern, field.ty.clone(), offset));
                 }
-                self.emit_nested_pattern_checks(&checks, place, success, failure)?;
+                self.emit_nested_pattern_checks(
+                    &checks,
+                    place,
+                    success,
+                    failure,
+                    own_bindings,
+                    unbound,
+                    defer_unbound,
+                )?;
             }
             IrPattern::Or(alternatives) => {
                 if alternatives.is_empty() {
@@ -7510,7 +7829,33 @@ done:
                         None
                     };
                     let target = next.clone().unwrap_or_else(|| failure.to_string());
-                    self.emit_pattern_check(alternative, place, ty, success, &target)?;
+                    let alternative_success = self.new_label();
+                    let mut alternative_unbound = Vec::new();
+                    self.emit_pattern_check(
+                        alternative,
+                        place,
+                        ty,
+                        &alternative_success,
+                        &target,
+                        own_bindings,
+                        &mut alternative_unbound,
+                        defer_unbound,
+                    )?;
+                    if defer_unbound && !alternative_unbound.is_empty() {
+                        return Err(CodegenError::Unsupported(
+                            "or-pattern with a guard cannot ignore droppable fields".into(),
+                        ));
+                    }
+                    self.out.push_str(&format!("{alternative_success}:\n"));
+                    self.terminated = false;
+                    if !defer_unbound {
+                        for (field_place, field_ty) in &alternative_unbound {
+                            if self.drop_plan(field_ty).is_some() {
+                                self.emit_drop_plan(field_place, field_ty, "null", "-1", 0)?;
+                            }
+                        }
+                    }
+                    self.out.push_str(&format!("  br label %{success}\n"));
                     if let Some(next) = next {
                         self.out.push_str(&format!("{next}:\n"));
                         self.terminated = false;
@@ -7521,12 +7866,16 @@ done:
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_nested_pattern_checks(
         &mut self,
         checks: &[(&IrPattern, Ty, usize)],
         base: &str,
         success: &str,
         failure: &str,
+        own_bindings: bool,
+        unbound: &mut Vec<(String, Ty)>,
+        defer_unbound: bool,
     ) -> Result<(), CodegenError> {
         if checks.is_empty() {
             self.out.push_str(&format!("  br label %{success}\n"));
@@ -7543,7 +7892,16 @@ done:
                 "  {field_ptr} = getelementptr inbounds i8, ptr {base}, i64 {offset}\n"
             ));
             let step = next.clone().unwrap_or_else(|| success.to_string());
-            self.emit_pattern_check(pattern, &field_ptr, field_ty, &step, failure)?;
+            self.emit_pattern_check(
+                pattern,
+                &field_ptr,
+                field_ty,
+                &step,
+                failure,
+                own_bindings,
+                unbound,
+                defer_unbound,
+            )?;
             if let Some(next) = next {
                 self.out.push_str(&format!("{next}:\n"));
                 self.terminated = false;
@@ -8253,6 +8611,20 @@ done:
                 Ok(Value {
                     operand: value,
                     ty: result_ty.clone(),
+                })
+            }
+            "vec_data" => {
+                let handle = values
+                    .first()
+                    .ok_or_else(|| CodegenError::Unsupported("missing vec handle".into()))?;
+                let value = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {value} = call i64 @saq_vec_data(i64 {})\n",
+                    handle.operand
+                ));
+                Ok(Value {
+                    operand: value,
+                    ty: Ty::U64,
                 })
             }
             "vec_len" | "vec_capacity" => {
@@ -12211,12 +12583,9 @@ done:
     /// A field/index read of a droppable value is a partial move. Clear the
     /// owning local's flag so the whole-struct glue cannot drop the moved field
     /// again. Remaining droppable fields are conservatively not dropped.
-    fn async_clear_place_root(&mut self, expr: &IrExpr) {
-        if self.drop_plan(&expr.ty).is_none() {
-            return;
-        }
+    fn place_root_local(&self, expr: &IrExpr) -> Option<LocalId> {
         let mut current = expr;
-        let root = loop {
+        loop {
             match &current.kind {
                 IrExprKind::Local(id) => break Some(*id),
                 IrExprKind::Field { base, .. } | IrExprKind::Index { base, .. } => current = base,
@@ -12226,16 +12595,149 @@ done:
                 } => current = inner,
                 _ => break None,
             }
+        }
+    }
+
+    fn place_root_is_owned(&self, expr: &IrExpr) -> bool {
+        let Some(root) = self.place_root_local(expr) else {
+            return false;
         };
-        let Some(root) = root else {
-            return;
+        self.locals
+            .get(&root)
+            .is_some_and(|(_, ty)| !matches!(ty, Ty::Ref { .. } | Ty::Ptr { .. }))
+    }
+
+    /// A moved value can leave a zeroed hole when its destructor is purely
+    /// null-checked Box/array/aggregate glue.  This lets the parent local keep
+    /// ownership of its other fields instead of clearing the whole drop flag.
+    fn can_zero_moved_value(&self, ty: &Ty) -> bool {
+        let Some(plan) = self.drop_plan(ty) else {
+            return true;
         };
-        let drop_bit = self.active_drop_bits.get(&root).copied();
-        if let Some(bit) = drop_bit {
+        if plan.method.is_some() {
+            return false;
+        }
+        if plan.boxed.is_some() {
+            return true;
+        }
+        if let Some((_, element)) = plan.array {
+            return self.can_zero_moved_value(&element);
+        }
+        if !plan.fields.is_empty() {
+            return plan
+                .fields
+                .iter()
+                .all(|(_, field_ty)| self.can_zero_moved_value(field_ty));
+        }
+        plan.enum_variants
+            .iter()
+            .flatten()
+            .all(|(_, field_ty)| self.can_zero_moved_value(field_ty))
+    }
+
+    /// Drop the sibling fields of a moved field and return true when the
+    /// expression is a pure `root.field.field...` path.  This keeps the rest of
+    /// an owned aggregate alive when the moved field itself has a custom Drop
+    /// impl (and therefore cannot simply be zeroed).
+    fn drop_moved_field_siblings(
+        &mut self,
+        expr: &IrExpr,
+        root: LocalId,
+        root_slot: &str,
+    ) -> Result<bool, CodegenError> {
+        let mut steps = Vec::new();
+        let mut current = expr;
+        loop {
+            match &current.kind {
+                IrExprKind::Field { base, index, .. } => {
+                    steps.push((*index, base.ty.clone()));
+                    current = base;
+                }
+                IrExprKind::Local(id) if *id == root => break,
+                _ => return Ok(false),
+            }
+        }
+        steps.reverse();
+        let mut slot = root_slot.to_string();
+        for (target, base_ty) in steps {
+            if self.custom_drop_method(&base_ty).is_some() {
+                return Err(CodegenError::Unsupported(
+                    "cannot move a field out of a type with a custom Drop impl".into(),
+                ));
+            }
+            let (name, args) = match &base_ty {
+                Ty::Struct(name) => (name.as_str(), Vec::new()),
+                Ty::Generic(name, args) => (name.as_str(), args.clone()),
+                _ => return Ok(false),
+            };
+            let Some(info) = self.program.structs.get(name).cloned() else {
+                return Ok(false);
+            };
+            let fields = if info.generic_params.is_empty() {
+                info.fields.clone()
+            } else {
+                instantiate_struct_fields(&info, &args)?
+            };
+            let struct_ty = self.llvm_ty(&base_ty)?;
+            for field in &fields {
+                if field.index == target {
+                    continue;
+                }
+                if self.drop_plan(&field.ty).is_none() {
+                    continue;
+                }
+                let field_slot = self.new_temp();
+                self.out.push_str(&format!(
+                    "  {field_slot} = getelementptr inbounds {struct_ty}, ptr {slot}, i32 0, i32 {}\n",
+                    field.index
+                ));
+                self.emit_drop_plan(&field_slot, &field.ty, "null", "-1", 0)?;
+            }
+            let branch = self.new_temp();
+            self.out.push_str(&format!(
+                "  {branch} = getelementptr inbounds {struct_ty}, ptr {slot}, i32 0, i32 {target}\n"
+            ));
+            slot = branch;
+        }
+        Ok(true)
+    }
+
+    /// Moving a droppable field/element out of an owned place transfers
+    /// ownership.  Zero nullable fields so the parent drop glue skips them;
+    /// otherwise drop the remaining sibling fields and clear the root flag.
+    fn clear_moved_place(&mut self, expr: &IrExpr, place: &str) -> Result<(), CodegenError> {
+        if self.drop_plan(&expr.ty).is_none() {
+            return Ok(());
+        }
+        if self.place_root_is_owned(expr) && self.can_zero_moved_value(&expr.ty) {
+            let ty = self.llvm_ty(&expr.ty)?;
+            self.out
+                .push_str(&format!("  store {ty} zeroinitializer, ptr {place}\n"));
+            return Ok(());
+        }
+        let Some(root) = self.place_root_local(expr) else {
+            return Ok(());
+        };
+        if self.place_root_is_owned(expr) {
+            if let Some((root_slot, _)) = self.locals.get(&root).cloned() {
+                if self.drop_moved_field_siblings(expr, root, &root_slot)? {
+                    self.sync_set_flag(root, false);
+                    if let Some(bit) = self.active_drop_bits.get(&root).copied() {
+                        if let Some(flags) = self.active_drop_flags.clone() {
+                            self.async_set_flag(&flags, bit, false);
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        self.sync_set_flag(root, false);
+        if let Some(bit) = self.active_drop_bits.get(&root).copied() {
             if let Some(flags) = self.active_drop_flags.clone() {
                 self.async_set_flag(&flags, bit, false);
             }
         }
+        Ok(())
     }
 
     fn gen_place(&mut self, expr: &IrExpr) -> Result<String, CodegenError> {
@@ -12335,14 +12837,27 @@ done:
                         "  {width} = sub i64 {end}, {start}\n  {nonempty} = icmp ule i64 {start}, {end}\n  {in_bounds} = icmp ult i64 {index_bits}, {width}\n  {ok} = and i1 {nonempty}, {in_bounds}\n  br i1 {ok}, label %{check_label}, label %{fail_label}\n{fail_label}:\n  call void @saq_bounds_fail(i64 {index_bits}, i64 {width})\n  unreachable\n{check_label}:\n"
                     ));
                     self.terminated = false;
-                    let array_ty = self.llvm_ty(&Ty::Array(Box::new(element), array_len))?;
                     let absolute = self.new_temp();
                     self.out
                         .push_str(&format!("  {absolute} = add i64 {start}, {index_bits}\n"));
                     let temp = self.new_temp();
-                    self.out.push_str(&format!(
-                        "  {temp} = getelementptr inbounds {array_ty}, ptr {base_ptr}, i64 0, i64 {absolute}\n"
-                    ));
+                    match array_len {
+                        Some(len) => {
+                            let array_ty = self.llvm_ty(&Ty::Array(Box::new(element), len))?;
+                            self.out.push_str(&format!(
+                                "  {temp} = getelementptr inbounds {array_ty}, ptr {base_ptr}, i64 0, i64 {absolute}\n"
+                            ));
+                        }
+                        None => {
+                            let element_ty = self.llvm_ty(&element)?;
+                            let handle = self.new_temp();
+                            let data = self.new_temp();
+                            let data_ptr = self.new_temp();
+                            self.out.push_str(&format!(
+                                "  {handle} = load i64, ptr {base_ptr}\n  {data} = call i64 @saq_vec_data(i64 {handle})\n  {data_ptr} = inttoptr i64 {data} to ptr\n  {temp} = getelementptr inbounds {element_ty}, ptr {data_ptr}, i64 {absolute}\n"
+                            ));
+                        }
+                    }
                     return Ok(temp);
                 }
                 let Ty::Array(element, len) = &base.ty else {
@@ -13263,7 +13778,7 @@ fn range_layout(program: &IrProgram, ty: &Ty) -> Option<Ty> {
     info.fields.first().map(|field| field.ty.clone())
 }
 
-fn slice_layout(program: &IrProgram, ty: &Ty) -> Option<(Ty, usize)> {
+fn slice_layout(program: &IrProgram, ty: &Ty) -> Option<(Ty, Option<usize>)> {
     let Ty::Struct(name) = ty else {
         return None;
     };
@@ -13274,10 +13789,13 @@ fn slice_layout(program: &IrProgram, ty: &Ty) -> Option<(Ty, usize)> {
     let Ty::Ref { inner, .. } = &info.fields.first()?.ty else {
         return None;
     };
-    let Ty::Array(element, len) = inner.as_ref() else {
-        return None;
-    };
-    Some(((**element).clone(), *len))
+    match inner.as_ref() {
+        Ty::Array(element, len) => Some(((**element).clone(), Some(*len))),
+        Ty::Generic(name, args) if name == "Vec" && args.len() == 1 => {
+            Some((args[0].clone(), None))
+        }
+        _ => None,
+    }
 }
 
 fn flag_word_count(bits: impl Iterator<Item = u32>, result_bit: Option<u32>) -> usize {

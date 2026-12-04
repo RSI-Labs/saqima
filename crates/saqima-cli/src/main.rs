@@ -1814,6 +1814,7 @@ fn load_project_tree(path: &std::path::Path) -> Result<Project> {
         }
     }
     extra_roots.extend(registry_lock_roots(path)?);
+    extra_roots.extend(registry_manifest_roots(path)?);
     Ok(Project::load_with_extra_roots(path, &extra_roots)?)
 }
 
@@ -1833,69 +1834,112 @@ fn registry_lock_roots(path: &std::path::Path) -> Result<Vec<PathBuf>> {
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             continue;
         }
-        let key: String = format!("{}-{}", package.name, package.version)
-            .chars()
-            .map(|ch| {
-                if ch.is_ascii_alphanumeric() || ch == '-' || ch == '.' {
-                    ch
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let directory = path.join(".saqima").join("registry").join(key);
-        let marker = directory.join(".complete");
-        if !marker.is_file() {
-            let client = RegistryClient::new(url);
-            let fetched = client
-                .package(&package.name, &package.version)
-                .map_err(|error| {
-                    anyhow::anyhow!(
-                        "fetching registry package `{} {}`: {error}",
-                        package.name,
-                        package.version
-                    )
-                })?;
-            if let Some(expected) = package.checksum.as_deref() {
-                if fetched.checksum.as_deref() != Some(expected) {
-                    anyhow::bail!(
-                        "registry package `{} {}` checksum mismatch",
-                        package.name,
-                        package.version
-                    );
-                }
-            }
-            if fetched.source_files.is_empty() {
-                anyhow::bail!(
-                    "registry package `{} {}` has no source files",
-                    package.name,
-                    package.version
-                );
-            }
-            for (relative, contents) in &fetched.source_files {
-                let relative_path = std::path::Path::new(relative);
-                if relative_path.is_absolute()
-                    || relative_path
-                        .components()
-                        .any(|component| matches!(component, std::path::Component::ParentDir))
-                {
-                    anyhow::bail!(
-                        "registry package `{} {}` contains unsafe source path `{relative}`",
-                        package.name,
-                        package.version
-                    );
-                }
-                let destination = directory.join(relative_path);
-                if let Some(parent) = destination.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(&destination, contents)?;
-            }
-            std::fs::write(&marker, b"ok")?;
-        }
-        roots.push(directory);
+        roots.push(materialize_registry_package(
+            path,
+            url,
+            &package.name,
+            &package.version,
+            package.checksum.as_deref(),
+        )?);
     }
     Ok(roots)
+}
+
+fn registry_manifest_roots(path: &std::path::Path) -> Result<Vec<PathBuf>> {
+    if path.join("saqima.lock").is_file() {
+        return Ok(Vec::new());
+    }
+    let manifest_path = path.join("saqima.toml");
+    if !manifest_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let manifest = Manifest::load(&manifest_path)?;
+    let Some(url) = manifest.build.registry_url.as_deref() else {
+        return Ok(Vec::new());
+    };
+    // A manifest may mix registry, path and git dependencies.  Only the
+    // registry entries belong to this resolver; path/git roots are added by
+    // `path_dependency_roots` and the git loader separately.
+    let mut registry_manifest = manifest.clone();
+    registry_manifest.dependencies.retain(|_, spec| match spec {
+        saqima_package::DependencySpec::Simple(_) => true,
+        saqima_package::DependencySpec::Detailed(detail) => {
+            detail.path.is_none() && detail.git.is_none() && detail.version.is_some()
+        }
+    });
+    if registry_manifest.dependencies.is_empty() {
+        return Ok(Vec::new());
+    }
+    let client = RegistryClient::new(url);
+    let index = client
+        .fetch_index()
+        .map_err(|error| anyhow::anyhow!("fetching registry index from `{url}`: {error}"))?;
+    let lock = resolve_manifest(&registry_manifest, &index)?;
+    let mut roots = Vec::new();
+    for package in lock.packages {
+        roots.push(materialize_registry_package(
+            path,
+            url,
+            &package.name,
+            &package.version,
+            package.checksum.as_deref(),
+        )?);
+    }
+    Ok(roots)
+}
+
+fn materialize_registry_package(
+    path: &std::path::Path,
+    url: &str,
+    name: &str,
+    version: &str,
+    checksum: Option<&str>,
+) -> Result<PathBuf> {
+    let key: String = format!("{name}-{version}")
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '.' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let directory = path.join(".saqima").join("registry").join(key);
+    let marker = directory.join(".complete");
+    if !marker.is_file() {
+        let client = RegistryClient::new(url);
+        let fetched = client.package(name, version).map_err(|error| {
+            anyhow::anyhow!("fetching registry package `{name} {version}`: {error}")
+        })?;
+        if let Some(expected) = checksum {
+            if fetched.checksum.as_deref() != Some(expected) {
+                anyhow::bail!("registry package `{name} {version}` checksum mismatch");
+            }
+        }
+        if fetched.source_files.is_empty() {
+            anyhow::bail!("registry package `{name} {version}` has no source files");
+        }
+        for (relative, contents) in &fetched.source_files {
+            let relative_path = std::path::Path::new(relative);
+            if relative_path.is_absolute()
+                || relative_path
+                    .components()
+                    .any(|component| matches!(component, std::path::Component::ParentDir))
+            {
+                anyhow::bail!(
+                    "registry package `{name} {version}` contains unsafe source path `{relative}`"
+                );
+            }
+            let destination = directory.join(relative_path);
+            if let Some(parent) = destination.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&destination, contents)?;
+        }
+        std::fs::write(&marker, b"ok")?;
+    }
+    Ok(directory)
 }
 
 #[allow(clippy::too_many_arguments)]

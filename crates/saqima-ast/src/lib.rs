@@ -115,6 +115,24 @@ impl Item {
         }
     }
 
+    /// Extend an item span backwards to include attributes and visibility.
+    /// Parser helpers start at the item keyword; callers that consumed `pub`,
+    /// `async`, `unsafe` or `#[...]` use this to keep the span covering the
+    /// whole declaration.
+    pub fn set_span_start(&mut self, start: usize) {
+        let span = match self {
+            Item::Struct(item) => &mut item.span,
+            Item::Enum(item) => &mut item.span,
+            Item::Fn(item) => &mut item.span,
+            Item::Trait(item) => &mut item.span,
+            Item::Effect(item) => &mut item.span,
+            Item::Impl(item) => &mut item.span,
+            Item::Const(item) => &mut item.span,
+            Item::TypeAlias(item) => &mut item.span,
+        };
+        span.start = start;
+    }
+
     pub fn name(&self) -> Option<&Ident> {
         match self {
             Item::Struct(item) => Some(&item.name),

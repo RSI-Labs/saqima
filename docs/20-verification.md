@@ -29,7 +29,7 @@ The script runs:
 
 ```text
 test result: ok ... (28 crates)
-total tests: 1055
+total tests: 1126
 ```
 
 Coverage includes:
@@ -1272,19 +1272,21 @@ checking, so method pointers and the fat-pointer layout are unchanged.
 ### Canonical formatting
 
 `saqima-format` parses the compiler grammar and prints a canonical AST with
-one-space indentation. It preserves line, block and doc comments, and it never
-reorders declarations, fields, variants or match arms.
+four-space indentation. It preserves line, block and doc comments (trailing
+line comments stay attached to their statement; statements containing comments
+inside an expression are emitted verbatim so the comment cannot move), and it
+never reorders declarations, fields, variants or match arms.
 
 ```text
 $ saq fmt examples/features.sqi | head -8
 module example.features;
 
 struct Counter {
- value: i32,
+    value: i32,
 }
 
 impl Counter {
- fn add(&mut self, delta: i32) -> i32 {
+    fn add(&mut self, delta: i32) -> i32 {
 ```
 
 `--check` is the CI mode:
@@ -1308,9 +1310,9 @@ checks that its canonical IR hash is unchanged:
 
 ```text
 $ cargo test -p saqima-format --quiet
-running 6 tests
-......
-test result: ok. 6 passed
+running 14 tests
+..............
+test result: ok. 14 passed
 
 $ cargo test -p saqima-lint --quiet
 running 8 tests
@@ -1426,8 +1428,9 @@ formatted: /tmp/saqima-check-formatted.sqi
 ### Limitations
 
 - the formatter is AST based, not a lossless CST; it preserves comment text but
-  not blank-line counts or exact comment indentation, and comments are anchored
-  at item/statement/arm granularity;
+  not blank-line counts or exact comment indentation. Comments trailing a
+  statement/item stay on that source line, and statements/items containing
+  comments inside an expression are preserved verbatim rather than reformatted;
 - the linter's unused-variable analysis treats writes as uses and does not yet
   model match-pattern bindings;
 - `unused-import` only checks explicit item imports and aliases; bare module
@@ -10057,7 +10060,7 @@ conformance inventory: 192 cases
 test result: ok. 13 passed; 0 failed; 0 ignored
 
 $ cargo test --workspace --lib --bins --tests
-exit=0; 1055 passed / 0 failed (57 test binaries)
+exit=0; 1126 passed / 0 failed (58 test binaries)
 $ cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings
 check_exit=0
 ```

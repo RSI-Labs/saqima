@@ -126,6 +126,23 @@ fn non_exhaustive_payload_match_is_rejected() {
 }
 
 #[test]
+fn user_struct_with_slice_shaped_fields_is_not_indexable() {
+    assert_check_error(
+        "not-a-slice",
+        r#"
+        module demo;
+        struct NotSlice { base: &[i32; 3], start: i64, end: i64 }
+        fn main() -> i32 {
+            let values = [1, 2, 3];
+            let fake = NotSlice { base: &values, start: 0, end: 3 };
+            fake[0]
+        }
+        "#,
+        "SAQ1004",
+    );
+}
+
+#[test]
 fn out_of_bounds_index_traps() {
     let output = build_and_run(
         "bounds",
@@ -158,6 +175,60 @@ fn slice_out_of_bounds_index_traps() {
         codegen_options(),
     );
     assert_eq!(output.status.code(), Some(101));
+}
+
+#[test]
+fn slice_range_beyond_the_backing_array_traps() {
+    let output = build_and_run(
+        "slice-range-oob",
+        r#"
+        module demo;
+        fn main() -> i32 {
+            let values = [10, 20, 30, 40];
+            let slice = &values[1..9];
+            slice[0]
+        }
+        "#,
+        codegen_options(),
+    );
+    assert_eq!(output.status.code(), Some(101));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("out of bounds"));
+}
+
+#[test]
+fn slice_range_with_start_after_end_traps() {
+    let output = build_and_run(
+        "slice-range-reversed",
+        r#"
+        module demo;
+        fn main() -> i32 {
+            let values = [10, 20, 30, 40];
+            let slice = &values[3..1];
+            slice[0]
+        }
+        "#,
+        codegen_options(),
+    );
+    assert_eq!(output.status.code(), Some(101));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("out of bounds"));
+}
+
+#[test]
+fn empty_slice_iterates_zero_times() {
+    run_ok(
+        "slice-empty",
+        r#"
+        module demo;
+        fn main() -> i32 {
+            let values = [10, 20, 30, 40];
+            let slice = &values[2..2];
+            var sum = 0;
+            for value in slice { sum = sum + value; }
+            sum
+        }
+        "#,
+        0,
+    );
 }
 
 #[test]
@@ -305,6 +376,628 @@ fn question_mark_runs_drop_glue() {
     );
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&output.stdout), "9\n");
+}
+
+#[test]
+fn array_and_tuple_of_boxes_release_elements() {
+    let mut options = codegen_options();
+    options.allocator.mode = AllocatorMode::Tracking;
+    let output = build_and_run(
+        "array-tuple-drop",
+        r#"
+        module demo;
+        fn main() -> i32 {
+            {
+                let values = [box_new(1), box_new(2)];
+                let _ = values;
+            }
+            {
+                let pair = (box_new(3), box_new(4));
+                let _ = pair;
+            }
+            println_i64(allocator_live_count());
+            0
+        }
+        "#,
+        options,
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "0\n");
+}
+
+#[test]
+fn array_of_drop_structs_runs_element_drop_in_order() {
+    let output = build_and_run(
+        "array-drop-order",
+        r#"
+        module demo;
+        struct D { x: i32 }
+        impl Drop for D { fn drop(&mut self) { println_i32(self.x); } }
+        fn main() -> i32 {
+            {
+                let values = [D { x: 1 }, D { x: 2 }, D { x: 3 }];
+                let _ = values;
+            }
+            0
+        }
+        "#,
+        codegen_options(),
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n2\n3\n");
+}
+
+#[test]
+fn array_fields_and_enum_payloads_release_boxes() {
+    let mut options = codegen_options();
+    options.allocator.mode = AllocatorMode::Tracking;
+    let output = build_and_run(
+        "array-nested-drop",
+        r#"
+        module demo;
+        struct Holder { values: [Box<i32>; 2] }
+        enum Payload { Values([Box<i32>; 2]) }
+        fn main() -> i32 {
+            {
+                let holder = Holder { values: [box_new(1), box_new(2)] };
+                let _ = holder;
+            }
+            {
+                let payload = Payload::Values([box_new(3), box_new(4)]);
+                let _ = payload;
+            }
+            println_i64(allocator_live_count());
+            0
+        }
+        "#,
+        options,
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "0\n");
+}
+
+#[test]
+fn async_array_of_boxes_releases_elements() {
+    let mut options = codegen_options();
+    options.allocator.mode = AllocatorMode::Tracking;
+    let output = build_and_run(
+        "async-array-drop",
+        r#"
+        module demo;
+        async fn main() -> i32 {
+            {
+                let values = [box_new(1), box_new(2)];
+                let _ = values;
+            }
+            println_i64(allocator_live_count());
+            0
+        }
+        "#,
+        options,
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "0\n");
+}
+
+#[test]
+fn async_blocks_and_loop_exits_drop_boxes() {
+    let mut options = codegen_options();
+    options.allocator.mode = AllocatorMode::Tracking;
+    let output = build_and_run(
+        "async-scope-drop",
+        r#"
+        module demo;
+        async fn main() -> i32 {
+            var index = 0;
+            while index < 6 {
+                let b = box_new(index);
+                let _ = b;
+                index = index + 1;
+                if index < 3 { continue; }
+                if index == 4 { break; }
+            }
+            for value in [1, 2, 3, 4] {
+                let b = box_new(value);
+                let _ = b;
+                if value == 2 { continue; }
+                if value == 4 { break; }
+            }
+            if true {
+                let b = box_new(9);
+                let _ = b;
+            }
+            println_i64(allocator_live_count());
+            0
+        }
+        "#,
+        options,
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "0\n");
+}
+
+#[test]
+fn match_pattern_bindings_release_boxes() {
+    let mut options = codegen_options();
+    options.allocator.mode = AllocatorMode::Tracking;
+    let output = build_and_run(
+        "pattern-drop",
+        r#"
+        module demo;
+        struct S { b: Box<i32> }
+        enum E { V(Box<i32>) }
+        fn main() -> i32 {
+            let s = S { b: box_new(7) };
+            match s {
+                S { b } => { println_i32(box_get(&b)); },
+            }
+            let e = E::V(box_new(9));
+            match e {
+                E::V(b) => { println_i32(box_get(&b)); },
+            }
+            let moved = match E::V(box_new(11)) {
+                E::V(value) => value,
+            };
+            println_i32(box_get(&moved));
+            box_free(moved);
+            let pair = (box_new(3), box_new(4));
+            match pair {
+                (a, b) => { println_i32(box_get(&a) + box_get(&b)); },
+            }
+            println_i64(allocator_live_count());
+            0
+        }
+        "#,
+        options,
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "7\n9\n11\n7\n0\n");
+}
+
+#[test]
+fn async_match_pattern_bindings_release_boxes() {
+    let mut options = codegen_options();
+    options.allocator.mode = AllocatorMode::Tracking;
+    let output = build_and_run(
+        "async-pattern-drop",
+        r#"
+        module demo;
+        struct S { b: Box<i32> }
+        enum E { V(Box<i32>) }
+        async fn main() -> i32 {
+            let s = S { b: box_new(7) };
+            match s {
+                S { b } => { println_i32(box_get(&b)); },
+            }
+            let e = E::V(box_new(9));
+            match e {
+                E::V(b) => { println_i32(box_get(&b)); },
+            }
+            let moved = match E::V(box_new(11)) {
+                E::V(value) => value,
+            };
+            println_i32(box_get(&moved));
+            box_free(moved);
+            let pair = (box_new(3), box_new(4));
+            match pair {
+                (a, b) => { println_i32(box_get(&a) + box_get(&b)); },
+            }
+            println_i64(allocator_live_count());
+            0
+        }
+        "#,
+        options,
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "7\n9\n11\n7\n0\n");
+}
+
+#[test]
+fn failed_match_guard_does_not_drop_the_bound_box_early() {
+    let mut options = codegen_options();
+    options.allocator.mode = AllocatorMode::Tracking;
+    let output = build_and_run(
+        "guard-drop",
+        r#"
+        module demo;
+        enum E { V(Box<i32>) }
+        fn main() -> i32 {
+            let e = E::V(box_new(7));
+            match e {
+                E::V(b) if box_get(&b) == 1 => { println_i32(1); },
+                E::V(b) => { println_i32(box_get(&b)); },
+            }
+            println_i64(allocator_live_count());
+            0
+        }
+        "#,
+        options,
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "7\n0\n");
+}
+
+#[test]
+fn async_failed_match_guard_does_not_drop_the_bound_box_early() {
+    let mut options = codegen_options();
+    options.allocator.mode = AllocatorMode::Tracking;
+    let output = build_and_run(
+        "async-guard-drop",
+        r#"
+        module demo;
+        enum E { V(Box<i32>) }
+        async fn main() -> i32 {
+            let e = E::V(box_new(7));
+            match e {
+                E::V(b) if box_get(&b) == 1 => { println_i32(1); },
+                E::V(b) => { println_i32(box_get(&b)); },
+            }
+            println_i64(allocator_live_count());
+            0
+        }
+        "#,
+        options,
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "7\n0\n");
+}
+
+#[test]
+fn borrowed_match_bindings_do_not_take_ownership() {
+    let mut options = codegen_options();
+    options.allocator.mode = AllocatorMode::Tracking;
+    let output = build_and_run(
+        "borrowed-pattern",
+        r#"
+        module demo;
+        enum List { Cons(i32, Box<List>), Nil }
+        fn build_list(n: i32) -> List {
+            if n == 0 { return List::Nil; }
+            List::Cons(n, box_new(build_list(n - 1)))
+        }
+        fn length(list: &List) -> i32 {
+            match list {
+                List::Cons(_, tail) => {
+                    let inner = box_get(&tail);
+                    1 + length(&inner)
+                },
+                List::Nil => 0,
+            }
+        }
+        fn sum_list(list: List) -> i32 {
+            match list {
+                List::Cons(head, tail) => head + sum_list(box_take(tail)),
+                List::Nil => 0,
+            }
+        }
+        fn main() -> i32 {
+            let list = build_list(4);
+            let len = length(&list);
+            let sum = sum_list(list);
+            println_i32(len);
+            println_i32(sum);
+            println_i64(allocator_live_count());
+            0
+        }
+        "#,
+        options,
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "4\n10\n0\n");
+}
+
+#[test]
+fn async_borrowed_match_bindings_do_not_take_ownership() {
+    let mut options = codegen_options();
+    options.allocator.mode = AllocatorMode::Tracking;
+    let output = build_and_run(
+        "async-borrowed-pattern",
+        r#"
+        module demo;
+        enum List { Cons(i32, Box<List>), Nil }
+        fn build_list(n: i32) -> List {
+            if n == 0 { return List::Nil; }
+            List::Cons(n, box_new(build_list(n - 1)))
+        }
+        fn length(list: &List) -> i32 {
+            match list {
+                List::Cons(_, tail) => {
+                    let inner = box_get(&tail);
+                    1 + length(&inner)
+                },
+                List::Nil => 0,
+            }
+        }
+        fn sum_list(list: List) -> i32 {
+            match list {
+                List::Cons(head, tail) => head + sum_list(box_take(tail)),
+                List::Nil => 0,
+            }
+        }
+        async fn main() -> i32 {
+            let list = build_list(4);
+            let len = length(&list);
+            let sum = sum_list(list);
+            println_i32(len);
+            println_i32(sum);
+            println_i64(allocator_live_count());
+            0
+        }
+        "#,
+        options,
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "4\n10\n0\n");
+}
+
+#[test]
+fn moving_a_droppable_field_clears_parent_ownership() {
+    let mut options = codegen_options();
+    options.allocator.mode = AllocatorMode::Tracking;
+    let output = build_and_run(
+        "partial-move",
+        r#"
+        module demo;
+        struct P { a: Box<i32>, b: Box<i32> }
+        fn take_a() -> Box<i32> {
+            let p = P { a: box_new(1), b: box_new(2) };
+            p.a
+        }
+        fn main() -> i32 {
+            let value = take_a();
+            println_i32(box_get(&value));
+            box_free(value);
+            println_i64(allocator_live_count());
+            0
+        }
+        "#,
+        options,
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n0\n");
+}
+
+#[test]
+fn async_moving_a_droppable_field_clears_parent_ownership() {
+    let mut options = codegen_options();
+    options.allocator.mode = AllocatorMode::Tracking;
+    let output = build_and_run(
+        "async-partial-move",
+        r#"
+        module demo;
+        struct P { a: Box<i32>, b: Box<i32> }
+        fn take_a() -> Box<i32> {
+            let p = P { a: box_new(1), b: box_new(2) };
+            p.a
+        }
+        async fn main() -> i32 {
+            let value = take_a();
+            println_i32(box_get(&value));
+            box_free(value);
+            println_i64(allocator_live_count());
+            0
+        }
+        "#,
+        options,
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n0\n");
+}
+
+#[test]
+fn moving_a_custom_drop_field_drops_siblings() {
+    let mut options = codegen_options();
+    options.allocator.mode = AllocatorMode::Tracking;
+    let output = build_and_run(
+        "custom-drop-field",
+        r#"
+        module demo;
+        struct D { x: i32 }
+        impl Drop for D { fn drop(&mut self) { println_i32(self.x); } }
+        struct S { d: D, b: Box<i32> }
+        fn take_d() -> D {
+            let s = S { d: D { x: 1 }, b: box_new(2) };
+            s.d
+        }
+        fn main() -> i32 {
+            {
+                let d = take_d();
+                let _ = d;
+            }
+            println_i64(allocator_live_count());
+            0
+        }
+        "#,
+        options,
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n0\n");
+}
+
+#[test]
+fn async_moving_a_custom_drop_field_drops_siblings() {
+    let mut options = codegen_options();
+    options.allocator.mode = AllocatorMode::Tracking;
+    let output = build_and_run(
+        "async-custom-drop-field",
+        r#"
+        module demo;
+        struct D { x: i32 }
+        impl Drop for D { fn drop(&mut self) { println_i32(self.x); } }
+        struct Inner { d: D, b: Box<i32> }
+        struct Outer { inner: Inner, c: Box<i32> }
+        fn take_d() -> D {
+            let o = Outer {
+                inner: Inner { d: D { x: 1 }, b: box_new(2) },
+                c: box_new(3),
+            };
+            o.inner.d
+        }
+        async fn main() -> i32 {
+            {
+                let d = take_d();
+                let _ = d;
+            }
+            println_i64(allocator_live_count());
+            0
+        }
+        "#,
+        options,
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n0\n");
+}
+
+#[test]
+fn partial_patterns_drop_unbound_payload_fields() {
+    let mut options = codegen_options();
+    options.allocator.mode = AllocatorMode::Tracking;
+    let output = build_and_run(
+        "partial-pattern-drop",
+        r#"
+        module demo;
+        enum E { V(Box<i32>, Box<i32>) }
+        struct S { a: Box<i32>, b: Box<i32>, c: Box<i32> }
+        fn main() -> i32 {
+            let e = E::V(box_new(1), box_new(2));
+            let first = match e {
+                E::V(value, _) => value,
+            };
+            box_free(first);
+            let s = S { a: box_new(3), b: box_new(4), c: box_new(5) };
+            let a = match s {
+                S { a, .. } => a,
+            };
+            box_free(a);
+            match E::V(box_new(6), box_new(7)) {
+                _ => { },
+            }
+            println_i64(allocator_live_count());
+            0
+        }
+        "#,
+        options,
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "0\n");
+}
+
+#[test]
+fn async_partial_patterns_drop_unbound_payload_fields() {
+    let mut options = codegen_options();
+    options.allocator.mode = AllocatorMode::Tracking;
+    let output = build_and_run(
+        "async-partial-pattern-drop",
+        r#"
+        module demo;
+        enum E { V(Box<i32>, Box<i32>) }
+        async fn main() -> i32 {
+            let e = E::V(box_new(1), box_new(2));
+            let first = match e {
+                E::V(value, _) => value,
+            };
+            box_free(first);
+            match E::V(box_new(3), box_new(4)) {
+                _ => { },
+            }
+            println_i64(allocator_live_count());
+            0
+        }
+        "#,
+        options,
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "0\n");
+}
+
+#[test]
+fn partial_pattern_break_drops_unbound_fields() {
+    let mut options = codegen_options();
+    options.allocator.mode = AllocatorMode::Tracking;
+    let output = build_and_run(
+        "partial-pattern-break",
+        r#"
+        module demo;
+        enum E { V(Box<i32>, Box<i32>) }
+        fn main() -> i32 {
+            var index = 0;
+            while index < 1 {
+                match E::V(box_new(1), box_new(2)) {
+                    E::V(value, _) => {
+                        box_free(value);
+                        break;
+                    },
+                }
+                index = index + 1;
+            }
+            println_i64(allocator_live_count());
+            0
+        }
+        "#,
+        options,
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "0\n");
+}
+
+#[test]
+fn failed_partial_pattern_guard_keeps_unbound_fields_for_next_arm() {
+    let mut options = codegen_options();
+    options.allocator.mode = AllocatorMode::Tracking;
+    let output = build_and_run(
+        "partial-pattern-guard",
+        r#"
+        module demo;
+        struct D { x: i32 }
+        impl Drop for D { fn drop(&mut self) { println_i32(self.x); } }
+        enum E { V(Box<i32>, D) }
+        fn main() -> i32 {
+            let e = E::V(box_new(1), D { x: 2 });
+            match e {
+                E::V(_, d) if d.x == 9 => { let _ = d; },
+                E::V(b, d) => {
+                    println_i32(box_get(&b));
+                    let _ = d;
+                },
+            }
+            println_i64(allocator_live_count());
+            0
+        }
+        "#,
+        options,
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n2\n0\n");
+}
+
+#[test]
+fn or_pattern_alternatives_drop_their_unbound_fields() {
+    let mut options = codegen_options();
+    options.allocator.mode = AllocatorMode::Tracking;
+    let output = build_and_run(
+        "or-pattern-drop",
+        r#"
+        module demo;
+        enum E { A(Box<i32>, Box<i32>), B(Box<i32>, Box<i32>) }
+        fn main() -> i32 {
+            let a = E::A(box_new(1), box_new(2));
+            let first = match a {
+                E::A(value, _) | E::B(value, _) => value,
+            };
+            box_free(first);
+            let b = E::B(box_new(3), box_new(4));
+            let second = match b {
+                E::A(value, _) | E::B(value, _) => value,
+            };
+            box_free(second);
+            println_i64(allocator_live_count());
+            0
+        }
+        "#,
+        options,
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "0\n");
 }
 
 #[test]

@@ -142,6 +142,7 @@ impl Parser {
     }
 
     fn parse_top_level_item(&mut self) -> Result<Item, ParseError> {
+        let start = self.peek().span.start;
         let attrs = self.parse_attributes()?;
         let vis = self.parse_visibility();
         let is_async = self.eat(&TokenKind::Async);
@@ -152,6 +153,7 @@ impl Parser {
             None
         };
         let mut item = self.parse_item_after_modifiers(attrs, vis, is_async, is_unsafe)?;
+        item.set_span_start(start);
         if let Some(abi) = extern_abi {
             match &mut item {
                 Item::Fn(function) => function.abi = Some(abi),
@@ -736,11 +738,33 @@ impl Parser {
                     break;
                 }
             }
-            self.expect(&TokenKind::RBrace)?;
+            let close = self.expect(&TokenKind::RBrace)?;
+            let end = close.span.end;
+            return Ok(StructDef {
+                name,
+                vis,
+                generics,
+                fields,
+                tuple_fields,
+                invariants,
+                attrs,
+                span: Span::new(start, end),
+            });
         } else {
-            self.expect(&TokenKind::Semicolon)?;
+            let close = self.expect(&TokenKind::Semicolon)?;
+            let end = close.span.end;
+            return Ok(StructDef {
+                name,
+                vis,
+                generics,
+                fields,
+                tuple_fields,
+                invariants,
+                attrs,
+                span: Span::new(start, end),
+            });
         }
-
+        #[allow(unreachable_code)]
         let end = self.peek().span.end;
         Ok(StructDef {
             name,
@@ -822,9 +846,9 @@ impl Parser {
                 break;
             }
         }
-        self.expect(&TokenKind::RBrace)?;
+        let close = self.expect(&TokenKind::RBrace)?;
 
-        let end = self.peek().span.end;
+        let end = close.span.end;
         Ok(EnumDef {
             name,
             vis,
@@ -1165,8 +1189,8 @@ impl Parser {
             let is_unsafe = self.eat(&TokenKind::Unsafe);
             methods.push(self.parse_fn(item_attrs, Visibility::Public, is_async, is_unsafe)?);
         }
-        self.expect(&TokenKind::RBrace)?;
-        let end = self.peek().span.end;
+        let close = self.expect(&TokenKind::RBrace)?;
+        let end = close.span.end;
 
         Ok(TraitDef {
             name,
@@ -1197,8 +1221,8 @@ impl Parser {
             let is_unsafe = self.eat(&TokenKind::Unsafe);
             methods.push(self.parse_fn(item_attrs, Visibility::Public, is_async, is_unsafe)?);
         }
-        self.expect(&TokenKind::RBrace)?;
-        let end = self.peek().span.end;
+        let close = self.expect(&TokenKind::RBrace)?;
+        let end = close.span.end;
 
         Ok(EffectDef {
             name,
@@ -2727,11 +2751,13 @@ impl Parser {
                 | TokenKind::Const
                 | TokenKind::Type
         ) {
+            let item_start = self.peek().span.start;
             let attrs = self.parse_attributes()?;
             let vis = self.parse_visibility();
             let is_async = self.eat(&TokenKind::Async);
             let is_unsafe = self.eat(&TokenKind::Unsafe);
-            let item = self.parse_item_after_modifiers(attrs, vis, is_async, is_unsafe)?;
+            let mut item = self.parse_item_after_modifiers(attrs, vis, is_async, is_unsafe)?;
+            item.set_span_start(item_start);
             return Ok(Stmt::Item(item));
         }
 
@@ -2981,6 +3007,51 @@ mod tests {
         "#;
         let output = parse_module(source);
         assert!(output.errors.is_empty(), "{:?}", output.errors);
+    }
+
+    #[test]
+    fn item_spans_end_at_their_closing_token() {
+        let source = r#"
+            module demo;
+            struct Point { x: i32 }
+            enum Choice { A, B }
+            trait Marker { fn mark(&self) -> i32; }
+            effect Logger { fn log(&self, value: i32); }
+            fn main() -> i32 { 0 }
+        "#;
+        let output = parse_module(source);
+        assert!(output.errors.is_empty(), "{:?}", output.errors);
+        let items = &output.module.expect("module").items;
+        assert_eq!(items.len(), 5);
+        for pair in items.windows(2) {
+            assert!(
+                pair[0].span().end <= pair[1].span().start,
+                "item span overlap: {:?} then {:?}",
+                &source[pair[0].span().start..pair[0].span().end],
+                &source[pair[1].span().start..pair[1].span().end]
+            );
+        }
+        assert!(source[items[0].span().start..items[0].span().end]
+            .trim_end()
+            .ends_with('}'));
+    }
+
+    #[test]
+    fn item_spans_include_attributes_and_visibility() {
+        let source = r#"
+            module demo;
+            #[repr(C)]
+            pub struct Point { pub x: i32 }
+            pub fn main() -> i32 { 0 }
+        "#;
+        let output = parse_module(source);
+        assert!(output.errors.is_empty(), "{:?}", output.errors);
+        let items = &output.module.expect("module").items;
+        let struct_text = &source[items[0].span().start..items[0].span().end];
+        assert!(struct_text.starts_with("#[repr(C)]"), "{struct_text:?}");
+        assert!(struct_text.contains("pub struct Point"), "{struct_text:?}");
+        let fn_text = &source[items[1].span().start..items[1].span().end];
+        assert!(fn_text.starts_with("pub fn main"), "{fn_text:?}");
     }
 
     #[test]

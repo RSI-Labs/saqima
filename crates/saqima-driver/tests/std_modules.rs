@@ -201,6 +201,134 @@ fn builds_and_runs_std_collections_module() {
 }
 
 #[test]
+fn builds_and_runs_std_vec_slice() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../libs/saqima-std/src/collections.sqi");
+    std::fs::copy(library, dir.path().join("collections.sqi")).unwrap();
+    let core =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../libs/saqima-std/src/core.sqi");
+    std::fs::copy(core, dir.path().join("core.sqi")).unwrap();
+    std::fs::write(
+        dir.path().join("main.sqi"),
+        r#"
+        module app.main;
+        import collections;
+
+        fn main() -> i32 {
+            let mut values: Vec<i32> = vec_new();
+            let _ = values.push(10);
+            let _ = values.push(20);
+            let _ = values.push(30);
+            let _ = values.push(40);
+            let slice = &values[1..3];
+            let indexed = slice[0] + slice[1];
+            var sum = 0;
+            for value in slice { sum = sum + value; }
+            values.free();
+            indexed + sum
+        }
+        "#,
+    )
+    .unwrap();
+    let project = Project::load(dir.path()).unwrap();
+    let output = dir.path().join("app");
+    let checked = project.build(&output, &options()).unwrap();
+    assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+    let result = Command::new(&output).output().unwrap();
+    assert_eq!(
+        result.status.code(),
+        Some(100),
+        "stderr: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn vec_slice_range_beyond_len_traps() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../libs/saqima-std/src/collections.sqi");
+    std::fs::copy(library, dir.path().join("collections.sqi")).unwrap();
+    let core =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../libs/saqima-std/src/core.sqi");
+    std::fs::copy(core, dir.path().join("core.sqi")).unwrap();
+    std::fs::write(
+        dir.path().join("main.sqi"),
+        r#"
+        module app.main;
+        import collections;
+
+        fn main() -> i32 {
+            let mut values: Vec<i32> = vec_new();
+            let _ = values.push(10);
+            let _ = values.push(20);
+            let _ = values.push(30);
+            let _ = values.push(40);
+            let slice = &values[1..9];
+            slice[0]
+        }
+        "#,
+    )
+    .unwrap();
+    let project = Project::load(dir.path()).unwrap();
+    let output = dir.path().join("app");
+    let checked = project.build(&output, &options()).unwrap();
+    assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+    let result = Command::new(&output).output().unwrap();
+    assert_eq!(
+        result.status.code(),
+        Some(101),
+        "stderr: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(String::from_utf8_lossy(&result.stderr).contains("out of bounds"));
+}
+
+#[test]
+fn builds_and_runs_std_vec_empty_slice() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../libs/saqima-std/src/collections.sqi");
+    std::fs::copy(library, dir.path().join("collections.sqi")).unwrap();
+    let core =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../libs/saqima-std/src/core.sqi");
+    std::fs::copy(core, dir.path().join("core.sqi")).unwrap();
+    std::fs::write(
+        dir.path().join("main.sqi"),
+        r#"
+        module app.main;
+        import collections;
+
+        fn main() -> i32 {
+            let mut values: Vec<i32> = vec_new();
+            let _ = values.push(10);
+            let _ = values.push(20);
+            let _ = values.push(30);
+            let _ = values.push(40);
+            let slice = &values[2..2];
+            var sum = 0;
+            for value in slice { sum = sum + value; }
+            values.free();
+            sum
+        }
+        "#,
+    )
+    .unwrap();
+    let project = Project::load(dir.path()).unwrap();
+    let output = dir.path().join("app");
+    let checked = project.build(&output, &options()).unwrap();
+    assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+    let result = Command::new(&output).output().unwrap();
+    assert_eq!(
+        result.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
 fn builds_and_runs_std_generic_hash_map() {
     let dir = tempfile::tempdir().unwrap();
     let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

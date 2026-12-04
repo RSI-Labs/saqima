@@ -131,6 +131,10 @@ pub struct BuildSection {
     pub optimization: String,
     #[serde(default = "default_target")]
     pub target: String,
+    /// Optional registry base URL used to resolve manifest dependencies when
+    /// the project has no lockfile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_url: Option<String>,
 }
 
 impl Default for BuildSection {
@@ -138,6 +142,7 @@ impl Default for BuildSection {
         Self {
             optimization: default_optimization(),
             target: default_target(),
+            registry_url: None,
         }
     }
 }

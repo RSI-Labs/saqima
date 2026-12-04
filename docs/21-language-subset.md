@@ -8,7 +8,7 @@ and compile to a native executable. It is the contract behind
 
 | Feature | Parse | Type/effect/ownership | LLVM codegen | Notes |
 |---|---|---|---|---|
-| `module`, `import` | yes | project mode cross-module | n/a | multi-module builds supported; std imports pending |
+| `module`, `import` | yes | project mode cross-module | n/a | multi-module builds and std imports supported |
 | `struct` + fields | yes | yes | yes | named fields; generic `Pair<T>`; tuple structs parse |
 | `enum` + unit variants | yes | yes | yes | generic `Choice<T>` supported |
 | `enum` + payloads | yes | yes | yes | struct, nested generic struct and multi-field payloads; byte-buffer layout with computed offsets |
@@ -21,7 +21,7 @@ and compile to a native executable. It is the contract behind
 | `let` / `var` | yes | yes | yes | local inference |
 | `if` / `else` | yes | yes | yes | |
 | `while` / `loop` | yes | yes | yes | `break` / `continue` |
-| `for x in array` | yes | yes | yes | arrays, ranges, `Vec<T>` and `Iterator`; iterator views carry borrow lifetimes |
+| `for x in array` | yes | yes | yes | arrays, ranges, slices, `Vec<T>` and `Iterator`; iterator views carry borrow lifetimes |
 | `match` | yes | yes | yes | ints, bools, enum/struct payloads, nested patterns, guards, or-patterns |
 | arrays `[T; N]` | yes | yes | yes | constant length; indexing |
 | `?` on `Ok`/`Err` | yes | yes | yes | user-defined Result-like enums |
@@ -34,7 +34,8 @@ and compile to a native executable. It is the contract behind
 | references/pointers | yes | NLL + explicit lifetimes | partial | `fn f<'a>(&'a T)`, `struct S<'a>`, `S<'a>` at use sites, `'a: 'b`, `T: 'a`, `for<'a> fn(...)` and `where for<'a> T: Trait<'a>` |
 | closures/lambdas | `|x: T| -> U { ... }` | capture-by-value analysis, expected-type inference | record struct + indirect call; non-capturing decays to `fn` | no async/capturing-to-`fn` |
 | generic function values | `fn id<T>(...)` as a value | expected `fn(...)` unification + `id::<T>` | local monomorphization address | async values use a blocking task-state wrapper |
-| slices/tuples | parsed | pending | pending | |
+| tuples | yes | yes | yes | `(T, U)`, `.0`/`.1`, tuple match patterns; lowered to synthetic tuple structs |
+| slices | yes | yes | yes | `&array[start..end]`, `&Vec<T>[start..end]`, `slice[i]`, `for value in slice`; construction/index bounds traps; explicit `[T]` annotations and `String` slicing still pending |
 | `dyn Trait` | yes | object safety, multi-trait + supertrait closure upcast, associated-type bindings | yes | `&dyn A + B`, `&dyn Derived -> &dyn Base`, `&dyn Container<Item = i32>`, header vtables |
 | contracts/FFI/unsafe | `requires` / `ensures`, struct `invariant { ... }`, `unsafe fn` / `unsafe { }`, `#[ffi(C)] pub extern "C" fn` | runtime function/struct contract checks, unsafe call/FFI/raw-deref enforcement, C-export wrappers | `extern "C"`/`#[ffi(C)]`, raw symbol calls | sync/async contracts (no `await` inside clauses), named/generic/tuple struct invariants, C callback function pointers, C export `#[ownership]`/`#[safety]` contracts, C variadic declarations/calls (including public `.smi` round-trip), generated C headers (`saq header`), C header import (`saq header-import`) with includes/macros/conditionals/typedefs, the stable plugin ABI v1 descriptor/runtime loader, compiler-generated `#[plugin]` packaging and Windows x64/ARM64 stable-target conformance, SEH unwind-table emission and x86_64 PE cross-link validation; Windows executable runtime port not included; formal verification pending |
 
@@ -138,8 +139,8 @@ saq run examples/features.sqi
 1. Two-phase borrows and some advanced NLL edge cases.
 2. Answer-type polymorphism, aggregate continuation values and escaping continuations for multi-shot effects.
 3. A fully independent canonical IR type system.
-4. Incremental LSP document sync and type-directed rename for shadowed locals.
+4. Explicit slice type syntax `[T]` and `String` slicing.
 5. Cross-registry publisher-key/trust-root distribution and interface-signature provenance.
-6. Language-completeness items: tuple/slice/range expressions, `HashMap`, Git/path dependency resolution, and manifest/lockfile resolution in plain `saq build`.
+6. Registry multi-version conflict diagnostics and validation against a real 5k-line service.
 
 The roadmap in [`14-roadmap.md`](14-roadmap.md) tracks these.

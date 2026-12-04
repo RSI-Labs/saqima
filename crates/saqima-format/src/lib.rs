@@ -1,9 +1,10 @@
 //! Canonical source formatter for Saqima (`saqfmt`).
 //!
 //! Formatting is AST based: the formatter parses the same grammar as the
-//! compiler and prints a canonical one-space-indented program. Comments are
+//! compiler and prints a canonical four-space-indented program. Comments are
 //! preserved from the original source and re-emitted before the next
-//! statement/item, so comments never change semantics and never disappear.
+//! statement/item (or after a statement when they shared its source line), so
+//! comments never change semantics and never disappear.
 //!
 //! The formatter never reorders declarations, fields or match arms.
 
@@ -27,13 +28,13 @@ pub enum FormatError {
 /// Options controlling canonical output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FormatOptions {
-    /// One space is the draft-recommended default.
+    /// Number of spaces per indentation level (defaults to four).
     pub indent_width: usize,
 }
 
 impl Default for FormatOptions {
     fn default() -> Self {
-        Self { indent_width: 1 }
+        Self { indent_width: 4 }
     }
 }
 
@@ -59,6 +60,7 @@ pub fn format_source_with(source: &str, options: FormatOptions) -> Result<String
         comments,
         next_comment: 0,
         indent_width: options.indent_width.max(1),
+        source: source.to_string(),
     };
     let mut out = formatter.format_module(&module);
     formatter.flush_comments(usize::MAX, 0, &mut out);
@@ -73,6 +75,8 @@ pub fn format_source_with(source: &str, options: FormatOptions) -> Result<String
 struct Comment {
     span: Span,
     text: String,
+    /// Zero-based source line on which the comment starts.
+    line: usize,
 }
 
 /// Scan comments while ignoring string/char literals. Nested block comments
@@ -123,6 +127,7 @@ fn scan_comments(source: &str) -> Vec<Comment> {
                 comments.push(Comment {
                     span: Span::new(start, index),
                     text,
+                    line: 0,
                 });
             }
             b'/' if index + 1 < len && bytes[index + 1] == b'*' => {
@@ -144,10 +149,21 @@ fn scan_comments(source: &str) -> Vec<Comment> {
                 comments.push(Comment {
                     span: Span::new(start, index),
                     text,
+                    line: 0,
                 });
             }
             _ => index += char_len(source, index),
         }
+    }
+    let mut line = 0usize;
+    let mut cursor = 0usize;
+    for comment in &mut comments {
+        line += source[cursor..comment.span.start]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count();
+        comment.line = line;
+        cursor = comment.span.start;
     }
     comments
 }
@@ -164,11 +180,38 @@ struct Formatter {
     comments: Vec<Comment>,
     next_comment: usize,
     indent_width: usize,
+    source: String,
 }
 
 impl Formatter {
     fn indent(&self, level: usize) -> String {
         " ".repeat(level * self.indent_width)
+    }
+
+    fn line_at(&self, offset: usize) -> usize {
+        self.source[..offset.min(self.source.len())]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count()
+    }
+
+    /// Keep a comment on the same line as the statement/item it followed.
+    /// Multi-line block comments stay in the normal leading-comment stream.
+    fn flush_trailing_comment(&mut self, end: usize, out: &mut String) {
+        let line = self.line_at(end);
+        while self.next_comment < self.comments.len() {
+            let comment = self.comments[self.next_comment].clone();
+            if comment.line != line || comment.span.start < end || comment.text.contains('\n') {
+                break;
+            }
+            self.next_comment += 1;
+            while out.ends_with('\n') {
+                out.pop();
+            }
+            out.push(' ');
+            out.push_str(comment.text.trim_end());
+            out.push('\n');
+        }
     }
 
     fn flush_comments(&mut self, limit: usize, level: usize, out: &mut String) {
@@ -193,6 +236,48 @@ impl Formatter {
                 }
             }
             out.push('\n');
+        }
+    }
+
+    /// True when a comment occurs inside `[start, end)`. Such statements are
+    /// emitted verbatim so the comment keeps its original position instead of
+    /// being pushed to the next statement boundary.
+    fn has_interior_comment(&self, start: usize, end: usize) -> bool {
+        self.comments[self.next_comment..]
+            .iter()
+            .any(|comment| comment.span.start > start && comment.span.start < end)
+    }
+
+    fn push_verbatim(&mut self, span: Span, level: usize, out: &mut String) {
+        let end = span.end.min(self.source.len());
+        let start = span.start.min(end);
+        let text = self.source[start..end].trim_end();
+        let indent = self.indent(level);
+        let lines: Vec<&str> = text.lines().collect();
+        let min_indent = lines
+            .iter()
+            .skip(1)
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| line.len() - line.trim_start_matches([' ', '\t']).len())
+            .min()
+            .unwrap_or(0);
+        for (index, line) in lines.iter().enumerate() {
+            if index > 0 {
+                out.push('\n');
+            }
+            out.push_str(&indent);
+            if index == 0 {
+                out.push_str(line.trim_start());
+            } else if line.len() >= min_indent {
+                out.push_str(&line[min_indent..]);
+            } else {
+                out.push_str(line.trim_start());
+            }
+        }
+        while self.next_comment < self.comments.len()
+            && self.comments[self.next_comment].span.start < end
+        {
+            self.next_comment += 1;
         }
     }
 
@@ -223,8 +308,18 @@ impl Formatter {
                     out.push('\n');
                 }
                 self.flush_comments(item.span().start, 0, &mut out);
-                out.push_str(&self.format_item(item, 0));
+                let span = item.span();
+                if !matches!(
+                    item,
+                    Item::Fn(_) | Item::Impl(_) | Item::Trait(_) | Item::Effect(_)
+                ) && self.has_interior_comment(span.start, span.end)
+                {
+                    self.push_verbatim(span, 0, &mut out);
+                } else {
+                    out.push_str(&self.format_item(item, 0));
+                }
                 out.push('\n');
+                self.flush_trailing_comment(span.end, &mut out);
             }
         }
         out
@@ -695,9 +790,15 @@ impl Formatter {
         out.push_str("{\n");
         for stmt in &block.stmts {
             self.flush_comments(stmt.span().start, level + 1, &mut out);
-            out.push_str(&self.indent(level + 1));
-            out.push_str(&self.format_stmt(stmt, level + 1));
+            let span = stmt.span();
+            if self.has_interior_comment(span.start, span.end) {
+                self.push_verbatim(span, level + 1, &mut out);
+            } else {
+                out.push_str(&self.indent(level + 1));
+                out.push_str(&self.format_stmt(stmt, level + 1));
+            }
             out.push('\n');
+            self.flush_trailing_comment(span.end, &mut out);
         }
         self.flush_comments(block.span.end, level + 1, &mut out);
         out.push_str(&self.indent(level));
@@ -1356,14 +1457,14 @@ mod tests {
         let source = "module demo;\nstruct Point{pub x:i32,pub y:i32}\nfn main()->i32{let p=Point{x:40,y:2};p.x+p.y}\n";
         assert_eq!(
             canonical(source),
-            "module demo;\n\nstruct Point {\n pub x: i32,\n pub y: i32,\n}\n\nfn main() -> i32 {\n let p = Point { x: 40, y: 2 };\n p.x + p.y\n}\n"
+            "module demo;\n\nstruct Point {\n    pub x: i32,\n    pub y: i32,\n}\n\nfn main() -> i32 {\n    let p = Point { x: 40, y: 2 };\n    p.x + p.y\n}\n"
         );
     }
 
     #[test]
     fn formats_variadic_functions() {
         let source = "module demo;\n#[ffi(C)]\nunsafe extern \"C\" fn printf(format: String, ...) -> i32;\nfn main() -> i32 { 0 }\n";
-        let expected = "module demo;\n\n#[ffi(C)]\nunsafe extern \"C\" fn printf(format: String, ...) -> i32;\n\nfn main() -> i32 {\n 0\n}\n";
+        let expected = "module demo;\n\n#[ffi(C)]\nunsafe extern \"C\" fn printf(format: String, ...) -> i32;\n\nfn main() -> i32 {\n    0\n}\n";
         assert_eq!(canonical(source), expected);
         assert_eq!(canonical(expected), expected);
     }
@@ -1371,7 +1472,7 @@ mod tests {
     #[test]
     fn formats_tuple_struct_invariants() {
         let source = "module demo;\nstruct Range(i32, i32) invariant { self.0 <= self.1 };\nfn main() -> i32 { 0 }\n";
-        let expected = "module demo;\n\nstruct Range(i32, i32)\n invariant {\n  self.0 <= self.1\n };\n\nfn main() -> i32 {\n 0\n}\n";
+        let expected = "module demo;\n\nstruct Range(i32, i32)\n    invariant {\n        self.0 <= self.1\n    };\n\nfn main() -> i32 {\n    0\n}\n";
         assert_eq!(canonical(source), expected);
         assert_eq!(canonical(expected), expected);
     }
@@ -1379,7 +1480,7 @@ mod tests {
     #[test]
     fn formats_struct_invariants() {
         let source = "module demo;\nstruct Range { start: i32, end: i32, invariant { self.start <= self.end } }\nfn main() -> i32 { 0 }\n";
-        let expected = "module demo;\n\nstruct Range {\n start: i32,\n end: i32,\n invariant {\n  self.start <= self.end\n }\n}\n\nfn main() -> i32 {\n 0\n}\n";
+        let expected = "module demo;\n\nstruct Range {\n    start: i32,\n    end: i32,\n    invariant {\n        self.start <= self.end\n    }\n}\n\nfn main() -> i32 {\n    0\n}\n";
         assert_eq!(canonical(source), expected);
         assert_eq!(canonical(expected), expected);
     }
@@ -1387,7 +1488,7 @@ mod tests {
     #[test]
     fn formats_higher_ranked_lifetimes() {
         let source = "module demo;\nfn apply(f: for<'a> fn(&'a i32) -> &'a i32, value: &i32) -> i32 { *f(value) }\ntrait Marker {}\nfn need<T>(value: T) -> T where for<'a> T: Marker { value }\n";
-        let expected = "module demo;\n\nfn apply(f: for<'a> fn(&'a i32) -> &'a i32, value: &i32) -> i32 {\n *f(value)\n}\n\ntrait Marker {}\n\nfn need<T>(value: T) -> T where for<'a> T: Marker {\n value\n}\n";
+        let expected = "module demo;\n\nfn apply(f: for<'a> fn(&'a i32) -> &'a i32, value: &i32) -> i32 {\n    *f(value)\n}\n\ntrait Marker {}\n\nfn need<T>(value: T) -> T where for<'a> T: Marker {\n    value\n}\n";
         assert_eq!(canonical(source), expected);
         assert_eq!(canonical(expected), expected);
     }
@@ -1395,7 +1496,7 @@ mod tests {
     #[test]
     fn formats_contracts() {
         let source = "module demo;\nfn divide(a: i32, b: i32) -> i32 requires b != 0 ensures result * b == a { a / b }\n";
-        let expected = "module demo;\n\nfn divide(a: i32, b: i32) -> i32\nrequires b != 0\nensures result * b == a\n{\n a / b\n}\n";
+        let expected = "module demo;\n\nfn divide(a: i32, b: i32) -> i32\nrequires b != 0\nensures result * b == a\n{\n    a / b\n}\n";
         assert_eq!(canonical(source), expected);
         assert_eq!(canonical(expected), expected);
     }
@@ -1422,6 +1523,28 @@ mod tests {
         let twice = canonical(&once);
         assert_eq!(once, twice);
         assert!(parse_module(&once).is_ok());
+    }
+
+    #[test]
+    fn preserves_expression_interior_comments_verbatim() {
+        let source = "module demo;\nfn main() -> i32 {\n    let total = add(1, /* keep me */ 2);\n    total\n}\n";
+        let formatted = canonical(source);
+        assert!(
+            formatted.contains("let total = add(1, /* keep me */ 2);"),
+            "{formatted}"
+        );
+        assert_eq!(formatted, canonical(&formatted));
+    }
+
+    #[test]
+    fn anchors_trailing_line_comments_to_their_statement() {
+        let source = "module demo;\nfn main() -> i32 {\n let x = 1; // keep close\n x\n}\n";
+        let formatted = canonical(source);
+        assert!(
+            formatted.contains("let x = 1; // keep close\n"),
+            "{formatted}"
+        );
+        assert_eq!(formatted, canonical(&formatted));
     }
 
     #[test]

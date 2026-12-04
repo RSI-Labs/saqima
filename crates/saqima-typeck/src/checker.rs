@@ -2383,10 +2383,13 @@ impl TypeChecker {
         }
     }
 
-    fn slice_element(&self, ty: &Ty) -> Option<(Ty, usize)> {
+    fn slice_element(&self, ty: &Ty) -> Option<(Ty, Option<usize>)> {
         let Ty::Struct(name) = ty else {
             return None;
         };
+        if !name.starts_with("__slice_") {
+            return None;
+        }
         let info = self.structs.get(name)?;
         if info.fields.len() != 3
             || info.fields[0].name != "base"
@@ -2398,10 +2401,13 @@ impl TypeChecker {
         let Ty::Ref { inner, .. } = &info.fields[0].ty else {
             return None;
         };
-        let Ty::Array(element, len) = inner.as_ref() else {
-            return None;
-        };
-        Some(((**element).clone(), *len))
+        match inner.as_ref() {
+            Ty::Array(element, len) => Some(((**element).clone(), Some(*len))),
+            Ty::Generic(name, args) if name == "Vec" && args.len() == 1 => {
+                Some((args[0].clone(), None))
+            }
+            _ => None,
+        }
     }
 
     fn check_slice(&mut self, base: &Expr, range: &Expr, span: Span) -> TypedExpr {
@@ -2422,24 +2428,35 @@ impl TypeChecker {
             );
         }
         let base = self.check_expr(base, None);
-        let Ty::Array(element, len) = base.ty.clone() else {
-            self.error(
-                "SAQ1004",
-                format!("cannot slice `{}`", base.ty.display()),
-                span,
-            );
-            return TypedExpr::error(span);
+        let slice_ty = base.ty.clone();
+        let (element, default_end) = match &base.ty {
+            Ty::Array(element, len) => ((**element).clone(), Some(*len as i64)),
+            Ty::Generic(name, args) if name == "Vec" && args.len() == 1 => (args[0].clone(), None),
+            _ => {
+                self.error(
+                    "SAQ1004",
+                    format!("cannot slice `{}`", base.ty.display()),
+                    span,
+                );
+                return TypedExpr::error(span);
+            }
         };
-        let bound = |checker: &mut Self, expr: Option<&Expr>, default: i64, at: Span| {
-            let value = match expr {
-                Some(expr) => checker.check_expr(expr, Some(&Ty::I64)),
-                None => TypedExpr::new(TypedExprKind::Int(default as i128), Ty::I64, at),
+        let bound = |checker: &mut Self, expr: Option<&Expr>, default: Option<i64>, at: Span| {
+            let value = match (expr, default) {
+                (Some(expr), _) => checker.check_expr(expr, Some(&Ty::I64)),
+                (None, Some(default)) => {
+                    TypedExpr::new(TypedExprKind::Int(default as i128), Ty::I64, at)
+                }
+                (None, None) => {
+                    checker.error("SAQ1014", "Vec slices require an explicit end bound", at);
+                    return TypedExpr::error(at);
+                }
             };
             checker.coerce_to(value, &Ty::I64)
         };
-        let start = bound(self, start.as_deref(), 0, *range_span);
-        let end = bound(self, end.as_deref(), len as i64, *range_span);
-        let array_ty = Ty::Array(element, len);
+        let start = bound(self, start.as_deref(), Some(0), *range_span);
+        let end = bound(self, end.as_deref(), default_end, *range_span);
+        let _ = element;
         let reference = TypedExpr::new(
             TypedExprKind::Unary {
                 op: UnOp::Ref,
@@ -2447,11 +2464,11 @@ impl TypeChecker {
             },
             Ty::Ref {
                 mutable: false,
-                inner: Box::new(array_ty.clone()),
+                inner: Box::new(slice_ty.clone()),
             },
             span,
         );
-        let name = self.slice_struct(&array_ty);
+        let name = self.slice_struct(&slice_ty);
         let fields = vec![
             ("base".to_string(), reference),
             ("start".to_string(), start),
@@ -12384,6 +12401,7 @@ fn builtin_signature(name: &str) -> Option<FnSig> {
         "fs_remove" => (vec![Ty::String], Ty::Bool),
         "fs_exists" => (vec![Ty::String], Ty::Bool),
         "str_len" => (vec![Ty::String], Ty::I32),
+        "vec_data" => (vec![Ty::U64], Ty::U64),
         "str_eq" => (vec![Ty::String, Ty::String], Ty::Bool),
         "str_eq_ref" => (
             vec![
