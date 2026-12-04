@@ -15,6 +15,17 @@ pub fn sha256_hex(value: &Bytes) -> String {
     hex_encode(&sha256(value))
 }
 
+/// SHA-1 digest bytes (legacy protocol compatibility).
+pub fn sha1(value: &Bytes) -> Bytes {
+    let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, value.as_slice());
+    Bytes::from_slice(digest.as_ref())
+}
+
+/// SHA-1 as lowercase hexadecimal.
+pub fn sha1_hex(value: &Bytes) -> String {
+    hex_encode(&sha1(value))
+}
+
 /// HMAC-SHA256 bytes.
 pub fn hmac_sha256(key: &Bytes, message: &Bytes) -> Bytes {
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key.as_slice());
@@ -100,6 +111,11 @@ mod tests {
         assert_eq!(
             sha256_hex(&Bytes::from_string("")),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(sha1_hex(&abc), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(
+            sha1_hex(&Bytes::from_string("")),
+            "da39a3ee5e6b4b0d3255bfef95601890afd80709"
         );
 
         let key = Bytes::from_string("key");

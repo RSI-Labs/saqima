@@ -20,7 +20,7 @@ Rust surface lives in `crates/saqima-std/src` and is exercised by
 | `thread` | `thread.sqi` | threads, executor/thread-pool config, channels, parallel helpers |
 | `async` | `async.sqi` | executor view, `Cancellation`, `PollState`, `FutureLike`, task counters |
 | `net` | `net.sqi` | TCP, UDP, DNS, IPv4, socket addresses |
-| `http` | `http.sqi` | URL, HTTP/1.1 client and server; explicit TLS/WebSocket status |
+| `http` | `http.sqi` | URL, HTTP/1.1 client/server, WebSocket handshake and frames; explicit TLS status |
 | `encoding` | `encoding.sqi` | bytes, Base64, Hex, JSON, XML, CSV, binary codecs |
 | `compress` | `compress.sqi` | CRC32, Adler32, gzip/zlib stored blocks, TAR, single-entry ZIP; explicit Zstd status |
 | `crypto` | `crypto.sqi` | SHA-256, HMAC-SHA256, constant-time compare, random keys |
@@ -73,7 +73,7 @@ language modules (`iter`, `string`, `math`, `encoding`, `compress`, `crypto`,
 Honest capability gaps are exposed as explicit functions rather than silent
 stubs:
 
-- `http::tls_supported()` / `http::websocket_supported()` return `false`;
+- `http::tls_supported()` returns `false`; `ws://` WebSockets are available;
 - `compress::zstd_supported()` returns `false`;
 - `crypto::aes_supported()` / `crypto::signature_supported()` return `false`.
 

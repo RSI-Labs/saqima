@@ -16,6 +16,12 @@ import time;
 extern "C" fn saq_std_dns_lookup(host: String) -> String;
 #[ffi(C)]
 extern "C" fn saq_tcp_stream_shutdown_write(ptr: u64) -> i32;
+#[ffi(C)]
+extern "C" fn saq_tcp_stream_try_read_bytes(ptr: u64, buffer: u64) -> i32;
+#[ffi(C)]
+extern "C" fn saq_tcp_stream_write_bytes(ptr: u64, buffer: u64) -> i32;
+#[ffi(C)]
+extern "C" fn saq_tcp_stream_flush_bytes(ptr: u64) -> i32;
 
 /// An IPv4 address.
 pub struct IpAddr {
@@ -74,6 +80,11 @@ pub fn ip_parse(value: String) -> Option<IpAddr> {
 
 fn none_ip() -> Option<IpAddr> {
     let empty: Option<IpAddr> = Option::None;
+    empty
+}
+
+fn no_bytes() -> Option<Bytes> {
+    let empty: Option<Bytes> = Option::None;
     empty
 }
 
@@ -333,6 +344,86 @@ impl TcpStream {
 
     pub fn shutdown_write(&self) -> bool {
         saq_tcp_stream_shutdown_write(self.ptr) == 1
+    }
+
+    /// Poll one raw byte read into `buffer`.
+    pub fn try_read_bytes(&self, buffer: &Bytes) -> i32 {
+        saq_tcp_stream_try_read_bytes(self.ptr, buffer.raw_handle())
+    }
+
+    /// Cooperatively read one chunk into `buffer`.
+    pub async fn read_bytes_into(&self, buffer: &Bytes) -> i32 {
+        var result = -1;
+        var done = false;
+        while !done {
+            let status = saq_tcp_stream_try_read_bytes(self.ptr, buffer.raw_handle());
+            if status == 1 {
+                result = buffer.len();
+                done = true;
+            } else if status == 2 {
+                result = 0;
+                done = true;
+            } else if status == -1 {
+                result = -1;
+                done = true;
+            } else {
+                await wait_io(1, self.ptr, -1 as i64);
+            }
+        }
+        result
+    }
+
+    /// Read exactly `count` bytes, or `None` on EOF/error.
+    pub async fn read_exact_bytes(&self, count: i32) -> Option<Bytes> {
+        if count < 0 {
+            return no_bytes();
+        }
+        let output = bytes_new(count);
+        var remaining = count;
+        while remaining > 0 {
+            let chunk = bytes_new(remaining);
+            let read = self.read_bytes_into(&chunk).await;
+            if read <= 0 {
+                chunk.free();
+                output.free();
+                return no_bytes();
+            }
+            output.append(&chunk);
+            chunk.free();
+            remaining = remaining - read;
+        }
+        Option::Some(output)
+    }
+
+    pub fn try_write_bytes(&self, buffer: &Bytes) -> i32 {
+        saq_tcp_stream_write_bytes(self.ptr, buffer.raw_handle())
+    }
+
+    pub fn flush_bytes(&self) -> i32 {
+        saq_tcp_stream_flush_bytes(self.ptr)
+    }
+
+    /// Cooperatively write all bytes in `buffer`.
+    pub async fn write_bytes(&self, buffer: &Bytes) -> bool {
+        var ok = false;
+        let first = saq_tcp_stream_write_bytes(self.ptr, buffer.raw_handle());
+        if first == 1 {
+            ok = true;
+        } else if first != -1 {
+            var done = false;
+            while !done {
+                let status = saq_tcp_stream_flush_bytes(self.ptr);
+                if status == 1 {
+                    ok = true;
+                    done = true;
+                } else if status == -1 {
+                    done = true;
+                } else {
+                    await wait_io(2, self.ptr, -1 as i64);
+                }
+            }
+        }
+        ok
     }
 
     pub fn free(self) {

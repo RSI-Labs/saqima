@@ -7,6 +7,8 @@ module http;
 
 import core;
 import collections;
+import crypto;
+import encoding;
 import string;
 import time;
 import net;
@@ -408,15 +410,381 @@ pub async fn https_get(url: String) -> Option<HttpResponse> {
     empty
 }
 
-/// WebSockets are not implemented in this revision.
-pub fn websocket_supported() -> bool {
-    false
+/// Find one header value in a newline-separated header block.
+fn header_value(headers: &String, name: String) -> String {
+    let name_len = text_len_ref(&name);
+    let start = text_find_ref(headers, name);
+    if start < 0 {
+        return "";
+    }
+    let value_start = start + name_len + 1;
+    var end = text_find_from(headers, value_start, "\n");
+    if end < 0 {
+        end = text_len_ref(headers);
+    }
+    let raw = text_slice_ref(headers, value_start, end);
+    text_trim(raw)
 }
 
-/// Compute a WebSocket `Sec-WebSocket-Accept` value when the backend exists.
+/// Compute a WebSocket `Sec-WebSocket-Accept` value.
 pub fn websocket_accept_key(key: String) -> Option<String> {
+    let guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    let combined = text_concat(key, guid);
+    let input = bytes_from_string(combined);
+    let digest = sha1(&input);
+    let result = base64_encode(&digest);
+    input.free();
+    digest.free();
+    Option::Some(result)
+}
+
+/// One decoded WebSocket frame.
+pub struct WebSocketFrame {
+    pub opcode: i32,
+    pub payload: Bytes,
+}
+
+impl WebSocketFrame {
+    pub fn is_text(&self) -> bool {
+        self.opcode == 1
+    }
+
+    pub fn is_binary(&self) -> bool {
+        self.opcode == 2
+    }
+
+    pub fn is_close(&self) -> bool {
+        self.opcode == 8
+    }
+
+    pub fn free(self) {
+        self.payload.free();
+    }
+}
+
+fn no_websocket() -> Option<WebSocket> {
+    let empty: Option<WebSocket> = Option::None;
+    empty
+}
+
+fn no_frame() -> Option<WebSocketFrame> {
+    let empty: Option<WebSocketFrame> = Option::None;
+    empty
+}
+
+fn no_string() -> Option<String> {
     let empty: Option<String> = Option::None;
     empty
+}
+
+/// A WebSocket connection over a TCP stream.
+#[non_copy]
+pub struct WebSocket {
+    stream: TcpStream,
+    client_side: bool,
+    pending: Bytes,
+}
+
+impl WebSocket {
+    /// Send a text frame.
+    pub async fn send_text(&self, text: String) -> bool {
+        let payload = bytes_from_string(text);
+        let ok = self.send_frame(1, &payload).await;
+        payload.free();
+        ok
+    }
+
+    /// Send a binary frame.
+    pub async fn send_binary(&self, payload: Bytes) -> bool {
+        let ok = self.send_frame(2, &payload).await;
+        payload.free();
+        ok
+    }
+
+    pub async fn send_ping(&self, payload: Bytes) -> bool {
+        let ok = self.send_frame(9, &payload).await;
+        payload.free();
+        ok
+    }
+
+    pub async fn send_pong(&self, payload: Bytes) -> bool {
+        let ok = self.send_frame(10, &payload).await;
+        payload.free();
+        ok
+    }
+
+    async fn send_frame(&self, opcode: i32, payload: &Bytes) -> bool {
+        let frame = bytes_new(payload.len() + 16);
+        frame.push(0x80 + opcode);
+        let mask = if self.client_side { 0x80 } else { 0 };
+        if payload.len() <= 125 {
+            frame.push(mask + payload.len());
+        } else if payload.len() <= 65535 {
+            frame.push(mask + 126);
+            frame.push((payload.len() >> 8) & 0xFF);
+            frame.push(payload.len() & 0xFF);
+        } else {
+            frame.push(mask + 127);
+            var shift = 56;
+            while shift >= 0 {
+                frame.push((((payload.len() as i64) >> (shift as i64)) & 0xFF) as i32);
+                shift = shift - 8;
+            }
+        }
+        if self.client_side {
+            let key = random_bytes(4);
+            frame.append(&key);
+            var index = 0;
+            while index < payload.len() {
+                frame.push(payload.get(index) ^ key.get(index % 4));
+                index = index + 1;
+            }
+            key.free();
+        } else {
+            frame.append(payload);
+        }
+        let ok = self.stream.write_bytes(&frame).await;
+        frame.free();
+        ok
+    }
+
+    async fn fill_pending(&self, count: i32) -> bool {
+        while self.pending.len() < count {
+            let chunk = bytes_new(1024);
+            let read = self.stream.read_bytes_into(&chunk).await;
+            if read <= 0 {
+                chunk.free();
+                return false;
+            }
+            self.pending.append(&chunk);
+            chunk.free();
+        }
+        true
+    }
+
+    /// Decode one frame.
+    pub async fn read_frame(&self) -> Option<WebSocketFrame> {
+        if !self.fill_pending(2).await {
+            return no_frame();
+        }
+        let head = self.pending.take_prefix(2);
+        let first = head.get(0);
+        let second = head.get(1);
+        let opcode = first & 0x0F;
+        let masked = (second & 0x80) != 0;
+        var length = second & 0x7F;
+        head.free();
+        if length == 126 {
+            if !self.fill_pending(2).await {
+                return no_frame();
+            }
+            let bytes = self.pending.take_prefix(2);
+            length = (bytes.get(0) << 8) + bytes.get(1);
+            bytes.free();
+        } else if length == 127 {
+            if !self.fill_pending(8).await {
+                return no_frame();
+            }
+            let bytes = self.pending.take_prefix(8);
+            length = ((bytes.get(4) as i64) << 24) as i32
+                + ((bytes.get(5) as i32) << 16)
+                + ((bytes.get(6) as i32) << 8)
+                + bytes.get(7);
+            bytes.free();
+        }
+        let mask = bytes_new(4);
+        if masked {
+            if !self.fill_pending(4).await {
+                mask.free();
+                return no_frame();
+            }
+            let bytes = self.pending.take_prefix(4);
+            mask.append(&bytes);
+            bytes.free();
+        }
+        if !self.fill_pending(length).await {
+            mask.free();
+            return no_frame();
+        }
+        let payload = self.pending.take_prefix(length);
+        if masked {
+            var index = 0;
+            while index < payload.len() {
+                payload.set(index, payload.get(index) ^ mask.get(index % 4));
+                index = index + 1;
+            }
+        }
+        mask.free();
+        Option::Some(WebSocketFrame { opcode: opcode, payload: payload })
+    }
+
+    /// Read the next text message, answering pings and stopping at close.
+    pub async fn read_text(&self) -> Option<String> {
+        var result = no_string();
+        var running = true;
+        while running {
+            match self.read_frame().await {
+                Option::Some(frame) => {
+                    if frame.opcode == 1 {
+                        let text = frame.payload.to_string();
+                        frame.payload.free();
+                        result = Option::Some(text);
+                        running = false;
+                    } else if frame.opcode == 8 {
+                        frame.payload.free();
+                        running = false;
+                    } else if frame.opcode == 9 {
+                        let pong = frame.payload;
+                        let _ = self.send_frame(10, &pong).await;
+                        pong.free();
+                    } else {
+                        frame.payload.free();
+                    }
+                },
+                Option::None => {
+                    running = false;
+                },
+            }
+        }
+        result
+    }
+
+    pub async fn close(&self) -> bool {
+        let payload = bytes_new(2);
+        payload.push(3);
+        payload.push(232);
+        let ok = self.send_frame(8, &payload).await;
+        payload.free();
+        ok
+    }
+
+    pub fn free(self) {
+        let mut this = self;
+        this.pending.free_ref();
+        this.stream.free_ref();
+    }
+}
+
+impl HttpConnection {
+    /// Upgrade an accepted HTTP connection to a WebSocket.
+    pub async fn upgrade_websocket(self) -> Option<WebSocket> {
+        let key = header_value(&self.request.headers, "Sec-WebSocket-Key");
+        if text_len_ref(&key) == 0 {
+            unsafe { string_free(key) };
+            self.free();
+            return no_websocket();
+        }
+        let accept_result = websocket_accept_key(key);
+        if accept_result.is_none() {
+            self.free();
+            return no_websocket();
+        }
+        let accept = accept_result.unwrap();
+        var ok = self.stream.write_line("HTTP/1.1 101 Switching Protocols").await;
+        ok = ok && self.stream.write_line("Upgrade: websocket").await;
+        ok = ok && self.stream.write_line("Connection: Upgrade").await;
+        let accept_prefix = "Sec-WebSocket-Accept: ";
+        let accept_line = text_concat(accept_prefix, accept);
+        ok = ok && self.stream.write_line(accept_line).await;
+        ok = ok && self.stream.write_line("").await;
+        let mut this = self;
+        this.request.free_ref();
+        if ok {
+            Option::Some(WebSocket {
+                stream: this.stream,
+                client_side: false,
+                pending: bytes_new(1024),
+            })
+        } else {
+            this.stream.free_ref();
+            no_websocket()
+        }
+    }
+}
+
+/// Connect to a `ws://host:port/path` endpoint and perform the handshake.
+pub async fn websocket_connect(host: String, port: i32, path: String) -> Option<WebSocket> {
+    let connection_host = text_clone(&host);
+    let stream = tcp_connect(connection_host, port).await;
+    if !stream.is_valid() {
+        return no_websocket();
+    }
+    let key_bytes = random_bytes(16);
+    let key = base64_encode(&key_bytes);
+    key_bytes.free();
+    let expected = websocket_accept_key(text_clone(&key)).unwrap();
+    let get = "GET ";
+    let with_method = text_concat(get, path);
+    let version = " HTTP/1.1";
+    let request_line = text_concat(with_method, version);
+    var ok = stream.write_line(request_line).await;
+    let host_prefix = "Host: ";
+    let host_line = text_concat(host_prefix, host);
+    ok = ok && stream.write_line(host_line).await;
+    ok = ok && stream.write_line("Upgrade: websocket").await;
+    ok = ok && stream.write_line("Connection: Upgrade").await;
+    let key_prefix = "Sec-WebSocket-Key: ";
+    let key_line = text_concat(key_prefix, key);
+    ok = ok && stream.write_line(key_line).await;
+    ok = ok && stream.write_line("Sec-WebSocket-Version: 13").await;
+    ok = ok && stream.write_line("").await;
+    if !ok {
+        stream.free();
+        unsafe { string_free(expected) };
+        return no_websocket();
+    }
+    let status = stream.read_line().await;
+    if !status.is_line() {
+        stream.free();
+        unsafe { string_free(expected) };
+        return no_websocket();
+    }
+    let switching = text_contains_ref(&status.line, "101");
+    status.free();
+    if !switching {
+        stream.free();
+        unsafe { string_free(expected) };
+        return no_websocket();
+    }
+    let empty_headers = "";
+    var headers = text_clone(&empty_headers);
+    var reading = true;
+    while reading {
+        let line = stream.read_line().await;
+        if line.is_line() {
+            let text = line.line;
+            if text_len_ref(&text) == 0 {
+                reading = false;
+            } else {
+                if text_len_ref(&headers) > 0 {
+                    headers = text_concat(headers, "\n");
+                }
+                headers = text_concat(headers, text);
+            }
+        } else {
+            reading = false;
+        }
+    }
+    let received = header_value(&headers, "Sec-WebSocket-Accept");
+    let accept_ok = text_equals_ref(&received, &expected);
+    unsafe { string_free(received) };
+    unsafe { string_free(headers) };
+    unsafe { string_free(expected) };
+    if accept_ok {
+        Option::Some(WebSocket {
+            stream: stream,
+            client_side: true,
+            pending: bytes_new(1024),
+        })
+    } else {
+        stream.free();
+        no_websocket()
+    }
+}
+
+/// WebSocket (`ws://`) support is available.
+pub fn websocket_supported() -> bool {
+    true
 }
 
 /// HTTP/1.1 support is available.

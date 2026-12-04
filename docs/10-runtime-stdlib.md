@@ -481,9 +481,10 @@ cannot be expressed in the current language subset live in
 `saq_std_*` FFI functions.
 
 Capability gaps are explicit: `http::tls_supported`,
-`http::websocket_supported`, `compress::zstd_supported`,
-`crypto::aes_supported` and `crypto::signature_supported` return `false`
-rather than pretending to work.
+`compress::zstd_supported`, `crypto::aes_supported` and
+`crypto::signature_supported` return `false` rather than pretending to work.
+`http` implements `ws://` WebSocket handshakes and frames; TLS remains
+unavailable.
 
 Project-level tests import and exercise each compiled module. Consecutive
 file/TCP line reads keep the four most recent payloads stable; older payloads

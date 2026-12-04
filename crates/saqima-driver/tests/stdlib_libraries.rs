@@ -162,6 +162,23 @@ async fn http_client(port: i32) -> i32 {
     if success && body_ok { 1 } else { 0 }
 }
 
+async fn websocket_client(port: i32) -> i32 {
+    let socket = websocket_connect("127.0.0.1", port, "/chat").await;
+    if socket.is_none() {
+        return 0;
+    }
+    let ws = socket.unwrap();
+    let sent = ws.send_text("ping").await;
+    let reply = ws.read_text().await;
+    let reply_ok = match reply {
+        Option::Some(text) => str_eq(text, "pong"),
+        Option::None => false,
+    };
+    let _ = ws.close().await;
+    ws.free();
+    if sent && reply_ok { 1 } else { 0 }
+}
+
 async fn main() -> i32 {
     let mut stack = i32_stack_new();
     let s1 = stack.push(1);
@@ -265,6 +282,30 @@ async fn main() -> i32 {
     let http_client_ok = await http_task;
     let http_ok = http_port > 0 && method_ok && path_ok && responded && http_client_ok == 1;
 
+    let ws_server = server_bind("127.0.0.1", 0);
+    let ws_port = ws_server.port();
+    let ws_task = spawn(websocket_client(ws_port));
+    let ws_connection = ws_server.accept().await;
+    let upgraded = ws_connection.upgrade_websocket().await;
+    var ws_ok = false;
+    match upgraded {
+        Option::Some(ws) => {
+            let message = ws.read_text().await;
+            let message_ok = match message {
+                Option::Some(text) => str_eq(text, "ping"),
+                Option::None => false,
+            };
+            let replied = ws.send_text("pong").await;
+            let _ = ws.close().await;
+            ws.free();
+            ws_ok = message_ok && replied;
+        },
+        Option::None => {},
+    }
+    ws_server.free();
+    let ws_client_ok = await ws_task;
+    let websocket_ok = websocket_supported() && ws_ok && ws_client_ok == 1;
+
     let raw = bytes_from_string("hello");
     let b64 = base64_encode(&raw);
     let hex = hex_encode(&raw);
@@ -312,7 +353,7 @@ async fn main() -> i32 {
     unsafe { string_free(report) };
     if stack_ok && heap_ok && set_ok && iter_ok && string_ok && math_ok
         && io_ok && fs_ok && env_ok && sync_ok && thread_ok && async_ok
-        && net_ok && http_ok && encoding_ok && compress_ok && crypto_ok
+        && net_ok && http_ok && websocket_ok && encoding_ok && compress_ok && crypto_ok
         && time_ok && tools_ok
     {
         42

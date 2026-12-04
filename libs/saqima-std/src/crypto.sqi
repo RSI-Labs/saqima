@@ -176,6 +176,119 @@ pub fn sha256_hex(value: &Bytes) -> String {
     result
 }
 
+fn rotl(value: u32, bits: u32) -> u32 {
+    (value << bits) + (value >> (32 - bits))
+}
+
+/// Compute the SHA-1 digest of a byte buffer (legacy, for WebSocket
+/// handshakes and protocol compatibility).
+pub fn sha1(value: &Bytes) -> Bytes {
+    let message = value.clone_bytes();
+    let bit_length = (value.len() as i64) * 8;
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    var shift = 56;
+    while shift >= 0 {
+        message.push(((bit_length >> (shift as i64)) as i32) & 0xFF);
+        shift = shift - 8;
+    }
+
+    var h0 = 0x67452301 as u32;
+    var h1 = 0xEFCDAB89 as u32;
+    var h2 = 0x98BADCFE as u32;
+    var h3 = 0x10325476 as u32;
+    var h4 = 0xC3D2E1F0 as u32;
+
+    let mut w: Vec<u32> = vec_new();
+    var initialize = 0;
+    while initialize < 80 {
+        w.push(0 as u32);
+        initialize = initialize + 1;
+    }
+
+    var offset = 0;
+    while offset < message.len() {
+        var index = 0;
+        while index < 16 {
+            let base = offset + index * 4;
+            let word = ((message.get(base) as u32) << 24)
+                + ((message.get(base + 1) as u32) << 16)
+                + ((message.get(base + 2) as u32) << 8)
+                + (message.get(base + 3) as u32);
+            w.set(index, word);
+            index = index + 1;
+        }
+        index = 16;
+        while index < 80 {
+            let mixed = w.get(index - 3) ^ w.get(index - 8) ^ w.get(index - 14) ^ w.get(index - 16);
+            w.set(index, rotl(mixed, 1));
+            index = index + 1;
+        }
+
+        var a = h0;
+        var b = h1;
+        var c = h2;
+        var d = h3;
+        var e = h4;
+        index = 0;
+        while index < 80 {
+            var f = 0 as u32;
+            var k = 0 as u32;
+            if index < 20 {
+                f = (b & c) ^ ((b ^ (0xFFFFFFFF as u32)) & d);
+                k = 0x5A827999 as u32;
+            } else if index < 40 {
+                f = b ^ c ^ d;
+                k = 0x6ED9EBA1 as u32;
+            } else if index < 60 {
+                f = (b & c) ^ (b & d) ^ (c & d);
+                k = 0x8F1BBCDC as u32;
+            } else {
+                f = b ^ c ^ d;
+                k = 0xCA62C1D6 as u32;
+            }
+            let temp = rotl(a, 5) + f + e + k + w.get(index);
+            e = d;
+            d = c;
+            c = rotl(b, 30);
+            b = a;
+            a = temp;
+            index = index + 1;
+        }
+        h0 = h0 + a;
+        h1 = h1 + b;
+        h2 = h2 + c;
+        h3 = h3 + d;
+        h4 = h4 + e;
+        offset = offset + 64;
+    }
+
+    let digest = bytes_new(20);
+    let words: [u32; 5] = [h0, h1, h2, h3, h4];
+    var word_index = 0;
+    while word_index < 5 {
+        let word = words[word_index];
+        digest.push((word >> 24) as i32);
+        digest.push((word >> 16) as i32);
+        digest.push((word >> 8) as i32);
+        digest.push(word as i32);
+        word_index = word_index + 1;
+    }
+    message.free();
+    w.free();
+    digest
+}
+
+/// SHA-1 as a lowercase hexadecimal string.
+pub fn sha1_hex(value: &Bytes) -> String {
+    let digest = sha1(value);
+    let result = hex_encode(&digest);
+    digest.free();
+    result
+}
+
 fn bytes_concat(left: &Bytes, right: &Bytes) -> Bytes {
     let output = bytes_new(left.len() + right.len() + 1);
     var index = 0;

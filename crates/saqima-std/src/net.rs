@@ -1,6 +1,6 @@
 //! TCP, UDP, DNS and IP helpers mirroring the compiled `net` module.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr as StdIpAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream};
 
 /// An IPv4 address.
@@ -172,6 +172,20 @@ impl TcpStream {
 
     pub fn shutdown_write(&mut self) -> std::io::Result<()> {
         self.writer.shutdown(std::net::Shutdown::Write)
+    }
+
+    /// Read up to `max` raw bytes.
+    pub fn read_some(&mut self, max: usize) -> std::io::Result<Vec<u8>> {
+        let mut buffer = vec![0u8; max.max(1)];
+        let read = self.reader.read(&mut buffer)?;
+        buffer.truncate(read);
+        Ok(buffer)
+    }
+
+    /// Write raw bytes and flush.
+    pub fn write_all_bytes(&mut self, data: &[u8]) -> std::io::Result<()> {
+        self.writer.write_all(data)?;
+        self.writer.flush()
     }
 }
 

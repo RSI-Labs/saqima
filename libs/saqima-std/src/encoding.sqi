@@ -110,6 +110,53 @@ impl Bytes {
         saq_std_string_from_bytes(self.ptr)
     }
 
+    /// Opaque runtime handle for FFI-facing byte I/O.
+    pub fn raw_handle(&self) -> u64 {
+        self.ptr
+    }
+
+    /// Append every byte from `other`.
+    pub fn append(&self, other: &Bytes) {
+        var index = 0;
+        while index < other.len() {
+            self.push(other.get(index));
+            index = index + 1;
+        }
+    }
+
+    /// Remove the first `count` bytes in place.
+    pub fn drop_prefix(&self, count: i32) {
+        if count <= 0 {
+            return;
+        }
+        if count >= self.len() {
+            self.clear();
+            return;
+        }
+        let remaining = self.len() - count;
+        let temp = bytes_new(remaining);
+        var index = count;
+        while index < self.len() {
+            temp.push(self.get(index));
+            index = index + 1;
+        }
+        self.clear();
+        self.append(&temp);
+        temp.free();
+    }
+
+    /// Copy and remove the first `count` bytes.
+    pub fn take_prefix(&self, count: i32) -> Bytes {
+        let output = bytes_new(if count < 0 { 0 } else { count });
+        var index = 0;
+        while index < count && index < self.len() {
+            output.push(self.get(index));
+            index = index + 1;
+        }
+        self.drop_prefix(count);
+        output
+    }
+
     /// Copy the buffer into a new `Bytes` value.
     pub fn clone_bytes(&self) -> Bytes {
         let result = bytes_new(self.len() + 1);
@@ -123,6 +170,14 @@ impl Bytes {
 
     pub fn free(self) {
         saq_byte_buf_free(self.ptr);
+    }
+
+    /// Release through a mutable borrow.
+    pub fn free_ref(&mut self) {
+        if self.ptr != (0 as u64) {
+            saq_byte_buf_free(self.ptr);
+            self.ptr = 0;
+        }
     }
 }
 
