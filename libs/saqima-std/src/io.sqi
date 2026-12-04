@@ -1,7 +1,11 @@
 module io;
 
-import string;
-
+#[ffi(C)]
+extern "C" fn saq_std_string_clone_ref(value: &String) -> String;
+#[ffi(C)]
+extern "C" fn saq_std_string_len_ref(value: &String) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_string_concat(left: String, right: String) -> String;
 #[ffi(C)]
 extern "C" fn saq_std_string_write_stdout(value: String) -> i32;
 #[ffi(C)]
@@ -40,15 +44,15 @@ pub struct Buffer {
 impl Buffer {
     pub fn new() -> Buffer {
         let empty = "";
-        Buffer { text: text_clone(&empty) }
+        Buffer { text: saq_std_string_clone_ref(&empty) }
     }
 
     pub fn from_string(value: String) -> Buffer {
-        Buffer { text: text_clone(&value) }
+        Buffer { text: saq_std_string_clone_ref(&value) }
     }
 
     pub fn len(&self) -> i32 {
-        text_len_ref(&self.text)
+        saq_std_string_len_ref(&self.text)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -57,14 +61,14 @@ impl Buffer {
 
     /// Append text, returning the updated buffer.
     pub fn append(self, value: String) -> Buffer {
-        Buffer { text: text_concat(self.text, value) }
+        Buffer { text: saq_std_string_concat(self.text, value) }
     }
 
     /// Append one newline-terminated line.
     pub fn append_line(self, value: String) -> Buffer {
         let newline = "\n";
-        let with_newline = text_concat(value, newline);
-        Buffer { text: text_concat(self.text, with_newline) }
+        let with_newline = saq_std_string_concat(value, newline);
+        Buffer { text: saq_std_string_concat(self.text, with_newline) }
     }
 
     /// Return the buffered text. The value is consumed.
