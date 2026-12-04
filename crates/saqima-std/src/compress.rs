@@ -138,11 +138,63 @@ pub fn zstd_decompress(_value: &Bytes) -> Option<Bytes> {
 }
 
 pub fn zip_supported() -> bool {
-    false
+    true
 }
 
 pub fn zip_is_zip(value: &Bytes) -> bool {
     value.as_slice().starts_with(b"PK\x03\x04")
+}
+
+/// Build a single-entry ZIP archive using the stored method.
+pub fn zip_archive_single(name: &str, data: &Bytes) -> Bytes {
+    let filename = name.as_bytes();
+    let crc = crc32(data);
+    let mut output = Bytes::new(30 + 46 + filename.len() * 2 + data.len() + 22 + 16);
+    // Local file header.
+    output.extend(&0x0403_4B50u32.to_le_bytes());
+    output.extend(&20u16.to_le_bytes());
+    output.extend(&0u16.to_le_bytes());
+    output.extend(&0u16.to_le_bytes());
+    output.extend(&0u16.to_le_bytes());
+    output.extend(&0u16.to_le_bytes());
+    output.extend(&crc.to_le_bytes());
+    output.extend(&(data.len() as u32).to_le_bytes());
+    output.extend(&(data.len() as u32).to_le_bytes());
+    output.extend(&(filename.len() as u16).to_le_bytes());
+    output.extend(&0u16.to_le_bytes());
+    output.extend(filename);
+    output.extend(data.as_slice());
+    let local_size = 30 + filename.len() + data.len();
+    // Central directory.
+    output.extend(&0x0201_4B50u32.to_le_bytes());
+    output.extend(&20u16.to_le_bytes());
+    output.extend(&20u16.to_le_bytes());
+    output.extend(&0u16.to_le_bytes());
+    output.extend(&0u16.to_le_bytes());
+    output.extend(&0u16.to_le_bytes());
+    output.extend(&0u16.to_le_bytes());
+    output.extend(&crc.to_le_bytes());
+    output.extend(&(data.len() as u32).to_le_bytes());
+    output.extend(&(data.len() as u32).to_le_bytes());
+    output.extend(&(filename.len() as u16).to_le_bytes());
+    output.extend(&0u16.to_le_bytes());
+    output.extend(&0u16.to_le_bytes());
+    output.extend(&0u16.to_le_bytes());
+    output.extend(&0u16.to_le_bytes());
+    output.extend(&0u32.to_le_bytes());
+    output.extend(&0u32.to_le_bytes());
+    output.extend(filename);
+    let directory_size = 46 + filename.len();
+    // End of central directory.
+    output.extend(&0x0605_4B50u32.to_le_bytes());
+    output.extend(&0u16.to_le_bytes());
+    output.extend(&0u16.to_le_bytes());
+    output.extend(&1u16.to_le_bytes());
+    output.extend(&1u16.to_le_bytes());
+    output.extend(&(directory_size as u32).to_le_bytes());
+    output.extend(&(local_size as u32).to_le_bytes());
+    output.extend(&0u16.to_le_bytes());
+    output
 }
 
 fn tar_octal(output: &mut [u8], offset: usize, value: u64, digits: usize) {
@@ -196,12 +248,19 @@ mod tests {
         assert!(crc32(&raw) != 0);
         assert!(adler32(&raw) != 0);
         assert!(!zstd_supported());
-        assert!(!zip_supported());
+        assert!(zip_supported());
         assert!(!zstd_is_zstd(&raw));
         assert!(!zip_is_zip(&raw));
 
         let tar = tar_archive_single("hello.txt", &raw);
         assert!(tar_is_tar(&tar));
         assert_eq!(tar.len(), 512 + 512 + 1024);
+
+        let zip = zip_archive_single("hello.txt", &raw);
+        assert!(zip_is_zip(&zip));
+        assert_eq!(
+            zip.len(),
+            30 + "hello.txt".len() + raw.len() + 46 + "hello.txt".len() + 22
+        );
     }
 }

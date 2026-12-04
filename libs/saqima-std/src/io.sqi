@@ -1,5 +1,93 @@
 module io;
 
+import string;
+
+#[ffi(C)]
+extern "C" fn saq_std_string_write_stdout(value: String) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_string_write_stderr(value: String) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_stdout_flush() -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_stdin_read_line() -> String;
+
+/// Write a string to stdout without a newline.
+pub fn stdout_write(value: String) -> bool {
+    saq_std_string_write_stdout(value) == 1
+}
+
+/// Write a string to stderr without a newline.
+pub fn stderr_write(value: String) -> bool {
+    saq_std_string_write_stderr(value) == 1
+}
+
+/// Flush stdout.
+pub fn stdout_flush() -> bool {
+    saq_std_stdout_flush() == 1
+}
+
+/// Read one line from stdin, without the trailing newline.
+pub fn stdin_read_line() -> String {
+    saq_std_stdin_read_line()
+}
+
+/// A growable in-memory text buffer.
+#[non_copy]
+pub struct Buffer {
+    text: String,
+}
+
+impl Buffer {
+    pub fn new() -> Buffer {
+        let empty = "";
+        Buffer { text: text_clone(&empty) }
+    }
+
+    pub fn from_string(value: String) -> Buffer {
+        Buffer { text: text_clone(&value) }
+    }
+
+    pub fn len(&self) -> i32 {
+        text_len_ref(&self.text)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Append text, returning the updated buffer.
+    pub fn append(self, value: String) -> Buffer {
+        Buffer { text: text_concat(self.text, value) }
+    }
+
+    /// Append one newline-terminated line.
+    pub fn append_line(self, value: String) -> Buffer {
+        let newline = "\n";
+        let with_newline = text_concat(value, newline);
+        Buffer { text: text_concat(self.text, with_newline) }
+    }
+
+    /// Return the buffered text. The value is consumed.
+    pub fn into_string(self) -> String {
+        self.text
+    }
+
+    pub fn free(self) {
+        unsafe { string_free(self.text) };
+    }
+}
+
+/// Line-oriented reader contract for polled handles.
+pub trait Reader {
+    fn read(&self) -> Line;
+}
+
+/// Line-oriented writer contract for polled handles.
+pub trait Writer {
+    fn write(&self, value: String) -> i32;
+    fn flush_writer(&self) -> i32;
+}
+
 /// Result of one line read.
 pub struct Line {
  /// 1 when a line is available, 2 at EOF/error, 0 while pending.
@@ -115,5 +203,69 @@ impl File {
   if self.ptr != (0 as u64) {
    file_free(self.ptr);
   }
+ }
+}
+
+impl Reader for File {
+ fn read(&self) -> Line {
+  let status = file_try_read_line(self.ptr);
+  if status == 1 {
+   Line { status: 1, text: file_line(self.ptr) }
+  } else if status == 2 {
+   Line { status: 2, text: "" }
+  } else {
+   Line { status: 0, text: "" }
+  }
+ }
+}
+
+impl Writer for File {
+ fn write(&self, value: String) -> i32 {
+  file_write_line(self.ptr, value)
+ }
+
+ fn flush_writer(&self) -> i32 {
+  file_flush(self.ptr)
+ }
+}
+
+/// A file-backed stream with the same line API as `File`.
+#[non_copy]
+pub struct Stream {
+ file: File,
+}
+
+/// Open a stream.
+pub fn stream_open(path: String, mode: String) -> Stream {
+ Stream { file: open(path, mode) }
+}
+
+impl Stream {
+ pub fn is_valid(&self) -> bool {
+  self.file.is_valid()
+ }
+
+ pub fn try_read_line(&self) -> Line {
+  self.file.try_read_line()
+ }
+
+ pub async fn read_line(&self) -> Line {
+  self.file.read_line().await
+ }
+
+ pub fn try_write_line(&self, value: String) -> i32 {
+  self.file.try_write_line(value)
+ }
+
+ pub async fn write_line(&self, value: String) -> bool {
+  self.file.write_line(value).await
+ }
+
+ pub fn flush(&self) -> i32 {
+  self.file.flush()
+ }
+
+ pub fn close(self) {
+  self.file.close();
  }
 }

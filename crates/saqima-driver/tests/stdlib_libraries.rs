@@ -203,7 +203,11 @@ async fn main() -> i32 {
     let reader = open("stdlib-io-test.txt", "r");
     let line = reader.read_line().await;
     let is_line = line.is_line();
-    let io_ok = writer_ok && wrote && is_line && str_eq(line.text, "io");
+    let buffer = Buffer::new();
+    let appended = buffer.append("io");
+    let buffer_text = appended.into_string();
+    let io_ok = writer_ok && wrote && is_line && str_eq(line.text, "io")
+        && str_eq(buffer_text, "io");
     reader.close();
 
     let _ = fs_remove_path("stdlib-fs-test.txt");
@@ -274,10 +278,13 @@ async fn main() -> i32 {
     let ungz = gzip_decompress(&gz);
     let ungz_bytes = ungz.unwrap();
     let ungz_text = ungz_bytes.to_string();
-    let compress_ok = gzip_is_gzip(&gz) && str_eq(ungz_text, "compress me");
+    let zipped = zip_archive_single("x.txt", &compressed);
+    let compress_ok = gzip_is_gzip(&gz) && str_eq(ungz_text, "compress me")
+        && zip_supported() && zip_is_zip(&zipped);
     compressed.free();
     gz.free();
     ungz_bytes.free();
+    zipped.free();
 
     let digest_input = bytes_from_string("abc");
     let digest = sha256_hex(&digest_input);

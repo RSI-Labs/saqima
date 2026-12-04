@@ -44,6 +44,11 @@ pub fn adler32(value: &Bytes) -> u32 {
     high + a
 }
 
+fn push_u16_le(value: &Bytes, number: i32) {
+    value.push(number & 0xFF);
+    value.push((number >> 8) & 0xFF);
+}
+
 fn push_u32_le(value: &Bytes, number: u32) {
     var shift = 0;
     while shift < 32 {
@@ -279,9 +284,9 @@ pub fn zstd_decompress(value: &Bytes) -> Option<Bytes> {
     empty
 }
 
-/// ZIP archives are detected but not created yet.
+/// Whether single-entry stored ZIP archives are available.
 pub fn zip_supported() -> bool {
-    false
+    true
 }
 
 /// Detect a ZIP local-file-header signature.
@@ -291,6 +296,71 @@ pub fn zip_is_zip(value: &Bytes) -> bool {
         && value.get(1) == 0x4B
         && value.get(2) == 3
         && value.get(3) == 4
+}
+
+/// Build a single-entry ZIP archive using the stored method.
+pub fn zip_archive_single(name: String, data: &Bytes) -> Bytes {
+    let filename = bytes_from_string(name);
+    let crc = crc32(data);
+    let output = bytes_new(30 + 46 + filename.len() * 2 + data.len() + 22 + 16);
+    // Local file header.
+    push_u32_le(&output, 0x04034B50 as u32);
+    push_u16_le(&output, 20);
+    push_u16_le(&output, 0);
+    push_u16_le(&output, 0);
+    push_u16_le(&output, 0);
+    push_u16_le(&output, 0);
+    push_u32_le(&output, crc);
+    push_u32_le(&output, data.len() as u32);
+    push_u32_le(&output, data.len() as u32);
+    push_u16_le(&output, filename.len());
+    push_u16_le(&output, 0);
+    var index = 0;
+    while index < filename.len() {
+        output.push(filename.get(index));
+        index = index + 1;
+    }
+    index = 0;
+    while index < data.len() {
+        output.push(data.get(index));
+        index = index + 1;
+    }
+    let local_size = 30 + filename.len() + data.len();
+    // Central directory.
+    push_u32_le(&output, 0x02014B50 as u32);
+    push_u16_le(&output, 20);
+    push_u16_le(&output, 20);
+    push_u16_le(&output, 0);
+    push_u16_le(&output, 0);
+    push_u16_le(&output, 0);
+    push_u16_le(&output, 0);
+    push_u32_le(&output, crc);
+    push_u32_le(&output, data.len() as u32);
+    push_u32_le(&output, data.len() as u32);
+    push_u16_le(&output, filename.len());
+    push_u16_le(&output, 0);
+    push_u16_le(&output, 0);
+    push_u16_le(&output, 0);
+    push_u16_le(&output, 0);
+    push_u32_le(&output, 0);
+    push_u32_le(&output, 0);
+    index = 0;
+    while index < filename.len() {
+        output.push(filename.get(index));
+        index = index + 1;
+    }
+    let directory_size = 46 + filename.len();
+    // End of central directory.
+    push_u32_le(&output, 0x06054B50 as u32);
+    push_u16_le(&output, 0);
+    push_u16_le(&output, 0);
+    push_u16_le(&output, 1);
+    push_u16_le(&output, 1);
+    push_u32_le(&output, directory_size as u32);
+    push_u32_le(&output, local_size as u32);
+    push_u16_le(&output, 0);
+    filename.free();
+    output
 }
 
 fn tar_octal(output: &Bytes, offset: i32, value: i64, digits: i32) {

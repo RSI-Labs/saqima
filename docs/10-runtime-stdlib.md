@@ -482,8 +482,8 @@ cannot be expressed in the current language subset live in
 
 Capability gaps are explicit: `http::tls_supported`,
 `http::websocket_supported`, `compress::zstd_supported`,
-`compress::zip_supported`, `crypto::aes_supported` and
-`crypto::signature_supported` return `false` rather than pretending to work.
+`crypto::aes_supported` and `crypto::signature_supported` return `false`
+rather than pretending to work.
 
 Project-level tests import and exercise each compiled module. Consecutive
 file/TCP line reads keep the four most recent payloads stable; older payloads
