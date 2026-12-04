@@ -6426,14 +6426,11 @@ done:
                 ty: expr.ty.clone(),
             }),
             IrExprKind::Float(value) => Ok(Value {
-                // `f64` needs up to 17 significant decimal digits to
-                // round-trip.  The previous `{:.6e}` only kept about seven and
-                // silently changed many constants.
-                operand: if expr.ty == Ty::F32 {
-                    format!("{value:.8e}")
-                } else {
-                    format!("{value:.17e}")
-                },
+                // LLVM hexadecimal floating constants are exact and avoid
+                // decimal round-tripping/parser range differences between
+                // `float` and `double`.  For an `f32` value, emit the exact
+                // double representation of the already-rounded f32.
+                operand: llvm_float_constant(*value, expr.ty == Ty::F32),
                 ty: expr.ty.clone(),
             }),
             IrExprKind::Bool(value) => Ok(Value {
@@ -6682,13 +6679,16 @@ done:
                 }
                 UnOp::Deref => {
                     let pointer = self.gen_expr(inner)?;
-                    let ty = self.llvm_ty(inner_ty(&expr.ty))?;
+                    // The result type is already the pointee type.  Stripping
+                    // one more reference here turns `&&T` dereferences into a
+                    // scalar load from a pointer slot and emits invalid IR.
+                    let ty = self.llvm_ty(&expr.ty)?;
                     let temp = self.new_temp();
                     self.out
                         .push_str(&format!("  {temp} = load {ty}, ptr {}\n", pointer.operand));
                     Ok(Value {
                         operand: temp,
-                        ty: inner_ty(&expr.ty).clone(),
+                        ty: expr.ty.clone(),
                     })
                 }
                 _ => {
@@ -8261,6 +8261,9 @@ done:
         }
         let source = self.llvm_ty(&source_ty)?;
         let dest = self.llvm_ty(target)?;
+        if source_ty.is_float() && target.is_integer() {
+            self.emit_float_to_int_checks(&value.operand, &source, target)?;
+        }
         let temp = self.new_temp();
         let instruction = match (&source_ty, target) {
             (a, b) if a.is_integer() && b.is_integer() => {
@@ -8310,6 +8313,45 @@ done:
             operand: temp,
             ty: target.clone(),
         })
+    }
+
+    /// LLVM's `fptosi`/`fptoui` produce poison when the source is outside the
+    /// destination range (including NaN and infinities). Check the open upper
+    /// bound so values such as `2^63` do not slip through rounded constants.
+    fn emit_float_to_int_checks(
+        &mut self,
+        operand: &str,
+        llvm_float_ty: &str,
+        target: &Ty,
+    ) -> Result<(), CodegenError> {
+        let bits = bit_width(target);
+        if bits == 0 {
+            return Err(CodegenError::Unsupported(
+                "float cast to a non-integer type".into(),
+            ));
+        }
+        let signed = is_signed(target);
+        let lower = if signed {
+            -2f64.powi(bits as i32 - 1)
+        } else {
+            0.0
+        };
+        let upper = 2f64.powi(if signed { bits as i32 - 1 } else { bits as i32 });
+        let ge = self.new_temp();
+        let lt = self.new_temp();
+        let ok = self.new_temp();
+        let lower = llvm_float_constant(lower, llvm_float_ty == "float");
+        let upper = llvm_float_constant(upper, llvm_float_ty == "float");
+        self.out.push_str(&format!(
+            "  {ge} = fcmp oge {llvm_float_ty} {operand}, {lower}\n  {lt} = fcmp olt {llvm_float_ty} {operand}, {upper}\n  {ok} = and i1 {ge}, {lt}\n"
+        ));
+        let ok_label = self.new_label();
+        let fail_label = self.new_label();
+        self.out.push_str(&format!(
+            "  br i1 {ok}, label %{ok_label}, label %{fail_label}\n{fail_label}:\n  call void @saq_arith_fail(i32 3)\n  unreachable\n{ok_label}:\n"
+        ));
+        self.terminated = false;
+        Ok(())
     }
 
     fn decode_i64(&mut self, bits: &str, ty: &Ty) -> Result<String, CodegenError> {
@@ -14641,18 +14683,16 @@ fn struct_name_args(ty: &Ty) -> Option<(String, Vec<Ty>)> {
     }
 }
 
-fn inner_ty(ty: &Ty) -> &Ty {
-    match ty {
-        Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => inner,
-        _ => ty,
-    }
-}
-
 fn is_signed(ty: &Ty) -> bool {
     matches!(
         ty,
         Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::I128 | Ty::Isize
     )
+}
+
+fn llvm_float_constant(value: f64, is_f32: bool) -> String {
+    let value = if is_f32 { (value as f32) as f64 } else { value };
+    format!("0x{:016X}", value.to_bits())
 }
 
 fn bit_width(ty: &Ty) -> u32 {

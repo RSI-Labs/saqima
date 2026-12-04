@@ -186,7 +186,7 @@ Release gates:
 cargo test --workspace
 ```
 
-The workspace includes 708 tests across 28 crates plus the real-process
+The workspace includes over one thousand tests across 28 crates plus the real-process
 `scripts/e2e-10-clients.sh` multi-repository check, covering lexer, parser,
 type/effect/ownership checking, generic structs/enums/methods and generic
 receivers, trait-bound solving, multi-trait `&dyn A + B` dispatch/upcasting and header vtables,
@@ -202,10 +202,29 @@ compatibility, ActionKey sensitivity, action-cache hits,
 CAS, SQLite reachability/GC, server endpoints and dashboard/metrics, client
 cache, package resolution, LSP JSON-RPC and the runtime bridge.
 
+### Language correctness regressions added 2026-12-04
+
+- fail-closed restricted visibility, enum discriminants, import aliases/globs
+  and unsupported modifiers;
+- quoted attribute arguments with stable formatter/interface hashes;
+- nested references (`&&T`, `&&value`) through parser, formatter and native
+  code generation;
+- nested tuple field selectors (`.0.1`) and one-element tuple patterns;
+- generic-bound type arguments preserved by `saqfmt`;
+- lifetime-qualified `self` parameters;
+- order-independent transitive effect inference for private functions/methods,
+  including `handle` masking and spawned-task isolation;
+- checked float-to-integer casts (NaN, infinity, signed and unsigned bounds);
+- non-moving `String` equality.
+
+The details and per-fix test names are in
+[`25-language-correctness-audit.md`](25-language-correctness-audit.md).
+
 ## Not yet implemented
 
-- explicit-lifetime, higher-ranked and two-phase borrow conformance;
-- payload-enum and dynamic-trait codegen tests;
+- two-phase borrow edge cases and the full NLL conformance corpus;
+- selective-import name filtering (currently rejected, not silently widened);
+- `pub(crate)`/`pub(super)` visibility and explicit enum discriminants;
 - the full cross-version ABI matrix;
 - chaos suite;
 - agent-scale simulator;

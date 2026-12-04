@@ -159,7 +159,9 @@ fn run_program(name: &str, source: &str, expected_exit: i32) {
     std::fs::write(dir.path().join("main.sqi"), source).unwrap();
     let project = Project::load(dir.path()).unwrap();
     let output = dir.path().join("conformance-bin");
-    let checked = project.build(&output, &codegen_options()).unwrap();
+    let checked = project
+        .build(&output, &codegen_options())
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
     assert!(
         checked.is_ok(),
         "{name}: compile diagnostics: {:?}",
@@ -186,7 +188,9 @@ fn run_project(name: &str, files: &[(&str, &str)], expected_exit: i32) {
     }
     let project = Project::load(dir.path()).unwrap();
     let output = dir.path().join("conformance-project-bin");
-    let checked = project.build(&output, &codegen_options()).unwrap();
+    let checked = project
+        .build(&output, &codegen_options())
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
     assert!(
         checked.is_ok(),
         "{name}: compile diagnostics: {:?}",
@@ -515,6 +519,10 @@ fn parser_accepts_valid_modules() {
             "module demo; struct S<T> { value: T } impl<T> S<T> { fn get(&self) -> T { self.value } }",
         ),
         (
+            "lifetime-self-parameter",
+            "module demo; struct S { value: i32 } impl S { fn get<'a>(&'a self) -> &'a i32 { &self.value } }",
+        ),
+        (
             "const-item",
             "module demo; const ANSWER: i32 = 42;",
         ),
@@ -545,6 +553,10 @@ fn parser_accepts_valid_modules() {
         (
             "references-and-pointers",
             "module demo; fn f(x: &i32) -> i32 { *x } fn g(x: &mut i32) { *x = 1; } unsafe fn h(p: *const i32) -> i32 { *p }",
+        ),
+        (
+            "nested-references",
+            "module demo; fn f(x: &&i32) -> i32 { **x }",
         ),
         (
             "casts",
@@ -601,6 +613,10 @@ fn parser_accepts_valid_modules() {
         (
             "attributes",
             "module demo; #[inline] #[allow(dead_code)] fn f() -> i32 { 1 }",
+        ),
+        (
+            "quoted-attribute-arguments",
+            r#"module demo; #[ffi(C)] #[ownership(ptr = borrow_shared, ret = copy)] #[safety("caller must keep, the \"pointer\" valid")] pub unsafe extern "C" fn f(ptr: *const u8) -> i32 { 1 }"#,
         ),
         (
             "associated-types",
@@ -688,6 +704,35 @@ fn parser_rejects_invalid_syntax() {
             "defer-statement-unsupported",
             "module demo; fn f() { defer print_i32(1); }",
         ),
+        (
+            "restricted-visibility-unsupported",
+            "module demo; pub(crate) fn hidden() -> i32 { 1 }",
+        ),
+        (
+            "enum-discriminant-unsupported",
+            "module demo; enum E { A = 5, B }",
+        ),
+        (
+            "invalid-float-field-selector",
+            "module demo; fn f(t: ((i32, i32), i32)) -> i32 { t.0.1e2 }",
+        ),
+        (
+            "async-modifier-on-struct",
+            "module demo; async struct S { value: i32 }",
+        ),
+        (
+            "unsafe-modifier-on-impl",
+            "module demo; struct S; trait T {} unsafe impl T for S {}",
+        ),
+        (
+            "async-move-unsupported",
+            "module demo; fn main() -> i32 { let task = spawn(async move { 1 }); 0 }",
+        ),
+        (
+            "import-alias-unsupported",
+            "module demo; import std.io as io;",
+        ),
+        ("glob-import-unsupported", "module demo; import std.io::*;"),
     ];
     assert_parse_rejects(&cases);
     println!("parser rejection cases: {}", cases.len());
@@ -719,6 +764,9 @@ fn parser_accepts_expression_grammar() {
         ("try-expression", "result?"),
         ("reference-expression", "&mut value"),
         ("array-index", "values[index + 1]"),
+        ("nested-reference-expression", "&&value"),
+        ("nested-tuple-field", "value.0.1"),
+        ("spaced-nested-tuple-field", "value.0 .1"),
     ];
     assert_expression_ok(&cases);
     println!("expression acceptance cases: {}", cases.len());
@@ -1116,6 +1164,48 @@ fn end_to_end_programs() {
             42,
         ),
         (
+            "lifetime-self-parameter",
+            r#"module app.main;
+            struct Value { inner: i32 }
+            impl Value {
+                fn get<'a>(&'a self) -> &'a i32 { &self.inner }
+            }
+            fn main() -> i32 {
+                let value = Value { inner: 42 };
+                *value.get()
+            }"#,
+            42,
+        ),
+        (
+            "nested-references",
+            r#"module app.main;
+            fn read(value: &&i32) -> i32 { **value }
+            fn main() -> i32 {
+                let value = 42;
+                let reference = &value;
+                read(&reference)
+            }"#,
+            42,
+        ),
+        (
+            "nested-tuple-fields",
+            r#"module app.main;
+            fn main() -> i32 {
+                let value = ((20, 22), 0);
+                value.0.1 + 20
+            }"#,
+            42,
+        ),
+        (
+            "one-element-tuple-pattern",
+            r#"module app.main;
+            fn main() -> i32 {
+                let value = (42,);
+                match value { (answer,) => answer }
+            }"#,
+            42,
+        ),
+        (
             "try-operator",
             r#"module app.main;
             enum R { Ok(i32), Err(i32) }
@@ -1206,6 +1296,39 @@ fn end_to_end_cross_module_project() {
 }
 
 #[test]
+fn selective_item_imports_are_rejected_by_the_project_loader() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("lib.sqi"),
+        "module lib; pub fn first() -> i32 { 1 } pub fn second() -> i32 { 2 }",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("main.sqi"),
+        "module app; import lib::{first}; fn main() -> i32 { second() }",
+    )
+    .unwrap();
+    let error = Project::load(dir.path()).expect_err("selective import must be rejected");
+    let message = error.to_string();
+    assert!(
+        message.contains("selective item imports are not implemented"),
+        "{message}"
+    );
+    let checked = compiler().check_source(
+        "module app; import lib::{first}; fn main() -> i32 { 0 }",
+        "selective-import",
+    );
+    assert!(
+        checked
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "SAQ1014"),
+        "{:?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
 fn rejects_non_exhaustive_enum_match() {
     let compiler = compiler();
     let output = compiler.check_source(
@@ -1252,18 +1375,96 @@ fn resolves_const_items_in_functions() {
 }
 
 #[test]
+fn inferred_private_effects_are_visible_to_callers_defined_before_them() {
+    let source = r#"
+        module demo;
+        effect Clock { fn now() -> i32; }
+        struct MockClock { value: i32 }
+        impl Clock for MockClock { fn now(&self) -> i32 { self.value } }
+        fn caller() -> i32 { fetch() }
+        fn fetch() -> i32 { Clock.now() }
+        pub fn exported() -> i32 { caller() }
+        fn main() -> i32 {
+            handle Clock with MockClock { value: 7 } { exported() }
+        }
+    "#;
+    let output = compiler().check_source(source, "effects");
+    assert!(
+        output.diagnostics.iter().any(|diagnostic| {
+            diagnostic.is_error()
+                && diagnostic.code == "SAQ1012"
+                && diagnostic.message.contains("Clock")
+        }),
+        "public caller was allowed to hide an inferred private effect: {:?}",
+        output.diagnostics
+    );
+}
+
+#[test]
+fn inferred_private_method_effects_are_visible_to_public_callers() {
+    let source = r#"
+        module demo;
+        effect Clock { fn now() -> i32; }
+        struct MockClock { value: i32 }
+        impl Clock for MockClock { fn now(&self) -> i32 { self.value } }
+        struct Helper;
+        impl Helper { fn fetch(&self) -> i32 { Clock.now() } }
+        fn caller(helper: &Helper) -> i32 { helper.fetch() }
+        pub fn exported() -> i32 {
+            let helper = Helper;
+            caller(&helper)
+        }
+        fn main() -> i32 {
+            handle Clock with MockClock { value: 7 } { exported() }
+        }
+    "#;
+    let output = compiler().check_source(source, "method-effects");
+    assert!(
+        output.diagnostics.iter().any(|diagnostic| {
+            diagnostic.is_error()
+                && diagnostic.code == "SAQ1012"
+                && diagnostic.message.contains("Clock")
+        }),
+        "public caller was allowed to hide an inferred method effect: {:?}",
+        output.diagnostics
+    );
+}
+
+#[test]
+fn handled_private_effects_do_not_leak_to_public_callers() {
+    let source = r#"
+        module demo;
+        effect Clock { fn now() -> i32; }
+        struct MockClock { value: i32 }
+        impl Clock for MockClock { fn now(&self) -> i32 { self.value } }
+        fn fetch() -> i32 { Clock.now() }
+        fn handled() -> i32 {
+            handle Clock with MockClock { value: 7 } { fetch() }
+        }
+        pub fn exported() -> i32 { handled() }
+        fn main() -> i32 { exported() }
+    "#;
+    let output = compiler().check_source(source, "handled-effects");
+    assert!(
+        output.is_ok(),
+        "handled effect leaked to caller: {:?}",
+        output.diagnostics
+    );
+}
+
+#[test]
 fn conformance_case_inventory() {
     // Keep the suite honest about its size. These are the named cases above;
     // the lexer token groups additionally cover every keyword and operator.
     let counts = [
         ("lexer token groups", 9usize),
         ("lexer error cases", 13),
-        ("parser acceptance cases", 38),
-        ("parser rejection cases", 32),
-        ("expression acceptance cases", 23),
+        ("parser acceptance cases", 41),
+        ("parser rejection cases", 40),
+        ("expression acceptance cases", 26),
         ("checker acceptance cases", 34),
         ("checker rejection cases", 27),
-        ("end-to-end cases", 16),
+        ("end-to-end cases", 19),
     ];
     let total: usize = counts.iter().map(|(_, count)| count).sum();
     assert!(total >= 100, "conformance suite is too small: {total}");

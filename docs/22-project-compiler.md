@@ -22,6 +22,11 @@ examples/project/
 that module. Imports starting with `std.` are currently treated as external
 standard-library names and are not resolved.
 
+Only whole-module imports are executable. Selective item imports are rejected by
+the project loader with an explicit diagnostic; import aliases and glob imports
+are parser errors. This prevents the earlier behavior where
+`import a.b::{first};` silently made every public item in `a.b` visible.
+
 ## Pipeline
 
 ```text

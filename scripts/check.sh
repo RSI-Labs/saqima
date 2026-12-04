@@ -754,10 +754,16 @@ cargo run --quiet -p saqima-cli -- package sign \
   --key /tmp/saqima-check-package/publisher.key \
   --publisher alice \
   --output /tmp/saqima-check-package/registry.signed.toml
+cat > /tmp/saqima-check-package/publishers.toml <<EOF
+[publishers]
+alice = "$(cat /tmp/saqima-check-package/publisher.pub)"
+EOF
 cargo run --quiet -p saqima-cli -- package verify \
-  --registry /tmp/saqima-check-package/registry.signed.toml
+  --registry /tmp/saqima-check-package/registry.signed.toml \
+  --trust /tmp/saqima-check-package/publishers.toml
 if cargo run --quiet -p saqima-cli -- package verify \
   --registry examples/registry.toml \
+  --trust /tmp/saqima-check-package/publishers.toml \
   > /tmp/saqima-check-package/unsigned-verify.log 2>&1; then
   echo "unsigned registry unexpectedly passed verification"
   exit 1
@@ -767,6 +773,7 @@ sed 's/publisher = "alice"/publisher = "mallory"/' \
   > /tmp/saqima-check-package/registry.tampered.toml
 if cargo run --quiet -p saqima-cli -- package verify \
   --registry /tmp/saqima-check-package/registry.tampered.toml \
+  --trust /tmp/saqima-check-package/publishers.toml \
   > /tmp/saqima-check-package/tampered-verify.log 2>&1; then
   echo "tampered registry unexpectedly passed verification"
   exit 1

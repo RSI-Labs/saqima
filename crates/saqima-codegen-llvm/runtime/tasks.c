@@ -337,6 +337,9 @@ void saq_arith_fail(int32_t kind) {
     case 2:
         fprintf(stderr, "shift count is out of range\n");
         break;
+    case 3:
+        fprintf(stderr, "float-to-integer conversion is out of range\n");
+        break;
     default:
         fprintf(stderr, "integer arithmetic overflow\n");
         break;

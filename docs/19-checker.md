@@ -47,7 +47,8 @@ Rules:
 - no implicit imports;
 - public items are visible across modules;
 - private items are visible only within the module;
-- `pub(crate)` and finer visibility are a later extension;
+- `pub(crate)` and finer visibility are a later extension and are rejected
+  explicitly today (they are never widened to `pub`);
 - implementation-only imports do not enter the public interface.
 
 ## 2. Type checking
@@ -113,7 +114,10 @@ Rules:
 Implementation:
 
 - Effect sets are canonical sorted sets of `EffectId`.
-- Effect inference is a fixed-point over the call graph for private functions.
+- Effect inference is a fixed-point over the resolved typed call graph for
+  private functions and methods. It runs after body checking, so declaration
+  order cannot hide a callee's inferred effects. Handler scopes mask effects;
+  spawned tasks do not inherit the caller's handler context.
 - Public signatures are checked, not inferred.
 - Handler checking is lexical: the handler's effect is removed inside its body.
 

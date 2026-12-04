@@ -283,6 +283,95 @@ fn oversized_shift_traps() {
 }
 
 #[test]
+fn float_to_int_overflow_traps() {
+    let output = build_and_run(
+        "float-cast-overflow",
+        r#"
+        module demo;
+        fn main() -> i32 {
+            let value: f64 = 1e300;
+            value as i32
+        }
+        "#,
+        codegen_options(),
+    );
+    assert_eq!(output.status.code(), Some(101));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("float-to-integer conversion"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn negative_float_to_unsigned_traps() {
+    let output = build_and_run(
+        "float-cast-negative",
+        r#"
+        module demo;
+        fn main() -> i32 {
+            let value: f64 = -1.0;
+            (value as u32) as i32
+        }
+        "#,
+        codegen_options(),
+    );
+    assert_eq!(output.status.code(), Some(101));
+}
+
+#[test]
+fn nan_float_to_int_traps() {
+    let output = build_and_run(
+        "float-cast-nan",
+        r#"
+        module demo;
+        fn main() -> i32 {
+            let value = 0.0 / 0.0;
+            value as i32
+        }
+        "#,
+        codegen_options(),
+    );
+    assert_eq!(output.status.code(), Some(101));
+}
+
+#[test]
+fn float_to_int_boundary_values_are_defined() {
+    run_ok(
+        "float-cast-boundaries",
+        r#"
+        module demo;
+        fn main() -> i32 {
+            let max = 2147483647.0;
+            let min = -2147483648.0;
+            let unsigned_max = 4294967295.0;
+            if (max as i32) != 2147483647 { return 1; }
+            if (min as i32) != -2147483648 { return 2; }
+            if (unsigned_max as u32) != 4294967295 { return 3; }
+            0
+        }
+        "#,
+        0,
+    );
+}
+
+#[test]
+fn f32_to_u128_uses_a_valid_upper_bound_constant() {
+    run_ok(
+        "float-cast-u128",
+        r#"
+        module demo;
+        fn main() -> i32 {
+            let value: f32 = 3.0e38;
+            if (value as u128) == 0 { return 1; }
+            0
+        }
+        "#,
+        0,
+    );
+}
+
+#[test]
 fn drop_types_are_not_copy() {
     assert_check_error(
         "copy-drop",
@@ -1283,4 +1372,27 @@ fn string_equality_compares_contents() {
     let output = build_and_run("string-eq", &source, codegen_options());
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n");
+}
+
+#[test]
+fn string_equality_does_not_move_its_operands() {
+    let output = run_ok(
+        "string-eq-reuse",
+        r#"
+        module demo;
+        fn main() -> i32 {
+            let a = "same";
+            let b = "same";
+            if a == b {
+                println_str(a);
+                println_str(b);
+                0
+            } else {
+                1
+            }
+        }
+        "#,
+        0,
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "same\nsame\n");
 }

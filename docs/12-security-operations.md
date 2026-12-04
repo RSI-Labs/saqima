@@ -102,7 +102,9 @@ saq worker ... --token secret               # or SAQIMA_WORKER_TOKEN
 - `saq registry` rejects unsigned or tampered publishes by default; the
   `--allow-unsigned-packages` flag is a development escape hatch.
 - `saq package verify` rejects unsigned packages unless `--allow-unsigned` is
-  explicit, and always rejects invalid signatures.
+  explicit, always rejects invalid signatures, and requires a `--trust`
+  publisher-key pin file when signatures are mandatory. Self-signed indexes are
+  not accepted as their own root of trust.
 - Vendored indexes are verified against the lockfile: exact package set,
   checksums, source hashes, signed metadata and a canonical lockfile hash.
 - The persistent package cache embeds schema/key metadata and fails closed on

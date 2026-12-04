@@ -16,6 +16,10 @@ If you read only four documents, read these:
 3. [`07-global-manager.md`](07-global-manager.md) — what keeps the cache honest.
 4. [`14-roadmap.md`](14-roadmap.md) — what gets built next.
 
+For the current language contract and recent safety fixes, read
+[`21-language-subset.md`](21-language-subset.md) and
+[`25-language-correctness-audit.md`](25-language-correctness-audit.md).
+
 ## Index
 
 | Document | Contents |
@@ -44,6 +48,7 @@ If you read only four documents, read these:
 | [`22-project-compiler.md`](22-project-compiler.md) | multi-module loading, ordering, linking and interfaces |
 | [`23-canonical-ir.md`](23-canonical-ir.md) | versioned canonical IR, hashing and printer |
 | [`24-query-database.md`](24-query-database.md) | persistent query keys, SQLite schema and memoization |
+| [`25-language-correctness-audit.md`](25-language-correctness-audit.md) | 2026-12-04 language fixes, regression matrix and remaining gaps |
 | [`adr/`](adr/) | architecture decision records |
 
 ## Conventions
@@ -82,5 +87,7 @@ crates/saqima-runtime        block_on + capabilities          tested
 crates/saqima-lsp            diagnostics + JSON-RPC           tested
 ```
 
-Run `cargo test --workspace` for the evidence. The current suite has 589 tests
-across 28 crates, including compilation and execution of native binaries.
+Run `cargo test --workspace` for the evidence. The suite spans 28 crates and
+includes compilation and execution of native binaries; exact counts are
+reported by the test binaries and by
+[`25-language-correctness-audit.md`](25-language-correctness-audit.md).

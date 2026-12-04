@@ -1,11 +1,33 @@
 # 20 — Verification Log
 
-**Recorded:** 2026-11-30 (server/client audit pass)<br>
+**Recorded:** 2026-11-30 (server/client audit pass); language delta added
+2026-12-04<br>
 **Host:** macOS 26.5, arm64<br>
 **Toolchain:** rustc 1.94.0 (stable), cargo 1.94.0
 
 This is a reproducible snapshot of the v0 workspace. It is not a substitute for
 CI; it is the evidence that the current plan is grounded in working code.
+
+### 2026-12-04 language-correctness delta
+
+The full workspace suite passes after the language fixes described in
+[`25-language-correctness-audit.md`](25-language-correctness-audit.md). Targeted
+counts observed on this date:
+
+```text
+saqima-parser --lib:                 23 passed
+saqima-format --lib:                 19 passed
+saqima-typeck --lib:                225 passed
+saqima-driver syntax_conformance:    17 passed
+saqima-driver safety_conformance:    59 passed
+```
+
+The historical `1126` total below predates the 2026-12-04 regression additions;
+use the current test output for an exact workspace-wide count.
+
+Historical CLI transcripts below also predate the fail-closed
+`package verify --trust` requirement; the current command is documented in
+[`08-client-cli.md`](08-client-cli.md) and [`09-package-manager.md`](09-package-manager.md).
 
 ## 1. Full check
 
@@ -25,12 +47,15 @@ The script runs:
 - `saq package check examples/saqima.toml`
 - `saq action-key examples/hello.sqi --optimization release`
 
-## 2. Test totals
+## 2. Test totals (2026-11-30 historical snapshot)
 
 ```text
 test result: ok ... (28 crates)
 total tests: 1126
 ```
+
+This total predates the 2026-12-04 language regression additions; the current
+full workspace run passes.
 
 Coverage includes:
 
@@ -10032,7 +10057,7 @@ hard links and bind mounts are still treated as distinct paths.
 
 A table-driven conformance suite now exercises the compiler at four layers:
 
-- `crates/saqima-driver/tests/syntax_conformance.rs` contains 192 named cases
+- `crates/saqima-driver/tests/syntax_conformance.rs` contains 209 named cases
   across lexer token groups/errors, parser acceptance/rejection, expression
   grammar, checker acceptance/diagnostics, and end-to-end build/run programs
   (including a cross-module project).
@@ -10040,9 +10065,9 @@ A table-driven conformance suite now exercises the compiler at four layers:
   strings/chars, lifetimes, comments and malformed-token diagnostics.
 - The parser cases cover modules/imports, functions/generics, structs/enums,
   traits/impls, effects/handlers, contracts, FFI, async/await, closures,
-  references, arrays, match, `?` and casts, plus 32 rejection cases.
+  references, arrays, match, `?` and casts, plus 40 rejection cases.
 - The checker cases cover type/effect/ownership acceptance and 27 diagnostic
-  rejections; 13 end-to-end programs are compiled and executed, asserting exit
+  rejections; 19 end-to-end programs are compiled and executed, asserting exit
   codes and empty stderr.
 
 The suite exposed and this change fixes three checker gaps:
@@ -10056,15 +10081,16 @@ Evidence:
 
 ```text
 $ cargo test -p saqima-driver --test syntax_conformance -- --nocapture
-conformance inventory: 192 cases
-test result: ok. 13 passed; 0 failed; 0 ignored
+conformance inventory: 209 cases
+test result: ok. 17 passed; 0 failed; 0 ignored
 
-$ cargo test --workspace --lib --bins --tests
-exit=0; 1126 passed / 0 failed (58 test binaries)
+$ cargo test --workspace --no-fail-fast
+exit=0
 $ cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings
 check_exit=0
 ```
 
-Limitations: exhaustiveness currently covers enum and bool scrutinees; integer
+Limitations: integer exhaustiveness requires a wildcard/catch-all and payload
+patterns are checked conservatively; no range analysis is performed.
 matches still require an explicit wildcard rule. Const initializers are
 resolved in source order, so forward references are not yet supported.

@@ -735,3 +735,38 @@ cast precedence:    -300.0 as u8 -> 212（Rust 语义为 0）
 ```
 
 > 复现片段均为最小 `.sqi` 文件；本次 Review 只新增本 todo 文档，未修改编译器源码。工作区中已有的 `crates/saqima-cli/src/main.rs` 与 `crates/saqima-package/src/lib.rs` 修改不是本 Review 产生的，未触碰。建议修复时把上述片段转为 `crates/saqima-parser/tests/`、`crates/saqima-format/src/lib.rs` 和 `crates/saqima-driver/tests/` 下的回归测试。
+
+## 8. 2026-12-04 跟进状态
+
+已关闭的 P0/P1 语法缺陷：
+
+| ID | 状态 | 当前行为 |
+|---|---|---|
+| SYN-001 | 已修复（fail closed） | `pub(crate)` / `pub(super)` / `pub(in ...)` 直接报错，不再当成 `pub` |
+| SYN-002 | 已修复（fail closed） | alias/glob 为 parse error；selective import 由 checker/project loader 报 `SAQ1014`，不再静默导入整个模块 |
+| SYN-003 | 已修复（fail closed） | enum discriminant 报错，不再丢弃 |
+| SYN-004 | 已修复 | 属性字符串保留引号/转义；format 前后 interface hash 相同 |
+| SYN-005 | 已修复 | `&&T` / `& &T` 可 parse、format、codegen |
+| SYN-006 | 已修复 | `.0.1` 与 `.0 .1` 均可 parse，round-trip 稳定 |
+| SYN-007 / SYN-013 | 已修复 | `(x)` 是括号 pattern；`(x,)` 是一元 tuple pattern，两者可 round-trip |
+| SYN-009 / SYN-010 | 已修复 | 嵌套 tuple 字段和嵌套引用可解析 |
+| SYN-012 | 已修复 | generic bound 的 type arguments 不再被 formatter 丢弃 |
+| SYN-015 | 已修复 | `&'a self` 可解析并进入生命周期检查 |
+| SYN-025 | 部分修复 | `async move`、`async struct`、`unsafe impl` 等不再被静默忽略 |
+
+仍未关闭：selective import 的完整过滤语义、`break value`、负/range pattern、
+generic associated call 的完整路径、`dyn Trait<T>` 位置实参、`let` 解构。
+当前实现对这些构造要么拒绝，要么不在可执行子集内；详见
+[`docs/25-language-correctness-audit.md`](../docs/25-language-correctness-audit.md)。
+
+新增回归位于：
+
+- `crates/saqima-parser/src/parser.rs`（restricted visibility、discriminant、
+  quoted attributes、nested tuple fields、parenthesized patterns）；
+- `crates/saqima-format/src/lib.rs`（nested refs、tuple fields、unit tuple
+  pattern、generic bounds、attribute/interface hash）；
+- `crates/saqima-driver/tests/syntax_conformance.rs`（accept/reject tables 和
+  native end-to-end）；
+- `crates/saqima-driver/tests/safety_conformance.rs`（float cast、String
+  equality）；
+- `crates/saqima-driver/tests/compiler_stress.rs`（既有压力回归继续覆盖）。

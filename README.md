@@ -178,6 +178,7 @@ reports are hints, not truth.
 - [`docs/19-checker.md`](docs/19-checker.md) — checker design
 - [`docs/21-language-subset.md`](docs/21-language-subset.md) — exact executable subset
 - [`docs/22-project-compiler.md`](docs/22-project-compiler.md) — multi-module project builds
+- [`docs/25-language-correctness-audit.md`](docs/25-language-correctness-audit.md) — 2026-12 language safety fixes, tests and remaining gaps
 
 ## License
 

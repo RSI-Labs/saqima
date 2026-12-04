@@ -435,6 +435,20 @@ impl TypeChecker {
         self.collect_functions();
         self.collect_consts();
         self.validate_supertrait_impls();
+        let selective_imports: Vec<Span> = self
+            .module
+            .imports
+            .iter()
+            .filter(|import| !import.items.is_empty())
+            .map(|import| import.span)
+            .collect();
+        for span in selective_imports {
+            self.error(
+                "SAQ1014",
+                "selective item imports are not implemented; import the module by name",
+                span,
+            );
+        }
         self.world = self.world_fingerprints();
 
         let mut typed_functions = BTreeMap::new();
@@ -484,6 +498,8 @@ impl TypeChecker {
             function_order.push(function.name.clone());
             typed_functions.insert(function.name.clone(), function);
         }
+
+        self.propagate_effect_summaries(&mut typed_functions, &mut typed_methods);
 
         let local_impl_records: Vec<TraitImplRecord> = self
             .impl_records
@@ -3489,6 +3505,90 @@ impl TypeChecker {
         self.scopes.clear();
         self.locals.clear();
         Some(typed)
+    }
+
+    /// Compute transitive effect summaries from typed bodies.
+    ///
+    /// Body checking is source ordered, so a private helper defined later in
+    /// the file can otherwise hide its inferred effects from an earlier
+    /// caller. This fixed-point pass uses the already-resolved typed call graph
+    /// (including method keys) and adds only diagnostics that body checking
+    /// could not already report.
+    fn propagate_effect_summaries(
+        &mut self,
+        functions: &mut BTreeMap<String, TypedFunction>,
+        methods: &mut BTreeMap<String, TypedFunction>,
+    ) {
+        let mut effects: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (name, signature) in &self.functions {
+            effects.insert(name.clone(), signature.effects.clone());
+        }
+        for (name, (_, signature)) in &self.method_defs {
+            effects.insert(name.clone(), signature.effects.clone());
+        }
+        for (name, signature) in &self.externals.functions {
+            effects.insert(name.clone(), signature.effects.clone());
+        }
+        for (name, signature) in &self.externals.methods {
+            effects.insert(name.clone(), signature.effects.clone());
+        }
+        for (name, function) in &self.externals.generic_functions {
+            effects.insert(name.clone(), function.effects.clone());
+        }
+        for (name, function) in &self.externals.generic_methods {
+            effects.insert(name.clone(), function.effects.clone());
+        }
+        for (name, function) in functions.iter().chain(methods.iter()) {
+            effects
+                .entry(name.clone())
+                .or_default()
+                .extend(function.effects.iter().cloned());
+        }
+
+        loop {
+            let mut changed = false;
+            for function in functions.values_mut().chain(methods.values_mut()) {
+                if function.is_public {
+                    continue;
+                }
+                let actual = effect_summary(function, &effects);
+                if !actual.is_subset(&function.effects) {
+                    function.effects.extend(actual);
+                    changed = true;
+                }
+                if let Some(summary) = effects.get_mut(&function.name) {
+                    let before = summary.len();
+                    summary.extend(function.effects.iter().cloned());
+                    changed |= summary.len() != before;
+                } else {
+                    effects.insert(function.name.clone(), function.effects.clone());
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        for function in functions.values().chain(methods.values()) {
+            if !function.is_public {
+                continue;
+            }
+            let actual = effect_summary(function, &effects);
+            for effect in actual.difference(&function.effects) {
+                let message = format!("effect `{effect}` is not declared by this public function");
+                if self.diagnostics.iter().any(|diagnostic| {
+                    diagnostic.code == "SAQ1012"
+                        && diagnostic.message == message
+                        && diagnostic.span.is_some_and(|span| {
+                            span.start >= function.span.start && span.end <= function.span.end
+                        })
+                }) {
+                    continue;
+                }
+                self.error("SAQ1012", message, function.span);
+            }
+        }
     }
 
     fn check_block(&mut self, block: &Block, expected: Option<&Ty>) -> TypedBlock {
@@ -11681,6 +11781,230 @@ fn remap_typed_expr(expr: &mut TypedExpr, mapping: &BTreeMap<LocalId, LocalId>) 
         | TypedExprKind::Bool(_)
         | TypedExprKind::Char(_)
         | TypedExprKind::Str(_)
+        | TypedExprKind::Function(_)
+        | TypedExprKind::GenericFunction { .. }
+        | TypedExprKind::Break
+        | TypedExprKind::Continue
+        | TypedExprKind::Error => {}
+    }
+}
+
+fn effect_summary(
+    function: &TypedFunction,
+    effects: &BTreeMap<String, BTreeSet<String>>,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let handled = BTreeSet::new();
+    collect_block_effects(&function.body, effects, &handled, &mut out);
+    for requirement in &function.requires {
+        collect_expr_effects(requirement, effects, &handled, &mut out);
+    }
+    for guarantee in &function.ensures {
+        collect_expr_effects(guarantee, effects, &handled, &mut out);
+    }
+    out
+}
+
+fn collect_block_effects(
+    block: &TypedBlock,
+    effects: &BTreeMap<String, BTreeSet<String>>,
+    handled: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    for stmt in &block.stmts {
+        collect_stmt_effects(stmt, effects, handled, out);
+    }
+    if let Some(tail) = &block.tail {
+        collect_expr_effects(tail, effects, handled, out);
+    }
+}
+
+fn collect_stmt_effects(
+    stmt: &TypedStmt,
+    effects: &BTreeMap<String, BTreeSet<String>>,
+    handled: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    match stmt {
+        TypedStmt::Let { init, .. } => {
+            if let Some(init) = init {
+                collect_expr_effects(init, effects, handled, out);
+            }
+        }
+        TypedStmt::Expr(expr) => collect_expr_effects(expr, effects, handled, out),
+        TypedStmt::While { cond, body, .. } => {
+            collect_expr_effects(cond, effects, handled, out);
+            collect_block_effects(body, effects, handled, out);
+        }
+        TypedStmt::Loop { body, .. } => {
+            collect_block_effects(body, effects, handled, out);
+        }
+        TypedStmt::For { iter, body, .. } => {
+            collect_expr_effects(iter, effects, handled, out);
+            collect_block_effects(body, effects, handled, out);
+        }
+        TypedStmt::Return(value, _) => {
+            if let Some(value) = value {
+                collect_expr_effects(value, effects, handled, out);
+            }
+        }
+        TypedStmt::Break(_) | TypedStmt::Continue(_) => {}
+    }
+}
+
+fn collect_expr_effects(
+    expr: &TypedExpr,
+    effects: &BTreeMap<String, BTreeSet<String>>,
+    handled: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    match &expr.kind {
+        TypedExprKind::Call {
+            module,
+            function,
+            args,
+            ..
+        } => {
+            for arg in args {
+                collect_expr_effects(arg, effects, handled, out);
+            }
+            let callee = effects.get(function).or_else(|| {
+                if module.is_empty() {
+                    None
+                } else {
+                    effects.get(&format!("{module}::{function}"))
+                }
+            });
+            if let Some(callee) = callee {
+                for effect in callee {
+                    if !handled.contains(effect) {
+                        out.insert(effect.clone());
+                    }
+                }
+            }
+        }
+        TypedExprKind::EffectCall { effect, args, .. } => {
+            for arg in args {
+                collect_expr_effects(arg, effects, handled, out);
+            }
+            if !handled.contains(effect) {
+                out.insert(effect.clone());
+            }
+        }
+        TypedExprKind::HandleEffect {
+            effect,
+            handler,
+            body,
+        } => {
+            collect_expr_effects(handler, effects, handled, out);
+            let mut inner = handled.clone();
+            inner.insert(effect.clone());
+            collect_block_effects(body, effects, &inner, out);
+        }
+        TypedExprKind::Process { block } => {
+            collect_block_effects(block, effects, handled, out);
+            if !handled.contains("Process") {
+                out.insert("Process".to_string());
+            }
+        }
+        TypedExprKind::SpawnTask { call, .. } => {
+            // Handlers are thread-local and are not inherited by spawned
+            // tasks, so the current handler set must not mask task effects.
+            collect_expr_effects(call, effects, &BTreeSet::new(), out);
+        }
+        TypedExprKind::IndirectCall { callee, args } => {
+            collect_expr_effects(callee, effects, handled, out);
+            for arg in args {
+                collect_expr_effects(arg, effects, handled, out);
+            }
+        }
+        TypedExprKind::DynamicCall { receiver, args, .. } => {
+            collect_expr_effects(receiver, effects, handled, out);
+            for arg in args {
+                collect_expr_effects(arg, effects, handled, out);
+            }
+        }
+        TypedExprKind::Builtin { args, .. } => {
+            for arg in args {
+                collect_expr_effects(arg, effects, handled, out);
+            }
+        }
+        TypedExprKind::DynCoerce { expr, .. }
+        | TypedExprKind::Cast { expr }
+        | TypedExprKind::Await { expr }
+        | TypedExprKind::CancelTask { task: expr }
+        | TypedExprKind::Resume { value: expr }
+        | TypedExprKind::Try { expr, .. }
+        | TypedExprKind::Unary { expr, .. }
+        | TypedExprKind::Field { base: expr, .. } => {
+            collect_expr_effects(expr, effects, handled, out);
+        }
+        TypedExprKind::Catch { body, handler, .. } => {
+            collect_block_effects(body, effects, handled, out);
+            collect_block_effects(handler, effects, handled, out);
+        }
+        TypedExprKind::Binary { lhs, rhs, .. } => {
+            collect_expr_effects(lhs, effects, handled, out);
+            collect_expr_effects(rhs, effects, handled, out);
+        }
+        TypedExprKind::Assign { target, value } => {
+            collect_expr_effects(target, effects, handled, out);
+            collect_expr_effects(value, effects, handled, out);
+        }
+        TypedExprKind::Index { base, index } => {
+            collect_expr_effects(base, effects, handled, out);
+            collect_expr_effects(index, effects, handled, out);
+        }
+        TypedExprKind::Array(items) => {
+            for item in items {
+                collect_expr_effects(item, effects, handled, out);
+            }
+        }
+        TypedExprKind::StructInit { fields, .. } => {
+            for (_, value) in fields {
+                collect_expr_effects(value, effects, handled, out);
+            }
+        }
+        TypedExprKind::EnumInit { fields, .. } => {
+            for value in fields {
+                collect_expr_effects(value, effects, handled, out);
+            }
+        }
+        TypedExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            collect_expr_effects(cond, effects, handled, out);
+            collect_block_effects(then_block, effects, handled, out);
+            if let Some(else_branch) = else_branch {
+                collect_expr_effects(else_branch, effects, handled, out);
+            }
+        }
+        TypedExprKind::Match { scrutinee, arms } => {
+            collect_expr_effects(scrutinee, effects, handled, out);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    collect_expr_effects(guard, effects, handled, out);
+                }
+                collect_expr_effects(&arm.body, effects, handled, out);
+            }
+        }
+        TypedExprKind::Block(block) | TypedExprKind::Scope { block } => {
+            collect_block_effects(block, effects, handled, out);
+        }
+        TypedExprKind::Return(value) => {
+            if let Some(value) = value {
+                collect_expr_effects(value, effects, handled, out);
+            }
+        }
+        TypedExprKind::Unit
+        | TypedExprKind::Int(_)
+        | TypedExprKind::Float(_)
+        | TypedExprKind::Bool(_)
+        | TypedExprKind::Char(_)
+        | TypedExprKind::Str(_)
+        | TypedExprKind::Local(_)
         | TypedExprKind::Function(_)
         | TypedExprKind::GenericFunction { .. }
         | TypedExprKind::Break

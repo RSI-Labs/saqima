@@ -442,9 +442,19 @@ impl<'a> Builder<'a> {
                 self.emit_value(handler);
                 self.walk_block(body, false);
             }
-            TypedExprKind::Binary { lhs, rhs, .. } => {
-                self.emit_value(lhs);
-                self.emit_value(rhs);
+            TypedExprKind::Binary { op, lhs, rhs } => {
+                if matches!(op, saqima_ast::BinOp::Eq | saqima_ast::BinOp::Ne)
+                    && matches!(lhs.ty, Ty::String | Ty::Str)
+                {
+                    // Equality reads string contents; it does not consume the
+                    // operands.  Otherwise `a == b` would silently move two
+                    // owned strings.
+                    self.emit_read(lhs);
+                    self.emit_read(rhs);
+                } else {
+                    self.emit_value(lhs);
+                    self.emit_value(rhs);
+                }
             }
             TypedExprKind::Unary { op, expr: inner } => match op {
                 saqima_ast::UnOp::Ref | saqima_ast::UnOp::RefMut => {

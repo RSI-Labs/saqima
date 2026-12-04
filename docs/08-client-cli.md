@@ -167,7 +167,7 @@ saq package graph <manifest> --lockfile <lock> [--baseline <lock>]
 saq package bundle --manifest <manifest> [--registry <index>] --output <file>
 saq package keygen --output <key> [--public-output <pub>]
 saq package sign --registry <index> --key <key> --publisher <name> --output <index>
-saq package verify --registry <index> [--allow-unsigned]
+saq package verify --registry <index> [--trust <publishers.toml>] [--allow-unsigned]
 saq package vendor --manifest <manifest> --lockfile <lock> --registry <index>
                   --output <dir> [--cache-dir <dir>] [--allow-unsigned]
                   [--registry-url <url>]
@@ -333,7 +333,8 @@ saq package bundle --manifest examples/saqima.toml --output /tmp/package.json
 saq package keygen --output /tmp/publisher.key --public-output /tmp/publisher.pub
 saq package sign --registry examples/registry.toml --key /tmp/publisher.key \
   --publisher alice --output /tmp/registry.signed.toml
-saq package verify --registry /tmp/registry.signed.toml
+saq package verify --registry /tmp/registry.signed.toml \
+  --trust /tmp/publishers.toml
 saq package pin --registry-url http://127.0.0.1:7879 \
   --publisher alice --public-key 503a9c8b...b2d9
 saq package vendor --manifest examples/saqima.toml --lockfile saqima.lock \
@@ -348,6 +349,17 @@ saq worker --server http://127.0.0.1:7878 --kind remote \
   --endpoint http://127.0.0.1:7879 --capability arm64 \
   --cpus 8 --memory-mb 8192 --sandbox
 ```
+
+`publishers.toml` pins a publisher name to a key instead of trusting the key
+embedded in the registry:
+
+```toml
+[publishers]
+alice = "<64-hex-ed25519-public-key>"
+```
+
+`package verify` fails closed when signatures are required and no trust store is
+provided. Use `--allow-unsigned` only for development indexes.
 
 ## Configuration
 

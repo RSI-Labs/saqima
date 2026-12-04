@@ -380,7 +380,7 @@ impl Formatter {
             "{indent}{}struct {}{}",
             visibility(definition.vis),
             definition.name.name,
-            format_generics(&definition.generics)
+            self.format_generics(&definition.generics)
         );
         if !definition.tuple_fields.is_empty() {
             out.push('(');
@@ -452,7 +452,7 @@ impl Formatter {
             "{indent}{}enum {}{}",
             visibility(definition.vis),
             definition.name.name,
-            format_generics(&definition.generics)
+            self.format_generics(&definition.generics)
         );
         if definition.variants.is_empty() {
             out.push_str(" {}");
@@ -564,7 +564,7 @@ impl Formatter {
             out,
             "fn {}{}(",
             function.name.name,
-            format_generics(&function.generics)
+            self.format_generics(&function.generics)
         );
         let params = function
             .params
@@ -642,7 +642,7 @@ impl Formatter {
             predicate
                 .bounds
                 .iter()
-                .map(Path::as_string)
+                .map(|bound| self.format_path_with_args(bound))
                 .collect::<Vec<_>>()
                 .join(" + ")
         )
@@ -656,7 +656,7 @@ impl Formatter {
             "{indent}{}trait {}{}",
             visibility(definition.vis),
             definition.name.name,
-            format_generics(&definition.generics)
+            self.format_generics(&definition.generics)
         );
         if !definition.supertraits.is_empty() {
             out.push_str(": ");
@@ -696,7 +696,7 @@ impl Formatter {
             "{}type {}{};",
             self.indent(level),
             assoc.name.name,
-            format_generics(&assoc.generics)
+            self.format_generics(&assoc.generics)
         )
     }
 
@@ -730,7 +730,11 @@ impl Formatter {
     fn format_impl(&mut self, block: &ImplBlock, level: usize) -> String {
         let mut out = self.format_attrs(&block.attrs, level);
         let indent = self.indent(level);
-        let _ = write!(out, "{indent}impl{} ", format_generics(&block.generics));
+        let _ = write!(
+            out,
+            "{indent}impl{} ",
+            self.format_generics(&block.generics)
+        );
         if let Some(trait_path) = &block.trait_path {
             let _ = write!(out, "{} for ", self.format_path_with_args(trait_path));
         }
@@ -770,7 +774,7 @@ impl Formatter {
             self.indent(level),
             visibility(alias.vis),
             alias.name.name,
-            format_generics(&alias.generics),
+            self.format_generics(&alias.generics),
             self.format_type(&alias.ty)
         )
     }
@@ -889,6 +893,7 @@ impl Formatter {
                     UnOp::Neg => format!("-{operand}"),
                     UnOp::Not => format!("!{operand}"),
                     UnOp::Deref => format!("*{operand}"),
+                    UnOp::Ref if operand.starts_with('&') => format!("& {operand}"),
                     UnOp::Ref => format!("&{operand}"),
                     UnOp::RefMut => format!("&mut {operand}"),
                 };
@@ -1233,6 +1238,29 @@ impl Formatter {
         out
     }
 
+    fn format_generics(&mut self, generics: &[GenericParam]) -> String {
+        if generics.is_empty() {
+            return String::new();
+        }
+        let params = generics
+            .iter()
+            .map(|param| {
+                let mut bounds = param
+                    .bounds
+                    .iter()
+                    .map(|bound| self.format_path_with_args(bound))
+                    .collect::<Vec<_>>();
+                bounds.extend(param.lifetime_bounds.iter().cloned());
+                if bounds.is_empty() {
+                    param.name.name.clone()
+                } else {
+                    format!("{}: {}", param.name.name, bounds.join(" + "))
+                }
+            })
+            .collect::<Vec<_>>();
+        format!("<{}>", params.join(", "))
+    }
+
     fn format_type(&mut self, ty: &Type) -> String {
         match ty {
             Type::Path(path) => self.format_path_with_args(path),
@@ -1246,10 +1274,13 @@ impl Formatter {
                     .as_ref()
                     .map(|lifetime| format!("{lifetime} "))
                     .unwrap_or_default();
+                let inner = self.format_type(inner);
                 if *mutable {
-                    format!("&{lifetime}mut {}", self.format_type(inner))
+                    format!("&{lifetime}mut {inner}")
+                } else if inner.starts_with('&') {
+                    format!("&{lifetime} {inner}")
                 } else {
-                    format!("&{lifetime}{}", self.format_type(inner))
+                    format!("&{lifetime}{inner}")
                 }
             }
             Type::Pointer { mutable, inner, .. } => {
@@ -1388,28 +1419,6 @@ fn visibility(vis: Visibility) -> &'static str {
         Visibility::Public => "pub ",
         Visibility::Private => "",
     }
-}
-
-fn format_generics(generics: &[GenericParam]) -> String {
-    if generics.is_empty() {
-        return String::new();
-    }
-    format!(
-        "<{}>",
-        generics
-            .iter()
-            .map(|param| {
-                let mut bounds = param.bounds.iter().map(Path::as_string).collect::<Vec<_>>();
-                bounds.extend(param.lifetime_bounds.iter().cloned());
-                if bounds.is_empty() {
-                    param.name.name.clone()
-                } else {
-                    format!("{}: {}", param.name.name, bounds.join(" + "))
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    )
 }
 
 fn escape_string(value: &str) -> String {
@@ -1649,6 +1658,73 @@ mod tests {
         assert!(formatted.contains("dyn Container<Item = i32, Output<bool> = i32>"));
         assert!(formatted.contains("type Output<T>;"));
         assert!(formatted.contains("type Output<T> = T;"));
+        assert_eq!(formatted, canonical(&formatted));
+    }
+
+    #[test]
+    fn nested_references_round_trip_without_creating_andand_tokens() {
+        let source = "module demo; fn f(x: &&i32) -> i32 { **x } fn g(x: & &i32) -> i32 { **x }";
+        let formatted = canonical(source);
+        assert!(formatted.contains("fn f(x: & &i32) -> i32"), "{formatted}");
+        assert!(formatted.contains("fn g(x: & &i32) -> i32"), "{formatted}");
+        assert!(parse_module(&formatted).is_ok(), "{formatted}");
+        assert_eq!(formatted, canonical(&formatted));
+    }
+
+    #[test]
+    fn nested_tuple_field_selectors_round_trip() {
+        let source = "module demo; fn f(value: ((i32, i32), i32)) -> i32 { value.0.1 }";
+        let formatted = canonical(source);
+        assert!(formatted.contains("value.0.1"), "{formatted}");
+        assert!(parse_module(&formatted).is_ok(), "{formatted}");
+        assert_eq!(formatted, canonical(&formatted));
+    }
+
+    #[test]
+    fn one_element_tuple_patterns_round_trip() {
+        let source =
+            "module demo; fn f(value: (i32,)) -> i32 { match value { (answer,) => answer } }";
+        let formatted = canonical(source);
+        assert!(formatted.contains("(answer,)"), "{formatted}");
+        assert!(parse_module(&formatted).is_ok(), "{formatted}");
+        assert_eq!(formatted, canonical(&formatted));
+    }
+
+    #[test]
+    fn quoted_attribute_arguments_keep_interface_hash() {
+        let source = r#"
+            module demo;
+            #[ffi(C)]
+            #[ownership(ptr = borrow_shared, ret = copy)]
+            #[safety("caller must keep, the \"pointer\" valid")]
+            pub unsafe extern "C" fn inspect(ptr: *const u8) -> i32 { 1 }
+        "#;
+        let formatted = canonical(source);
+        assert!(
+            formatted.contains(r#"#[safety("caller must keep, the \"pointer\" valid")]"#),
+            "{formatted}"
+        );
+        let compiler = saqima_driver::Compiler::new();
+        let before = compiler.check_source(source, "attribute");
+        let after = compiler.check_source(&formatted, "attribute");
+        assert!(before.is_ok(), "{:?}", before.diagnostics);
+        assert!(after.is_ok(), "{:?}", after.diagnostics);
+        assert_eq!(before.interface_hash(), after.interface_hash());
+        assert_eq!(formatted, canonical(&formatted));
+    }
+
+    #[test]
+    fn generic_bound_type_arguments_are_not_dropped() {
+        let source = r#"
+            module demo;
+            trait Container<T> {}
+            fn read<T: Container<i32>>(value: T) -> i32 { 0 }
+            fn write<T>(value: T) -> i32 where T: Container<bool> { 1 }
+        "#;
+        let formatted = canonical(source);
+        assert!(formatted.contains("T: Container<i32>"), "{formatted}");
+        assert!(formatted.contains("T: Container<bool>"), "{formatted}");
+        assert!(parse_module(&formatted).is_ok(), "{formatted}");
         assert_eq!(formatted, canonical(&formatted));
     }
 }

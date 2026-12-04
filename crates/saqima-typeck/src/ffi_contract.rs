@@ -196,7 +196,8 @@ fn parse_raw(function: &FnDef, param_names: &[String]) -> Result<RawContract, St
                     return Err("duplicate `#[safety]` attribute".to_string());
                 }
                 seen_safety = true;
-                let text = attribute.args.join(", ");
+                let raw = attribute.args.join(", ");
+                let text = unquote_attribute_string(raw.trim());
                 let text = text.trim();
                 if text.is_empty() {
                     return Err("`#[safety]` requires a non-empty description".to_string());
@@ -207,6 +208,63 @@ fn parse_raw(function: &FnDef, param_names: &[String]) -> Result<RawContract, St
         }
     }
     Ok(contract)
+}
+
+fn unquote_attribute_string(value: &str) -> String {
+    let Some(body) = value
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    else {
+        return value.to_string();
+    };
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('0') => out.push('\0'),
+            Some('\\') => out.push('\\'),
+            Some('"') => out.push('"'),
+            Some('\'') => out.push('\''),
+            Some('x') => {
+                let digits: String = chars.by_ref().take(2).collect();
+                if let Ok(code) = u8::from_str_radix(&digits, 16) {
+                    out.push(code as char);
+                } else {
+                    out.push_str("\\x");
+                    out.push_str(&digits);
+                }
+            }
+            Some('u') if chars.peek() == Some(&'{') => {
+                chars.next();
+                let mut digits = String::new();
+                for next in chars.by_ref() {
+                    if next == '}' {
+                        break;
+                    }
+                    digits.push(next);
+                }
+                if let Some(ch) = u32::from_str_radix(&digits, 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                {
+                    out.push(ch);
+                }
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 /// Validate the contract on a C ABI function after types are resolved.

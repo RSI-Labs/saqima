@@ -5,9 +5,10 @@
 The current frontend is a real lexer, parser and interface extractor for the
 core of the 0.1 syntax:
 
-- `module a.b.c;` and `import a.b;` / `import a.b::{X, y};`; project mode resolves
-  local imports and checks modules in dependency order
-- `pub` visibility
+- `module a.b.c;` and `import a.b;`; project mode resolves local imports and
+  checks modules in dependency order
+- `pub` visibility; restricted visibility forms are rejected rather than
+  widened to `pub`
 - `struct` with named or tuple fields
 - `enum` with unit, tuple and struct variants
 - `fn`, `async fn`, `unsafe fn`, generics and where clauses
@@ -429,8 +430,14 @@ and FFI trade-offs; this is an open decision.
 ## Modules and visibility
 
 - `module a.b.c;` declares the module path.
-- `import a.b;` imports a module; `import a.b::{X, y};` imports items.
+- `import a.b;` imports a whole module.
+- Selective imports (`import a.b::{X, y};`), aliases and glob imports are
+  currently rejected by the checker/project loader. The parser keeps the
+  selective-item AST for tooling compatibility, but executable code must import
+  the module by name until name filtering is implemented.
 - `pub` exposes an item; private items are excluded from `.smi`.
+- `pub(crate)`, `pub(super)` and `pub(in ...)` are rejected. Silently treating
+  them as `pub` would widen a module boundary and change the interface hash.
 - No implicit imports and no implicit module discovery.
 - Module identity is stable and content-addressed through the interface hash.
 - Dependency direction is explicit; implementation-only dependencies do not

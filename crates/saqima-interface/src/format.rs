@@ -225,12 +225,13 @@ pub fn format_fn_signature(function: &FnDef) -> String {
                 value.push_str(&format!(" #[ownership({})]", attribute.args.join(", ")));
             }
             "safety" => {
-                let text = attribute
-                    .args
-                    .join(", ")
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\"");
-                value.push_str(&format!(" #[safety(\"{text}\")]"));
+                let text = attribute.args.join(", ");
+                if text.starts_with('"') && text.ends_with('"') {
+                    value.push_str(&format!(" #[safety({text})]"));
+                } else {
+                    let text = text.replace('\\', "\\\\").replace('"', "\\\"");
+                    value.push_str(&format!(" #[safety(\"{text}\")]"));
+                }
             }
             _ => {}
         }

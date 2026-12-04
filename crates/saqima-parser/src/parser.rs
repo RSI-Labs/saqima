@@ -78,6 +78,27 @@ pub fn parse_expression(source: &str) -> Result<Expr, ParseError> {
     Ok(expression)
 }
 
+fn quote_attribute_string(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            '\0' => quoted.push_str("\\0"),
+            ch if ch.is_control() => {
+                quoted.push_str(&format!("\\u{{{:x}}}", ch as u32));
+            }
+            ch => quoted.push(ch),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
 /// The parser proper.
 pub struct Parser {
     tokens: Vec<Token>,
@@ -144,7 +165,7 @@ impl Parser {
     fn parse_top_level_item(&mut self) -> Result<Item, ParseError> {
         let start = self.peek().span.start;
         let attrs = self.parse_attributes()?;
-        let vis = self.parse_visibility();
+        let vis = self.parse_visibility()?;
         let is_async = self.eat(&TokenKind::Async);
         let is_unsafe = self.eat(&TokenKind::Unsafe);
         let extern_abi = if matches!(self.peek_kind(), TokenKind::Ident(name) if name == "extern") {
@@ -459,7 +480,9 @@ impl Parser {
                         }
                         TokenKind::Ident(value) => current.push_str(&value),
                         TokenKind::Int(value) | TokenKind::Float(value) => current.push_str(&value),
-                        TokenKind::Str(value) => current.push_str(&value),
+                        TokenKind::Str(value) => {
+                            current.push_str(&quote_attribute_string(&value));
+                        }
                         other => current.push_str(other.describe().trim_matches('`')),
                     }
                 }
@@ -477,11 +500,10 @@ impl Parser {
         Ok(attrs)
     }
 
-    fn parse_visibility(&mut self) -> Visibility {
+    fn parse_visibility(&mut self) -> Result<Visibility, ParseError> {
         if self.eat(&TokenKind::Pub) {
-            // `pub(crate)` and friends are accepted and treated as public for
-            // the first milestone; finer visibility is a later expansion.
             if self.at(&TokenKind::LParen) {
+                let start = self.peek().span.start;
                 let mut depth = 0usize;
                 while !self.at(&TokenKind::Eof) {
                     if self.at(&TokenKind::LParen) {
@@ -496,10 +518,17 @@ impl Parser {
                     }
                     self.bump();
                 }
+                // Silently widening a restricted visibility to `pub` is a
+                // module-boundary vulnerability, so reject the unsupported
+                // form until it has real semantics.
+                return Err(ParseError::new(
+                    "restricted visibility `pub(...)` is not supported; use `pub` or private",
+                    Span::new(start, self.previous_end()),
+                ));
             }
-            Visibility::Public
+            Ok(Visibility::Public)
         } else {
-            Visibility::Private
+            Ok(Visibility::Private)
         }
     }
 
@@ -615,14 +644,18 @@ impl Parser {
                 break;
             }
             if self.at(&TokenKind::Star) {
-                self.bump();
-                break;
+                return self
+                    .error("glob imports are not supported; import the module by name instead");
             }
             segments.push(self.expect_path_segment()?);
         }
 
         let alias = if self.eat(&TokenKind::As) {
-            Some(self.expect_ident()?)
+            let alias = self.expect_ident()?;
+            return Err(ParseError::new(
+                "import aliases are not supported; import the module by its declared name",
+                Span::new(start, alias.span.end),
+            ));
         } else {
             None
         };
@@ -658,6 +691,10 @@ impl Parser {
         is_async: bool,
         is_unsafe: bool,
     ) -> Result<Item, ParseError> {
+        if (is_async || is_unsafe) && !self.at(&TokenKind::Fn) {
+            let modifier = if is_async { "async" } else { "unsafe" };
+            return self.error(format!("`{modifier}` is only supported on functions"));
+        }
         match self.peek_kind() {
             TokenKind::Struct => self.parse_struct(attrs, vis).map(Item::Struct),
             TokenKind::Enum => self.parse_enum(attrs, vis).map(Item::Enum),
@@ -717,7 +754,7 @@ impl Parser {
                     return self.error("fields must be declared before struct invariants");
                 }
                 let _field_attrs = self.parse_attributes()?;
-                let field_vis = self.parse_visibility();
+                let field_vis = self.parse_visibility()?;
                 let field_name = self.expect_ident()?;
                 self.expect(&TokenKind::Colon)?;
                 let ty = self.parse_type()?;
@@ -809,7 +846,7 @@ impl Parser {
                 let mut fields = Vec::new();
                 while !self.at(&TokenKind::RBrace) {
                     let _attrs = self.parse_attributes()?;
-                    let field_vis = self.parse_visibility();
+                    let field_vis = self.parse_visibility()?;
                     let field_name = self.expect_ident()?;
                     self.expect(&TokenKind::Colon)?;
                     let ty = self.parse_type()?;
@@ -830,10 +867,11 @@ impl Parser {
                 VariantFields::Unit
             };
 
-            let mut variant_end = self.peek().span.start;
-            if self.eat(&TokenKind::Eq) {
-                let _discriminant = self.parse_expr()?;
-                variant_end = self.peek().span.start;
+            let variant_end = self.peek().span.start;
+            if self.at(&TokenKind::Eq) {
+                return self.error(
+                    "explicit enum discriminants are not supported; variants use their declaration order",
+                );
             }
 
             variants.push(EnumVariant {
@@ -1115,6 +1153,13 @@ impl Parser {
 
         if self.at(&TokenKind::Amp) {
             let amp = self.bump();
+            let lifetime = match self.peek_kind().clone() {
+                TokenKind::Lifetime(name) => {
+                    self.bump();
+                    Some(format!("'{name}"))
+                }
+                _ => None,
+            };
             let mutable = self.eat(&TokenKind::Mut);
             if self.at(&TokenKind::SelfValue) {
                 let token = self.bump();
@@ -1122,7 +1167,7 @@ impl Parser {
                 return Ok(Param {
                     name: Ident::new("self", token.span),
                     ty: Type::Ref {
-                        lifetime: None,
+                        lifetime,
                         mutable,
                         inner: Box::new(Type::Infer(token.span)),
                         span,
@@ -1172,7 +1217,7 @@ impl Parser {
         let mut methods = Vec::new();
         while !self.at(&TokenKind::RBrace) {
             let item_attrs = self.parse_attributes()?;
-            let _ = self.parse_visibility();
+            let _ = self.parse_visibility()?;
             if self.at(&TokenKind::Type) {
                 let start = self.bump().span.start;
                 let name = self.expect_ident()?;
@@ -1216,7 +1261,7 @@ impl Parser {
         let mut methods = Vec::new();
         while !self.at(&TokenKind::RBrace) {
             let item_attrs = self.parse_attributes()?;
-            let _ = self.parse_visibility();
+            let _ = self.parse_visibility()?;
             let is_async = self.eat(&TokenKind::Async);
             let is_unsafe = self.eat(&TokenKind::Unsafe);
             methods.push(self.parse_fn(item_attrs, Visibility::Public, is_async, is_unsafe)?);
@@ -1257,7 +1302,7 @@ impl Parser {
         let mut items = Vec::new();
         while !self.at(&TokenKind::RBrace) {
             let item_attrs = self.parse_attributes()?;
-            let item_vis = self.parse_visibility();
+            let item_vis = self.parse_visibility()?;
             let is_async = self.eat(&TokenKind::Async);
             let is_unsafe = self.eat(&TokenKind::Unsafe);
             items.push(self.parse_item_after_modifiers(item_attrs, item_vis, is_async, is_unsafe)?);
@@ -1332,6 +1377,24 @@ impl Parser {
                     mutable,
                     inner: Box::new(inner),
                     span,
+                })
+            }
+            TokenKind::AmpAmp => {
+                let amp = self.bump();
+                let mutable = self.eat(&TokenKind::Mut);
+                let inner = self.parse_type()?;
+                let inner_span = inner.span();
+                let inner_ref = Type::Ref {
+                    lifetime: None,
+                    mutable,
+                    inner: Box::new(inner),
+                    span: Span::new(amp.span.end, inner_span.end),
+                };
+                Ok(Type::Ref {
+                    lifetime: None,
+                    mutable: false,
+                    inner: Box::new(inner_ref),
+                    span: Span::new(amp.span.start, inner_span.end),
                 })
             }
             TokenKind::Star => {
@@ -1602,6 +1665,21 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, ParseError> {
+        if self.at(&TokenKind::AmpAmp) {
+            let token = self.bump();
+            let operand = self.parse_unary()?;
+            let span = token.span.merge(operand.span());
+            let inner = Expr::Unary {
+                op: UnOp::Ref,
+                expr: Box::new(operand),
+                span,
+            };
+            return Ok(Expr::Unary {
+                op: UnOp::Ref,
+                expr: Box::new(inner),
+                span,
+            });
+        }
         let op = match self.peek_kind() {
             TokenKind::Minus => Some(UnOp::Neg),
             TokenKind::Bang => Some(UnOp::Not),
@@ -1648,21 +1726,53 @@ impl Parser {
                         span,
                     };
                 } else {
-                    let field = if matches!(self.peek_kind(), TokenKind::Int(_)) {
-                        let token = self.bump();
-                        let TokenKind::Int(raw) = token.kind else {
-                            unreachable!()
-                        };
-                        Ident::new(raw, token.span)
-                    } else {
-                        self.expect_ident()?
-                    };
-                    let span = expr.span().merge(field.span);
-                    expr = Expr::Field {
-                        base: Box::new(expr),
-                        field,
-                        span,
-                    };
+                    match self.peek_kind().clone() {
+                        TokenKind::Int(raw) => {
+                            let token = self.bump();
+                            let field = Ident::new(raw, token.span);
+                            let span = expr.span().merge(field.span);
+                            expr = Expr::Field {
+                                base: Box::new(expr),
+                                field,
+                                span,
+                            };
+                        }
+                        // `tuple.0.1` lexes the second selector as one float
+                        // token (`0.1`). Split it back into field selectors so
+                        // nested tuple access has a canonical source spelling.
+                        TokenKind::Float(raw) => {
+                            let token = self.bump();
+                            if raw.is_empty()
+                                || raw.split('.').any(|segment| {
+                                    segment.is_empty()
+                                        || !segment.chars().all(|ch| ch.is_ascii_digit())
+                                })
+                            {
+                                return Err(ParseError::new(
+                                    format!("invalid tuple field selector `{raw}`"),
+                                    token.span,
+                                ));
+                            }
+                            for segment in raw.split('.') {
+                                let field = Ident::new(segment.to_string(), token.span);
+                                let span = expr.span().merge(field.span);
+                                expr = Expr::Field {
+                                    base: Box::new(expr),
+                                    field,
+                                    span,
+                                };
+                            }
+                        }
+                        _ => {
+                            let field = self.expect_ident()?;
+                            let span = expr.span().merge(field.span);
+                            expr = Expr::Field {
+                                base: Box::new(expr),
+                                field,
+                                span,
+                            };
+                        }
+                    }
                 }
             } else if self.at(&TokenKind::LParen) {
                 let args = self.parse_call_args()?;
@@ -2348,7 +2458,9 @@ impl Parser {
             TokenKind::Async => {
                 let start = self.bump().span.start;
                 if self.eat(&TokenKind::Move) {
-                    // `async move` is accepted; capture modes are semantic.
+                    return self.error(
+                        "`async move` capture modes are not supported; use `async { ... }`",
+                    );
                 }
                 let block = self.parse_block()?;
                 let span = Span::new(start, block.span.end);
@@ -2606,19 +2718,28 @@ impl Parser {
             TokenKind::LParen => {
                 let open = self.bump();
                 let mut patterns = Vec::new();
+                let mut had_comma = false;
                 if !self.at(&TokenKind::RParen) {
                     loop {
                         patterns.push(self.parse_pattern()?);
                         if !self.eat(&TokenKind::Comma) {
                             break;
                         }
+                        had_comma = true;
+                        if self.at(&TokenKind::RParen) {
+                            break;
+                        }
                     }
                 }
                 let close = self.expect(&TokenKind::RParen)?;
-                Ok(Pattern::Tuple(
-                    patterns,
-                    Span::new(open.span.start, close.span.end),
-                ))
+                if patterns.len() == 1 && !had_comma {
+                    Ok(patterns.pop().expect("one pattern"))
+                } else {
+                    Ok(Pattern::Tuple(
+                        patterns,
+                        Span::new(open.span.start, close.span.end),
+                    ))
+                }
             }
             TokenKind::Ident(_)
             | TokenKind::SelfType
@@ -2632,6 +2753,9 @@ impl Parser {
                         loop {
                             elems.push(self.parse_pattern()?);
                             if !self.eat(&TokenKind::Comma) {
+                                break;
+                            }
+                            if self.at(&TokenKind::RParen) {
                                 break;
                             }
                         }
@@ -2753,7 +2877,7 @@ impl Parser {
         ) {
             let item_start = self.peek().span.start;
             let attrs = self.parse_attributes()?;
-            let vis = self.parse_visibility();
+            let vis = self.parse_visibility()?;
             let is_async = self.eat(&TokenKind::Async);
             let is_unsafe = self.eat(&TokenKind::Unsafe);
             let mut item = self.parse_item_after_modifiers(attrs, vis, is_async, is_unsafe)?;
@@ -3345,4 +3469,78 @@ fn parses_gat_bindings_on_trait_objects() {
     };
     assert_eq!(bounds[0].bindings[0].name.name, "Output");
     assert_eq!(bounds[0].bindings[0].args.len(), 1);
+}
+
+#[test]
+fn rejects_restricted_visibility_instead_of_widening_it() {
+    let output = parse_module("module demo; pub(crate) fn hidden() -> i32 { 1 }");
+    assert!(
+        output
+            .errors
+            .iter()
+            .any(|error| error.message.contains("restricted visibility")),
+        "{:?}",
+        output.errors
+    );
+}
+
+#[test]
+fn rejects_enum_discriminants_instead_of_dropping_them() {
+    let output = parse_module("module demo; enum E { A = 5, B }");
+    assert!(
+        output
+            .errors
+            .iter()
+            .any(|error| error.message.contains("discriminants are not supported")),
+        "{:?}",
+        output.errors
+    );
+}
+
+#[test]
+fn flattens_nested_tuple_field_selectors() {
+    let expr = parse_expression("value.0.1").expect("nested tuple field");
+    let Expr::Field { base, field, .. } = expr else {
+        panic!("expected outer field");
+    };
+    assert_eq!(field.name, "1");
+    let Expr::Field { field, .. } = base.as_ref() else {
+        panic!("expected inner field");
+    };
+    assert_eq!(field.name, "0");
+}
+
+#[test]
+fn parenthesized_single_pattern_is_grouping_not_a_tuple() {
+    let output =
+        parse_module("module demo; fn f(value: i32) -> i32 { match value { (answer) => answer } }");
+    assert!(output.is_ok(), "{:?}", output.errors);
+    let module = output.module.expect("module");
+    let Item::Fn(function) = &module.items[0] else {
+        panic!("expected function");
+    };
+    let Stmt::Expr {
+        expr: Expr::Match { arms, .. },
+        ..
+    } = &function.body.as_ref().expect("body").stmts[0]
+    else {
+        panic!("expected match statement");
+    };
+    assert!(matches!(arms[0].pattern, Pattern::Path(_)));
+}
+
+#[test]
+fn quoted_attribute_arguments_keep_their_string_boundaries() {
+    let output = parse_module(
+        "module demo; #[safety(\"caller must keep, the pointer valid\")] unsafe extern \"C\" fn f(p: *const u8) -> i32;",
+    );
+    assert!(output.is_ok(), "{:?}", output.errors);
+    let module = output.module.expect("module");
+    let Item::Fn(function) = &module.items[0] else {
+        panic!("expected function");
+    };
+    assert_eq!(
+        function.attrs[0].args,
+        vec!["\"caller must keep, the pointer valid\"".to_string()]
+    );
 }

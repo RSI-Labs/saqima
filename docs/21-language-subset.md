@@ -8,7 +8,7 @@ and compile to a native executable. It is the contract behind
 
 | Feature | Parse | Type/effect/ownership | LLVM codegen | Notes |
 |---|---|---|---|---|
-| `module`, `import` | yes | project mode cross-module | n/a | multi-module builds and std imports supported |
+| `module`, `import` | yes | project mode cross-module | n/a | whole-module imports supported; selective, alias and glob imports fail closed |
 | `struct` + fields | yes | yes | yes | named fields; generic `Pair<T>`; tuple structs parse |
 | `enum` + unit variants | yes | yes | yes | generic `Choice<T>` supported |
 | `enum` + payloads | yes | yes | yes | struct, nested generic struct and multi-field payloads; byte-buffer layout with computed offsets |
@@ -31,10 +31,10 @@ and compile to a native executable. It is the contract behind
 | assertion builtins | yes | yes | yes | `assert`, `assert_eq_i32`, `panic` |
 | `catch` / `panic` | yes | unwind catches, `resume()` statement recovery | yes | sync/async statement-granularity resume; task-state frame re-establishment |
 | `async fn` / `await` | yes | yes | state machine + work-stealing pool | `spawn`/`await`/`cancel`, join, shutdown, async task drop |
-| references/pointers | yes | NLL + explicit lifetimes | partial | `fn f<'a>(&'a T)`, `struct S<'a>`, `S<'a>` at use sites, `'a: 'b`, `T: 'a`, `for<'a> fn(...)` and `where for<'a> T: Trait<'a>` |
+| references/pointers | yes | NLL + explicit lifetimes | yes | nested references (`&&T`, `& &T`), `fn f<'a>(&'a self)`, `struct S<'a>`, use-site lifetime arguments, `'a: 'b`, `T: 'a`, `for<'a> fn(...)` and `where for<'a> T: Trait<'a>` |
 | closures/lambdas | `|x: T| -> U { ... }` | capture-by-value analysis, expected-type inference | record struct + indirect call; non-capturing decays to `fn` | no async/capturing-to-`fn` |
 | generic function values | `fn id<T>(...)` as a value | expected `fn(...)` unification + `id::<T>` | local monomorphization address | async values use a blocking task-state wrapper |
-| tuples | yes | yes | yes | `(T, U)`, `.0`/`.1`, tuple match patterns; lowered to synthetic tuple structs |
+| tuples | yes | yes | yes | `(T, U)`, nested tuple fields such as `.0.1`, `(x,)` patterns; lowered to synthetic tuple structs |
 | slices | yes | yes | yes | `&array[start..end]`, `&Vec<T>[start..end]`, `slice[i]`, `for value in slice`; construction/index bounds traps; explicit `[T]` annotations and `String` slicing still pending |
 | `dyn Trait` | yes | object safety, multi-trait + supertrait closure upcast, associated-type bindings | yes | `&dyn A + B`, `&dyn Derived -> &dyn Base`, `&dyn Container<Item = i32>`, header vtables |
 | contracts/FFI/unsafe | `requires` / `ensures`, struct `invariant { ... }`, `unsafe fn` / `unsafe { }`, `#[ffi(C)] pub extern "C" fn` | runtime function/struct contract checks, unsafe call/FFI/raw-deref enforcement, C-export wrappers | `extern "C"`/`#[ffi(C)]`, raw symbol calls | sync/async contracts (no `await` inside clauses), named/generic/tuple struct invariants, C callback function pointers, C export `#[ownership]`/`#[safety]` contracts, C variadic declarations/calls (including public `.smi` round-trip), generated C headers (`saq header`), C header import (`saq header-import`) with includes/macros/conditionals/typedefs, the stable plugin ABI v1 descriptor/runtime loader, compiler-generated `#[plugin]` packaging and Windows x64/ARM64 stable-target conformance, SEH unwind-table emission and x86_64 PE cross-link validation; Windows executable runtime port not included; formal verification pending |
@@ -69,6 +69,8 @@ saq run examples/features.sqi
   outer reference after its inner-block referent dies, is rejected.
 - Locals must be initialized on every path before they are read or borrowed;
   conditional initialization is rejected (`SAQ1021`).
+- `==`/`!=` on `String`/`str` compare contents and read both operands; they do
+  not move owned strings.
 
 ### Enums
 
@@ -86,6 +88,18 @@ saq run examples/features.sqi
   `box_free`); unboxed cycles are rejected with a diagnostic. Un-moved boxes
   are auto-deallocated at scope exit/return with path-sensitive ownership
   flags; break/continue clean inner scopes; `box_get` copies are aliases.
+
+### Numeric traps
+
+Safe code does not expose LLVM poison for the checked operations:
+
+- division/remainder by zero and `INT_MIN / -1` exit with status 101;
+- shift counts `>=` the operand width exit with status 101;
+- float-to-integer casts check the destination range before `fptosi`/`fptoui`;
+  NaN, infinities and out-of-range values exit with status 101.
+
+The checks apply to both `f32` and `f64`, and to every signed/unsigned integer
+width, including the open upper bounds needed for `i64`/`u64`/`i128`/`u128`.
 
 ### Generics
 
@@ -109,11 +123,17 @@ saq run examples/features.sqi
   `dyn Factory<Output<i32> = i32>`.
 - Trait-bound method dispatch (`value.method()` inside `fn f<T: Trait>`) is
   monomorphized to the concrete impl.
+- Formatter output preserves type arguments on generic bounds, including
+  `T: Container<i32>` and where-clause forms.
 
 ### Effects
 
 - Public functions must declare every effect their body uses.
 - Private functions infer their effects, and callers see the inferred set.
+- Inference is declaration-order independent: after body checking, a fixed
+  point over the typed call graph propagates private function and method effects
+  to callers. `handle` masks the handled effect, and spawned tasks do not inherit
+  the caller's handlers.
 - Effect metadata is emitted into `.smi` and the ABI descriptor.
 - `handle Effect with Handler { ... }` installs a handler; the handled effect
   is masked inside the body, so a pure function can handle an effectful call.
@@ -142,5 +162,14 @@ saq run examples/features.sqi
 4. Explicit slice type syntax `[T]` and `String` slicing.
 5. Cross-registry publisher-key/trust-root distribution and interface-signature provenance.
 6. Registry multi-version conflict diagnostics and validation against a real 5k-line service.
+7. Restricted visibility (`pub(crate)`/`pub(super)`/`pub(in ...)`) and explicit
+   enum discriminants are rejected until their module/ABI semantics are implemented.
+8. Selective imports, import aliases and glob imports are rejected. Only
+   `import module;` is executable today.
+9. `break value`, `async move`, negative/range patterns and labeled loops are
+   rejected.
+10. Owned `String` is still represented by a runtime pointer; line-reading APIs
+    return explicit owned values with `free`, but a full `String`/`&str`
+    ownership split remains future work.
 
 The roadmap in [`14-roadmap.md`](14-roadmap.md) tracks these.

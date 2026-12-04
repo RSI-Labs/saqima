@@ -47,6 +47,10 @@ pub enum ProjectError {
     DuplicateModule(String),
     #[error("module `{module}` imports missing module `{dependency}`")]
     MissingImport { module: String, dependency: String },
+    #[error(
+        "module `{module}` uses unsupported import `{import}`: selective item imports are not implemented; import the module by name"
+    )]
+    UnsupportedImport { module: String, import: String },
     #[error("dependency cycle: {0}")]
     Cycle(String),
     #[error("type check failed:\n{0}")]
@@ -484,6 +488,12 @@ impl Project {
         for (name, module) in &modules {
             let mut deps = BTreeSet::new();
             for import in &module.ast.imports {
+                if !import.items.is_empty() {
+                    return Err(ProjectError::UnsupportedImport {
+                        module: name.clone(),
+                        import: import.path.as_dotted_string(),
+                    });
+                }
                 let dependency = import.path.as_dotted_string();
                 if dependency.starts_with("std.") {
                     continue;

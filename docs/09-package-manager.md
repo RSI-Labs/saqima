@@ -222,7 +222,8 @@ saq package bundle --manifest path/to/saqima.toml \
 saq package keygen --output publisher.key [--public-output publisher.pub]
 saq package sign --registry registry.toml --key publisher.key \
   --publisher alice --output registry.signed.toml
-saq package verify --registry registry.signed.toml [--allow-unsigned]
+saq package verify --registry registry.signed.toml \
+  --trust publishers.toml [--allow-unsigned]
 ```
 
 - `package bundle` walks a package directory, collects `saqima.toml` and
@@ -230,6 +231,9 @@ saq package verify --registry registry.signed.toml [--allow-unsigned]
   existing registry index. The files are covered by the signature.
 - Private keys are PKCS#8 Ed25519 in a hex text file written with mode `0600`.
 - `verify` rejects a missing signature unless `--allow-unsigned` is explicit.
+  When signatures are required, `--trust` must pin publisher names to public
+  keys (`[publishers] alice = "<hex>"`); a key embedded in the index is not
+  accepted as its own root of trust.
 - A present but invalid signature always fails: tampering with a checksum,
   version, dependency, publisher or public key invalidates the payload.
 - `saq registry` requires valid signatures on publish by default.
