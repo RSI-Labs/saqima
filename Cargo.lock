@@ -1243,7 +1243,10 @@ dependencies = [
 name = "saqima-std"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "ring",
  "saqima-runtime",
+ "serde_json",
  "tempfile",
 ]
 

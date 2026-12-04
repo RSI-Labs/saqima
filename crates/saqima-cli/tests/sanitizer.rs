@@ -59,8 +59,14 @@ fn generated_program_runs_under_ubsan_and_asan_where_supported() {
     let ir = executable.with_extension("ll");
     let multishot = executable.with_extension("multishot.c");
     let tasks = executable.with_extension("tasks.c");
+    let stdlib = executable.with_extension("stdlib.c");
     assert!(ir.is_file(), "missing emitted IR: {}", ir.display());
     assert!(tasks.is_file(), "missing runtime C: {}", tasks.display());
+    assert!(
+        stdlib.is_file(),
+        "missing stdlib runtime C: {}",
+        stdlib.display()
+    );
 
     let sanitized = directory.path().join("app-sanitized");
     let mut command = Command::new(&clang);
@@ -76,6 +82,7 @@ fn generated_program_runs_under_ubsan_and_asan_where_supported() {
         .arg("c")
         .arg(&multishot)
         .arg(&tasks)
+        .arg(&stdlib)
         .arg("-o")
         .arg(&sanitized)
         .arg("-pthread")

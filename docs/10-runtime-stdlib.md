@@ -463,6 +463,28 @@ inside the loop being exited.
   async `sleep_ms` backed by the timer queue. The Rust surface provides the
   same clock helpers plus `measure_ns`.
 
+### Expanded standard library (2026-12)
+
+The library now covers the complete surface tracked in
+[`todo/STDLIB-2026-12-03.md`](../todo/STDLIB-2026-12-03.md):
+
+- Runtime modules: `core`, `collections`, `iter`, `string`, `math`, `io`,
+  `fs`, `os`, `sync`, `thread`, `async`, `net`, `http`, `encoding`,
+  `compress`, `crypto`, `time`, `test`.
+- Official toolchain modules: `log`, `debug`, `cli`.
+
+Every module has a Saqima source in `libs/saqima-std/src`, a Rust mirror in
+`crates/saqima-std/src`, and an end-to-end test in
+`crates/saqima-driver/tests/stdlib_libraries.rs`. Runtime primitives that
+cannot be expressed in the current language subset live in
+`crates/saqima-codegen-llvm/runtime/stdlib.c` and are registered as
+`saq_std_*` FFI functions.
+
+Capability gaps are explicit: `http::tls_supported`,
+`http::websocket_supported`, `compress::zstd_supported`,
+`compress::zip_supported`, `crypto::aes_supported` and
+`crypto::signature_supported` return `false` rather than pretending to work.
+
 Project-level tests import and exercise each compiled module. Consecutive
 file/TCP line reads keep the four most recent payloads stable; older payloads
 are overwritten. Generic containers beyond the i32 specializations remain

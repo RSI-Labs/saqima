@@ -1,0 +1,307 @@
+//! Hashing, message authentication and key material.
+//!
+//! SHA-256 and HMAC-SHA256 are implemented in Saqima. AES and public-key
+//! signatures are **not** implemented in this revision; the corresponding
+//! entry points report that honestly instead of returning fake ciphertext.
+//! `random_bytes` is a deterministic LCG seeded from the clock and is not
+//! suitable for production keys.
+
+module crypto;
+
+import core;
+import collections;
+import encoding;
+import string;
+import time;
+
+fn rotr(value: u32, bits: u32) -> u32 {
+    (value >> bits) + (value << (32 - bits))
+}
+
+fn ch(x: u32, y: u32, z: u32) -> u32 {
+    (x & y) ^ ((x ^ (0xFFFFFFFF as u32)) & z)
+}
+
+fn maj(x: u32, y: u32, z: u32) -> u32 {
+    (x & y) ^ (x & z) ^ (y & z)
+}
+
+fn big_sigma0(x: u32) -> u32 {
+    rotr(x, 2) ^ rotr(x, 13) ^ rotr(x, 22)
+}
+
+fn big_sigma1(x: u32) -> u32 {
+    rotr(x, 6) ^ rotr(x, 11) ^ rotr(x, 25)
+}
+
+fn small_sigma0(x: u32) -> u32 {
+    rotr(x, 7) ^ rotr(x, 18) ^ (x >> 3)
+}
+
+fn small_sigma1(x: u32) -> u32 {
+    rotr(x, 17) ^ rotr(x, 19) ^ (x >> 10)
+}
+
+/// Compute the SHA-256 digest of a byte buffer.
+pub fn sha256(value: &Bytes) -> Bytes {
+    let message = value.clone_bytes();
+    let bit_length = (value.len() as i64) * 8;
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    var shift = 56;
+    while shift >= 0 {
+        message.push(((bit_length >> (shift as i64)) as i32) & 0xFF);
+        shift = shift - 8;
+    }
+
+    let k: [u32; 64] = [
+        0x428a2f98 as u32, 0x71374491 as u32, 0xb5c0fbcf as u32, 0xe9b5dba5 as u32,
+        0x3956c25b as u32, 0x59f111f1 as u32, 0x923f82a4 as u32, 0xab1c5ed5 as u32,
+        0xd807aa98 as u32, 0x12835b01 as u32, 0x243185be as u32, 0x550c7dc3 as u32,
+        0x72be5d74 as u32, 0x80deb1fe as u32, 0x9bdc06a7 as u32, 0xc19bf174 as u32,
+        0xe49b69c1 as u32, 0xefbe4786 as u32, 0x0fc19dc6 as u32, 0x240ca1cc as u32,
+        0x2de92c6f as u32, 0x4a7484aa as u32, 0x5cb0a9dc as u32, 0x76f988da as u32,
+        0x983e5152 as u32, 0xa831c66d as u32, 0xb00327c8 as u32, 0xbf597fc7 as u32,
+        0xc6e00bf3 as u32, 0xd5a79147 as u32, 0x06ca6351 as u32, 0x14292967 as u32,
+        0x27b70a85 as u32, 0x2e1b2138 as u32, 0x4d2c6dfc as u32, 0x53380d13 as u32,
+        0x650a7354 as u32, 0x766a0abb as u32, 0x81c2c92e as u32, 0x92722c85 as u32,
+        0xa2bfe8a1 as u32, 0xa81a664b as u32, 0xc24b8b70 as u32, 0xc76c51a3 as u32,
+        0xd192e819 as u32, 0xd6990624 as u32, 0xf40e3585 as u32, 0x106aa070 as u32,
+        0x19a4c116 as u32, 0x1e376c08 as u32, 0x2748774c as u32, 0x34b0bcb5 as u32,
+        0x391c0cb3 as u32, 0x4ed8aa4a as u32, 0x5b9cca4f as u32, 0x682e6ff3 as u32,
+        0x748f82ee as u32, 0x78a5636f as u32, 0x84c87814 as u32, 0x8cc70208 as u32,
+        0x90befffa as u32, 0xa4506ceb as u32, 0xbef9a3f7 as u32, 0xc67178f2 as u32
+    ];
+
+    var h0 = 0x6a09e667 as u32;
+    var h1 = 0xbb67ae85 as u32;
+    var h2 = 0x3c6ef372 as u32;
+    var h3 = 0xa54ff53a as u32;
+    var h4 = 0x510e527f as u32;
+    var h5 = 0x9b05688c as u32;
+    var h6 = 0x1f83d9ab as u32;
+    var h7 = 0x5be0cd19 as u32;
+
+    let mut w: Vec<u32> = vec_new();
+    var initialize = 0;
+    while initialize < 64 {
+        w.push(0 as u32);
+        initialize = initialize + 1;
+    }
+
+    var offset = 0;
+    while offset < message.len() {
+        var index = 0;
+        while index < 16 {
+            let base = offset + index * 4;
+            let word = ((message.get(base) as u32) << 24)
+                + ((message.get(base + 1) as u32) << 16)
+                + ((message.get(base + 2) as u32) << 8)
+                + (message.get(base + 3) as u32);
+            w.set(index, word);
+            index = index + 1;
+        }
+        index = 16;
+        while index < 64 {
+            let first = w.get(index - 15);
+            let second = w.get(index - 2);
+            let next = w.get(index - 16)
+                + small_sigma0(first)
+                + w.get(index - 7)
+                + small_sigma1(second);
+            w.set(index, next);
+            index = index + 1;
+        }
+
+        var a = h0;
+        var b = h1;
+        var c = h2;
+        var d = h3;
+        var e = h4;
+        var f = h5;
+        var g = h6;
+        var h = h7;
+        index = 0;
+        while index < 64 {
+            let sum1 = big_sigma1(e);
+            let choose = ch(e, f, g);
+            let temp1 = h + sum1 + choose + k[index] + w.get(index);
+            let sum0 = big_sigma0(a);
+            let majority = maj(a, b, c);
+            let temp2 = sum0 + majority;
+            h = g;
+            g = f;
+            f = e;
+            e = d + temp1;
+            d = c;
+            c = b;
+            b = a;
+            a = temp1 + temp2;
+            index = index + 1;
+        }
+        h0 = h0 + a;
+        h1 = h1 + b;
+        h2 = h2 + c;
+        h3 = h3 + d;
+        h4 = h4 + e;
+        h5 = h5 + f;
+        h6 = h6 + g;
+        h7 = h7 + h;
+        offset = offset + 64;
+    }
+
+    let digest = bytes_new(32);
+    let words: [u32; 8] = [h0, h1, h2, h3, h4, h5, h6, h7];
+    var word_index = 0;
+    while word_index < 8 {
+        let word = words[word_index];
+        digest.push((word >> 24) as i32);
+        digest.push((word >> 16) as i32);
+        digest.push((word >> 8) as i32);
+        digest.push(word as i32);
+        word_index = word_index + 1;
+    }
+    message.free();
+    w.free();
+    digest
+}
+
+/// SHA-256 as a lowercase hexadecimal string.
+pub fn sha256_hex(value: &Bytes) -> String {
+    let digest = sha256(value);
+    let result = hex_encode(&digest);
+    digest.free();
+    result
+}
+
+fn bytes_concat(left: &Bytes, right: &Bytes) -> Bytes {
+    let output = bytes_new(left.len() + right.len() + 1);
+    var index = 0;
+    while index < left.len() {
+        output.push(left.get(index));
+        index = index + 1;
+    }
+    index = 0;
+    while index < right.len() {
+        output.push(right.get(index));
+        index = index + 1;
+    }
+    output
+}
+
+/// HMAC-SHA256 (RFC 2104).
+pub fn hmac_sha256(key: &Bytes, message: &Bytes) -> Bytes {
+    let short_key = if key.len() > 64 {
+        sha256(key)
+    } else {
+        key.clone_bytes()
+    };
+    let key_block = bytes_new(64);
+    var index = 0;
+    while index < 64 {
+        if index < short_key.len() {
+            key_block.push(short_key.get(index));
+        } else {
+            key_block.push(0);
+        }
+        index = index + 1;
+    }
+    let inner_pad = bytes_new(64);
+    let outer_pad = bytes_new(64);
+    index = 0;
+    while index < 64 {
+        inner_pad.push(key_block.get(index) ^ 0x36);
+        outer_pad.push(key_block.get(index) ^ 0x5C);
+        index = index + 1;
+    }
+    let inner_message = bytes_concat(&inner_pad, message);
+    let inner_hash = sha256(&inner_message);
+    let outer_message = bytes_concat(&outer_pad, &inner_hash);
+    let result = sha256(&outer_message);
+    short_key.free();
+    key_block.free();
+    inner_pad.free();
+    outer_pad.free();
+    inner_message.free();
+    inner_hash.free();
+    outer_message.free();
+    result
+}
+
+/// HMAC-SHA256 as lowercase hexadecimal.
+pub fn hmac_sha256_hex(key: &Bytes, message: &Bytes) -> String {
+    let digest = hmac_sha256(key, message);
+    let result = hex_encode(&digest);
+    digest.free();
+    result
+}
+
+/// Compare two byte buffers without an early exit.
+pub fn constant_time_eq(left: &Bytes, right: &Bytes) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    var difference = 0;
+    var index = 0;
+    while index < left.len() {
+        difference = difference + (left.get(index) ^ right.get(index));
+        index = index + 1;
+    }
+    difference == 0
+}
+
+/// Verify an HMAC-SHA256 tag.
+pub fn verify_hmac(key: &Bytes, message: &Bytes, tag: &Bytes) -> bool {
+    let expected = hmac_sha256(key, message);
+    let equal = constant_time_eq(&expected, tag);
+    expected.free();
+    equal
+}
+
+/// Generate `length` pseudo-random bytes from a clock-seeded LCG.
+///
+/// This is **not** a cryptographic generator. It exists so tests and
+/// prototypes can obtain unique IDs without an OS entropy dependency.
+pub fn random_bytes(length: i32) -> Bytes {
+    let output = bytes_new(if length > 0 { length } else { 1 });
+    var state = (now_ns() as u64) ^ 0x9E3779B97F4A7C15;
+    var index = 0;
+    while index < length {
+        state = state * (6364136223846793005 as u64) + (1442695040888963407 as u64);
+        output.push(((state >> 33) as i32) & 0xFF);
+        index = index + 1;
+    }
+    output
+}
+
+/// Generate a hex-encoded pseudo-random key of `bytes` bytes.
+pub fn random_key_hex(bytes: i32) -> String {
+    let key = random_bytes(bytes);
+    let result = hex_encode(&key);
+    key.free();
+    result
+}
+
+/// AES is not implemented in this revision.
+pub fn aes_supported() -> bool {
+    false
+}
+
+/// Placeholder for AES-128-CBC encryption.
+pub fn aes_encrypt(key: &Bytes, iv: &Bytes, plaintext: &Bytes) -> Option<Bytes> {
+    let empty: Option<Bytes> = Option::None;
+    empty
+}
+
+/// Placeholder for AES-128-CBC decryption.
+pub fn aes_decrypt(key: &Bytes, iv: &Bytes, ciphertext: &Bytes) -> Option<Bytes> {
+    let empty: Option<Bytes> = Option::None;
+    empty
+}
+
+/// Public-key signatures are not implemented in this revision.
+pub fn signature_supported() -> bool {
+    false
+}

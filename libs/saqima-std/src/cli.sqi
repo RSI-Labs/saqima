@@ -1,0 +1,191 @@
+//! Command-line argument parsing and interactive terminal helpers.
+//!
+//! This is an official toolchain module, not part of the runtime standard
+//! library.
+
+module cli;
+
+import core;
+import string;
+
+#[ffi(C)]
+extern "C" fn saq_std_arg_count() -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_arg(index: i32) -> String;
+#[ffi(C)]
+extern "C" fn saq_std_program_name() -> String;
+
+/// Snapshot of the process argument vector.
+#[non_copy]
+pub struct Args {
+    count: i32,
+}
+
+impl Args {
+    /// Read `argv` without copying it.
+    pub fn new() -> Args {
+        Args { count: saq_std_arg_count() }
+    }
+
+    pub fn len(&self) -> i32 {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Program name (argument 0).
+    pub fn program(&self) -> String {
+        saq_std_program_name()
+    }
+
+    /// Argument at `index`, or an empty string.
+    pub fn get(&self, index: i32) -> String {
+        saq_std_arg(index)
+    }
+
+    /// Whether a flag is present (exact match, e.g. `--verbose`).
+    pub fn has_flag(&self, flag: String) -> bool {
+        var index = 1;
+        var found = false;
+        while index < self.count && !found {
+            let value = self.get(index);
+            if text_equals_ref(&value, &flag) {
+                found = true;
+            }
+            unsafe { string_free(value) };
+            index = index + 1;
+        }
+        found
+    }
+
+    /// Return the argument following `flag`, or an empty string.
+    pub fn value_of(&self, flag: String) -> String {
+        var index = 1;
+        while index + 1 < self.count {
+            let value = self.get(index);
+            if text_equals_ref(&value, &flag) {
+                unsafe { string_free(value) };
+                return self.get(index + 1);
+            }
+            unsafe { string_free(value) };
+            index = index + 1;
+        }
+        ""
+    }
+
+    /// Count arguments that do not start with `-`, excluding the program.
+    pub fn positional_count(&self) -> i32 {
+        var index = 1;
+        var count = 0;
+        while index < self.count {
+            let value = self.get(index);
+            if !text_starts_with_ref(&value, "-") {
+                count = count + 1;
+            }
+            unsafe { string_free(value) };
+            index = index + 1;
+        }
+        count
+    }
+
+    /// Positional argument at `position`, or an empty string.
+    pub fn positional(&self, position: i32) -> String {
+        var index = 1;
+        var seen = 0;
+        while index < self.count {
+            let value = self.get(index);
+            if !text_starts_with_ref(&value, "-") {
+                if seen == position {
+                    return value;
+                }
+                seen = seen + 1;
+            }
+            unsafe { string_free(value) };
+            index = index + 1;
+        }
+        ""
+    }
+
+    /// Print a usage line.
+    pub fn usage(&self, summary: String) {
+        let program = self.program();
+        let space = " ";
+        let prefix = text_concat(program, space);
+        let line = text_concat(prefix, summary);
+        println_str(line);
+    }
+}
+
+/// Write a prompt and read one line from stdin.
+pub fn prompt(message: String) -> String {
+    let _ = text_write(message);
+    text_read_line()
+}
+
+/// Ask a yes/no question. Accepts `y`, `yes`, `true` and `1`.
+pub fn confirm(message: String) -> bool {
+    let separator = " [y/N] ";
+    let prefix = text_concat(message, separator);
+    let answer = prompt(prefix);
+    let lowered = text_lower(answer);
+    let yes = text_equals(&lowered, "y")
+        || text_equals(&lowered, "yes")
+        || text_equals(&lowered, "true")
+        || text_equals(&lowered, "1");
+    yes
+}
+
+/// Print a simple progress bar.
+pub fn progress(current: i32, total: i32, width: i32) {
+    if total <= 0 || width <= 0 {
+        return;
+    }
+    var clamped = current;
+    if clamped < 0 {
+        clamped = 0;
+    }
+    if clamped > total {
+        clamped = total;
+    }
+    let filled = (clamped * width) / total;
+    let empty = width - filled;
+    let left = text_repeat("#", filled);
+    let right = text_repeat("-", empty);
+    let bar = text_concat(left, right);
+    let open = "[";
+    let with_open = text_concat(open, bar);
+    let close = "]";
+    let line = text_concat(with_open, close);
+    println_str(line);
+}
+
+/// Print a numbered menu and read a zero-based selection.
+pub fn select(message: String, options: i32) -> i32 {
+    println_str(message);
+    var index = 0;
+    while index < options {
+        let number = text_from_i32(index);
+        let separator = ")";
+        let prefix = text_concat(number, separator);
+        let space = " ";
+        let line = text_concat(prefix, space);
+        let with_option = text_concat(line, text_from_i32(index));
+        println_str(with_option);
+        index = index + 1;
+    }
+    let answer = prompt("> ");
+    var parsed = 0;
+    if text_parse_i32(answer, &mut parsed) {
+        if parsed >= 0 && parsed < options {
+            return parsed;
+        }
+    }
+    return -1;
+}
+
+/// Print a line to stdout.
+pub fn say(message: String) {
+    println_str(message);
+}

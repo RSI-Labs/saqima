@@ -1,0 +1,846 @@
+//! Encoding and serialization primitives.
+//!
+//! `Bytes` wraps the runtime byte buffer (an opaque `u64` handle). Base64,
+//! hexadecimal, JSON validation, XML and CSV helpers are implemented in
+//! Saqima on top of that buffer.
+
+module encoding;
+
+import core;
+import collections;
+import string;
+
+#[ffi(C)]
+extern "C" fn saq_byte_buf_new(capacity: i32) -> u64;
+#[ffi(C)]
+extern "C" fn saq_byte_buf_free(ptr: u64);
+#[ffi(C)]
+extern "C" fn saq_byte_buf_len(ptr: u64) -> i32;
+#[ffi(C)]
+extern "C" fn saq_byte_buf_capacity(ptr: u64) -> i32;
+#[ffi(C)]
+extern "C" fn saq_byte_buf_clear(ptr: u64);
+#[ffi(C)]
+extern "C" fn saq_byte_buf_reserve(ptr: u64, capacity: i32) -> i32;
+#[ffi(C)]
+extern "C" fn saq_byte_buf_resize(ptr: u64, length: i32) -> i32;
+#[ffi(C)]
+extern "C" fn saq_byte_buf_get(ptr: u64, index: i32) -> i32;
+#[ffi(C)]
+extern "C" fn saq_byte_buf_set(ptr: u64, index: i32, value: i32) -> i32;
+#[ffi(C)]
+extern "C" fn saq_byte_buf_push(ptr: u64, value: i32) -> i32;
+#[ffi(C)]
+extern "C" fn saq_byte_buf_load_string(ptr: u64, value: &String) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_string_from_bytes(ptr: u64) -> String;
+
+/// A growable byte buffer.
+#[non_copy]
+pub struct Bytes {
+    ptr: u64,
+}
+
+/// Create an empty byte buffer.
+pub fn bytes_new(capacity: i32) -> Bytes {
+    Bytes { ptr: saq_byte_buf_new(capacity) }
+}
+
+/// Copy the bytes of an existing string into a new buffer.
+pub fn bytes_from_string(value: String) -> Bytes {
+    let buffer = bytes_new(64);
+    saq_byte_buf_load_string(buffer.ptr, &value);
+    buffer
+}
+
+/// Create a one-byte buffer.
+pub fn bytes_from_byte(value: i32) -> Bytes {
+    let buffer = bytes_new(4);
+    let pushed = saq_byte_buf_push(buffer.ptr, value & 0xFF);
+    buffer
+}
+
+impl Bytes {
+    pub fn is_valid(&self) -> bool {
+        self.ptr != (0 as u64)
+    }
+
+    pub fn len(&self) -> i32 {
+        saq_byte_buf_len(self.ptr)
+    }
+
+    pub fn capacity(&self) -> i32 {
+        saq_byte_buf_capacity(self.ptr)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn clear(&self) {
+        saq_byte_buf_clear(self.ptr);
+    }
+
+    pub fn reserve(&self, capacity: i32) -> bool {
+        saq_byte_buf_reserve(self.ptr, capacity) == 1
+    }
+
+    pub fn resize(&self, length: i32) -> bool {
+        saq_byte_buf_resize(self.ptr, length) == 1
+    }
+
+    pub fn get(&self, index: i32) -> i32 {
+        saq_byte_buf_get(self.ptr, index)
+    }
+
+    pub fn set(&self, index: i32, value: i32) -> bool {
+        saq_byte_buf_set(self.ptr, index, value & 0xFF) == 1
+    }
+
+    pub fn push(&self, value: i32) -> bool {
+        saq_byte_buf_push(self.ptr, value & 0xFF) == 1
+    }
+
+    pub fn load_string(&self, value: String) -> bool {
+        saq_byte_buf_load_string(self.ptr, &value) == 1
+    }
+
+    /// Copy the buffer into a newly allocated `String`.
+    pub fn to_string(&self) -> String {
+        saq_std_string_from_bytes(self.ptr)
+    }
+
+    /// Copy the buffer into a new `Bytes` value.
+    pub fn clone_bytes(&self) -> Bytes {
+        let result = bytes_new(self.len() + 1);
+        var index = 0;
+        while index < self.len() {
+            result.push(self.get(index));
+            index = index + 1;
+        }
+        result
+    }
+
+    pub fn free(self) {
+        saq_byte_buf_free(self.ptr);
+    }
+}
+
+fn base64_digit(value: i32) -> i32 {
+    if value < 26 {
+        65 + value
+    } else if value < 52 {
+        97 + value - 26
+    } else if value < 62 {
+        48 + value - 52
+    } else if value == 62 {
+        43
+    } else {
+        47
+    }
+}
+
+fn base64_value(value: i32) -> i32 {
+    if value >= 65 && value <= 90 {
+        value - 65
+    } else if value >= 97 && value <= 122 {
+        value - 97 + 26
+    } else if value >= 48 && value <= 57 {
+        value - 48 + 52
+    } else if value == 43 {
+        62
+    } else if value == 47 {
+        63
+    } else {
+        -1
+    }
+}
+
+/// Encode bytes as standard Base64 with `=` padding.
+pub fn base64_encode(value: &Bytes) -> String {
+    let output = bytes_new((value.len() * 2) + 8);
+    var index = 0;
+    while index < value.len() {
+        let first = value.get(index);
+        let second = if index + 1 < value.len() { value.get(index + 1) } else { 0 };
+        let third = if index + 2 < value.len() { value.get(index + 2) } else { 0 };
+        output.push(base64_digit(first >> 2));
+        output.push(base64_digit(((first & 0x03) << 4) | (second >> 4)));
+        if index + 1 < value.len() {
+            output.push(base64_digit(((second & 0x0F) << 2) | (third >> 6)));
+        } else {
+            output.push(61);
+        }
+        if index + 2 < value.len() {
+            output.push(base64_digit(third & 0x3F));
+        } else {
+            output.push(61);
+        }
+        index = index + 3;
+    }
+    let result = output.to_string();
+    output.free();
+    result
+}
+
+/// Decode standard Base64. Returns `None` on invalid input.
+pub fn base64_decode(value: String) -> Option<Bytes> {
+    let source = bytes_from_string(value);
+    let output = bytes_new((source.len() * 3) / 4 + 4);
+    var accumulator = 0;
+    var bits = 0;
+    var index = 0;
+    var valid = true;
+    while index < source.len() {
+        let code = source.get(index);
+        if code == 61 {
+            index = source.len();
+        } else {
+            let digit = base64_value(code);
+            if digit < 0 {
+                valid = false;
+                index = source.len();
+            } else {
+                accumulator = (accumulator << 6) | digit;
+                bits = bits + 6;
+                if bits >= 8 {
+                    bits = bits - 8;
+                    output.push((accumulator >> bits) & 0xFF);
+                }
+            }
+        }
+        index = index + 1;
+    }
+    source.free();
+    let empty: Option<Bytes> = Option::None;
+    if valid {
+        Option::Some(output)
+    } else {
+        output.free();
+        empty
+    }
+}
+
+fn hex_digit(value: i32) -> i32 {
+    if value < 10 {
+        48 + value
+    } else {
+        87 + value
+    }
+}
+
+fn hex_value(value: i32) -> i32 {
+    if value >= 48 && value <= 57 {
+        value - 48
+    } else if value >= 65 && value <= 70 {
+        value - 55
+    } else if value >= 97 && value <= 102 {
+        value - 87
+    } else {
+        -1
+    }
+}
+
+/// Encode bytes as lowercase hexadecimal.
+pub fn hex_encode(value: &Bytes) -> String {
+    let output = bytes_new((value.len() * 2) + 4);
+    var index = 0;
+    while index < value.len() {
+        let byte = value.get(index);
+        output.push(hex_digit(byte >> 4));
+        output.push(hex_digit(byte & 0x0F));
+        index = index + 1;
+    }
+    let result = output.to_string();
+    output.free();
+    result
+}
+
+/// Decode lowercase or uppercase hexadecimal. Returns `None` on invalid input.
+pub fn hex_decode(value: String) -> Option<Bytes> {
+    let source = bytes_from_string(value);
+    if source.len() % 2 != 0 {
+        source.free();
+        return Option::None;
+    }
+    let output = bytes_new(source.len() / 2 + 1);
+    var index = 0;
+    var valid = true;
+    while index < source.len() {
+        let high = hex_value(source.get(index));
+        let low = hex_value(source.get(index + 1));
+        if high < 0 || low < 0 {
+            valid = false;
+            index = source.len();
+        } else {
+            output.push((high << 4) | low);
+        }
+        index = index + 2;
+    }
+    source.free();
+    let empty: Option<Bytes> = Option::None;
+    if valid {
+        Option::Some(output)
+    } else {
+        output.free();
+        empty
+    }
+}
+
+/// Append a little-endian `u16`.
+pub fn bytes_push_u16_le(value: &Bytes, number: i32) {
+    value.push(number & 0xFF);
+    value.push((number >> 8) & 0xFF);
+}
+
+/// Append a big-endian `u16`.
+pub fn bytes_push_u16_be(value: &Bytes, number: i32) {
+    value.push((number >> 8) & 0xFF);
+    value.push(number & 0xFF);
+}
+
+/// Append a little-endian `u32`.
+pub fn bytes_push_u32_le(value: &Bytes, number: i64) {
+    var shift = 0;
+    while shift < 32 {
+        value.push(((number >> (shift as i64)) as i32) & 0xFF);
+        shift = shift + 8;
+    }
+}
+
+/// Append a big-endian `u32`.
+pub fn bytes_push_u32_be(value: &Bytes, number: i64) {
+    var shift = 24;
+    while shift >= 0 {
+        value.push(((number >> (shift as i64)) as i32) & 0xFF);
+        shift = shift - 8;
+    }
+}
+
+/// Read a little-endian `u16` at `offset`, or 0 when out of range.
+pub fn bytes_read_u16_le(value: &Bytes, offset: i32) -> i32 {
+    if offset < 0 || offset + 1 >= value.len() {
+        return 0;
+    }
+    value.get(offset) | (value.get(offset + 1) << 8)
+}
+
+/// Read a big-endian `u16` at `offset`, or 0 when out of range.
+pub fn bytes_read_u16_be(value: &Bytes, offset: i32) -> i32 {
+    if offset < 0 || offset + 1 >= value.len() {
+        return 0;
+    }
+    let high = value.get(offset);
+    let low = value.get(offset + 1);
+    (high << 8) | low
+}
+
+/// Escape a string for a JSON string literal.
+pub fn json_escape(value: String) -> String {
+    let slash = text_replace(value, "\\", "\\\\");
+    let quote = text_replace(slash, "\"", "\\\"");
+    let newline = text_replace(quote, "\n", "\\n");
+    let carriage = text_replace(newline, "\r", "\\r");
+    text_replace(carriage, "\t", "\\t")
+}
+
+/// Encode a string as a JSON string literal.
+pub fn json_string(value: String) -> String {
+    let escaped = json_escape(value);
+    let open = text_concat("\"", escaped);
+    text_concat(open, "\"")
+}
+
+/// Encode an `i32` as JSON.
+pub fn json_i32(value: i32) -> String {
+    text_from_i32(value)
+}
+
+/// Encode an `i64` as JSON.
+pub fn json_i64(value: i64) -> String {
+    text_from_i64(value)
+}
+
+/// Encode a boolean as JSON.
+pub fn json_bool(value: bool) -> String {
+    if value {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+/// A JSON object builder for pre-encoded values.
+///
+/// Keys and values are copied into byte buffers, so the builder does not
+/// depend on `Vec<String>` (whose elements are not `Copy`).
+#[non_copy]
+pub struct JsonObject {
+    fields: Vec<u64>,
+}
+
+/// Create an empty JSON object builder.
+pub fn json_object_new() -> JsonObject {
+    JsonObject { fields: vec_new() }
+}
+
+impl JsonObject {
+    /// Append a field. `value` must already be valid JSON.
+    pub fn field(&mut self, key: String, value: String) -> bool {
+        let key_bytes = bytes_from_string(json_escape(key));
+        let value_bytes = bytes_from_string(value);
+        if !self.fields.push(key_bytes.ptr) {
+            key_bytes.free();
+            value_bytes.free();
+            return false;
+        }
+        if !self.fields.push(value_bytes.ptr) {
+            value_bytes.free();
+            return false;
+        }
+        true
+    }
+
+    pub fn len(&self) -> i32 {
+        self.fields.len() / 2
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty()
+    }
+
+    /// Render the object and release the builder's copies.
+    pub fn finish(self) -> String {
+        let fields = self.fields;
+        var result = "{";
+        var index = 0;
+        while index < fields.len() {
+            let key = saq_std_string_from_bytes(fields.get(index));
+            let value = saq_std_string_from_bytes(fields.get(index + 1));
+            if index > 0 {
+                result = text_concat(result, ",");
+            }
+            result = text_concat(result, "\"");
+            result = text_concat(result, key);
+            result = text_concat(result, "\":");
+            result = text_concat(result, value);
+            index = index + 2;
+        }
+        var release = 0;
+        while release < fields.len() {
+            saq_byte_buf_free(fields.get(release));
+            release = release + 1;
+        }
+        fields.free();
+        text_concat(result, "}")
+    }
+
+    pub fn free(self) {
+        let fields = self.fields;
+        var index = 0;
+        while index < fields.len() {
+            saq_byte_buf_free(fields.get(index));
+            index = index + 1;
+        }
+        fields.free();
+    }
+}
+
+/// A JSON array builder for pre-encoded values.
+#[non_copy]
+pub struct JsonArray {
+    items: Vec<u64>,
+}
+
+/// Create an empty JSON array builder.
+pub fn json_array_new() -> JsonArray {
+    JsonArray { items: vec_new() }
+}
+
+impl JsonArray {
+    /// Append an already-encoded JSON value.
+    pub fn push(&mut self, value: String) -> bool {
+        let bytes = bytes_from_string(value);
+        if !self.items.push(bytes.ptr) {
+            bytes.free();
+            return false;
+        }
+        true
+    }
+
+    pub fn len(&self) -> i32 {
+        self.items.len()
+    }
+
+    pub fn finish(self) -> String {
+        let items = self.items;
+        var result = "[";
+        var index = 0;
+        while index < items.len() {
+            let value = saq_std_string_from_bytes(items.get(index));
+            if index > 0 {
+                result = text_concat(result, ",");
+            }
+            result = text_concat(result, value);
+            index = index + 1;
+        }
+        var release = 0;
+        while release < items.len() {
+            saq_byte_buf_free(items.get(release));
+            release = release + 1;
+        }
+        items.free();
+        text_concat(result, "]")
+    }
+
+    pub fn free(self) {
+        let items = self.items;
+        var index = 0;
+        while index < items.len() {
+            saq_byte_buf_free(items.get(index));
+            index = index + 1;
+        }
+        items.free();
+    }
+}
+
+struct JsonParser {
+    data: Bytes,
+    index: i32,
+}
+
+impl JsonParser {
+    fn peek(&mut self) -> i32 {
+        if self.index >= self.data.len() {
+            -1
+        } else {
+            self.data.get(self.index)
+        }
+    }
+
+    fn advance(&mut self) -> i32 {
+        let value = self.peek();
+        if value >= 0 {
+            self.index = self.index + 1;
+        }
+        value
+    }
+
+    fn skip_space(&mut self) {
+        var running = true;
+        while running {
+            let value = self.peek();
+            if value == 32 || value == 9 || value == 10 || value == 13 {
+                self.index = self.index + 1;
+            } else {
+                running = false;
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> bool {
+        if self.advance() != 34 {
+            return false;
+        }
+        var running = true;
+        while running {
+            let value = self.advance();
+            if value < 0 {
+                return false;
+            }
+            if value == 34 {
+                return true;
+            }
+            if value == 92 {
+                let escape = self.advance();
+                if escape < 0 {
+                    return false;
+                }
+                if escape == 117 {
+                    var digit = 0;
+                    while digit < 4 {
+                        let hex = hex_value(self.advance());
+                        if hex < 0 {
+                            return false;
+                        }
+                        digit = digit + 1;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn parse_number(&mut self) -> bool {
+        if self.peek() == 45 {
+            self.index = self.index + 1;
+        }
+        var digits = 0;
+        while self.peek() >= 48 && self.peek() <= 57 {
+            self.index = self.index + 1;
+            digits = digits + 1;
+        }
+        if digits == 0 {
+            return false;
+        }
+        if self.peek() == 46 {
+            self.index = self.index + 1;
+            var fraction = 0;
+            while self.peek() >= 48 && self.peek() <= 57 {
+                self.index = self.index + 1;
+                fraction = fraction + 1;
+            }
+            if fraction == 0 {
+                return false;
+            }
+        }
+        if self.peek() == 101 || self.peek() == 69 {
+            self.index = self.index + 1;
+            if self.peek() == 43 || self.peek() == 45 {
+                self.index = self.index + 1;
+            }
+            var exponent = 0;
+            while self.peek() >= 48 && self.peek() <= 57 {
+                self.index = self.index + 1;
+                exponent = exponent + 1;
+            }
+            if exponent == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn parse_literal(&mut self, text: String) -> bool {
+        let source = bytes_from_string(text);
+        var index = 0;
+        var matches = true;
+        while index < source.len() {
+            if self.advance() != source.get(index) {
+                matches = false;
+                index = source.len();
+            } else {
+                index = index + 1;
+            }
+        }
+        source.free();
+        matches
+    }
+
+    fn parse_value(&mut self) -> bool {
+        self.skip_space();
+        let value = self.peek();
+        if value == 34 {
+            self.parse_string()
+        } else if value == 123 {
+            self.parse_object()
+        } else if value == 91 {
+            self.parse_array()
+        } else if value == 116 {
+            self.parse_literal("true")
+        } else if value == 102 {
+            self.parse_literal("false")
+        } else if value == 110 {
+            self.parse_literal("null")
+        } else if value == 45 || (value >= 48 && value <= 57) {
+            self.parse_number()
+        } else {
+            false
+        }
+    }
+
+    fn parse_array(&mut self) -> bool {
+        if self.advance() != 91 {
+            return false;
+        }
+        self.skip_space();
+        if self.peek() == 93 {
+            self.index = self.index + 1;
+            return true;
+        }
+        var running = true;
+        while running {
+            if !self.parse_value() {
+                return false;
+            }
+            self.skip_space();
+            let next = self.advance();
+            if next == 93 {
+                running = false;
+            } else if next != 44 {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn parse_object(&mut self) -> bool {
+        if self.advance() != 123 {
+            return false;
+        }
+        self.skip_space();
+        if self.peek() == 125 {
+            self.index = self.index + 1;
+            return true;
+        }
+        var running = true;
+        while running {
+            if !self.parse_string() {
+                return false;
+            }
+            self.skip_space();
+            if self.advance() != 58 {
+                return false;
+            }
+            if !self.parse_value() {
+                return false;
+            }
+            self.skip_space();
+            let next = self.advance();
+            if next == 125 {
+                running = false;
+            } else if next != 44 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Validate a complete JSON document.
+pub fn json_is_valid(value: String) -> bool {
+    let mut parser = JsonParser { data: bytes_from_string(value), index: 0 };
+    var result = parser.parse_value();
+    if result {
+        parser.skip_space();
+        if parser.index != parser.data.len() {
+            result = false;
+        }
+    }
+    parser.data.free();
+    result
+}
+
+/// Escape text for XML character content.
+pub fn xml_escape(value: String) -> String {
+    let amp = text_replace(value, "&", "&amp;");
+    let lt = text_replace(amp, "<", "&lt;");
+    let gt = text_replace(lt, ">", "&gt;");
+    let quote = text_replace(gt, "\"", "&quot;");
+    text_replace(quote, "'", "&apos;")
+}
+
+/// Build an XML element with escaped content.
+pub fn xml_element(name: String, content: String) -> String {
+    let escaped = xml_escape(content);
+    let open_prefix = "<";
+    let open = text_concat_ref(&open_prefix, &name);
+    let gt = ">";
+    let open_end = text_concat_ref(&open, &gt);
+    let body = text_concat(open_end, escaped);
+    let close_prefix = "</";
+    let close = text_concat_ref(&close_prefix, &name);
+    let close_end = text_concat_ref(&close, &gt);
+    text_concat(body, close_end)
+}
+
+/// Build an XML attribute fragment.
+pub fn xml_attribute(name: String, value: String) -> String {
+    let escaped = xml_escape(value);
+    let equals = "=\"";
+    let prefix = text_concat_ref(&name, &equals);
+    let quoted = text_concat(prefix, escaped);
+    text_concat(quoted, "\"")
+}
+
+/// Escape one CSV field, quoting when necessary.
+pub fn csv_escape(value: String) -> String {
+    let needs_quote = text_contains_ref(&value, ",")
+        || text_contains_ref(&value, "\"")
+        || text_contains_ref(&value, "\n")
+        || text_contains_ref(&value, "\r");
+    if needs_quote {
+        let doubled = text_replace(value, "\"", "\"\"");
+        let quoted = text_concat("\"", doubled);
+        text_concat(quoted, "\"")
+    } else {
+        value
+    }
+}
+
+/// A parsed CSV row.
+#[non_copy]
+pub struct CsvFields {
+    items: Vec<u64>,
+}
+
+impl CsvFields {
+    pub fn len(&self) -> i32 {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Copy field `index` into a new string.
+    pub fn get(&self, index: i32) -> String {
+        saq_std_string_from_bytes(self.items.get(index))
+    }
+
+    pub fn free(self) {
+        var index = 0;
+        while index < self.items.len() {
+            saq_byte_buf_free(self.items.get(index));
+            index = index + 1;
+        }
+        self.items.free();
+    }
+}
+
+/// Build one CSV row from fields.
+pub fn csv_row(fields: &CsvFields) -> String {
+    var result = "";
+    var index = 0;
+    while index < fields.len() {
+        let field = fields.get(index);
+        let escaped = csv_escape(field);
+        if index > 0 {
+            result = text_concat(result, ",");
+        }
+        result = text_concat(result, escaped);
+        index = index + 1;
+    }
+    result
+}
+
+/// Parse one CSV row into owned fields. Doubled quotes become one quote.
+pub fn csv_parse_row(line: String) -> CsvFields {
+    let source = bytes_from_string(line);
+    let mut fields = CsvFields { items: vec_new() };
+    var field = bytes_new(64);
+    var quoted = false;
+    var index = 0;
+    while index < source.len() {
+        let value = source.get(index);
+        if value == 34 {
+            if quoted && index + 1 < source.len() && source.get(index + 1) == 34 {
+                field.push(34);
+                index = index + 2;
+            } else {
+                quoted = !quoted;
+                index = index + 1;
+            }
+        } else if value == 44 && !quoted {
+            fields.items.push(field.ptr);
+            field = bytes_new(64);
+            index = index + 1;
+        } else {
+            field.push(value);
+            index = index + 1;
+        }
+    }
+    fields.items.push(field.ptr);
+    source.free();
+    fields
+}

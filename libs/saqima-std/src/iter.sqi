@@ -1,0 +1,323 @@
+//! Iterators and adapters.
+//!
+//! The base `Iterator` trait lives in `collections` because `Vec`, `Queue`
+//! and the index iterators implement it. This module adds ranges and lazy
+//! adapters built on non-owning `VecIter<T>` cursors.
+
+module iter;
+
+import core;
+import collections;
+
+/// A half-open or inclusive integer range with a positive step.
+pub struct Range {
+    cursor: i32,
+    end: i32,
+    inclusive: bool,
+    step: i32,
+}
+
+/// Create a half-open range `start..end`.
+pub fn range(start: i32, end: i32) -> Range {
+    Range { cursor: start, end: end, inclusive: false, step: 1 }
+}
+
+/// Create an inclusive range `start..=end`.
+pub fn range_inclusive(start: i32, end: i32) -> Range {
+    Range { cursor: start, end: end, inclusive: true, step: 1 }
+}
+
+impl Range {
+    /// Change the iteration step. Non-positive steps fall back to 1.
+    pub fn step_by(self, step: i32) -> Range {
+        var result = self;
+        result.step = if step > 0 { step } else { 1 };
+        result
+    }
+
+    pub fn len(&self) -> i32 {
+        if self.step <= 0 {
+            return 0;
+        }
+        var count = 0;
+        var cursor = self.cursor;
+        if self.inclusive {
+            while cursor <= self.end {
+                count = count + 1;
+                cursor = cursor + self.step;
+            }
+        } else {
+            while cursor < self.end {
+                count = count + 1;
+                cursor = cursor + self.step;
+            }
+        }
+        count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl Iterator for Range {
+    type Item = i32;
+
+    pub fn next(&mut self) -> Option<i32> {
+        if self.inclusive {
+            if self.cursor > self.end {
+                return Option::None;
+            }
+        } else if self.cursor >= self.end {
+            return Option::None;
+        }
+        let value = self.cursor;
+        self.cursor = self.cursor + self.step;
+        Option::Some(value)
+    }
+}
+
+/// A lazily mapped `VecIter<T>`.
+pub struct MapIter<T, U> {
+    inner: VecIter<T>,
+    f: fn(T) -> U,
+}
+
+/// A lazily filtered `VecIter<T>`.
+pub struct FilterIter<T> {
+    inner: VecIter<T>,
+    f: fn(&T) -> bool,
+}
+
+/// An index/value pair produced by `Enumerate`.
+pub struct Indexed<T> {
+    pub index: i32,
+    pub value: T,
+}
+
+/// A lazy `enumerate` adapter.
+pub struct EnumerateIter<T> {
+    inner: VecIter<T>,
+    index: i32,
+}
+
+/// A pair produced by `Zip`.
+pub struct Pair<T, U> {
+    pub first: T,
+    pub second: U,
+}
+
+/// A lazy `zip` adapter over two vectors.
+pub struct ZipIter<T, U> {
+    left: VecIter<T>,
+    right: VecIter<U>,
+}
+
+/// A lazy `take` adapter.
+pub struct TakeIter<T> {
+    inner: VecIter<T>,
+    remaining: i32,
+}
+
+/// A lazy `skip` adapter.
+pub struct SkipIter<T> {
+    inner: VecIter<T>,
+    remaining: i32,
+}
+
+/// Map every element of `values` through `f` without allocating.
+pub fn iter_map<T, U>(values: &Vec<T>, f: fn(T) -> U) -> MapIter<T, U> {
+    MapIter { inner: values.iter(), f: f }
+}
+
+/// Keep elements accepted by `f` without allocating.
+pub fn iter_filter<T>(values: &Vec<T>, f: fn(&T) -> bool) -> FilterIter<T> {
+    FilterIter { inner: values.iter(), f: f }
+}
+
+/// Pair each element with its zero-based index.
+pub fn enumerate<T>(values: &Vec<T>) -> EnumerateIter<T> {
+    EnumerateIter { inner: values.iter(), index: 0 }
+}
+
+/// Zip two vectors until the shorter one ends.
+pub fn zip<T, U>(left: &Vec<T>, right: &Vec<U>) -> ZipIter<T, U> {
+    ZipIter { left: left.iter(), right: right.iter() }
+}
+
+/// Yield at most `count` elements.
+pub fn take<T>(values: &Vec<T>, count: i32) -> TakeIter<T> {
+    TakeIter { inner: values.iter(), remaining: if count < 0 { 0 } else { count } }
+}
+
+/// Skip the first `count` elements.
+pub fn skip<T>(values: &Vec<T>, count: i32) -> SkipIter<T> {
+    SkipIter { inner: values.iter(), remaining: if count < 0 { 0 } else { count } }
+}
+
+impl<T, U> Iterator for MapIter<T, U> {
+    type Item = U;
+
+    pub fn next(&mut self) -> Option<U> {
+        match self.inner.next() {
+            Option::Some(value) => Option::Some((self.f)(value)),
+            Option::None => Option::None,
+        }
+    }
+}
+
+impl<T> Iterator for FilterIter<T> {
+    type Item = T;
+
+    pub fn next(&mut self) -> Option<T> {
+        var running = true;
+        while running {
+            match self.inner.next() {
+                Option::Some(value) => {
+                    if (self.f)(&value) {
+                        return Option::Some(value);
+                    }
+                },
+                Option::None => {
+                    running = false;
+                },
+            }
+        }
+        Option::None
+    }
+}
+
+impl<T> Iterator for EnumerateIter<T> {
+    type Item = Indexed<T>;
+
+    pub fn next(&mut self) -> Option<Indexed<T>> {
+        match self.inner.next() {
+            Option::Some(value) => {
+                let item = Indexed { index: self.index, value: value };
+                self.index = self.index + 1;
+                Option::Some(item)
+            },
+            Option::None => Option::None,
+        }
+    }
+}
+
+impl<T, U> Iterator for ZipIter<T, U> {
+    type Item = Pair<T, U>;
+
+    pub fn next(&mut self) -> Option<Pair<T, U>> {
+        let left = self.left.next();
+        let right = self.right.next();
+        match left {
+            Option::Some(first) => match right {
+                Option::Some(second) => Option::Some(Pair { first: first, second: second }),
+                Option::None => Option::None,
+            },
+            Option::None => Option::None,
+        }
+    }
+}
+
+impl<T> Iterator for TakeIter<T> {
+    type Item = T;
+
+    pub fn next(&mut self) -> Option<T> {
+        if self.remaining <= 0 {
+            return Option::None;
+        }
+        self.remaining = self.remaining - 1;
+        self.inner.next()
+    }
+}
+
+impl<T> Iterator for SkipIter<T> {
+    type Item = T;
+
+    pub fn next(&mut self) -> Option<T> {
+        while self.remaining > 0 {
+            match self.inner.next() {
+                Option::Some(_) => {
+                    self.remaining = self.remaining - 1;
+                },
+                Option::None => {
+                    self.remaining = 0;
+                    return Option::None;
+                },
+            }
+        }
+        self.inner.next()
+    }
+}
+
+/// Fold an `i32` vector from left to right.
+pub fn fold_i32(values: &Vec<i32>, initial: i32, f: fn(i32, i32) -> i32) -> i32 {
+    var accumulator = initial;
+    var cursor = 0;
+    while cursor < values.len() {
+        accumulator = f(accumulator, values.get(cursor));
+        cursor = cursor + 1;
+    }
+    accumulator
+}
+
+/// Sum an `i32` vector.
+pub fn sum_i32(values: &Vec<i32>) -> i32 {
+    fold_i32(values, 0, |left, right| left + right)
+}
+
+/// Count elements accepted by `predicate`.
+pub fn count_if<T>(values: &Vec<T>, predicate: fn(&T) -> bool) -> i32 {
+    var count = 0;
+    var cursor = 0;
+    while cursor < values.len() {
+        let value = values.get(cursor);
+        if predicate(&value) {
+            count = count + 1;
+        }
+        cursor = cursor + 1;
+    }
+    count
+}
+
+/// Whether any element satisfies `predicate`.
+pub fn any<T>(values: &Vec<T>, predicate: fn(&T) -> bool) -> bool {
+    count_if(values, predicate) > 0
+}
+
+/// Whether every element satisfies `predicate`.
+pub fn all<T>(values: &Vec<T>, predicate: fn(&T) -> bool) -> bool {
+    count_if(values, predicate) == values.len()
+}
+
+/// Return the first element satisfying `predicate`.
+pub fn find<T>(values: &Vec<T>, predicate: fn(&T) -> bool) -> Option<T> {
+    var cursor = 0;
+    while cursor < values.len() {
+        let value = values.get(cursor);
+        if predicate(&value) {
+            return Option::Some(value);
+        }
+        cursor = cursor + 1;
+    }
+    Option::None
+}
+
+/// Collect a mapped iterator into a new `Vec<U>`.
+pub fn collect_map<T, U>(values: &Vec<T>, f: fn(T) -> U) -> Vec<U> {
+    let mut result: Vec<U> = vec_new();
+    var iterator = iter_map(values, f);
+    var running = true;
+    while running {
+        match iterator.next() {
+            Option::Some(value) => {
+                if !result.push(value) {
+                    running = false;
+                }
+            },
+            Option::None => {
+                running = false;
+            },
+        }
+    }
+    result
+}

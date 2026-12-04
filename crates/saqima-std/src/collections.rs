@@ -383,6 +383,285 @@ impl<'a, T> IntoIterator for &'a Queue<T> {
     }
 }
 
+/// A bounded array of `i32` values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct I32Array {
+    items: std::vec::Vec<i32>,
+    capacity: usize,
+}
+
+impl I32Array {
+    pub fn new() -> Self {
+        Self::with_capacity(8)
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            items: std::vec::Vec::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.items.len() >= self.capacity
+    }
+
+    pub fn push(&mut self, value: i32) -> bool {
+        if self.is_full() {
+            return false;
+        }
+        self.items.push(value);
+        true
+    }
+
+    pub fn get(&self, index: usize) -> Option<i32> {
+        self.items.get(index).copied()
+    }
+
+    pub fn set(&mut self, index: usize, value: i32) -> bool {
+        match self.items.get_mut(index) {
+            Some(slot) => {
+                *slot = value;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn pop(&mut self) -> Option<i32> {
+        self.items.pop()
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+}
+
+impl Default for I32Array {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A growable LIFO stack of `i32` values.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct I32Stack {
+    items: std::vec::Vec<i32>,
+}
+
+impl I32Stack {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn push(&mut self, value: i32) {
+        self.items.push(value);
+    }
+
+    pub fn pop(&mut self) -> Option<i32> {
+        self.items.pop()
+    }
+
+    pub fn peek(&self) -> Option<i32> {
+        self.items.last().copied()
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+}
+
+/// A growable double-ended queue of `i32` values.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct I32Deque {
+    items: VecDeque<i32>,
+}
+
+impl I32Deque {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn push_back(&mut self, value: i32) {
+        self.items.push_back(value);
+    }
+
+    pub fn push_front(&mut self, value: i32) {
+        self.items.push_front(value);
+    }
+
+    pub fn pop_front(&mut self) -> Option<i32> {
+        self.items.pop_front()
+    }
+
+    pub fn pop_back(&mut self) -> Option<i32> {
+        self.items.pop_back()
+    }
+
+    pub fn front(&self) -> Option<i32> {
+        self.items.front().copied()
+    }
+
+    pub fn back(&self) -> Option<i32> {
+        self.items.back().copied()
+    }
+
+    pub fn get(&self, index: usize) -> Option<i32> {
+        self.items.get(index).copied()
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+}
+
+/// A max-heap of `i32` values.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct I32Heap {
+    items: std::vec::Vec<i32>,
+}
+
+impl I32Heap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn peek(&self) -> Option<i32> {
+        self.items.last().copied()
+    }
+
+    pub fn push(&mut self, value: i32) {
+        self.items.push(value);
+        self.items.sort_unstable();
+    }
+
+    pub fn pop(&mut self) -> Option<i32> {
+        self.items.pop()
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+}
+
+/// A set of `i32` values.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HashSetI32 {
+    items: std::collections::BTreeSet<i32>,
+}
+
+impl HashSetI32 {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn contains(&self, value: i32) -> bool {
+        self.items.contains(&value)
+    }
+
+    pub fn insert(&mut self, value: i32) -> bool {
+        self.items.insert(value)
+    }
+
+    pub fn remove(&mut self, value: i32) -> bool {
+        self.items.remove(&value)
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+}
+
+#[cfg(test)]
+mod extended_collection_tests {
+    use super::*;
+
+    #[test]
+    fn arrays_stacks_deques_heaps_and_sets_work() {
+        let mut array = I32Array::new();
+        assert!(array.push(1));
+        assert!(array.push(2));
+        assert_eq!(array.get(1), Some(2));
+        assert!(array.set(1, 9));
+        assert_eq!(array.pop(), Some(9));
+
+        let mut stack = I32Stack::new();
+        stack.push(4);
+        stack.push(5);
+        assert_eq!(stack.peek(), Some(5));
+        assert_eq!(stack.pop(), Some(5));
+        assert_eq!(stack.pop(), Some(4));
+
+        let mut deque = I32Deque::new();
+        deque.push_back(2);
+        deque.push_back(3);
+        deque.push_front(1);
+        assert_eq!(deque.front(), Some(1));
+        assert_eq!(deque.back(), Some(3));
+        assert_eq!(deque.pop_front(), Some(1));
+        assert_eq!(deque.pop_back(), Some(3));
+
+        let mut heap = I32Heap::new();
+        for value in [3, 9, 1, 7] {
+            heap.push(value);
+        }
+        assert_eq!(heap.peek(), Some(9));
+        assert_eq!(heap.pop(), Some(9));
+        assert_eq!(heap.pop(), Some(7));
+
+        let mut set = HashSetI32::new();
+        assert!(set.insert(11));
+        assert!(!set.insert(11));
+        assert!(set.contains(11));
+        assert!(set.remove(11));
+        assert!(set.is_empty());
+    }
+}
+
 #[cfg(test)]
 mod queue_tests {
     use super::{Queue, Vec};

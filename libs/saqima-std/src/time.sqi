@@ -53,3 +53,239 @@ pub async fn sleep_ms(ms: i32) {
   sleep_ns((ms as i64) * 1000000).await;
  }
 }
+
+#[ffi(C)]
+extern "C" fn saq_std_epoch_secs() -> i64;
+#[ffi(C)]
+extern "C" fn saq_std_monotonic_ns() -> i64;
+#[ffi(C)]
+extern "C" fn saq_std_local_offset_secs() -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_format_time(epoch_secs: i64, offset_secs: i32, format: String) -> String;
+#[ffi(C)]
+extern "C" fn saq_timer_ready(ptr: u64) -> i32;
+#[ffi(C)]
+extern "C" fn saq_timer_remaining_ns(ptr: u64) -> i64;
+
+/// Seconds since the Unix epoch.
+pub fn epoch_secs() -> i64 {
+    saq_std_epoch_secs()
+}
+
+/// Monotonic clock in nanoseconds.
+pub fn monotonic_ns() -> i64 {
+    saq_std_monotonic_ns()
+}
+
+/// A span of time in nanoseconds.
+pub struct Duration {
+    pub nanos: i64,
+}
+
+impl Duration {
+    pub fn zero() -> Duration {
+        Duration { nanos: 0 }
+    }
+
+    pub fn from_ns(nanos: i64) -> Duration {
+        Duration { nanos: if nanos < 0 { 0 as i64 } else { nanos } }
+    }
+
+    pub fn from_ms(ms: i64) -> Duration {
+        Duration { nanos: if ms < 0 { 0 as i64 } else { ms * 1000000 } }
+    }
+
+    pub fn from_secs(secs: i64) -> Duration {
+        Duration { nanos: if secs < 0 { 0 as i64 } else { secs * 1000000000 } }
+    }
+
+    pub fn as_ns(&self) -> i64 {
+        self.nanos
+    }
+
+    pub fn as_ms(&self) -> i64 {
+        self.nanos / 1000000
+    }
+
+    pub fn as_secs(&self) -> i64 {
+        self.nanos / 1000000000
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.nanos == 0
+    }
+
+    pub fn add(&self, other: &Duration) -> Duration {
+        Duration { nanos: self.nanos + other.nanos }
+    }
+
+    pub fn saturating_sub(&self, other: &Duration) -> Duration {
+        let result = self.nanos - other.nanos;
+        Duration { nanos: if result < 0 { 0 as i64 } else { result } }
+    }
+}
+
+/// A calendar date in the proleptic Gregorian calendar.
+pub struct Date {
+    pub year: i32,
+    pub month: i32,
+    pub day: i32,
+}
+
+/// A wall-clock time.
+pub struct Time {
+    pub hour: i32,
+    pub minute: i32,
+    pub second: i32,
+    pub nanos: i32,
+}
+
+/// A date and time with a fixed UTC offset.
+pub struct DateTime {
+    pub date: Date,
+    pub time: Time,
+    pub offset_secs: i32,
+}
+
+/// A fixed UTC offset in seconds.
+pub struct Timezone {
+    pub offset_secs: i32,
+}
+
+pub fn timezone_utc() -> Timezone {
+    Timezone { offset_secs: 0 }
+}
+
+pub fn timezone_local() -> Timezone {
+    Timezone { offset_secs: saq_std_local_offset_secs() }
+}
+
+pub fn timezone_from_hours(hours: i32) -> Timezone {
+    Timezone { offset_secs: hours * 3600 }
+}
+
+pub fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+pub fn days_in_month(year: i32, month: i32) -> i32 {
+    if month == 2 {
+        if is_leap_year(year) { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else if month >= 1 && month <= 12 {
+        31
+    } else {
+        0
+    }
+}
+
+/// Convert days since 1970-01-01 into a calendar date.
+pub fn date_from_days(days: i64) -> Date {
+    var z = days + 719468;
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + (if mp < 10 { 3 as i64 } else { -9 as i64 });
+    if month <= 2 {
+        year = year + 1;
+    }
+    Date { year: year as i32, month: month as i32, day: day as i32 }
+}
+
+/// Convert a calendar date into days since 1970-01-01.
+pub fn days_from_date(date: &Date) -> i64 {
+    let year = date.year as i64 - (if date.month <= 2 { 1 as i64 } else { 0 as i64 });
+    let era = (if year >= 0 { year } else { year - 399 }) / 400;
+    let yoe = year - era * 400;
+    let month = date.month as i64;
+    let day = date.day as i64;
+    let doy = (153 * (month + (if month > 2 { -3 as i64 } else { 9 as i64 })) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// Split an epoch timestamp into a date, time and offset.
+pub fn datetime_from_epoch(epoch_secs: i64, offset_secs: i32) -> DateTime {
+    let local = epoch_secs + offset_secs as i64;
+    let days = (if local >= 0 { local } else { local - 86399 }) / 86400;
+    var seconds = local - days * 86400;
+    if seconds < 0 {
+        seconds = seconds + 86400;
+    }
+    let date = date_from_days(days);
+    let time = Time {
+        hour: (seconds / 3600) as i32,
+        minute: ((seconds % 3600) / 60) as i32,
+        second: (seconds % 60) as i32,
+        nanos: 0,
+    };
+    DateTime { date: date, time: time, offset_secs: offset_secs }
+}
+
+/// Convert a date/time back into epoch seconds.
+pub fn epoch_from_datetime(value: &DateTime) -> i64 {
+    let days = days_from_date(&value.date);
+    days * 86400
+        + (value.time.hour as i64) * 3600
+        + (value.time.minute as i64) * 60
+        + value.time.second as i64
+        - value.offset_secs as i64
+}
+
+/// Day of week, where 0 is Sunday.
+pub fn day_of_week(epoch_secs: i64) -> i32 {
+    let days = (if epoch_secs >= 0 { epoch_secs } else { epoch_secs - 86399 }) / 86400;
+    let value = (days + 4) % 7;
+    if value < 0 { (value + 7) as i32 } else { value as i32 }
+}
+
+/// Format an epoch timestamp with a strftime-style format string.
+pub fn format_epoch(epoch_secs: i64, offset_secs: i32, format: String) -> String {
+    saq_std_format_time(epoch_secs, offset_secs, format)
+}
+
+/// Format the current local time.
+pub fn format_now(format: String) -> String {
+    saq_std_format_time(saq_std_epoch_secs(), saq_std_local_offset_secs(), format)
+}
+
+/// A runtime timer handle.
+#[non_copy]
+pub struct Timer {
+    ptr: u64,
+}
+
+/// Create a timer that fires after `ns` nanoseconds.
+pub fn timer_after_ns(ns: i64) -> Timer {
+    Timer { ptr: saq_timer_after_ns(if ns < 0 { 0 as i64 } else { ns }) }
+}
+
+/// Create a timer that fires after `ms` milliseconds.
+pub fn timer_after_ms(ms: i32) -> Timer {
+    timer_after_ns(if ms < 0 { 0 as i64 } else { (ms as i64) * 1000000 })
+}
+
+impl Timer {
+    pub fn is_ready(&self) -> bool {
+        saq_timer_ready(self.ptr) == 1
+    }
+
+    pub fn remaining_ns(&self) -> i64 {
+        saq_timer_remaining_ns(self.ptr)
+    }
+
+    /// Park until the timer fires, then release the handle.
+    pub async fn wait(self) {
+        timer_park(self.ptr).await;
+        saq_timer_free(self.ptr);
+    }
+
+    pub fn free(self) {
+        saq_timer_free(self.ptr);
+    }
+}

@@ -1,0 +1,425 @@
+//! HTTP/1.1 client and server helpers, plus URL parsing.
+//!
+//! TLS and WebSocket support are not implemented in this revision; both
+//! report their status explicitly and never return fake success.
+
+module http;
+
+import core;
+import collections;
+import string;
+import time;
+import net;
+
+/// A parsed HTTP URL.
+pub struct Url {
+    pub scheme: String,
+    pub host: String,
+    pub port: i32,
+    pub path: String,
+    pub query: String,
+}
+
+fn default_port(scheme: &String) -> i32 {
+    if text_eq_ref(scheme, "https") {
+        443
+    } else {
+        80
+    }
+}
+
+fn text_eq_ref(value: &String, expected: String) -> bool {
+    text_eq_ref_impl(value, &expected)
+}
+
+fn text_eq_ref_impl(value: &String, expected: &String) -> bool {
+    let left = text_len_ref(value);
+    let right = text_len_ref(expected);
+    if left != right {
+        return false;
+    }
+    var index = 0;
+    while index < left {
+        if text_byte_at_ref(value, index) != text_byte_at_ref(expected, index) {
+            return false;
+        }
+        index = index + 1;
+    }
+    true
+}
+
+/// Parse `scheme://host[:port]/path[?query]`.
+pub fn url_parse(value: String) -> Option<Url> {
+    let scheme_end = text_find_ref(&value, "://");
+    if scheme_end <= 0 {
+        return none_url();
+    }
+    let scheme = text_slice_ref(&value, 0, scheme_end);
+    let authority_start = scheme_end + 3;
+    let length = text_len_ref(&value);
+    let path_offset = text_find_from(&value, authority_start, "/");
+    let path_start = if path_offset < 0 { length } else { path_offset };
+    let query_offset = text_find_from(&value, path_start, "?");
+    let query_start = if query_offset < 0 { length } else { query_offset };
+    let authority_end = if path_start < length { path_start } else { query_start };
+    let colon = text_find_from(&value, authority_start, ":");
+    var host = "";
+    var port = 0;
+    if colon >= 0 && colon < authority_end {
+        host = text_slice_ref(&value, authority_start, colon);
+        let port_text = text_slice_ref(&value, colon + 1, authority_end);
+        var parsed = 0;
+        let parsed_ok = text_parse_i32(port_text, &mut parsed);
+        port = if parsed_ok { parsed } else { default_port(&scheme) };
+    } else {
+        host = text_slice_ref(&value, authority_start, authority_end);
+        port = default_port(&scheme);
+    }
+    let default_path = "/";
+    let default_query = "";
+    let path = if path_start < length {
+        text_slice_ref(&value, path_start, query_start)
+    } else {
+        text_clone(&default_path)
+    };
+    let query = if query_start < length {
+        text_slice_ref(&value, query_start + 1, length)
+    } else {
+        text_clone(&default_query)
+    };
+    Option::Some(Url { scheme: scheme, host: host, port: port, path: path, query: query })
+}
+
+fn none_url() -> Option<Url> {
+    let empty: Option<Url> = Option::None;
+    empty
+}
+
+impl Url {
+    /// Request target including the query string.
+    pub fn target(&self) -> String {
+        if text_len_ref(&self.query) == 0 {
+            text_clone(&self.path)
+        } else {
+            let question = "?";
+            let prefix = text_concat_ref(&self.path, &question);
+            text_concat_ref(&prefix, &self.query)
+        }
+    }
+
+    pub fn is_https(&self) -> bool {
+        text_eq_ref(&self.scheme, "https")
+    }
+
+    pub fn free(self) {
+        unsafe { string_free_ref(&self.scheme) };
+        unsafe { string_free_ref(&self.host) };
+        unsafe { string_free_ref(&self.path) };
+        unsafe { string_free_ref(&self.query) };
+    }
+}
+
+/// Build an `http://host:port/path` URL.
+pub fn url_build(host: String, port: i32, path: String) -> String {
+    let scheme = "http://";
+    let prefix = text_concat(scheme, host);
+    let colon = ":";
+    let with_colon = text_concat(prefix, colon);
+    let port_text = text_from_i32(port);
+    let with_port = text_concat(with_colon, port_text);
+    text_concat(with_port, path)
+}
+
+/// A parsed HTTP response.
+pub struct HttpResponse {
+    pub status: i32,
+    pub headers: String,
+    pub body: String,
+}
+
+impl HttpResponse {
+    pub fn is_success(&self) -> bool {
+        self.status >= 200 && self.status < 300
+    }
+
+    pub fn is_error(&self) -> bool {
+        self.status >= 400 || self.status == 0
+    }
+
+    pub fn free(self) {
+        unsafe { string_free_ref(&self.headers) };
+        unsafe { string_free_ref(&self.body) };
+    }
+}
+
+fn response_error(message: String) -> HttpResponse {
+    let empty = "";
+    HttpResponse { status: 0, headers: text_clone(&empty), body: text_clone(&message) }
+}
+
+/// Issue a GET request. HTTPS URLs return status 0 with an explanatory body.
+pub async fn http_get(url_text: String) -> HttpResponse {
+    let parsed = url_parse(url_text);
+    if parsed.is_none() {
+        return response_error("invalid URL");
+    }
+    let url = parsed.unwrap();
+    if url.is_https() {
+        let message = "TLS is not supported in this standard-library revision";
+        let response = response_error(message);
+        url.free();
+        return response;
+    }
+    let host_name = text_clone(&url.host);
+    let stream = tcp_connect(host_name, url.port).await;
+    if !stream.is_valid() {
+        let response = response_error("connection failed");
+        url.free();
+        return response;
+    }
+    let target = url.target();
+    let get = "GET ";
+    let request_start = text_concat(get, target);
+    let version = " HTTP/1.1";
+    let request_line = text_concat(request_start, version);
+    let _ = stream.write_line(request_line).await;
+    let host_prefix = "Host: ";
+    let host_line = text_concat_ref(&host_prefix, &url.host);
+    let _ = stream.write_line(host_line).await;
+    let _ = stream.write_line("Connection: close").await;
+    let _ = stream.write_line("").await;
+
+    let status_line = stream.read_line().await;
+    if !status_line.is_line() {
+        stream.free();
+        url.free();
+        return response_error("no response");
+    }
+    let status_text = status_line.line;
+    let first_space = text_find_ref(&status_text, " ");
+    var status = 0;
+    if first_space > 0 {
+        let rest = text_slice_ref(&status_text, first_space + 1, text_len_ref(&status_text));
+        let second_space = text_find_ref(&rest, " ");
+        let code_text = if second_space < 0 {
+            rest
+        } else {
+            let code = text_slice_ref(&rest, 0, second_space);
+            unsafe { string_free_ref(&rest) };
+            code
+        };
+        var parsed_code = 0;
+        if text_parse_i32(code_text, &mut parsed_code) {
+            status = parsed_code;
+        }
+    }
+    unsafe { string_free_ref(&status_text) };
+
+    var headers = "";
+    var reading_headers = true;
+    while reading_headers {
+        let header = stream.read_line().await;
+        if header.is_line() {
+            let text = header.line;
+            if text_len_ref(&text) == 0 {
+                reading_headers = false;
+            } else {
+                if text_len_ref(&headers) > 0 {
+                    headers = text_concat(headers, "\n");
+                }
+                headers = text_concat(headers, text);
+            }
+        } else {
+            reading_headers = false;
+        }
+    }
+
+    var body = "";
+    var reading_body = true;
+    while reading_body {
+        let line = stream.read_line().await;
+        if line.is_line() {
+            let text = line.line;
+            if text_len_ref(&body) > 0 {
+                body = text_concat(body, "\n");
+            }
+            body = text_concat(body, text);
+        } else {
+            reading_body = false;
+        }
+    }
+    stream.free();
+    url.free();
+    let trimmed = text_trim(body);
+    HttpResponse { status: status, headers: headers, body: trimmed }
+}
+
+/// A parsed HTTP request.
+pub struct HttpRequest {
+    pub method: String,
+    pub path: String,
+    pub headers: String,
+}
+
+impl HttpRequest {
+    pub fn free(self) {
+        let mut this = self;
+        this.free_ref();
+    }
+
+    pub fn free_ref(&mut self) {
+        unsafe { string_free_ref(&self.method) };
+        unsafe { string_free_ref(&self.path) };
+        unsafe { string_free_ref(&self.headers) };
+    }
+}
+
+/// A listening HTTP server.
+#[non_copy]
+pub struct HttpServer {
+    listener: TcpListener,
+}
+
+/// Bind an HTTP server. Port 0 chooses an ephemeral port.
+pub fn server_bind(host: String, port: i32) -> HttpServer {
+    HttpServer { listener: tcp_bind(host, port) }
+}
+
+impl HttpServer {
+    pub fn port(&self) -> i32 {
+        self.listener.port()
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.listener.is_valid()
+    }
+
+    pub async fn accept(&self) -> HttpConnection {
+        let stream = self.listener.accept().await;
+        let request = read_request(&stream).await;
+        HttpConnection { stream: stream, request: request }
+    }
+
+    pub fn free(self) {
+        self.listener.free();
+    }
+}
+
+async fn read_request(stream: &TcpStream) -> HttpRequest {
+    let first = stream.read_line().await;
+    if !first.is_line() {
+        return HttpRequest { method: "", path: "", headers: "" };
+    }
+    let line = first.line;
+    let first_space = text_find_ref(&line, " ");
+    var method = "";
+    var path = "";
+    if first_space > 0 {
+        method = text_slice_ref(&line, 0, first_space);
+        let second_space = text_find_from(&line, first_space + 1, " ");
+        if second_space > 0 {
+            path = text_slice_ref(&line, first_space + 1, second_space);
+        }
+    }
+    unsafe { string_free_ref(&line) };
+    var headers = "";
+    var reading = true;
+    while reading {
+        let next = stream.read_line().await;
+        if next.is_line() {
+            let text = next.line;
+            if text_len_ref(&text) == 0 {
+                reading = false;
+            } else {
+                if text_len_ref(&headers) > 0 {
+                    headers = text_concat(headers, "\n");
+                }
+                headers = text_concat(headers, text);
+            }
+        } else {
+            reading = false;
+        }
+    }
+    HttpRequest { method: method, path: path, headers: headers }
+}
+
+/// An accepted HTTP connection.
+#[non_copy]
+pub struct HttpConnection {
+    pub request: HttpRequest,
+    stream: TcpStream,
+}
+
+fn status_text(status: i32) -> String {
+    if status == 200 {
+        "OK"
+    } else if status == 201 {
+        "Created"
+    } else if status == 204 {
+        "No Content"
+    } else if status == 400 {
+        "Bad Request"
+    } else if status == 404 {
+        "Not Found"
+    } else if status == 500 {
+        "Internal Server Error"
+    } else {
+        "Unknown"
+    }
+}
+
+impl HttpConnection {
+    /// Write a complete `text/plain` response.
+    pub async fn respond(self, status: i32, content_type: String, body: String) -> bool {
+        let version = "HTTP/1.1 ";
+        let reason = status_text(status);
+        let with_version = text_concat(version, text_from_i32(status));
+        let status_line = text_concat(with_version, " ");
+        let full_status = text_concat(status_line, reason);
+        let mut ok = self.stream.write_line(full_status).await;
+        let type_prefix = "Content-Type: ";
+        let type_line = text_concat(type_prefix, content_type);
+        ok = ok && self.stream.write_line(type_line).await;
+        let length_prefix = "Content-Length: ";
+        let length_line = text_concat(length_prefix, text_from_i32(text_len_ref(&body)));
+        ok = ok && self.stream.write_line(length_line).await;
+        ok = ok && self.stream.write_line("Connection: close").await;
+        ok = ok && self.stream.write_line("").await;
+        ok = ok && self.stream.write_line(body).await;
+        self.free();
+        ok
+    }
+
+    pub fn free(self) {
+        let mut this = self;
+        this.request.free_ref();
+        this.stream.free_ref();
+    }
+}
+
+/// TLS is not implemented in this revision.
+pub fn tls_supported() -> bool {
+    false
+}
+
+/// HTTPS requests are rejected with an explicit error.
+pub async fn https_get(url: String) -> Option<HttpResponse> {
+    let empty: Option<HttpResponse> = Option::None;
+    empty
+}
+
+/// WebSockets are not implemented in this revision.
+pub fn websocket_supported() -> bool {
+    false
+}
+
+/// Compute a WebSocket `Sec-WebSocket-Accept` value when the backend exists.
+pub fn websocket_accept_key(key: String) -> Option<String> {
+    let empty: Option<String> = Option::None;
+    empty
+}
+
+/// HTTP/1.1 support is available.
+pub fn http_supported() -> bool {
+    true
+}

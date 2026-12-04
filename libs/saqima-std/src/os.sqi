@@ -1,0 +1,373 @@
+//! Environment variables, system information, signals and child processes.
+
+module os;
+
+import core;
+import string;
+import time;
+
+#[ffi(C)]
+extern "C" fn saq_std_env_get(name: String) -> String;
+#[ffi(C)]
+extern "C" fn saq_std_env_set(name: String, value: String) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_env_unset(name: String) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_os_pid() -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_os_ppid() -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_os_name() -> String;
+#[ffi(C)]
+extern "C" fn saq_std_os_arch() -> String;
+#[ffi(C)]
+extern "C" fn saq_std_os_home() -> String;
+#[ffi(C)]
+extern "C" fn saq_std_os_tmpdir() -> String;
+#[ffi(C)]
+extern "C" fn saq_std_os_cpu_count() -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_os_uptime_secs() -> i64;
+#[ffi(C)]
+extern "C" fn saq_std_os_hostname() -> String;
+#[ffi(C)]
+extern "C" fn saq_std_os_kill(pid: i32, signal: i32) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_os_signal_number(name: String) -> i32;
+
+/// Read an environment variable, or an empty string.
+pub fn env_get(name: String) -> String {
+    saq_std_env_get(name)
+}
+
+/// Set an environment variable.
+pub fn env_set(name: String, value: String) -> bool {
+    saq_std_env_set(name, value) == 1
+}
+
+/// Remove an environment variable.
+pub fn env_unset(name: String) -> bool {
+    saq_std_env_unset(name) == 1
+}
+
+/// Whether an environment variable exists and is non-empty.
+pub fn env_has(name: String) -> bool {
+    let value = env_get(name);
+    let present = text_len_ref(&value) > 0;
+    unsafe { string_free(value) };
+    present
+}
+
+/// Current process ID.
+pub fn pid() -> i32 {
+    saq_std_os_pid()
+}
+
+/// Parent process ID.
+pub fn ppid() -> i32 {
+    saq_std_os_ppid()
+}
+
+/// Operating-system name (`macos`, `linux`, ...).
+pub fn os_name() -> String {
+    saq_std_os_name()
+}
+
+/// CPU architecture (`aarch64`, `x86_64`, ...).
+pub fn arch() -> String {
+    saq_std_os_arch()
+}
+
+/// User home directory.
+pub fn home_dir() -> String {
+    saq_std_os_home()
+}
+
+/// Temporary directory.
+pub fn temp_dir() -> String {
+    saq_std_os_tmpdir()
+}
+
+/// Number of available CPUs.
+pub fn cpu_count() -> i32 {
+    saq_std_os_cpu_count()
+}
+
+/// Machine uptime in seconds.
+pub fn uptime_secs() -> i64 {
+    saq_std_os_uptime_secs()
+}
+
+/// Host name.
+pub fn hostname() -> String {
+    saq_std_os_hostname()
+}
+
+/// A snapshot of the current process and host.
+pub struct SystemInfo {
+    pub pid: i32,
+    pub ppid: i32,
+    pub cpus: i32,
+    pub uptime_secs: i64,
+}
+
+/// Read current system information.
+pub fn system_info() -> SystemInfo {
+    SystemInfo {
+        pid: pid(),
+        ppid: ppid(),
+        cpus: cpu_count(),
+        uptime_secs: uptime_secs(),
+    }
+}
+
+/// Send a signal to a process.
+pub fn kill(target: i32, signal: i32) -> bool {
+    saq_std_os_kill(target, signal) == 1
+}
+
+/// Resolve a signal name such as `TERM` to its number.
+pub fn signal_number(name: String) -> i32 {
+    saq_std_os_signal_number(name)
+}
+
+pub fn sig_hup() -> i32 {
+    1
+}
+
+pub fn sig_int() -> i32 {
+    2
+}
+
+pub fn sig_quit() -> i32 {
+    3
+}
+
+pub fn sig_kill() -> i32 {
+    9
+}
+
+pub fn sig_term() -> i32 {
+    15
+}
+
+pub fn sig_usr1() -> i32 {
+    10
+}
+
+pub fn sig_usr2() -> i32 {
+    12
+}
+
+pub fn sig_pipe() -> i32 {
+    13
+}
+
+/// A line read from a child process.
+pub struct ProcessLine {
+    pub status: i32,
+    pub line: String,
+}
+
+impl ProcessLine {
+    pub fn is_line(&self) -> bool {
+        self.status == 1
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.status == 0
+    }
+
+    pub fn is_eof(&self) -> bool {
+        self.status == 2
+    }
+
+    pub fn free(self) {
+        if self.status == 1 {
+            unsafe { string_free(self.line) };
+        }
+    }
+}
+
+/// Exit status of a child process.
+pub struct ProcessStatus {
+    pub status: i32,
+    pub signal: i32,
+    pub timed_out: bool,
+    pub exited: bool,
+}
+
+impl ProcessStatus {
+    pub fn is_exited(&self) -> bool {
+        self.exited
+    }
+
+    pub fn is_signaled(&self) -> bool {
+        self.signal != 0
+    }
+
+    pub fn is_timeout(&self) -> bool {
+        self.timed_out
+    }
+}
+
+/// A child process with piped stdin/stdout/stderr.
+#[non_copy]
+pub struct Child {
+    ptr: u64,
+}
+
+/// Spawn a child. `args` is split on whitespace.
+pub fn spawn_process(program: String, args: String) -> Child !{Process} {
+    Child { ptr: process_spawn(program, args) }
+}
+
+impl Child {
+    pub fn is_valid(&self) -> bool {
+        self.ptr != (0 as u64)
+    }
+
+    pub fn pid(&self) -> i32 !{Process} {
+        process_pid(self.ptr)
+    }
+
+    /// Poll one stdout line.
+    pub fn try_read_line(&self) -> ProcessLine !{Process} {
+        let status = process_try_read_line(self.ptr);
+        if status == 1 {
+            ProcessLine { status: 1, line: process_line(self.ptr) }
+        } else if status == 2 {
+            ProcessLine { status: 2, line: "" }
+        } else {
+            ProcessLine { status: 0, line: "" }
+        }
+    }
+
+    /// Cooperatively read one stdout line.
+    pub async fn read_line(&self) -> ProcessLine !{Process} {
+        var result = ProcessLine { status: 0, line: "" };
+        var done = false;
+        while !done {
+            let status = process_try_read_line(self.ptr);
+            if status == 1 {
+                result = ProcessLine { status: 1, line: process_line(self.ptr) };
+                done = true;
+            } else if status == 2 {
+                result = ProcessLine { status: 2, line: "" };
+                done = true;
+            } else {
+                await wait_io(9, self.ptr, -1 as i64);
+            }
+        }
+        result
+    }
+
+    /// Queue one line on stdin.
+    pub fn try_write_line(&self, line: String) -> i32 !{Process} {
+        process_write(self.ptr, line)
+    }
+
+    /// Cooperatively write one line on stdin.
+    pub async fn write_line(&self, line: String) -> bool !{Process} {
+        var ok = false;
+        let first = process_write(self.ptr, line);
+        if first == 1 {
+            ok = true;
+        } else if first != -1 {
+            var done = false;
+            while !done {
+                let status = process_flush(self.ptr);
+                if status == 1 {
+                    ok = true;
+                    done = true;
+                } else if status == -1 {
+                    done = true;
+                } else {
+                    await wait_io(10, self.ptr, -1 as i64);
+                }
+            }
+        }
+        ok
+    }
+
+    /// Wait for the child and return its exit code.
+    pub async fn wait(&self) -> i32 !{Process} {
+        var status = -1;
+        var done = false;
+        while !done {
+            let ready = process_try_wait_into(self.ptr, &mut status);
+            if ready == 1 {
+                done = true;
+            } else if ready == -1 {
+                done = true;
+            } else {
+                await yield_now();
+            }
+        }
+        status
+    }
+
+    /// Wait up to `ms` for the child.
+    pub async fn wait_timeout(&self, ms: i32) -> ProcessStatus !{Process} {
+        let deadline = deadline_after_ms(ms);
+        var result = ProcessStatus { status: -1, signal: 0, timed_out: true, exited: false };
+        var done = false;
+        while !done {
+            var status = 0;
+            let ready = process_try_wait_into(self.ptr, &mut status);
+            if ready == 1 {
+                let signal = process_termination_signal(self.ptr);
+                let exited = process_exit_code(self.ptr) >= 0;
+                result = ProcessStatus { status: status, signal: signal, timed_out: false, exited: exited };
+                done = true;
+            } else if ready == -1 {
+                result = ProcessStatus { status: -1, signal: 0, timed_out: false, exited: false };
+                done = true;
+            } else if is_past(deadline) {
+                done = true;
+            } else {
+                await yield_now();
+            }
+        }
+        result
+    }
+
+    pub fn signal(&self, signal: i32) -> bool !{Process} {
+        process_signal(self.ptr, signal) == 1
+    }
+
+    pub fn kill(&self) -> i32 !{Process} {
+        process_kill(self.ptr)
+    }
+
+    pub fn exit_code(&self) -> i32 !{Process} {
+        process_exit_code(self.ptr)
+    }
+
+    pub fn termination_signal(&self) -> i32 !{Process} {
+        process_termination_signal(self.ptr)
+    }
+
+    pub fn is_running(&self) -> bool !{Process} {
+        process_is_running(self.ptr)
+    }
+
+    pub fn free(self) !{Process} {
+        process_free(self.ptr);
+    }
+}
+
+/// Cross-module async line read.
+pub async fn process_read_line(child: &Child) -> ProcessLine !{Process} {
+    child.read_line().await
+}
+
+/// Cross-module async line write.
+pub async fn process_write_line(child: &Child, line: String) -> bool !{Process} {
+    child.write_line(line).await
+}
+
+/// Cross-module wait.
+pub async fn process_wait(child: &Child) -> i32 !{Process} {
+    child.wait().await
+}

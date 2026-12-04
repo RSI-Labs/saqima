@@ -39,3 +39,252 @@ pub fn clamp(value: i32, low: i32, high: i32) -> i32 {
 pub fn abs(value: i32) -> i32 {
     if value < 0 { -value } else { value }
 }
+
+/// Least common multiple. Returns 0 when both inputs are zero.
+pub fn lcm(a: i32, b: i32) -> i32 {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    let divisor = gcd(a, b);
+    abs((a / divisor) * b)
+}
+
+/// Raise `base` to a non-negative integer power with wrapping overflow.
+pub fn pow_i32(base: i32, exponent: i32) -> i32 {
+    if exponent <= 0 {
+        return 1;
+    }
+    var result = 1;
+    var index = 0;
+    while index < exponent {
+        result = result * base;
+        index = index + 1;
+    }
+    result
+}
+
+/// `-1`, `0` or `1` for negative, zero or positive input.
+pub fn sign_i32(value: i32) -> i32 {
+    if value < 0 {
+        -1
+    } else if value > 0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Integer square root, rounded down. Negative inputs return 0.
+pub fn sqrt_i32(value: i32) -> i32 {
+    if value <= 0 {
+        return 0;
+    }
+    var guess = value;
+    var next = (guess + 1) / 2;
+    while next < guess {
+        guess = next;
+        next = (guess + value / guess) / 2;
+    }
+    guess
+}
+
+/// Factorial with wrapping overflow.
+pub fn factorial_i32(value: i32) -> i32 {
+    if value <= 1 {
+        return 1;
+    }
+    var result = 1;
+    var index = 2;
+    while index <= value {
+        result = result * index;
+        index = index + 1;
+    }
+    result
+}
+
+/// Fibonacci number with wrapping overflow.
+pub fn fibonacci_i32(index: i32) -> i32 {
+    if index <= 0 {
+        return 0;
+    }
+    if index == 1 {
+        return 1;
+    }
+    var previous = 0;
+    var current = 1;
+    var step = 2;
+    while step <= index {
+        let next = previous + current;
+        previous = current;
+        current = next;
+        step = step + 1;
+    }
+    current
+}
+
+/// Whether `value` is a non-negative power of two.
+pub fn is_power_of_two(value: i32) -> bool {
+    value > 0 && (value & (value - 1)) == 0
+}
+
+/// Floor division for a positive divisor.
+pub fn div_floor(value: i32, divisor: i32) -> i32 {
+    if divisor == 0 {
+        return 0;
+    }
+    var quotient = value / divisor;
+    if (value % divisor != 0) && ((value < 0) != (divisor < 0)) {
+        quotient = quotient - 1;
+    }
+    quotient
+}
+
+/// Floored remainder for a positive divisor.
+pub fn mod_floor(value: i32, divisor: i32) -> i32 {
+    if divisor == 0 {
+        return 0;
+    }
+    let remainder = value % divisor;
+    if remainder != 0 && ((remainder < 0) != (divisor < 0)) {
+        remainder + divisor
+    } else {
+        remainder
+    }
+}
+
+extern "C" fn sqrt(value: f64) -> f64;
+extern "C" fn sin(value: f64) -> f64;
+extern "C" fn cos(value: f64) -> f64;
+extern "C" fn tan(value: f64) -> f64;
+extern "C" fn floor(value: f64) -> f64;
+extern "C" fn ceil(value: f64) -> f64;
+extern "C" fn fabs(value: f64) -> f64;
+extern "C" fn pow(base: f64, exponent: f64) -> f64;
+
+pub fn sqrt_f64(value: f64) -> f64 {
+    sqrt(value)
+}
+
+pub fn sin_f64(value: f64) -> f64 {
+    sin(value)
+}
+
+pub fn cos_f64(value: f64) -> f64 {
+    cos(value)
+}
+
+pub fn tan_f64(value: f64) -> f64 {
+    tan(value)
+}
+
+pub fn floor_f64(value: f64) -> f64 {
+    floor(value)
+}
+
+pub fn ceil_f64(value: f64) -> f64 {
+    ceil(value)
+}
+
+pub fn abs_f64(value: f64) -> f64 {
+    fabs(value)
+}
+
+pub fn pow_f64(base: f64, exponent: f64) -> f64 {
+    pow(base, exponent)
+}
+
+/// A deterministic 64-bit linear congruential generator.
+///
+/// This is suitable for tests, sampling and simulations. It is **not**
+/// cryptographically secure; use `crypto::random_bytes` for keys.
+pub struct Random {
+    state: u64,
+}
+
+/// Create a generator from an explicit seed.
+pub fn random_new(seed: u64) -> Random {
+    let initial = if seed == (0 as u64) {
+        0x9E3779B97F4A7C15 as u64
+    } else {
+        seed
+    };
+    Random { state: initial }
+}
+
+impl Random {
+    /// Next raw 64-bit value.
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state * (6364136223846793005 as u64) + (1442695040888963407 as u64);
+        self.state
+    }
+
+    /// Next 31-bit non-negative value as `i32`.
+    pub fn next_i32(&mut self) -> i32 {
+        ((self.next_u64() >> 33) as i32) & 0x7FFFFFFF
+    }
+
+    /// Next value in `[0, bound)`. Returns 0 for non-positive bounds.
+    pub fn next_below(&mut self, bound: i32) -> i32 {
+        if bound <= 0 {
+            return 0;
+        }
+        self.next_i32() % bound
+    }
+
+    /// Next value in `[low, high)`, or `low` when the range is empty.
+    pub fn next_range(&mut self, low: i32, high: i32) -> i32 {
+        if high <= low {
+            return low;
+        }
+        low + self.next_below(high - low)
+    }
+
+    pub fn next_bool(&mut self) -> bool {
+        (self.next_u64() & 1) == 0
+    }
+
+    /// Reseed the generator.
+    pub fn reseed(&mut self, seed: u64) {
+        let initial = if seed == (0 as u64) { 1 as u64 } else { seed };
+        self.state = initial;
+    }
+}
+
+/// A complex number with `f64` components.
+pub struct Complex {
+    pub re: f64,
+    pub im: f64,
+}
+
+pub fn complex(re: f64, im: f64) -> Complex {
+    Complex { re: re, im: im }
+}
+
+impl Complex {
+    pub fn add(&self, other: &Complex) -> Complex {
+        Complex { re: self.re + other.re, im: self.im + other.im }
+    }
+
+    pub fn sub(&self, other: &Complex) -> Complex {
+        Complex { re: self.re - other.re, im: self.im - other.im }
+    }
+
+    pub fn mul(&self, other: &Complex) -> Complex {
+        Complex {
+            re: self.re * other.re - self.im * other.im,
+            im: self.re * other.im + self.im * other.re,
+        }
+    }
+
+    pub fn scale(&self, factor: f64) -> Complex {
+        Complex { re: self.re * factor, im: self.im * factor }
+    }
+
+    pub fn abs(&self) -> f64 {
+        sqrt(self.re * self.re + self.im * self.im)
+    }
+
+    pub fn conjugate(&self) -> Complex {
+        Complex { re: self.re, im: -self.im }
+    }
+}

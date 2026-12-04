@@ -47,6 +47,84 @@ pub fn result_err<T, E>(value: Result<T, E>) -> Option<E> {
     value.err()
 }
 
+/// Identity function.
+pub fn identity<T>(value: T) -> T {
+    value
+}
+
+pub fn min_i32(left: i32, right: i32) -> i32 {
+    left.min(right)
+}
+
+pub fn max_i32(left: i32, right: i32) -> i32 {
+    left.max(right)
+}
+
+pub fn clamp_i32(value: i32, low: i32, high: i32) -> i32 {
+    value.clamp(low, high)
+}
+
+pub fn i32_to_i64(value: i32) -> i64 {
+    i64::from(value)
+}
+
+pub fn i64_to_i32(value: i64) -> i32 {
+    value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+pub fn i32_to_f64(value: i32) -> f64 {
+    f64::from(value)
+}
+
+pub fn f64_to_i32(value: f64) -> i32 {
+    if value > f64::from(i32::MAX) {
+        i32::MAX
+    } else if value < f64::from(i32::MIN) {
+        i32::MIN
+    } else {
+        value as i32
+    }
+}
+
+pub fn bool_to_i32(value: bool) -> i32 {
+    i32::from(value)
+}
+
+pub fn i32_to_bool(value: i32) -> bool {
+    value != 0
+}
+
+/// Stable, human-readable name for a core error code.
+pub fn error_message(code: i32) -> &'static str {
+    match code {
+        1 => "invalid argument",
+        2 => "not found",
+        3 => "permission denied",
+        4 => "out of memory",
+        5 => "unsupported",
+        6 => "already exists",
+        7 => "would block",
+        8 => "cancelled",
+        _ => "unknown error",
+    }
+}
+
+/// An error carrying a numeric code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Error {
+    pub code: i32,
+}
+
+impl Error {
+    pub fn new(code: i32) -> Self {
+        Self { code }
+    }
+
+    pub fn message(&self) -> &'static str {
+        error_message(self.code)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

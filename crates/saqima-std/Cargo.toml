@@ -5,7 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+libc.workspace = true
+ring.workspace = true
 saqima-runtime = { path = "../saqima-runtime" }
+serde_json.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -95,4 +95,178 @@ impl<T, E> Result<T, E> {
         }
     }
 
+    /// Map the success value while preserving the error.
+    pub fn map<U>(self, f: fn(T) -> U) -> Result<U, E> {
+        match self {
+            Result::Ok(inner) => Result::Ok(f(inner)),
+            Result::Err(error) => Result::Err(error),
+        }
+    }
+
+    /// Chain another fallible operation.
+    pub fn and_then<U>(self, f: fn(T) -> Result<U, E>) -> Result<U, E> {
+        match self {
+            Result::Ok(inner) => f(inner),
+            Result::Err(error) => Result::Err(error),
+        }
+    }
+}
+
+impl<T> Option<T> {
+    /// Map the contained value.
+    pub fn map<U>(self, f: fn(T) -> U) -> Option<U> {
+        match self {
+            Option::Some(inner) => Option::Some(f(inner)),
+            Option::None => Option::None,
+        }
+    }
+
+    /// Chain another optional operation.
+    pub fn and_then<U>(self, f: fn(T) -> Option<U>) -> Option<U> {
+        match self {
+            Option::Some(inner) => f(inner),
+            Option::None => Option::None,
+        }
+    }
+
+    /// Return the contained value, or call `fallback`.
+    pub fn unwrap_or_else(self, fallback: fn() -> T) -> T {
+        match self {
+            Option::Some(inner) => inner,
+            Option::None => fallback(),
+        }
+    }
+}
+
+/// Identity function, useful as a default stage.
+pub fn identity<T>(value: T) -> T {
+    value
+}
+
+/// Smaller of two `i32` values.
+pub fn min_i32(left: i32, right: i32) -> i32 {
+    if left < right { left } else { right }
+}
+
+/// Larger of two `i32` values.
+pub fn max_i32(left: i32, right: i32) -> i32 {
+    if left > right { left } else { right }
+}
+
+/// Constrain `value` to the inclusive range `[low, high]`.
+pub fn clamp_i32(value: i32, low: i32, high: i32) -> i32 {
+    if value < low {
+        low
+    } else if value > high {
+        high
+    } else {
+        value
+    }
+}
+
+/// Swap two mutable `i32` slots.
+pub fn swap_i32(left: &mut i32, right: &mut i32) {
+    let saved = *left;
+    *left = *right;
+    *right = saved;
+}
+
+/// Widen an `i32` to `i64`.
+pub fn i32_to_i64(value: i32) -> i64 {
+    value as i64
+}
+
+/// Narrow an `i64` to `i32`, saturating at the bounds.
+pub fn i64_to_i32(value: i64) -> i32 {
+    if value > (2147483647 as i64) {
+        2147483647
+    } else if value < (-2147483648 as i64) {
+        -2147483648
+    } else {
+        value as i32
+    }
+}
+
+/// Convert an `i32` to `f64`.
+pub fn i32_to_f64(value: i32) -> f64 {
+    value as f64
+}
+
+/// Truncate an `f64` toward zero and saturate to the `i32` range.
+pub fn f64_to_i32(value: f64) -> i32 {
+    if value > (2147483647.0 as f64) {
+        2147483647
+    } else if value < (-2147483648.0 as f64) {
+        -2147483648
+    } else {
+        value as i32
+    }
+}
+
+/// Convert a boolean to 0 or 1.
+pub fn bool_to_i32(value: bool) -> i32 {
+    if value { 1 } else { 0 }
+}
+
+/// Convert 0 to `false` and every other value to `true`.
+pub fn i32_to_bool(value: i32) -> bool {
+    value != 0
+}
+
+/// Whether a raw pointer handle is null.
+pub fn ptr_is_null(ptr: u64) -> bool {
+    ptr == (0 as u64)
+}
+
+/// Byte offset from a raw pointer handle.
+pub fn ptr_add(ptr: u64, offset: i32) -> u64 {
+    ptr + ((offset as i64) as u64)
+}
+
+/// Stable, human-readable name for a core error code.
+pub fn error_message(code: i32) -> String {
+    if code == 1 {
+        "invalid argument"
+    } else if code == 2 {
+        "not found"
+    } else if code == 3 {
+        "permission denied"
+    } else if code == 4 {
+        "out of memory"
+    } else if code == 5 {
+        "unsupported"
+    } else if code == 6 {
+        "already exists"
+    } else if code == 7 {
+        "would block"
+    } else if code == 8 {
+        "cancelled"
+    } else {
+        "unknown error"
+    }
+}
+
+/// An error carrying a numeric code and a static message.
+pub struct Error {
+    pub code: i32,
+}
+
+impl Error {
+    pub fn new(code: i32) -> Error {
+        Error { code }
+    }
+
+    pub fn message(&self) -> String {
+        error_message(self.code)
+    }
+}
+
+/// Wrap a success value in `Result<i32, Error>`.
+pub fn ok(value: i32) -> Result<i32, Error> {
+    Result::Ok(value)
+}
+
+/// Construct a `Result<i32, Error>` error from a code.
+pub fn err(code: i32) -> Result<i32, Error> {
+    Result::Err(Error { code })
 }

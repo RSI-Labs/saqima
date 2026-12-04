@@ -1,0 +1,143 @@
+//! Async task helpers.
+//!
+//! `async fn`, `await`, `Future`, `spawn`, `cancel` and `yield_now` are
+//! language/runtime features. This module provides the library-level pieces:
+//! executor inspection, cancellation tokens, task counters and convenience
+//! await loops.
+
+module async;
+
+import core;
+import sync;
+import time;
+
+/// A view of the process-wide executor.
+pub struct Executor {
+    workers: i32,
+}
+
+impl Executor {
+    /// Configure the executor before its first task and return a view.
+    pub fn new(workers: i32) -> Executor {
+        let configured = executor_configure_workers(workers);
+        Executor { workers: configured }
+    }
+
+    pub fn workers(&self) -> i32 {
+        self.workers
+    }
+
+    pub fn pending(&self) -> i32 {
+        executor_pending()
+    }
+
+    pub fn dropped(&self) -> i32 {
+        executor_dropped()
+    }
+
+    pub fn blocking_workers(&self) -> i32 {
+        blocking_pool_workers()
+    }
+
+    pub fn configure_blocking(&self, workers: i32) -> i32 {
+        blocking_pool_configure(workers)
+    }
+
+    /// Stop the executor and cancel/join live tasks.
+    pub fn shutdown(&self) -> i32 {
+        executor_shutdown()
+    }
+}
+
+/// A cooperative cancellation token.
+#[non_copy]
+pub struct Cancellation {
+    flag: AtomicI32,
+}
+
+impl Cancellation {
+    pub fn new() -> Cancellation {
+        Cancellation { flag: atomic_i32_new(0) }
+    }
+
+    pub fn cancel(&self) {
+        self.flag.store(1);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load() != 0
+    }
+
+    pub fn reset(&self) {
+        self.flag.store(0);
+    }
+
+    /// Return `Err(Cancelled)` when the token has been cancelled.
+    pub fn check(&self) -> Result<i32, i32> {
+        if self.is_cancelled() {
+            return Result::Err(1);
+        }
+        Result::Ok(0)
+    }
+
+    pub fn free(self) {
+        self.flag.free();
+    }
+}
+
+/// A poll result for user-defined futures.
+pub enum PollState<T> {
+    Ready(T),
+    Pending,
+}
+
+/// A minimal future-like polling interface for library code that cannot use
+/// the built-in `Future` trait directly.
+pub trait FutureLike {
+    type Output;
+    fn poll(&mut self) -> PollState<Self::Output>;
+}
+
+/// A completed poll value.
+pub fn poll_ready<T>(value: T) -> PollState<T> {
+    PollState::Ready(value)
+}
+
+/// Yield to the executor once.
+pub async fn task_yield() {
+    yield_now().await;
+}
+
+/// Sleep for `ms` milliseconds on the runtime timer.
+pub async fn task_sleep_ms(ms: i32) {
+    sleep_ms(ms).await;
+}
+
+/// Report that async tasks are available.
+pub fn async_supported() -> bool {
+    true
+}
+
+/// A task counter backed by an atomic integer.
+#[non_copy]
+pub struct TaskCounter {
+    completed: AtomicI32,
+}
+
+impl TaskCounter {
+    pub fn new() -> TaskCounter {
+        TaskCounter { completed: atomic_i32_new(0) }
+    }
+
+    pub fn complete(&self) -> i32 {
+        self.completed.fetch_add(1) + 1
+    }
+
+    pub fn completed(&self) -> i32 {
+        self.completed.load()
+    }
+
+    pub fn free(self) {
+        self.completed.free();
+    }
+}

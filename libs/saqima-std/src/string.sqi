@@ -1,0 +1,425 @@
+//! Strings, UTF-8 views and formatting.
+//!
+//! `String` is a language-owned pointer value. The functions in this module
+//! either consume a `String` (and release it explicitly) or return a new
+//! allocation that the caller must release with `string_free` / `Text::free`.
+//! `Text` is an owning wrapper with borrowed read-only methods; `StringView`
+//! is an owning string plus a byte range.
+
+module string;
+
+#[ffi(C)]
+extern "C" fn saq_std_string_concat(left: String, right: String) -> String;
+#[ffi(C)]
+extern "C" fn saq_std_string_slice(value: String, start: i32, end: i32) -> String;
+#[ffi(C)]
+extern "C" fn saq_std_string_byte_at(value: String, index: i32) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_string_char_count(value: String) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_string_is_utf8(value: String) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_string_find(haystack: String, needle: String) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_string_starts_with(value: String, prefix: String) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_string_ends_with(value: String, suffix: String) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_string_trim(value: String) -> String;
+#[ffi(C)]
+extern "C" fn saq_std_string_upper(value: String) -> String;
+#[ffi(C)]
+extern "C" fn saq_std_string_lower(value: String) -> String;
+#[ffi(C)]
+extern "C" fn saq_std_string_repeat(value: String, count: i32) -> String;
+#[ffi(C)]
+extern "C" fn saq_std_string_replace(value: String, from: String, to: String) -> String;
+#[ffi(C)]
+extern "C" fn saq_std_string_from_i32(value: i32) -> String;
+#[ffi(C)]
+extern "C" fn saq_std_string_from_i64(value: i64) -> String;
+#[ffi(C)]
+extern "C" fn saq_std_string_from_f64(value: f64) -> String;
+#[ffi(C)]
+extern "C" fn saq_std_string_parse_i32(value: String, out: &mut i32) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_string_write_stdout(value: String) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_string_write_stderr(value: String) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_stdin_read_line() -> String;
+
+#[ffi(C)]
+extern "C" fn saq_std_string_concat_ref(left: &String, right: &String) -> String;
+#[ffi(C)]
+extern "C" fn saq_std_string_slice_ref(value: &String, start: i32, end: i32) -> String;
+#[ffi(C)]
+extern "C" fn saq_std_string_clone_ref(value: &String) -> String;
+#[ffi(C)]
+extern "C" fn saq_std_string_len_ref(value: &String) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_string_byte_at_ref(value: &String, index: i32) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_string_char_count_ref(value: &String) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_string_is_utf8_ref(value: &String) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_string_find_ref(haystack: &String, needle: &String) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_string_find_from_ref(haystack: &String, start: i32, needle: &String) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_string_starts_with_ref(value: &String, prefix: &String) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_string_ends_with_ref(value: &String, suffix: &String) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_string_trim_ref(value: &String) -> String;
+#[ffi(C)]
+extern "C" fn saq_std_string_upper_ref(value: &String) -> String;
+#[ffi(C)]
+extern "C" fn saq_std_string_lower_ref(value: &String) -> String;
+#[ffi(C)]
+extern "C" fn saq_std_string_repeat_ref(value: &String, count: i32) -> String;
+#[ffi(C)]
+extern "C" fn saq_std_string_replace_ref(value: &String, from: &String, to: &String) -> String;
+#[ffi(C)]
+extern "C" fn saq_std_string_parse_i32_ref(value: &String, out: &mut i32) -> i32;
+
+/// Concatenate two owned strings into a new allocation.
+pub fn text_concat(left: String, right: String) -> String {
+    saq_std_string_concat(left, right)
+}
+
+/// Concatenate two borrowed strings into a new allocation.
+pub fn text_concat_ref(left: &String, right: &String) -> String {
+    saq_std_string_concat_ref(left, right)
+}
+
+/// Whether a borrowed string contains `needle`.
+pub fn text_contains_ref(value: &String, needle: String) -> bool {
+    saq_std_string_find_ref(value, &needle) >= 0
+}
+
+/// Compare a borrowed string with `expected`.
+pub fn text_equals(value: &String, expected: String) -> bool {
+    text_equals_ref(value, &expected)
+}
+
+/// Compare two borrowed strings.
+pub fn text_equals_ref(value: &String, expected: &String) -> bool {
+    let left_len = text_len_ref(value);
+    let right_len = text_len_ref(expected);
+    if left_len != right_len {
+        return false;
+    }
+    var index = 0;
+    while index < left_len {
+        if text_byte_at_ref(value, index) != text_byte_at_ref(expected, index) {
+            return false;
+        }
+        index = index + 1;
+    }
+    true
+}
+
+/// Byte length of a borrowed string.
+pub fn text_len_ref(value: &String) -> i32 {
+    saq_std_string_len_ref(value)
+}
+
+/// Byte slice of a borrowed string.
+pub fn text_slice_ref(value: &String, start: i32, end: i32) -> String {
+    saq_std_string_slice_ref(value, start, end)
+}
+
+/// Copy a borrowed string into a new allocation.
+pub fn text_clone(value: &String) -> String {
+    saq_std_string_clone_ref(value)
+}
+
+/// Byte offset of `needle` in a borrowed string.
+pub fn text_find_ref(value: &String, needle: String) -> i32 {
+    saq_std_string_find_ref(value, &needle)
+}
+
+/// Byte offset of `needle` starting at `start`.
+pub fn text_find_from(value: &String, start: i32, needle: String) -> i32 {
+    saq_std_string_find_from_ref(value, start, &needle)
+}
+
+/// Byte at `index` in a borrowed string.
+pub fn text_byte_at_ref(value: &String, index: i32) -> i32 {
+    saq_std_string_byte_at_ref(value, index)
+}
+
+/// Whether a borrowed string starts with `prefix`.
+pub fn text_starts_with_ref(value: &String, prefix: String) -> bool {
+    saq_std_string_starts_with_ref(value, &prefix) == 1
+}
+
+/// Whether a borrowed string ends with `suffix`.
+pub fn text_ends_with_ref(value: &String, suffix: String) -> bool {
+    saq_std_string_ends_with_ref(value, &suffix) == 1
+}
+
+/// Byte slice `[start, end)` of a string.
+pub fn text_slice(value: String, start: i32, end: i32) -> String {
+    saq_std_string_slice(value, start, end)
+}
+
+/// Number of bytes in a string.
+pub fn text_len(value: String) -> i32 {
+    str_len(value)
+}
+
+/// Number of UTF-8 code points in a string.
+pub fn text_char_count(value: String) -> i32 {
+    saq_std_string_char_count(value)
+}
+
+/// Whether a string is valid UTF-8.
+pub fn text_is_utf8(value: String) -> bool {
+    saq_std_string_is_utf8(value) == 1
+}
+
+/// Byte at `index`, or -1 when out of range.
+pub fn text_byte_at(value: String, index: i32) -> i32 {
+    saq_std_string_byte_at(value, index)
+}
+
+/// Byte offset of `needle`, or -1 when absent.
+pub fn text_find(haystack: String, needle: String) -> i32 {
+    saq_std_string_find(haystack, needle)
+}
+
+/// Whether `haystack` contains `needle`.
+pub fn text_contains(haystack: String, needle: String) -> bool {
+    text_find(haystack, needle) >= 0
+}
+
+/// Whether a string starts with `prefix`.
+pub fn text_starts_with(value: String, prefix: String) -> bool {
+    saq_std_string_starts_with(value, prefix) == 1
+}
+
+/// Whether a string ends with `suffix`.
+pub fn text_ends_with(value: String, suffix: String) -> bool {
+    saq_std_string_ends_with(value, suffix) == 1
+}
+
+/// Remove leading and trailing ASCII whitespace.
+pub fn text_trim(value: String) -> String {
+    saq_std_string_trim(value)
+}
+
+/// ASCII uppercase.
+pub fn text_upper(value: String) -> String {
+    saq_std_string_upper(value)
+}
+
+/// ASCII lowercase.
+pub fn text_lower(value: String) -> String {
+    saq_std_string_lower(value)
+}
+
+/// Repeat a string `count` times.
+pub fn text_repeat(value: String, count: i32) -> String {
+    saq_std_string_repeat(value, count)
+}
+
+/// Replace every occurrence of `from` with `to`.
+pub fn text_replace(value: String, from: String, to: String) -> String {
+    saq_std_string_replace(value, from, to)
+}
+
+/// Format an `i32` as a decimal string.
+pub fn text_from_i32(value: i32) -> String {
+    saq_std_string_from_i32(value)
+}
+
+/// Format an `i64` as a decimal string.
+pub fn text_from_i64(value: i64) -> String {
+    saq_std_string_from_i64(value)
+}
+
+/// Format an `f64` with enough digits to round-trip.
+pub fn text_from_f64(value: f64) -> String {
+    saq_std_string_from_f64(value)
+}
+
+/// Format a boolean as `"true"` or `"false"`.
+pub fn text_from_bool(value: bool) -> String {
+    if value {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+/// Parse an `i32`. Returns false and leaves `out` unchanged on failure.
+pub fn text_parse_i32(value: String, out: &mut i32) -> bool {
+    saq_std_string_parse_i32(value, out) == 1
+}
+
+/// Write a string to stdout without a trailing newline.
+pub fn text_write(value: String) -> bool {
+    saq_std_string_write_stdout(value) == 1
+}
+
+/// Write a string to stderr without a trailing newline.
+pub fn text_write_err(value: String) -> bool {
+    saq_std_string_write_stderr(value) == 1
+}
+
+/// Read one line from stdin, without the trailing newline.
+pub fn text_read_line() -> String {
+    saq_std_stdin_read_line()
+}
+
+/// An owning string with borrowed inspection methods.
+pub struct Text {
+    pub value: String,
+}
+
+impl Text {
+    pub fn new(value: String) -> Text {
+        Text { value: text_clone(&value) }
+    }
+
+    pub fn from_i32(value: i32) -> Text {
+        Text { value: text_from_i32(value) }
+    }
+
+    pub fn from_i64(value: i64) -> Text {
+        Text { value: text_from_i64(value) }
+    }
+
+    pub fn len(&self) -> i32 {
+        saq_std_string_len_ref(&self.value)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn char_count(&self) -> i32 {
+        saq_std_string_char_count_ref(&self.value)
+    }
+
+    pub fn is_utf8(&self) -> bool {
+        saq_std_string_is_utf8_ref(&self.value) == 1
+    }
+
+    pub fn byte_at(&self, index: i32) -> i32 {
+        saq_std_string_byte_at_ref(&self.value, index)
+    }
+
+    pub fn find(&self, needle: String) -> i32 {
+        saq_std_string_find_ref(&self.value, &needle)
+    }
+
+    pub fn contains(&self, needle: String) -> bool {
+        self.find(needle) >= 0
+    }
+
+    pub fn starts_with(&self, prefix: String) -> bool {
+        saq_std_string_starts_with_ref(&self.value, &prefix) == 1
+    }
+
+    pub fn ends_with(&self, suffix: String) -> bool {
+        saq_std_string_ends_with_ref(&self.value, &suffix) == 1
+    }
+
+    pub fn slice(&self, start: i32, end: i32) -> Text {
+        Text { value: saq_std_string_slice_ref(&self.value, start, end) }
+    }
+
+    pub fn concat(&self, other: &Text) -> Text {
+        Text { value: saq_std_string_concat_ref(&self.value, &other.value) }
+    }
+
+    pub fn trim(&self) -> Text {
+        Text { value: saq_std_string_trim_ref(&self.value) }
+    }
+
+    pub fn upper(&self) -> Text {
+        Text { value: saq_std_string_upper_ref(&self.value) }
+    }
+
+    pub fn lower(&self) -> Text {
+        Text { value: saq_std_string_lower_ref(&self.value) }
+    }
+
+    pub fn repeat(&self, count: i32) -> Text {
+        Text { value: saq_std_string_repeat_ref(&self.value, count) }
+    }
+
+    pub fn replace(&self, from: String, to: String) -> Text {
+        Text { value: saq_std_string_replace_ref(&self.value, &from, &to) }
+    }
+
+    pub fn parse_i32(&self, out: &mut i32) -> bool {
+        saq_std_string_parse_i32_ref(&self.value, out) == 1
+    }
+
+    /// Release the backing allocation. The value is consumed.
+    pub fn free(self) {
+        unsafe { string_free(self.value) };
+    }
+}
+
+/// An owning string plus a byte range.
+pub struct StringView {
+    value: String,
+    start: i32,
+    end: i32,
+}
+
+impl StringView {
+    /// Create a view over `[start, end)` of `value`, owning a copy.
+    pub fn new(value: String, start: i32, end: i32) -> StringView {
+        StringView { value: text_clone(&value), start: start, end: end }
+    }
+
+    pub fn start(&self) -> i32 {
+        self.start
+    }
+
+    pub fn end(&self) -> i32 {
+        self.end
+    }
+
+    pub fn len(&self) -> i32 {
+        self.end - self.start
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Copy the view into a new owned `Text`.
+    pub fn to_text(&self) -> Text {
+        Text { value: saq_std_string_slice_ref(&self.value, self.start, self.end) }
+    }
+
+    /// Create a nested view relative to this one. The value is consumed.
+    pub fn subview(self, start: i32, end: i32) -> StringView {
+        let base = self.start;
+        StringView {
+            value: self.value,
+            start: base + start,
+            end: base + end,
+        }
+    }
+
+    /// Consume the view and return a new owned string.
+    pub fn into_string(self) -> String {
+        let result = saq_std_string_slice_ref(&self.value, self.start, self.end);
+        unsafe { string_free(self.value) };
+        result
+    }
+
+    /// Release the backing allocation. The value is consumed.
+    pub fn free(self) {
+        unsafe { string_free(self.value) };
+    }
+}

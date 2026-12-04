@@ -1,0 +1,339 @@
+//! Synchronization primitives.
+//!
+//! The payload type is currently `i32`; generic owned payloads need explicit
+//! drop/clone glue and are not part of this revision. Async locks cooperate by
+//! yielding to the executor.
+
+module sync;
+
+import core;
+
+/// A cooperative mutex around an `i32`.
+#[non_copy]
+pub struct Mutex {
+    ptr: u64,
+}
+
+/// Create a mutex with an initial value.
+pub fn mutex_new(value: i32) -> Mutex {
+    Mutex { ptr: mutex_i32_new(value) }
+}
+
+impl Mutex {
+    pub fn try_lock(&self) -> bool {
+        mutex_i32_try_lock(self.ptr) == 1
+    }
+
+    pub fn lock_blocking(&self) {
+        mutex_i32_lock(self.ptr);
+    }
+
+    /// Acquire cooperatively, yielding while the lock is held.
+    pub async fn lock(&self) {
+        var locked = false;
+        while !locked {
+            if self.try_lock() {
+                locked = true;
+            } else {
+                await yield_now();
+            }
+        }
+    }
+
+    pub fn unlock(&self) {
+        mutex_i32_unlock(self.ptr);
+    }
+
+    pub fn get(&self) -> i32 {
+        mutex_i32_get(self.ptr)
+    }
+
+    pub fn set(&self, value: i32) {
+        mutex_i32_set(self.ptr, value);
+    }
+
+    pub fn free(self) {
+        mutex_i32_free(self.ptr);
+    }
+}
+
+/// A cooperative readers-writer lock around an `i32`.
+#[non_copy]
+pub struct RwLock {
+    ptr: u64,
+}
+
+/// Create an rwlock with an initial value.
+pub fn rwlock_new(value: i32) -> RwLock {
+    RwLock { ptr: rwlock_i32_new(value) }
+}
+
+impl RwLock {
+    pub fn try_read(&self) -> bool {
+        rwlock_i32_try_read_lock(self.ptr) == 1
+    }
+
+    pub fn try_write(&self) -> bool {
+        rwlock_i32_try_write_lock(self.ptr) == 1
+    }
+
+    pub async fn read(&self) {
+        var locked = false;
+        while !locked {
+            if self.try_read() {
+                locked = true;
+            } else {
+                await yield_now();
+            }
+        }
+    }
+
+    pub async fn write(&self) {
+        var locked = false;
+        while !locked {
+            if self.try_write() {
+                locked = true;
+            } else {
+                await yield_now();
+            }
+        }
+    }
+
+    pub fn unlock(&self) {
+        rwlock_i32_unlock(self.ptr);
+    }
+
+    pub fn get(&self) -> i32 {
+        rwlock_i32_get(self.ptr)
+    }
+
+    pub fn set(&self, value: i32) {
+        rwlock_i32_set(self.ptr, value);
+    }
+
+    pub fn free(self) {
+        rwlock_i32_free(self.ptr);
+    }
+}
+
+/// A counting semaphore.
+#[non_copy]
+pub struct Semaphore {
+    ptr: u64,
+}
+
+/// Create a counting semaphore with `count` permits.
+pub fn semaphore_create(count: i32) -> Semaphore {
+    Semaphore { ptr: semaphore_i32_new(count) }
+}
+
+impl Semaphore {
+    pub fn try_acquire(&self) -> bool {
+        semaphore_i32_try_acquire(self.ptr) == 1
+    }
+
+    pub async fn acquire(&self) {
+        var acquired = false;
+        while !acquired {
+            if self.try_acquire() {
+                acquired = true;
+            } else {
+                await yield_now();
+            }
+        }
+    }
+
+    pub fn release(&self) {
+        semaphore_i32_release(self.ptr);
+    }
+
+    pub fn count(&self) -> i32 {
+        semaphore_i32_count(self.ptr)
+    }
+
+    pub fn free(self) {
+        semaphore_i32_free(self.ptr);
+    }
+}
+
+/// A mutex-backed atomic `i32`.
+///
+/// The language does not expose CPU memory-ordering control yet. All
+/// operations are sequentially consistent by construction.
+#[non_copy]
+pub struct AtomicI32 {
+    lock: Mutex,
+}
+
+/// Create an atomic integer.
+pub fn atomic_i32_new(value: i32) -> AtomicI32 {
+    AtomicI32 { lock: mutex_new(value) }
+}
+
+impl AtomicI32 {
+    pub fn load(&self) -> i32 {
+        self.lock.lock_blocking();
+        let value = self.lock.get();
+        self.lock.unlock();
+        value
+    }
+
+    pub fn store(&self, value: i32) {
+        self.lock.lock_blocking();
+        self.lock.set(value);
+        self.lock.unlock();
+    }
+
+    /// Add `value` and return the previous value.
+    pub fn fetch_add(&self, value: i32) -> i32 {
+        self.lock.lock_blocking();
+        let previous = self.lock.get();
+        self.lock.set(previous + value);
+        self.lock.unlock();
+        previous
+    }
+
+    /// Subtract `value` and return the previous value.
+    pub fn fetch_sub(&self, value: i32) -> i32 {
+        self.fetch_add(-value)
+    }
+
+    /// Replace the value and return the previous one.
+    pub fn swap(&self, value: i32) -> i32 {
+        self.lock.lock_blocking();
+        let previous = self.lock.get();
+        self.lock.set(value);
+        self.lock.unlock();
+        previous
+    }
+
+    pub fn compare_exchange(&self, expected: i32, desired: i32) -> bool {
+        self.lock.lock_blocking();
+        var swapped = false;
+        if self.lock.get() == expected {
+            self.lock.set(desired);
+            swapped = true;
+        }
+        self.lock.unlock();
+        swapped
+    }
+
+    pub fn free(self) {
+        self.lock.free();
+    }
+}
+
+/// A mutex-backed atomic boolean.
+#[non_copy]
+pub struct AtomicBool {
+    value: AtomicI32,
+}
+
+pub fn atomic_bool_new(value: bool) -> AtomicBool {
+    AtomicBool { value: atomic_i32_new(if value { 1 } else { 0 }) }
+}
+
+impl AtomicBool {
+    pub fn load(&self) -> bool {
+        self.value.load() != 0
+    }
+
+    pub fn store(&self, value: bool) {
+        self.value.store(if value { 1 } else { 0 });
+    }
+
+    pub fn swap(&self, value: bool) -> bool {
+        self.value.swap(if value { 1 } else { 0 }) != 0
+    }
+
+    pub fn free(self) {
+        self.value.free();
+    }
+}
+
+/// A notification queue used with a mutex.
+#[non_copy]
+pub struct Condvar {
+    ptr: u64,
+}
+
+/// Create a condition variable.
+pub fn condvar_new() -> Condvar {
+    Condvar { ptr: mpsc_i32_new() }
+}
+
+impl Condvar {
+    /// Wake one waiter. Notifications are buffered, so a notify before a wait
+    /// is delivered immediately.
+    pub fn notify_one(&self) {
+        let _ = mpsc_i32_send(self.ptr, 1);
+    }
+
+    /// Wake all waiters by enqueueing one token per waiter.
+    pub fn notify_all(&self, waiters: i32) {
+        var index = 0;
+        while index < waiters {
+            let _ = mpsc_i32_send(self.ptr, 1);
+            index = index + 1;
+        }
+    }
+
+    /// Release `mutex`, wait for a notification, then reacquire it.
+    pub async fn wait(&self, mutex: &Mutex) -> bool {
+        mutex.unlock();
+        var notified = false;
+        var done = false;
+        while !done {
+            let value = mpsc_i32_try_recv(self.ptr);
+            if value >= (0 as i64) {
+                notified = true;
+                done = true;
+            } else if value == (-2 as i64) {
+                done = true;
+            } else {
+                await wait_io(5, self.ptr, -1 as i64);
+            }
+        }
+        mutex.lock().await;
+        notified
+    }
+
+    pub fn free(self) {
+        mpsc_i32_free(self.ptr);
+    }
+}
+
+/// A single-use barrier for `total` participants.
+#[non_copy]
+pub struct Barrier {
+    total: i32,
+    arrived: Mutex,
+}
+
+/// Create a barrier that releases after `total` waits.
+pub fn barrier_new(total: i32) -> Barrier {
+    Barrier { total: if total < 1 { 1 } else { total }, arrived: mutex_new(0) }
+}
+
+impl Barrier {
+    /// Wait until every participant has arrived. Returns true for the caller
+    /// that completes the generation.
+    pub async fn wait(&self) -> bool {
+        self.arrived.lock().await;
+        let current = self.arrived.get() + 1;
+        self.arrived.set(current);
+        let last = current >= self.total;
+        if last {
+            self.arrived.set(0);
+        }
+        self.arrived.unlock();
+        while !last && self.arrived.get() != 0 {
+            await yield_now();
+        }
+        last
+    }
+
+    pub fn free(self) {
+        self.arrived.free();
+    }
+}

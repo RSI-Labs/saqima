@@ -1,6 +1,36 @@
 [package]
 name = "std"
 version = "0.1.0"
+description = "Saqima Runtime Standard Library (18 modules) plus the official log, debug and cli toolchain modules"
+license = "MIT OR Apache-2.0"
 
 [build]
 edition = "2026"
+
+# Runtime Standard Library. Each module is a standalone `.sqi` file in `src/`.
+[library]
+modules = [
+    "core",
+    "collections",
+    "iter",
+    "string",
+    "math",
+    "io",
+    "fs",
+    "os",
+    "sync",
+    "thread",
+    "async",
+    "net",
+    "http",
+    "encoding",
+    "compress",
+    "crypto",
+    "time",
+    "test",
+]
+
+# Official toolchain modules. They ship with the standard library but are not
+# part of the runtime module namespace.
+[toolchain]
+tools = ["log", "debug", "cli"]

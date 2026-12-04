@@ -1,0 +1,133 @@
+//! Logging and structured logging.
+//!
+//! This is an official toolchain module, not part of the runtime standard
+//! library. It writes newline-terminated records to stdout/stderr.
+
+module log;
+
+import core;
+import string;
+import time;
+
+/// Log severity.
+pub enum Level {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+/// Numeric rank for filtering (lower is more verbose).
+pub fn level_rank(level: Level) -> i32 {
+    match level {
+        Level::Trace => 0,
+        Level::Debug => 1,
+        Level::Info => 2,
+        Level::Warn => 3,
+        Level::Error => 4,
+    }
+}
+
+pub fn level_name(level: Level) -> String {
+    match level {
+        Level::Trace => "TRACE",
+        Level::Debug => "DEBUG",
+        Level::Info => "INFO",
+        Level::Warn => "WARN",
+        Level::Error => "ERROR",
+    }
+}
+
+/// A logger with a minimum severity threshold.
+pub struct Logger {
+    min_rank: i32,
+}
+
+impl Logger {
+    pub fn new(minimum: Level) -> Logger {
+        Logger { min_rank: level_rank(minimum) }
+    }
+
+    pub fn trace(&self, message: String) {
+        self.log(Level::Trace, message);
+    }
+
+    pub fn debug(&self, message: String) {
+        self.log(Level::Debug, message);
+    }
+
+    pub fn info(&self, message: String) {
+        self.log(Level::Info, message);
+    }
+
+    pub fn warn(&self, message: String) {
+        self.log(Level::Warn, message);
+    }
+
+    pub fn error(&self, message: String) {
+        self.log(Level::Error, message);
+    }
+
+    pub fn log(&self, level: Level, message: String) {
+        if level_rank(level) < self.min_rank {
+            return;
+        }
+        let name = level_name(level);
+        let stamp = format_now("%H:%M:%S");
+        let open = "[";
+        let with_open = text_concat(open, stamp);
+        let separator = "] ";
+        let with_sep = text_concat(with_open, separator);
+        let with_name = text_concat(with_sep, name);
+        let message_sep = " ";
+        let with_message = text_concat(with_name, message_sep);
+        let line = text_concat(with_message, message);
+        println_str(line);
+    }
+
+    /// Emit a structured `key=value` record.
+    pub fn structured(&self, level: Level, key: String, value: String) {
+        let name = level_name(level);
+        let equals = "=";
+        let first = text_concat(key, equals);
+        let pair = text_concat(first, value);
+        let separator = " ";
+        let prefix = text_concat(separator, name);
+        let label = text_concat(prefix, " ");
+        let line = text_concat(label, pair);
+        if level_rank(level) >= self.min_rank {
+            println_str(line);
+        }
+    }
+}
+
+/// Log at INFO on a default logger.
+pub fn info(message: String) {
+    let logger = Logger::new(Level::Info);
+    logger.info(message);
+}
+
+/// Log at WARN on a default logger.
+pub fn warn(message: String) {
+    let logger = Logger::new(Level::Info);
+    logger.warn(message);
+}
+
+/// Log at ERROR on a default logger.
+pub fn error(message: String) {
+    let logger = Logger::new(Level::Info);
+    logger.error(message);
+}
+
+/// Log at DEBUG on a default logger.
+pub fn debug(message: String) {
+    let logger = Logger::new(Level::Info);
+    logger.debug(message);
+}
+
+/// Structured key/value logging with an INFO level.
+pub fn info_kv(key: String, value: String) {
+    let logger = Logger::new(Level::Info);
+    logger.structured(Level::Info, key, value);
+}

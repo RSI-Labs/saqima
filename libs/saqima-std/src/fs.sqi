@@ -1,0 +1,232 @@
+//! Files, directories, paths and metadata.
+//!
+//! Line-oriented async file handles live in `io`; this module is the
+//! synchronous filesystem surface used for configuration, fixtures and
+//! build-tool style code.
+
+module fs;
+
+import core;
+import string;
+
+#[ffi(C)]
+extern "C" fn saq_std_fs_mkdir(path: String, recursive: i32) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_fs_remove_dir(path: String, recursive: i32) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_fs_rename(from: String, to: String) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_fs_copy(from: String, to: String) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_fs_is_file(path: String) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_fs_is_dir(path: String) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_fs_size(path: String) -> i64;
+#[ffi(C)]
+extern "C" fn saq_std_fs_modified_ns(path: String) -> i64;
+#[ffi(C)]
+extern "C" fn saq_std_fs_metadata(path: String, size: &mut i64, modified_ns: &mut i64, is_file: &mut i32, is_dir: &mut i32);
+#[ffi(C)]
+extern "C" fn saq_std_fs_cwd() -> String;
+#[ffi(C)]
+extern "C" fn saq_std_fs_chdir(path: String) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_fs_read_to_string(path: String) -> String;
+#[ffi(C)]
+extern "C" fn saq_std_fs_write_string(path: String, contents: String) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_fs_list_dir(path: String) -> String;
+
+/// Metadata for one filesystem entry.
+pub struct Metadata {
+    pub size: i64,
+    pub modified_ns: i64,
+    pub is_file: bool,
+    pub is_dir: bool,
+}
+
+/// Read a whole file into a newly allocated string.
+pub fn fs_read_to_string(path: String) -> String {
+    saq_std_fs_read_to_string(path)
+}
+
+/// Replace a file with `contents`.
+pub fn fs_write_string(path: String, contents: String) -> bool {
+    saq_std_fs_write_string(path, contents) == 1
+}
+
+/// Create a directory, optionally with missing parents.
+pub fn fs_mkdir(path: String, recursive: bool) -> bool {
+    saq_std_fs_mkdir(path, if recursive { 1 } else { 0 }) == 1
+}
+
+/// Remove a directory, optionally recursively.
+pub fn fs_remove_dir(path: String, recursive: bool) -> bool {
+    saq_std_fs_remove_dir(path, if recursive { 1 } else { 0 }) == 1
+}
+
+/// Rename or move a file or directory.
+pub fn fs_rename(from: String, to: String) -> bool {
+    saq_std_fs_rename(from, to) == 1
+}
+
+/// Copy a file.
+pub fn fs_copy(from: String, to: String) -> bool {
+    saq_std_fs_copy(from, to) == 1
+}
+
+/// Remove a file or empty directory.
+pub fn fs_remove_path(path: String) -> bool {
+    fs_remove(path)
+}
+
+/// Whether a path exists.
+pub fn fs_exists_path(path: String) -> bool {
+    fs_exists(path)
+}
+
+/// Whether a path is a regular file.
+pub fn fs_is_file(path: String) -> bool {
+    saq_std_fs_is_file(path) == 1
+}
+
+/// Whether a path is a directory.
+pub fn fs_is_dir(path: String) -> bool {
+    saq_std_fs_is_dir(path) == 1
+}
+
+/// File size in bytes, or -1 when the path is missing.
+pub fn fs_size(path: String) -> i64 {
+    saq_std_fs_size(path)
+}
+
+/// Last modification time in nanoseconds since the Unix epoch, or -1.
+pub fn fs_modified_ns(path: String) -> i64 {
+    saq_std_fs_modified_ns(path)
+}
+
+/// Current working directory.
+pub fn fs_cwd() -> String {
+    saq_std_fs_cwd()
+}
+
+/// Change the current working directory.
+pub fn fs_chdir(path: String) -> bool {
+    saq_std_fs_chdir(path) == 1
+}
+
+/// List directory entries as newline-separated names.
+pub fn fs_list_dir(path: String) -> String {
+    saq_std_fs_list_dir(path)
+}
+
+/// Count newline-terminated entries in a directory listing.
+pub fn fs_list_count(path: String) -> i32 {
+    let listing = fs_list_dir(path);
+    let length = text_len_ref(&listing);
+    var count = 0;
+    var index = 0;
+    while index < length {
+        if text_byte_at_ref(&listing, index) == 10 {
+            count = count + 1;
+        }
+        index = index + 1;
+    }
+    let result = if length > 0 { count + 1 } else { 0 };
+    unsafe { string_free(listing) };
+    result
+}
+
+/// Metadata for `path`.
+pub fn fs_metadata(path: String) -> Metadata {
+    var size = 0 as i64;
+    var modified = 0 as i64;
+    var file = 0;
+    var dir = 0;
+    saq_std_fs_metadata(path, &mut size, &mut modified, &mut file, &mut dir);
+    Metadata {
+        size: size,
+        modified_ns: modified,
+        is_file: file == 1,
+        is_dir: dir == 1,
+    }
+}
+
+/// Join two path segments with a single separator.
+pub fn path_join(base: String, name: String) -> String {
+    if text_len_ref(&base) == 0 {
+        return name;
+    }
+    let separator = "/";
+    let has_separator = text_ends_with_ref(&base, "/");
+    if has_separator {
+        text_concat_ref(&base, &name)
+    } else {
+        let prefix = text_concat_ref(&base, &separator);
+        text_concat(prefix, name)
+    }
+}
+
+fn last_separator(value: &String) -> i32 {
+    var index = text_len_ref(value) - 1;
+    while index >= 0 {
+        let byte = text_byte_at_ref(value, index);
+        if byte == 47 || byte == 92 {
+            return index;
+        }
+        index = index - 1;
+    }
+    return -1;
+}
+
+/// Final component of a path.
+pub fn path_file_name(path: String) -> String {
+    let separator = last_separator(&path);
+    if separator < 0 {
+        return path;
+    }
+    text_slice_ref(&path, separator + 1, text_len_ref(&path))
+}
+
+/// Extension without the leading dot, or an empty string.
+pub fn path_extension(path: String) -> String {
+    let separator = last_separator(&path);
+    let dot = text_find_ref(&path, ".");
+    if dot <= separator || dot < 0 {
+        return "";
+    }
+    text_slice_ref(&path, dot + 1, text_len_ref(&path))
+}
+
+/// Parent directory, or an empty string at the root.
+pub fn path_parent(path: String) -> String {
+    let separator = last_separator(&path);
+    if separator <= 0 {
+        return "";
+    }
+    text_slice_ref(&path, 0, separator)
+}
+
+/// Whether a path starts at the filesystem root.
+pub fn path_is_absolute(path: String) -> bool {
+    text_starts_with_ref(&path, "/")
+}
+
+/// Keep only the final `count` components of a path.
+pub fn path_take_components(path: String, count: i32) -> String {
+    let length = text_len_ref(&path);
+    var index = length - 1;
+    var remaining = count;
+    while index >= 0 && remaining > 0 {
+        if text_byte_at_ref(&path, index) == 47 {
+            remaining = remaining - 1;
+        }
+        index = index - 1;
+    }
+    if remaining > 0 {
+        path
+    } else {
+        text_slice_ref(&path, index + 2, length)
+    }
+}

@@ -1,0 +1,135 @@
+//! Debugging, backtraces and lightweight profiling.
+//!
+//! This is an official toolchain module, not part of the runtime standard
+//! library.
+
+module debug;
+
+import core;
+import string;
+import time;
+
+#[ffi(C)]
+extern "C" fn saq_std_backtrace() -> String;
+#[ffi(C)]
+extern "C" fn saq_std_debug_break();
+
+/// Capture a native backtrace as newline-separated frames.
+pub fn backtrace() -> String {
+    saq_std_backtrace()
+}
+
+/// Trap into the debugger (SIGTRAP).
+pub fn breakpoint() {
+    saq_std_debug_break();
+}
+
+/// Print a backtrace followed by `message`.
+pub fn dump_backtrace(message: String) {
+    let frames = saq_std_backtrace();
+    println_str(message);
+    print_str(frames);
+}
+
+/// Print an `i32` with a label.
+pub fn dump_i32(label: String, value: i32) {
+    let separator = ": ";
+    let prefix = text_concat(label, separator);
+    let text = text_from_i32(value);
+    let line = text_concat(prefix, text);
+    println_str(line);
+}
+
+/// Print a boolean with a label.
+pub fn dump_bool(label: String, value: bool) {
+    let separator = ": ";
+    let prefix = text_concat(label, separator);
+    let text = text_from_bool(value);
+    let line = text_concat(prefix, text);
+    println_str(line);
+}
+
+/// Print a string with a label.
+pub fn dump_str(label: String, value: String) {
+    let separator = ": ";
+    let prefix = text_concat(label, separator);
+    let line = text_concat(prefix, value);
+    println_str(line);
+}
+
+/// Abort when `condition` is false, printing `message`.
+pub fn assert_debug(condition: bool, message: String) {
+    if !condition {
+        println_str(message);
+        panic("debug assertion failed");
+    }
+}
+
+/// A named timing span.
+pub struct Span {
+    label: String,
+    start_ns: i64,
+}
+
+impl Span {
+    pub fn start(label: String) -> Span {
+        Span { label: text_clone(&label), start_ns: now_ns() }
+    }
+
+    pub fn elapsed_ns(&self) -> i64 {
+        now_ns() - self.start_ns
+    }
+
+    pub fn elapsed_ms(&self) -> i64 {
+        self.elapsed_ns() / 1000000
+    }
+
+    /// Finish the span and return `label: <ms>ms`.
+    pub fn finish(self) -> String {
+        let separator = ": ";
+        let prefix = text_concat_ref(&self.label, &separator);
+        let millis = text_from_i64(self.elapsed_ms());
+        let middle = text_concat(prefix, millis);
+        let suffix = "ms";
+        let line = text_concat(middle, suffix);
+        unsafe { string_free_ref(&self.label) };
+        line
+    }
+
+    /// Finish the span and print it.
+    pub fn report(self) {
+        let line = self.finish();
+        println_str(line);
+    }
+}
+
+/// Run `f` once and report how long it took.
+pub fn profile(label: String, f: fn() -> i32) -> i32 {
+    let span = Span::start(label);
+    let result = f();
+    span.report();
+    result
+}
+
+/// A monotonic stopwatch.
+pub struct Stopwatch {
+    start_ns: i64,
+}
+
+impl Stopwatch {
+    pub fn start() -> Stopwatch {
+        Stopwatch { start_ns: now_ns() }
+    }
+
+    pub fn elapsed_ns(&self) -> i64 {
+        now_ns() - self.start_ns
+    }
+
+    pub fn elapsed_ms(&self) -> i64 {
+        self.elapsed_ns() / 1000000
+    }
+
+    pub fn reset(&mut self) {
+        self.start_ns = now_ns();
+    }
+}

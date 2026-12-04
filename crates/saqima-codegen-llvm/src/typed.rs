@@ -27,6 +27,7 @@ use crate::{AllocatorMode, CodegenError, CodegenOptions, DebugInfoFormat, OptLev
 /// emitted LLVM IR. It is an internal runtime, not a stable ABI.
 const MULTISHOT_RUNTIME: &str = include_str!("../runtime/multishot.c");
 const TASKS_RUNTIME: &str = include_str!("../runtime/tasks.c");
+const STDLIB_RUNTIME: &str = include_str!("../runtime/stdlib.c");
 
 fn write_runtime(
     output: &Path,
@@ -38,10 +39,13 @@ fn write_runtime(
     Ok(path)
 }
 
-fn write_runtimes(output: &Path) -> Result<(std::path::PathBuf, std::path::PathBuf), CodegenError> {
+fn write_runtimes(
+    output: &Path,
+) -> Result<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf), CodegenError> {
     Ok((
         write_runtime(output, "multishot.c", MULTISHOT_RUNTIME)?,
         write_runtime(output, "tasks.c", TASKS_RUNTIME)?,
+        write_runtime(output, "stdlib.c", STDLIB_RUNTIME)?,
     ))
 }
 
@@ -105,7 +109,7 @@ pub fn compile_ir_text_to_executable(
     }
     let ir_path = output.with_extension("ll");
     std::fs::write(&ir_path, ir).map_err(|error| CodegenError::Io(error.to_string()))?;
-    let (multishot_path, tasks_path) = write_runtimes(output)?;
+    let (multishot_path, tasks_path, stdlib_path) = write_runtimes(output)?;
     let mut command = Command::new(clang_binary());
     command
         .arg("-x")
@@ -115,6 +119,7 @@ pub fn compile_ir_text_to_executable(
         .arg("c")
         .arg(&multishot_path)
         .arg(&tasks_path)
+        .arg(&stdlib_path)
         .arg("-o")
         .arg(output)
         .arg(opt_flag(options.opt_level))
@@ -152,12 +157,13 @@ pub fn link_llvm_ir(
     for file in ir_files {
         command.arg(file);
     }
-    let (multishot_path, tasks_path) = write_runtimes(output)?;
+    let (multishot_path, tasks_path, stdlib_path) = write_runtimes(output)?;
     command
         .arg("-x")
         .arg("c")
         .arg(&multishot_path)
-        .arg(&tasks_path);
+        .arg(&tasks_path)
+        .arg(&stdlib_path);
     command
         .arg("-o")
         .arg(output)
@@ -232,7 +238,7 @@ pub fn link_object_files(
     if object_files.is_empty() {
         return Err(CodegenError::Unsupported("no object inputs".into()));
     }
-    let (multishot_path, tasks_path) = write_runtimes(output)?;
+    let (multishot_path, tasks_path, stdlib_path) = write_runtimes(output)?;
     let debug = options.debug_info && options.emit_debug_symbols && cfg!(target_os = "macos");
     let runtime_objects = if debug {
         Some((
@@ -244,6 +250,11 @@ pub fn link_object_files(
             compile_runtime_object(
                 &tasks_path,
                 &output.with_extension("tasks.o"),
+                options.thin_lto,
+            )?,
+            compile_runtime_object(
+                &stdlib_path,
+                &output.with_extension("stdlib.o"),
                 options.thin_lto,
             )?,
         ))
@@ -273,14 +284,18 @@ pub fn link_object_files(
             command.arg(object);
         }
     }
-    if let Some((multishot_object, tasks_object)) = &runtime_objects {
-        command.arg(multishot_object).arg(tasks_object);
+    if let Some((multishot_object, tasks_object, stdlib_object)) = &runtime_objects {
+        command
+            .arg(multishot_object)
+            .arg(tasks_object)
+            .arg(stdlib_object);
     } else {
         command
             .arg("-x")
             .arg("c")
             .arg(&multishot_path)
-            .arg(&tasks_path);
+            .arg(&tasks_path)
+            .arg(&stdlib_path);
     }
     command
         .arg("-o")
@@ -301,9 +316,10 @@ pub fn link_object_files(
         )));
     }
     let result = emit_dsym(output, options);
-    if let Some((multishot_object, tasks_object)) = &runtime_objects {
+    if let Some((multishot_object, tasks_object, stdlib_object)) = &runtime_objects {
         let _ = std::fs::remove_file(multishot_object);
         let _ = std::fs::remove_file(tasks_object);
+        let _ = std::fs::remove_file(stdlib_object);
     }
     if let Some(bundle) = &debug_bundle {
         let _ = std::fs::remove_file(bundle);

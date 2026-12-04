@@ -2952,7 +2952,9 @@ fn append_codegen_options_flags(
     // The C runtime is compiled into every executable.  Its source must be
     // part of the action identity even when the compiler version string is
     // unchanged (for example during local development).
-    let runtime_hash = hash_bytes(include_bytes!("../../saqima-codegen-llvm/runtime/tasks.c"));
+    let mut runtime_source = include_bytes!("../../saqima-codegen-llvm/runtime/tasks.c").to_vec();
+    runtime_source.extend_from_slice(include_bytes!("../../saqima-codegen-llvm/runtime/stdlib.c"));
+    let runtime_hash = hash_bytes(&runtime_source);
     flags.push(format!("runtime:{}", saqima_common::to_hex(&runtime_hash)));
 }
 

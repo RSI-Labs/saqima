@@ -1,0 +1,221 @@
+//! Threads, executor configuration and channels.
+//!
+//! Saqima tasks run on the work-stealing executor; OS threads are managed by
+//! the runtime. `Thread` exposes identity and yielding, `ThreadPool` configures
+//! the executor before first use, and `Channel` is an mpsc queue of `i32`.
+
+module thread;
+
+import core;
+import time;
+
+#[ffi(C)]
+extern "C" fn saq_current_thread_id() -> u64;
+
+/// A thread identity token.
+pub struct Thread {
+    id: u64,
+}
+
+impl Thread {
+    /// The thread currently executing this code.
+    pub fn current() -> Thread {
+        Thread { id: saq_current_thread_id() }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn is_current(&self) -> bool {
+        self.id == saq_current_thread_id()
+    }
+
+    /// Yield to the executor once.
+    pub async fn yield_now(&self) {
+        yield_now().await;
+    }
+
+    /// Sleep for `ms` milliseconds.
+    pub async fn sleep_ms(&self, ms: i32) {
+        sleep_ms(ms).await;
+    }
+}
+
+/// A snapshot/configuration handle for the global executor.
+pub struct ThreadPool {
+    workers: i32,
+}
+
+impl ThreadPool {
+    /// Configure the executor before its first task. Returns the effective
+    /// worker count.
+    pub fn new(workers: i32) -> ThreadPool {
+        let configured = executor_configure_workers(workers);
+        ThreadPool { workers: configured }
+    }
+
+    pub fn workers(&self) -> i32 {
+        self.workers
+    }
+
+    pub fn pending(&self) -> i32 {
+        executor_pending()
+    }
+
+    pub fn dropped(&self) -> i32 {
+        executor_dropped()
+    }
+
+    pub fn blocking_workers(&self) -> i32 {
+        blocking_pool_workers()
+    }
+
+    pub fn configure_blocking(&self, workers: i32) -> i32 {
+        blocking_pool_configure(workers)
+    }
+
+    pub fn shutdown(&self) -> i32 {
+        executor_shutdown()
+    }
+}
+
+/// Result of a non-blocking channel receive.
+pub struct Recv {
+    pub status: i32,
+    pub value: i32,
+}
+
+impl Recv {
+    pub fn is_value(&self) -> bool {
+        self.status == 0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.status == 1
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.status == 2
+    }
+}
+
+/// A multi-producer, single-consumer channel of `i32`.
+#[non_copy]
+pub struct Channel {
+    ptr: u64,
+}
+
+/// Create an unbounded channel.
+pub fn channel_new() -> Channel {
+    Channel { ptr: mpsc_i32_new() }
+}
+
+impl Channel {
+    pub fn sender(&self) -> Sender {
+        Sender { ptr: self.ptr }
+    }
+
+    pub fn receiver(&self) -> Receiver {
+        Receiver { ptr: self.ptr }
+    }
+
+    pub fn close(&self) {
+        mpsc_i32_close(self.ptr);
+    }
+
+    pub fn free(self) {
+        mpsc_i32_free(self.ptr);
+    }
+}
+
+/// Sending half of a channel.
+#[non_copy]
+pub struct Sender {
+    ptr: u64,
+}
+
+impl Sender {
+    /// Send one value. Returns 0 on success, 1 when closed.
+    pub fn send(&self, value: i32) -> i32 {
+        mpsc_i32_send(self.ptr, value)
+    }
+
+    pub fn close(&self) {
+        mpsc_i32_close(self.ptr);
+    }
+}
+
+/// Receiving half of a channel.
+#[non_copy]
+pub struct Receiver {
+    ptr: u64,
+}
+
+impl Receiver {
+    pub fn try_recv(&self) -> Recv {
+        let raw = mpsc_i32_try_recv(self.ptr);
+        if raw >= (0 as i64) {
+            Recv { status: 0, value: raw as i32 }
+        } else if raw == (-2 as i64) {
+            Recv { status: 2, value: 0 }
+        } else {
+            Recv { status: 1, value: 0 }
+        }
+    }
+
+    /// Receive asynchronously, yielding while the channel is empty.
+    /// Returns -1 when the channel closes without a value.
+    pub async fn recv(&self) -> i32 {
+        var result = -1;
+        var done = false;
+        while !done {
+            let next = self.try_recv();
+            if next.status == 0 {
+                result = next.value;
+                done = true;
+            } else if next.status == 2 {
+                done = true;
+            } else {
+                await wait_io(5, self.ptr, -1 as i64);
+            }
+        }
+        result
+    }
+}
+
+async fn identity_async(value: i32) -> i32 {
+    value
+}
+
+/// Spawn two tasks and add their results.
+pub async fn parallel_add(left: i32, right: i32) -> i32 {
+    let first = spawn(identity_async(left));
+    let second = spawn(identity_async(right));
+    let left_value = await first;
+    let right_value = await second;
+    left_value + right_value
+}
+
+/// Spawn four tasks and sum their results.
+pub async fn parallel_sum(first: i32, second: i32, third: i32, fourth: i32) -> i32 {
+    let a = spawn(identity_async(first));
+    let b = spawn(identity_async(second));
+    let c = spawn(identity_async(third));
+    let d = spawn(identity_async(fourth));
+    let av = await a;
+    let bv = await b;
+    let cv = await c;
+    let dv = await d;
+    av + bv + cv + dv
+}
+
+/// Current thread identity.
+pub fn current_thread_id() -> u64 {
+    saq_current_thread_id()
+}
+
+/// Cooperative sleep.
+pub async fn thread_sleep_ms(ms: i32) {
+    sleep_ms(ms).await;
+}

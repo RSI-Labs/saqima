@@ -1,0 +1,250 @@
+//! Test, benchmark, mock and fuzz helpers.
+//!
+//! The compiler has built-in `assert`, `assert_eq_i32` and `panic`. This
+//! module adds named checks, a tiny test-suite runner, timing and deterministic
+//! input generation for property tests.
+
+module test;
+
+import core;
+import string;
+import time;
+
+/// Pass when `condition` is true.
+pub fn check(condition: bool) {
+    if !condition {
+        panic("check failed");
+    }
+}
+
+/// Pass when `condition` is true, otherwise report `message`.
+pub fn check_with(condition: bool, message: String) {
+    if !condition {
+        panic(message);
+    }
+}
+
+pub fn check_true(value: bool) {
+    if !value {
+        panic("expected true");
+    }
+}
+
+pub fn check_false(value: bool) {
+    if value {
+        panic("expected false");
+    }
+}
+
+pub fn check_eq_i32(actual: i32, expected: i32) {
+    if actual != expected {
+        panic("integer values differ");
+    }
+}
+
+pub fn check_ne_i32(actual: i32, unexpected: i32) {
+    if actual == unexpected {
+        panic("integer values unexpectedly equal");
+    }
+}
+
+pub fn check_eq_str(actual: String, expected: String) {
+    if !str_eq(actual, expected) {
+        panic("strings differ");
+    }
+}
+
+pub fn check_contains(value: String, needle: String) {
+    let found = text_find(value, needle) >= 0;
+    if !found {
+        panic("substring missing");
+    }
+}
+
+pub fn check_lt(left: i32, right: i32) {
+    if left >= right {
+        panic("left is not less than right");
+    }
+}
+
+pub fn check_le(left: i32, right: i32) {
+    if left > right {
+        panic("left is not less than or equal to right");
+    }
+}
+
+/// Accumulates pass/fail counts for named test functions.
+pub struct TestSuite {
+    pub passed: i32,
+    pub failed: i32,
+}
+
+impl TestSuite {
+    pub fn new() -> TestSuite {
+        TestSuite { passed: 0, failed: 0 }
+    }
+
+    /// Run one named test function and count its result.
+    pub fn run(&mut self, name: String, test: fn() -> bool) -> bool {
+        let ok = test();
+        if ok {
+            self.passed = self.passed + 1;
+        } else {
+            self.failed = self.failed + 1;
+            let prefix = "[FAIL] ";
+            let line = text_concat(prefix, name);
+            println_str(line);
+        }
+        ok
+    }
+
+    pub fn is_success(&self) -> bool {
+        self.failed == 0
+    }
+
+    pub fn total(&self) -> i32 {
+        self.passed + self.failed
+    }
+
+    /// One-line human-readable summary.
+    pub fn summary(&self) -> String {
+        let first = text_from_i32(self.passed);
+        let middle = text_concat(first, " passed, ");
+        let second = text_from_i32(self.failed);
+        let tail = text_concat(second, " failed");
+        text_concat(middle, tail)
+    }
+}
+
+/// A wall-clock benchmark.
+pub struct Benchmark {
+    pub start_ns: i64,
+    pub elapsed_ns: i64,
+    pub iterations: i64,
+}
+
+impl Benchmark {
+    pub fn start() -> Benchmark {
+        Benchmark { start_ns: now_ns(), elapsed_ns: 0, iterations: 0 }
+    }
+
+    pub fn record(&mut self, iterations: i64) {
+        self.elapsed_ns = now_ns() - self.start_ns;
+        self.iterations = iterations;
+    }
+
+    pub fn elapsed_ms(&self) -> i64 {
+        self.elapsed_ns / 1000000
+    }
+
+    pub fn iterations_per_sec(&self) -> i64 {
+        if self.elapsed_ns <= 0 {
+            return 0 as i64;
+        }
+        let total = self.iterations * (1000000000 as i64);
+        total / self.elapsed_ns
+    }
+
+    /// Average nanoseconds per iteration, or 0 for an empty run.
+    pub fn nanos_per_iteration(&self) -> i64 {
+        if self.iterations <= 0 {
+            return 0 as i64;
+        }
+        self.elapsed_ns / self.iterations
+    }
+}
+
+/// A manually advanced clock for tests.
+pub struct MockClock {
+    now_ns: i64,
+}
+
+impl MockClock {
+    pub fn new() -> MockClock {
+        MockClock { now_ns: 0 }
+    }
+
+    pub fn now_ns(&self) -> i64 {
+        self.now_ns
+    }
+
+    pub fn advance_ms(&mut self, ms: i32) {
+        self.now_ns = self.now_ns + (ms as i64) * 1000000;
+    }
+
+    pub fn advance_ns(&mut self, ns: i64) {
+        self.now_ns = self.now_ns + ns;
+    }
+}
+
+/// A simple call counter used as a mock.
+pub struct MockCounter {
+    calls: i32,
+    value: i32,
+}
+
+impl MockCounter {
+    pub fn new(initial: i32) -> MockCounter {
+        MockCounter { calls: 0, value: initial }
+    }
+
+    pub fn call(&mut self, delta: i32) -> i32 {
+        self.calls = self.calls + 1;
+        self.value = self.value + delta;
+        self.value
+    }
+
+    pub fn calls(&self) -> i32 {
+        self.calls
+    }
+
+    pub fn value(&self) -> i32 {
+        self.value
+    }
+
+    pub fn reset(&mut self) {
+        self.calls = 0;
+        self.value = 0;
+    }
+}
+
+/// A deterministic fuzz input generator.
+pub struct Fuzz {
+    state: u64,
+}
+
+impl Fuzz {
+    pub fn new(seed: u64) -> Fuzz {
+        Fuzz { state: if seed == (0 as u64) { 1 as u64 } else { seed } }
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state * (6364136223846793005 as u64) + (1442695040888963407 as u64);
+        self.state
+    }
+
+    pub fn next_i32(&mut self) -> i32 {
+        ((self.next_u64() >> 33) as i32) & 0x7FFFFFFF
+    }
+
+    pub fn next_below(&mut self, bound: i32) -> i32 {
+        if bound <= 0 {
+            return 0;
+        }
+        self.next_i32() % bound
+    }
+
+    /// Run `iterations` cases. `property` returns true on success.
+    /// Returns false as soon as one case fails.
+    pub fn run(&mut self, iterations: i32, property: fn(i32) -> bool) -> bool {
+        var index = 0;
+        while index < iterations {
+            let value = self.next_i32();
+            if !property(value) {
+                return false;
+            }
+            index = index + 1;
+        }
+        true
+    }
+}

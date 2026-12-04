@@ -1,0 +1,389 @@
+//! Compression and archive helpers.
+//!
+//! Gzip and Zlib support the DEFLATE *stored* block form: valid streams that
+//! carry bytes verbatim. This is enough for round-trip integrity checks and
+//! small payloads; full Huffman/LZ77 compression is not implemented yet.
+//! Zstd support is advertised explicitly through `zstd_supported()`.
+
+module compress;
+
+import core;
+import encoding;
+
+/// CRC-32 (IEEE 802.3), as used by gzip and ZIP.
+pub fn crc32(value: &Bytes) -> u32 {
+    var crc = 0xFFFFFFFF as u32;
+    var index = 0;
+    while index < value.len() {
+        crc = crc ^ (value.get(index) as u32);
+        var bit = 0;
+        while bit < 8 {
+            if (crc & (1 as u32)) != (0 as u32) {
+                crc = (crc >> 1) ^ (0xEDB88320 as u32);
+            } else {
+                crc = crc >> 1;
+            }
+            bit = bit + 1;
+        }
+        index = index + 1;
+    }
+    crc ^ (0xFFFFFFFF as u32)
+}
+
+/// Adler-32, as used by zlib.
+pub fn adler32(value: &Bytes) -> u32 {
+    var a = 1 as u32;
+    var b = 0 as u32;
+    var index = 0;
+    while index < value.len() {
+        a = (a + (value.get(index) as u32)) % (65521 as u32);
+        b = (b + a) % (65521 as u32);
+        index = index + 1;
+    }
+    let high = b << 16;
+    high + a
+}
+
+fn push_u32_le(value: &Bytes, number: u32) {
+    var shift = 0;
+    while shift < 32 {
+        value.push(((number >> (shift as u32)) & (0xFF as u32)) as i32);
+        shift = shift + 8;
+    }
+}
+
+fn push_u32_be(value: &Bytes, number: u32) {
+    var shift = 24;
+    while shift >= 0 {
+        value.push(((number >> (shift as u32)) & (0xFF as u32)) as i32);
+        shift = shift - 8;
+    }
+}
+
+fn read_u32_le(value: &Bytes, offset: i32) -> u32 {
+    if offset < 0 || offset + 3 >= value.len() {
+        return 0 as u32;
+    }
+    let first = value.get(offset) as u32;
+    let second = (value.get(offset + 1) as u32) << 8;
+    let third = (value.get(offset + 2) as u32) << 16;
+    let fourth = (value.get(offset + 3) as u32) << 24;
+    first + second + third + fourth
+}
+
+fn read_u16_le(value: &Bytes, offset: i32) -> i32 {
+    if offset < 0 || offset + 1 >= value.len() {
+        return 0;
+    }
+    value.get(offset) + (value.get(offset + 1) << 8)
+}
+
+fn deflate_stored(value: &Bytes, output: &Bytes) {
+    var offset = 0;
+    var first = true;
+    if value.len() == 0 {
+        output.push(1);
+        output.push(0);
+        output.push(0);
+        output.push(255);
+        output.push(255);
+        return;
+    }
+    while offset < value.len() {
+        let remaining = value.len() - offset;
+        let chunk = if remaining > 65535 { 65535 } else { remaining };
+        let last = offset + chunk >= value.len();
+        output.push(if last { 1 } else { 0 });
+        output.push(chunk & 0xFF);
+        output.push((chunk >> 8) & 0xFF);
+        let complement = chunk ^ 0xFFFF;
+        output.push(complement & 0xFF);
+        output.push((complement >> 8) & 0xFF);
+        var index = 0;
+        while index < chunk {
+            output.push(value.get(offset + index));
+            index = index + 1;
+        }
+        offset = offset + chunk;
+        first = false;
+    }
+}
+
+fn skip_gzip_header(value: &Bytes) -> i32 {
+    if value.len() < 10 {
+        return -1;
+    }
+    if value.get(0) != 0x1F || value.get(1) != 0x8B || value.get(2) != 8 {
+        return -1;
+    }
+    let flags = value.get(3);
+    var offset = 10;
+    if (flags & 4) != 0 {
+        if offset + 2 > value.len() {
+            return -1;
+        }
+        let length = value.get(offset) + (value.get(offset + 1) << 8);
+        offset = offset + 2 + length;
+    }
+    if (flags & 8) != 0 {
+        while offset < value.len() && value.get(offset) != 0 {
+            offset = offset + 1;
+        }
+        offset = offset + 1;
+    }
+    if (flags & 16) != 0 {
+        while offset < value.len() && value.get(offset) != 0 {
+            offset = offset + 1;
+        }
+        offset = offset + 1;
+    }
+    if (flags & 2) != 0 {
+        offset = offset + 2;
+    }
+    if offset > value.len() {
+        return -1;
+    }
+    offset
+}
+
+fn inflate_stored(value: &Bytes, offset: i32, output: &Bytes) -> bool {
+    var cursor = offset;
+    var running = true;
+    while running {
+        if cursor + 5 > value.len() {
+            return false;
+        }
+        let header = value.get(cursor);
+        let last = (header & 1) != 0;
+        let block_type = (header >> 1) & 3;
+        cursor = cursor + 1;
+        if block_type != 0 {
+            return false;
+        }
+        let length = value.get(cursor) + (value.get(cursor + 1) << 8);
+        let complement = value.get(cursor + 2) + (value.get(cursor + 3) << 8);
+        cursor = cursor + 4;
+        if (length ^ 0xFFFF) != complement {
+            return false;
+        }
+        if cursor + length > value.len() {
+            return false;
+        }
+        var index = 0;
+        while index < length {
+            output.push(value.get(cursor + index));
+            index = index + 1;
+        }
+        cursor = cursor + length;
+        if last {
+            running = false;
+        }
+    }
+    true
+}
+
+/// Compress bytes into a gzip stream using stored DEFLATE blocks.
+pub fn gzip_compress(value: &Bytes) -> Bytes {
+    let output = bytes_new(value.len() + 32);
+    output.push(0x1F);
+    output.push(0x8B);
+    output.push(8);
+    output.push(0);
+    output.push(0);
+    output.push(0);
+    output.push(0);
+    output.push(0);
+    output.push(0);
+    output.push(255);
+    deflate_stored(value, &output);
+    push_u32_le(&output, crc32(value));
+    push_u32_le(&output, value.len() as u32);
+    output
+}
+
+/// Decompress a stored-block gzip stream. Returns `None` for unsupported data.
+pub fn gzip_decompress(value: &Bytes) -> Option<Bytes> {
+    let offset = skip_gzip_header(value);
+    if offset < 0 {
+        return empty_bytes_option();
+    }
+    let output = bytes_new(value.len() * 2 + 16);
+    if !inflate_stored(value, offset, &output) {
+        output.free();
+        return empty_bytes_option();
+    }
+    Option::Some(output)
+}
+
+/// Whether a buffer starts with the gzip magic bytes.
+pub fn gzip_is_gzip(value: &Bytes) -> bool {
+    value.len() >= 2 && value.get(0) == 0x1F && value.get(1) == 0x8B
+}
+
+/// Compress bytes into a zlib stream using stored DEFLATE blocks.
+pub fn zlib_compress(value: &Bytes) -> Bytes {
+    let output = bytes_new(value.len() + 24);
+    output.push(0x78);
+    output.push(0x01);
+    deflate_stored(value, &output);
+    push_u32_be(&output, adler32(value));
+    output
+}
+
+/// Decompress a stored-block zlib stream. Returns `None` for unsupported data.
+pub fn zlib_decompress(value: &Bytes) -> Option<Bytes> {
+    if value.len() < 6 {
+        return empty_bytes_option();
+    }
+    let cmf = value.get(0);
+    let flg = value.get(1);
+    if (cmf & 0x0F) != 8 || ((cmf << 8) + flg) % 31 != 0 {
+        return empty_bytes_option();
+    }
+    let output = bytes_new(value.len() * 2 + 16);
+    if !inflate_stored(value, 2, &output) {
+        output.free();
+        return empty_bytes_option();
+    }
+    Option::Some(output)
+}
+
+fn empty_bytes_option() -> Option<Bytes> {
+    let empty: Option<Bytes> = Option::None;
+    empty
+}
+
+/// Zstd is not implemented in this standard-library revision.
+pub fn zstd_supported() -> bool {
+    false
+}
+
+/// Detect the Zstandard frame magic number.
+pub fn zstd_is_zstd(value: &Bytes) -> bool {
+    value.len() >= 4
+        && value.get(0) == 0x28
+        && value.get(1) == 0xB5
+        && value.get(2) == 0x2F
+        && value.get(3) == 0xFD
+}
+
+/// Placeholder that reports the missing Zstd backend.
+pub fn zstd_compress(value: &Bytes) -> Option<Bytes> {
+    let empty: Option<Bytes> = Option::None;
+    empty
+}
+
+/// Placeholder that reports the missing Zstd backend.
+pub fn zstd_decompress(value: &Bytes) -> Option<Bytes> {
+    let empty: Option<Bytes> = Option::None;
+    empty
+}
+
+/// ZIP archives are detected but not created yet.
+pub fn zip_supported() -> bool {
+    false
+}
+
+/// Detect a ZIP local-file-header signature.
+pub fn zip_is_zip(value: &Bytes) -> bool {
+    value.len() >= 4
+        && value.get(0) == 0x50
+        && value.get(1) == 0x4B
+        && value.get(2) == 3
+        && value.get(3) == 4
+}
+
+fn tar_octal(output: &Bytes, offset: i32, value: i64, digits: i32) {
+    var index = 0;
+    while index < digits {
+        let shift = ((digits - index - 1) * 3) as i64;
+        let digit = ((value >> shift) & 7) as i32;
+        if offset + index >= output.len() {
+            output.push(48 + digit);
+        } else {
+            output.set(offset + index, 48 + digit);
+        }
+        index = index + 1;
+    }
+}
+
+fn tar_write(output: &Bytes, offset: i32, text: String) {
+    let bytes = bytes_from_string(text);
+    var index = 0;
+    while index < bytes.len() && offset + index < output.len() {
+        output.set(offset + index, bytes.get(index));
+        index = index + 1;
+    }
+    bytes.free();
+}
+
+fn tar_header(name: String, size: i32) -> Bytes {
+    let header = bytes_new(512);
+    header.resize(512);
+    var index = 0;
+    while index < 512 {
+        header.set(index, 0);
+        index = index + 1;
+    }
+    tar_write(&header, 0, name);
+    tar_octal(&header, 100, 420, 8);
+    tar_octal(&header, 108, 0, 8);
+    tar_octal(&header, 116, 0, 8);
+    tar_octal(&header, 124, size as i64, 12);
+    tar_octal(&header, 136, 0, 12);
+    header.set(156, 48);
+    tar_write(&header, 257, "ustar");
+    header.set(262, 0);
+    tar_write(&header, 263, "00");
+    var checksum = 0;
+    index = 0;
+    while index < 512 {
+        checksum = checksum + header.get(index);
+        index = index + 1;
+    }
+    tar_octal(&header, 148, checksum as i64, 6);
+    header.set(154, 0);
+    header.set(155, 32);
+    header
+}
+
+/// Build a single-entry ustar archive.
+pub fn tar_archive_single(name: String, data: &Bytes) -> Bytes {
+    let header = tar_header(name, data.len());
+    let padding = ((512 - (data.len() % 512)) % 512) as i32;
+    let output = bytes_new(1024 + data.len() + padding);
+    var index = 0;
+    while index < 512 {
+        output.push(header.get(index));
+        index = index + 1;
+    }
+    header.free();
+    index = 0;
+    while index < data.len() {
+        output.push(data.get(index));
+        index = index + 1;
+    }
+    index = 0;
+    while index < padding {
+        output.push(0);
+        index = index + 1;
+    }
+    index = 0;
+    while index < 1024 {
+        output.push(0);
+        index = index + 1;
+    }
+    output
+}
+
+/// Whether a buffer looks like a ustar archive.
+pub fn tar_is_tar(value: &Bytes) -> bool {
+    if value.len() < 262 {
+        return false;
+    }
+    value.get(257) == 117
+        && value.get(258) == 115
+        && value.get(259) == 116
+        && value.get(260) == 97
+        && value.get(261) == 114
+}

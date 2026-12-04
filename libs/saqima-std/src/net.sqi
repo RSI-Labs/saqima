@@ -1,0 +1,487 @@
+//! TCP, UDP, sockets, DNS and IP addresses.
+//!
+//! Network I/O is cooperatively driven by the runtime reactor. The line API
+//! is newline-delimited; raw byte APIs are provided by `encoding::Bytes` in a
+//! later revision.
+
+module net;
+
+import core;
+import collections;
+import encoding;
+import string;
+import time;
+
+#[ffi(C)]
+extern "C" fn saq_std_dns_lookup(host: String) -> String;
+#[ffi(C)]
+extern "C" fn saq_tcp_stream_shutdown_write(ptr: u64) -> i32;
+
+/// An IPv4 address.
+pub struct IpAddr {
+    pub a: i32,
+    pub b: i32,
+    pub c: i32,
+    pub d: i32,
+}
+
+/// Parse a dotted-quad IPv4 address.
+pub fn ip_parse(value: String) -> Option<IpAddr> {
+    let bytes = bytes_from_string(value);
+    if bytes.len() < 7 || bytes.len() > 15 {
+        bytes.free();
+        return none_ip();
+    }
+    var parts: [i32; 4] = [0, 0, 0, 0];
+    var part = 0;
+    var digits = 0;
+    var value_so_far = 0;
+    var index = 0;
+    var valid = true;
+    while index < bytes.len() {
+        let byte = bytes.get(index);
+        if byte >= 48 && byte <= 57 {
+            value_so_far = value_so_far * 10 + (byte - 48);
+            digits = digits + 1;
+            if value_so_far > 255 || digits > 3 {
+                valid = false;
+            }
+        } else if byte == 46 {
+            if digits == 0 || part >= 3 {
+                valid = false;
+            } else {
+                parts[part] = value_so_far;
+                part = part + 1;
+                value_so_far = 0;
+                digits = 0;
+            }
+        } else {
+            valid = false;
+        }
+        index = index + 1;
+    }
+    if digits == 0 || part != 3 {
+        valid = false;
+    }
+    parts[part] = value_so_far;
+    bytes.free();
+    if valid {
+        Option::Some(IpAddr { a: parts[0], b: parts[1], c: parts[2], d: parts[3] })
+    } else {
+        none_ip()
+    }
+}
+
+fn none_ip() -> Option<IpAddr> {
+    let empty: Option<IpAddr> = Option::None;
+    empty
+}
+
+/// Format an IPv4 address.
+pub fn ip_to_string(value: &IpAddr) -> String {
+    let first = text_from_i32(value.a);
+    let dot = ".";
+    let with_first = text_concat(first, ".");
+    let second = text_from_i32(value.b);
+    let with_second = text_concat(with_first, second);
+    let with_second_dot = text_concat(with_second, dot);
+    let third = text_from_i32(value.c);
+    let with_third = text_concat(with_second_dot, third);
+    let with_third_dot = text_concat(with_third, ".");
+    let fourth = text_from_i32(value.d);
+    text_concat(with_third_dot, fourth)
+}
+
+/// Whether an address is in the private IPv4 ranges.
+pub fn ip_is_private(value: &IpAddr) -> bool {
+    value.a == 10
+        || (value.a == 172 && value.b >= 16 && value.b <= 31)
+        || (value.a == 192 && value.b == 168)
+        || value.a == 127
+}
+
+/// A host/port socket address.
+pub struct SocketAddr {
+    pub host: String,
+    pub port: i32,
+}
+
+impl SocketAddr {
+    pub fn new(host: String, port: i32) -> SocketAddr {
+        SocketAddr { host: text_clone(&host), port: port }
+    }
+
+    pub fn to_string(&self) -> String {
+        let colon = ":";
+        let prefix = text_concat_ref(&self.host, &colon);
+        let port = text_from_i32(self.port);
+        text_concat(prefix, port)
+    }
+
+    pub fn free(self) {
+        unsafe { string_free(self.host) };
+    }
+}
+
+/// Resolve a host name to newline-separated IP addresses.
+pub fn dns_lookup(host: String) -> String {
+    saq_std_dns_lookup(host)
+}
+
+/// Resolve a host name and return only the first address.
+pub fn dns_lookup_first(host: String) -> String {
+    let all = saq_std_dns_lookup(host);
+    let length = text_len_ref(&all);
+    if length == 0 {
+        return all;
+    }
+    let newline = text_find_ref(&all, "\n");
+    if newline <= 0 {
+        return all;
+    }
+    let first = text_slice_ref(&all, 0, newline);
+    unsafe { string_free(all) };
+    first
+}
+
+/// A line read from a TCP stream.
+pub struct TcpLine {
+    pub status: i32,
+    pub line: String,
+}
+
+impl TcpLine {
+    pub fn is_line(&self) -> bool {
+        self.status == 1
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.status == 0
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.status == 2
+    }
+
+    pub fn free(self) {
+        if self.status == 1 {
+            unsafe { string_free(self.line) };
+        }
+    }
+}
+
+/// A listening TCP socket.
+#[non_copy]
+pub struct TcpListener {
+    ptr: u64,
+}
+
+/// Bind a TCP listener. Port 0 chooses an ephemeral port.
+pub fn tcp_bind(host: String, port: i32) -> TcpListener {
+    TcpListener { ptr: tcp_listener_new(host, port) }
+}
+
+impl TcpListener {
+    pub fn is_valid(&self) -> bool {
+        self.ptr != (0 as u64)
+    }
+
+    pub fn port(&self) -> i32 {
+        tcp_listener_port(self.ptr)
+    }
+
+    pub fn try_accept(&self) -> TcpStream {
+        let accepted = tcp_listener_try_accept(self.ptr);
+        if accepted != (0 as u64) {
+            TcpStream { ptr: accepted }
+        } else {
+            TcpStream { ptr: 0 }
+        }
+    }
+
+    pub async fn accept(&self) -> TcpStream {
+        var stream = TcpStream { ptr: 0 };
+        if self.is_valid() {
+            while !stream.is_valid() {
+                stream = self.try_accept();
+                if !stream.is_valid() {
+                    await wait_io(6, self.ptr, -1 as i64);
+                }
+            }
+        }
+        stream
+    }
+
+    pub fn free(self) {
+        tcp_listener_free(self.ptr);
+    }
+}
+
+/// A connected TCP stream.
+#[non_copy]
+pub struct TcpStream {
+    ptr: u64,
+}
+
+/// Connect cooperatively to `host:port`.
+pub async fn tcp_connect(host: String, port: i32) -> TcpStream {
+    let ptr = tcp_connect_start(host, port);
+    var stream = TcpStream { ptr: 0 };
+    if ptr != (0 as u64) {
+        stream = TcpStream { ptr: ptr };
+        var status = tcp_connect_status(ptr);
+        while status == 0 {
+            await wait_io(2, ptr, -1 as i64);
+            status = tcp_connect_status(ptr);
+        }
+        if status < 0 {
+            stream.free();
+            stream = TcpStream { ptr: 0 };
+        }
+    }
+    stream
+}
+
+/// Connect with a millisecond timeout.
+pub async fn tcp_connect_timeout(host: String, port: i32, ms: i32) -> TcpStream {
+    let ptr = tcp_connect_start(host, port);
+    var stream = TcpStream { ptr: 0 };
+    if ptr != (0 as u64) {
+        stream = TcpStream { ptr: ptr };
+        let deadline = deadline_after_ms(ms);
+        var status = tcp_connect_status(ptr);
+        while status == 0 && !is_past(deadline) {
+            let remaining = deadline - now_ns();
+            await wait_io(2, ptr, remaining);
+            status = tcp_connect_status(ptr);
+        }
+        if status < 0 || is_past(deadline) {
+            stream.free();
+            stream = TcpStream { ptr: 0 };
+        }
+    }
+    stream
+}
+
+impl TcpStream {
+    pub fn is_valid(&self) -> bool {
+        self.ptr != (0 as u64)
+    }
+
+    pub fn try_read_line(&self) -> TcpLine {
+        let status = tcp_stream_try_read_line(self.ptr);
+        if status == 1 {
+            TcpLine { status: 1, line: tcp_stream_line(self.ptr) }
+        } else if status == -1 {
+            TcpLine { status: 2, line: "" }
+        } else {
+            TcpLine { status: 0, line: "" }
+        }
+    }
+
+    pub fn wait_readable(&self, millis: i32) -> bool {
+        tcp_stream_wait_readable(self.ptr, millis) == 1
+    }
+
+    pub fn wait_writable(&self, millis: i32) -> bool {
+        tcp_stream_wait_writable(self.ptr, millis) == 1
+    }
+
+    pub async fn read_line(&self) -> TcpLine {
+        var result = TcpLine { status: 0, line: "" };
+        var done = false;
+        while !done {
+            let status = tcp_stream_try_read_line(self.ptr);
+            if status == 1 {
+                result = TcpLine { status: 1, line: tcp_stream_line(self.ptr) };
+                done = true;
+            } else if status == -1 {
+                result = TcpLine { status: 2, line: "" };
+                done = true;
+            } else {
+                await wait_io(1, self.ptr, -1 as i64);
+            }
+        }
+        result
+    }
+
+    pub fn try_write_line(&self, line: String) -> i32 {
+        tcp_stream_write_line(self.ptr, line)
+    }
+
+    pub async fn write_line(&self, line: String) -> bool {
+        var ok = false;
+        let first = tcp_stream_write_line(self.ptr, line);
+        if first == 1 {
+            ok = true;
+        } else if first != -1 {
+            var done = false;
+            while !done {
+                let status = tcp_stream_flush(self.ptr);
+                if status == 1 {
+                    ok = true;
+                    done = true;
+                } else if status == -1 {
+                    done = true;
+                } else {
+                    await wait_io(2, self.ptr, -1 as i64);
+                }
+            }
+        }
+        ok
+    }
+
+    pub fn shutdown_write(&self) -> bool {
+        saq_tcp_stream_shutdown_write(self.ptr) == 1
+    }
+
+    pub fn free(self) {
+        tcp_stream_free(self.ptr);
+    }
+
+    /// Release the stream through a mutable borrow.
+    pub fn free_ref(&mut self) {
+        tcp_stream_free(self.ptr);
+    }
+}
+
+/// A received UDP datagram.
+pub struct UdpPacket {
+    pub status: i32,
+    pub line: String,
+    pub host: String,
+    pub port: i32,
+}
+
+impl UdpPacket {
+    pub fn is_packet(&self) -> bool {
+        self.status == 1
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.status == 0
+    }
+
+    pub fn is_error(&self) -> bool {
+        self.status == 2
+    }
+
+    pub fn is_timeout(&self) -> bool {
+        self.status == 3
+    }
+
+    pub fn free(self) {
+        if self.status == 1 {
+            unsafe { string_free_ref(&self.line) };
+            unsafe { string_free_ref(&self.host) };
+        }
+    }
+}
+
+/// A bound UDP socket.
+#[non_copy]
+pub struct UdpSocket {
+    ptr: u64,
+}
+
+/// Bind a UDP socket. Port 0 chooses an ephemeral port.
+pub fn udp_bind(host: String, port: i32) -> UdpSocket {
+    UdpSocket { ptr: udp_socket_new(host, port) }
+}
+
+impl UdpSocket {
+    pub fn is_valid(&self) -> bool {
+        self.ptr != (0 as u64)
+    }
+
+    pub fn port(&self) -> i32 {
+        udp_socket_port(self.ptr)
+    }
+
+    pub fn try_recv_from(&self) -> UdpPacket {
+        let status = udp_socket_try_recv(self.ptr);
+        if status == 1 {
+            UdpPacket {
+                status: 1,
+                line: udp_socket_line(self.ptr),
+                host: udp_socket_peer_host(self.ptr),
+                port: udp_socket_peer_port(self.ptr),
+            }
+        } else if status == -1 {
+            UdpPacket { status: 2, line: "", host: "", port: 0 }
+        } else {
+            UdpPacket { status: 0, line: "", host: "", port: 0 }
+        }
+    }
+
+    pub async fn recv_from(&self) -> UdpPacket {
+        var packet = UdpPacket { status: 0, line: "", host: "", port: 0 };
+        var done = false;
+        while !done {
+            let status = udp_socket_try_recv(self.ptr);
+            if status == 1 {
+                packet = UdpPacket {
+                    status: 1,
+                    line: udp_socket_line(self.ptr),
+                    host: udp_socket_peer_host(self.ptr),
+                    port: udp_socket_peer_port(self.ptr),
+                };
+                done = true;
+            } else if status == -1 {
+                packet = UdpPacket { status: 2, line: "", host: "", port: 0 };
+                done = true;
+            } else {
+                await wait_io(3, self.ptr, -1 as i64);
+            }
+        }
+        packet
+    }
+
+    pub fn try_send_to(&self, host: String, port: i32, line: String) -> i32 {
+        udp_socket_send_to(self.ptr, host, port, line)
+    }
+
+    pub async fn send_to(&self, host: String, port: i32, line: String) -> bool {
+        var ok = false;
+        let first = udp_socket_send_to(self.ptr, host, port, line);
+        if first == 1 {
+            ok = true;
+        } else if first != -1 {
+            var done = false;
+            while !done {
+                let status = udp_socket_flush(self.ptr);
+                if status == 1 {
+                    ok = true;
+                    done = true;
+                } else if status == -1 {
+                    done = true;
+                } else {
+                    await wait_io(4, self.ptr, -1 as i64);
+                }
+            }
+        }
+        ok
+    }
+
+    pub fn free(self) {
+        udp_socket_free(self.ptr);
+    }
+}
+
+/// Supported transport kinds.
+pub enum SocketKind {
+    Tcp,
+    Udp,
+}
+
+pub fn socket_kind_name(kind: SocketKind) -> String {
+    match kind {
+        SocketKind::Tcp => "tcp",
+        SocketKind::Udp => "udp",
+    }
+}
+
+/// Networking is available in this build.
+pub fn net_supported() -> bool {
+    true
+}
