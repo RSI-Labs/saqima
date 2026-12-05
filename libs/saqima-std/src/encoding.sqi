@@ -430,6 +430,16 @@ pub fn json_bool(value: bool) -> String {
     }
 }
 
+/// JSON null literal.
+pub fn json_null() -> String {
+    "null"
+}
+
+/// JSON number from f64.
+pub fn json_f64(value: f64) -> String {
+    text_from_f64(value)
+}
+
 /// A JSON object builder for pre-encoded values.
 ///
 /// Keys and values are copied into byte buffers, so the builder does not

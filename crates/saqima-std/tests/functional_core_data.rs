@@ -1,7 +1,8 @@
 //! Functional contract tests for core values, collections, iterators and text.
 
 use saqima_std::collections::{
-    HashSetI32, I32Array, I32Deque, I32Heap, I32Queue, I32Stack, I32Vec, Queue,
+    BTreeMapI32, BTreeSetI32, BitSet, HashSetI32, I32Array, I32Deque, I32Heap, I32Queue,
+    I32Stack, I32Vec, LruCacheI32, Queue, RingBufferI32,
 };
 use saqima_std::core::{
     clamp_i32, error_message, f64_to_i32, i32_to_bool, i32_to_f64, i32_to_i64, i64_to_i32, max_i32,
@@ -13,13 +14,18 @@ use saqima_std::iter::{
     range_inclusive, skip, sum_i32, take, zip,
 };
 use saqima_std::math::{
-    abs_f64, clamp, complex, div_floor, factorial_i32, fibonacci_i32, gcd, is_power_of_two,
-    is_prime, lcm, mod_floor, pow_i32, sign_i32, sqrt_f64, sqrt_i32, Random,
+    abs_f64, binomial_i32, clamp, complex, div_floor, euler_phi, exp_f64, factorial_i32,
+    fibonacci_i32, gcd, gcd_i64, hypot_f64, integer_sqrt_i64, is_power_of_two, is_prime,
+    is_prime_i64, lcm, lcm_i64, ln_f64, matrix2, max_f64, min_f64, mod_floor, mod_pow_i32,
+    pow_i32, rational, round_f64, sign_i32, sqrt_f64, sqrt_i32, stats_new, trunc_f64, Random,
 };
 use saqima_std::string::{
-    text_char_count, text_concat, text_contains, text_ends_with, text_find, text_from_i32,
-    text_is_utf8, text_len, text_lower, text_parse_i32, text_repeat, text_replace, text_slice,
-    text_starts_with, text_starts_with_view, text_trim, text_upper, StringView, Text,
+    text_char_count, text_concat, text_contains, text_codepoint_at, text_count, text_ends_with,
+    text_equals_ci, text_find, text_from_codepoint, text_from_i32, text_is_ascii, text_is_empty,
+    text_is_utf8, text_last_find, text_len, text_lower, text_next_char_index, text_pad_end,
+    text_pad_start, text_parse_bool, text_parse_f64, text_parse_i32, text_repeat, text_replace,
+    text_slice, text_starts_with, text_starts_with_view, text_trim, text_trim_end,
+    text_trim_start, text_upper, StringView, Text,
 };
 
 #[test]
@@ -367,4 +373,138 @@ fn owning_text_and_string_views_expose_safe_ranges() {
     let single = StringView::new("abcdef", 1, 4).subview(1, 2);
     assert_eq!(single.into_string().as_deref(), Some("c"));
     assert!(StringView::new("abc", 1, 99).into_string().is_none());
+}
+
+#[test]
+fn bitset_ring_lru_and_sorted_containers_keep_their_contracts() {
+    let mut bits = BitSet::new();
+    assert!(bits.insert(3));
+    assert!(bits.insert(70));
+    assert!(!bits.insert(3));
+    assert!(bits.contains(3));
+    assert!(bits.contains(70));
+    assert!(!bits.contains(4));
+    assert_eq!(bits.count(), 2);
+    assert_eq!(bits.len(), 71);
+    assert!(bits.remove(3));
+    assert!(!bits.contains(3));
+    assert!(!bits.remove(3));
+    assert!(!bits.toggle(70));
+    assert!(!bits.contains(70));
+    bits.clear();
+    assert!(bits.is_empty());
+
+    let mut ring = RingBufferI32::new(3);
+    assert!(ring.push(1));
+    assert!(ring.push(2));
+    assert!(ring.push(3));
+    assert!(ring.is_full());
+    assert!(!ring.push(4));
+    assert_eq!(ring.peek(), 1);
+    assert_eq!(ring.pop(), 1);
+    assert_eq!(ring.pop(), 2);
+    assert!(ring.push(4));
+    assert_eq!(ring.pop(), 3);
+    assert_eq!(ring.pop(), 4);
+    assert!(ring.is_empty());
+
+    let mut lru = LruCacheI32::new(2);
+    lru.put(1, 10);
+    lru.put(2, 20);
+    assert_eq!(lru.get(1), Some(10));
+    lru.put(3, 30);
+    assert!(lru.contains(1));
+    assert!(!lru.contains(2));
+    assert_eq!(lru.get(3), Some(30));
+    assert_eq!(lru.len(), 2);
+    assert_eq!(lru.remove(1), Some(10));
+    assert!(!lru.contains(1));
+
+    let mut tree = BTreeMapI32::new();
+    assert!(tree.insert(5, 50));
+    assert!(tree.insert(1, 10));
+    assert!(tree.insert(3, 30));
+    assert!(!tree.insert(3, 33));
+    assert_eq!(tree.get(3), Some(33));
+    assert_eq!(tree.first_key(), Some(1));
+    assert_eq!(tree.last_key(), Some(5));
+    assert_eq!(tree.key_at(0), Some(1));
+    assert_eq!(tree.value_at(2), Some(50));
+    assert_eq!(tree.remove(3), Some(33));
+    assert_eq!(tree.len(), 2);
+
+    let mut sorted = BTreeSetI32::new();
+    assert!(sorted.insert(5));
+    assert!(sorted.insert(1));
+    assert!(sorted.insert(3));
+    assert_eq!(sorted.first(), Some(1));
+    assert_eq!(sorted.last(), Some(5));
+    assert_eq!(sorted.value_at(1), Some(3));
+    assert!(sorted.remove(3));
+    assert_eq!(sorted.len(), 2);
+}
+
+#[test]
+fn extended_text_helpers_parse_pad_search_and_encode_utf8() {
+    assert_eq!(text_parse_f64("3.5"), Some(3.5));
+    assert_eq!(text_parse_f64("nope"), None);
+    assert_eq!(text_parse_bool("TRUE"), Some(true));
+    assert_eq!(text_parse_bool("false"), Some(false));
+    assert_eq!(text_parse_bool("yes"), None);
+    assert!(text_is_empty(""));
+    assert!(!text_is_empty("x"));
+    assert!(text_is_ascii("hello"));
+    assert!(!text_is_ascii("héllo"));
+    assert!(text_equals_ci("HeLLo", "hello"));
+    assert_eq!(text_last_find("abcabc", "abc"), Some(3));
+    assert_eq!(text_last_find("abc", "z"), None);
+    assert_eq!(text_count("aaaa", "aa"), 2);
+    assert_eq!(text_trim_start("  x "), "x ");
+    assert_eq!(text_trim_end("  x "), "  x");
+    assert_eq!(text_pad_start("7", 3, "0"), "007");
+    assert_eq!(text_pad_end("7", 3, "0"), "700");
+    assert_eq!(text_codepoint_at("é", 0), Some(233));
+    assert_eq!(text_next_char_index("é", 0), Some(2));
+    assert_eq!(text_from_codepoint(233).as_deref(), Some("é"));
+    assert_eq!(text_from_codepoint(0x110000), None);
+}
+
+
+#[test]
+fn extended_math_helpers_cover_number_theory_stats_rational_and_matrix() {
+    assert_eq!(gcd_i64(-24, 18), 6);
+    assert_eq!(lcm_i64(4, 6), 12);
+    assert_eq!(mod_pow_i32(2, 10, 1000), 24);
+    assert_eq!(integer_sqrt_i64(80), 8);
+    assert!(is_prime_i64(97));
+    assert!(!is_prime_i64(91));
+    assert_eq!(euler_phi(36), 12);
+    assert_eq!(binomial_i32(5, 2), 10);
+    let mut stats = stats_new();
+    for value in [1.0, 2.0, 3.0, 4.0] { stats.add(value); }
+    assert_eq!(stats.count(), 4);
+    assert_eq!(stats.mean(), 2.5);
+    assert_eq!(stats.min(), 1.0);
+    assert_eq!(stats.max(), 4.0);
+    assert!(stats.variance() > 1.24 && stats.variance() < 1.26);
+
+    let a = rational(1, 2);
+    let b = rational(1, 3);
+    assert_eq!(a.add(&b), rational(5, 6));
+    assert_eq!(a.mul(&b), rational(1, 6));
+    assert!(rational(2, 1).is_integer());
+
+    let m = matrix2(1.0, 2.0, 3.0, 4.0);
+    let inv = m.inverse().unwrap();
+    let id = m.mul(&inv);
+    assert!((id.a - 1.0).abs() < 1e-9);
+    assert!((id.d - 1.0).abs() < 1e-9);
+
+    assert_eq!(min_f64(1.0, 2.0), 1.0);
+    assert_eq!(max_f64(1.0, 2.0), 2.0);
+    assert_eq!(round_f64(2.6), 3.0);
+    assert_eq!(trunc_f64(-2.6), -2.0);
+    assert!(exp_f64(1.0) > 2.71);
+    assert!(ln_f64(std::f64::consts::E) > 0.99);
+    assert!((hypot_f64(3.0, 4.0) - 5.0).abs() < 1e-9);
 }

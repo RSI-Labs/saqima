@@ -1,5 +1,7 @@
 module math;
 
+import core;
+
 /// Greatest common divisor for non-negative integers.
 pub fn gcd(a: i32, b: i32) -> i32 {
     var left = a;
@@ -160,6 +162,16 @@ extern "C" fn floor(value: f64) -> f64;
 extern "C" fn ceil(value: f64) -> f64;
 extern "C" fn fabs(value: f64) -> f64;
 extern "C" fn pow(base: f64, exponent: f64) -> f64;
+extern "C" fn exp(value: f64) -> f64;
+extern "C" fn log(value: f64) -> f64;
+extern "C" fn log10(value: f64) -> f64;
+extern "C" fn asin(value: f64) -> f64;
+extern "C" fn acos(value: f64) -> f64;
+extern "C" fn atan(value: f64) -> f64;
+extern "C" fn atan2(y: f64, x: f64) -> f64;
+extern "C" fn hypot(x: f64, y: f64) -> f64;
+extern "C" fn round(value: f64) -> f64;
+extern "C" fn trunc(value: f64) -> f64;
 
 pub fn sqrt_f64(value: f64) -> f64 {
     sqrt(value)
@@ -191,6 +203,54 @@ pub fn abs_f64(value: f64) -> f64 {
 
 pub fn pow_f64(base: f64, exponent: f64) -> f64 {
     pow(base, exponent)
+}
+
+pub fn exp_f64(value: f64) -> f64 {
+    exp(value)
+}
+
+pub fn ln_f64(value: f64) -> f64 {
+    log(value)
+}
+
+pub fn log10_f64(value: f64) -> f64 {
+    log10(value)
+}
+
+pub fn asin_f64(value: f64) -> f64 {
+    asin(value)
+}
+
+pub fn acos_f64(value: f64) -> f64 {
+    acos(value)
+}
+
+pub fn atan_f64(value: f64) -> f64 {
+    atan(value)
+}
+
+pub fn atan2_f64(y: f64, x: f64) -> f64 {
+    atan2(y, x)
+}
+
+pub fn hypot_f64(x: f64, y: f64) -> f64 {
+    hypot(x, y)
+}
+
+pub fn round_f64(value: f64) -> f64 {
+    round(value)
+}
+
+pub fn trunc_f64(value: f64) -> f64 {
+    trunc(value)
+}
+
+pub fn min_f64(left: f64, right: f64) -> f64 {
+    if left < right { left } else { right }
+}
+
+pub fn max_f64(left: f64, right: f64) -> f64 {
+    if left > right { left } else { right }
 }
 
 /// A deterministic 64-bit linear congruential generator.
@@ -286,5 +346,312 @@ impl Complex {
 
     pub fn conjugate(&self) -> Complex {
         Complex { re: self.re, im: -self.im }
+    }
+}
+
+/// 64-bit greatest common divisor.
+pub fn gcd_i64(a: i64, b: i64) -> i64 {
+    var left = if a < (0 as i64) { -a } else { a };
+    var right = if b < (0 as i64) { -b } else { b };
+    while right != (0 as i64) {
+        let remainder = left % right;
+        left = right;
+        right = remainder;
+    }
+    left
+}
+
+/// 64-bit least common multiple.
+pub fn lcm_i64(a: i64, b: i64) -> i64 {
+    if a == (0 as i64) || b == (0 as i64) {
+        return 0;
+    }
+    let divisor = gcd_i64(a, b);
+    let product = (a / divisor) * b;
+    if product < (0 as i64) {
+        return -product;
+    }
+    product
+}
+
+/// Modular exponentiation for a positive modulus.
+pub fn mod_pow_i32(base: i32, exponent: i32, modulus: i32) -> i32 {
+    if modulus <= 0 {
+        return 0;
+    }
+    var result = 1 % modulus;
+    var factor = base % modulus;
+    if factor < 0 {
+        factor = factor + modulus;
+    }
+    var power = exponent;
+    while power > 0 {
+        if (power % 2) == 1 {
+            result = (result * factor) % modulus;
+        }
+        factor = (factor * factor) % modulus;
+        power = power / 2;
+    }
+    result
+}
+
+/// Integer square root for non-negative values.
+pub fn integer_sqrt_i64(value: i64) -> i64 {
+    if value <= (0 as i64) {
+        return 0;
+    }
+    var low = 0 as i64;
+    var high = value;
+    if high > (3037000499 as i64) {
+        high = 3037000499 as i64;
+    }
+    while low <= high {
+        let middle = low + (high - low) / 2;
+        let square = middle * middle;
+        if square == value {
+            return middle;
+        }
+        if square < value {
+            low = middle + 1;
+        } else {
+            high = middle - 1;
+        }
+    }
+    high
+}
+
+/// Deterministic primality test over 64-bit integers.
+pub fn is_prime_i64(value: i64) -> bool {
+    if value < (2 as i64) {
+        return false;
+    }
+    if value == (2 as i64) || value == (3 as i64) {
+        return true;
+    }
+    if value % (2 as i64) == (0 as i64) {
+        return false;
+    }
+    var divisor = 3 as i64;
+    while divisor * divisor <= value {
+        if value % divisor == (0 as i64) {
+            return false;
+        }
+        divisor = divisor + 2;
+    }
+    true
+}
+
+/// Euler's totient function for a positive integer.
+pub fn euler_phi(value: i32) -> i32 {
+    if value <= 0 {
+        return 0;
+    }
+    var result = value;
+    var remaining = value;
+    var factor = 2;
+    while factor * factor <= remaining {
+        if remaining % factor == 0 {
+            while remaining % factor == 0 {
+                remaining = remaining / factor;
+            }
+            result = result - result / factor;
+        }
+        factor = factor + 1;
+    }
+    if remaining > 1 {
+        result = result - result / remaining;
+    }
+    result
+}
+
+/// Binomial coefficient with saturation at zero for invalid inputs.
+pub fn binomial_i32(n: i32, k: i32) -> i32 {
+    if n < 0 || k < 0 || k > n {
+        return 0;
+    }
+    let smaller = if k < n - k { k } else { n - k };
+    var result = 1 as i64;
+    var index = 1;
+    while index <= smaller {
+        result = result * ((n - smaller + index) as i64);
+        result = result / (index as i64);
+        index = index + 1;
+    }
+    result as i32
+}
+
+/// Running online statistics over `f64` samples.
+pub struct Stats {
+    count: i32,
+    sum: f64,
+    sum_squares: f64,
+    minimum: f64,
+    maximum: f64,
+}
+
+pub fn stats_new() -> Stats {
+    Stats { count: 0, sum: 0.0, sum_squares: 0.0, minimum: 0.0, maximum: 0.0 }
+}
+
+impl Stats {
+    pub fn add(&mut self, value: f64) {
+        if self.count == 0 {
+            self.minimum = value;
+            self.maximum = value;
+        } else {
+            if value < self.minimum {
+                self.minimum = value;
+            }
+            if value > self.maximum {
+                self.maximum = value;
+            }
+        }
+        self.count = self.count + 1;
+        self.sum = self.sum + value;
+        self.sum_squares = self.sum_squares + value * value;
+    }
+
+    pub fn count(&self) -> i32 {
+        self.count
+    }
+
+    pub fn sum(&self) -> f64 {
+        self.sum
+    }
+
+    pub fn mean(&self) -> f64 {
+        if self.count == 0 {
+            return 0.0;
+        }
+        self.sum / (self.count as f64)
+    }
+
+    /// Population variance.
+    pub fn variance(&self) -> f64 {
+        if self.count == 0 {
+            return 0.0;
+        }
+        let mean = self.mean();
+        let spread = self.sum_squares / (self.count as f64) - mean * mean;
+        if spread < 0.0 { 0.0 } else { spread }
+    }
+
+    pub fn stddev(&self) -> f64 {
+        sqrt(self.variance())
+    }
+
+    pub fn min(&self) -> f64 {
+        self.minimum
+    }
+
+    pub fn max(&self) -> f64 {
+        self.maximum
+    }
+}
+
+/// An exact rational number.
+pub struct Rational {
+    pub numerator: i64,
+    pub denominator: i64,
+}
+
+/// Construct a normalized rational. A zero denominator becomes one.
+pub fn rational(numerator: i64, denominator: i64) -> Rational {
+    if denominator == (0 as i64) {
+        return Rational { numerator: numerator, denominator: 1 };
+    }
+    var top = numerator;
+    var bottom = denominator;
+    if bottom < (0 as i64) {
+        top = -top;
+        bottom = -bottom;
+    }
+    let divisor = gcd_i64(top, bottom);
+    Rational { numerator: top / divisor, denominator: bottom / divisor }
+}
+
+impl Rational {
+    pub fn add(&self, other: &Rational) -> Rational {
+        rational(
+            self.numerator * other.denominator + other.numerator * self.denominator,
+            self.denominator * other.denominator
+        )
+    }
+
+    pub fn sub(&self, other: &Rational) -> Rational {
+        rational(
+            self.numerator * other.denominator - other.numerator * self.denominator,
+            self.denominator * other.denominator
+        )
+    }
+
+    pub fn mul(&self, other: &Rational) -> Rational {
+        rational(self.numerator * other.numerator, self.denominator * other.denominator)
+    }
+
+    pub fn div(&self, other: &Rational) -> Rational {
+        rational(self.numerator * other.denominator, self.denominator * other.numerator)
+    }
+
+    pub fn to_f64(&self) -> f64 {
+        (self.numerator as f64) / (self.denominator as f64)
+    }
+
+    pub fn is_integer(&self) -> bool {
+        self.denominator == (1 as i64)
+    }
+}
+
+/// A 2x2 matrix of `f64` values.
+pub struct Matrix2 {
+    pub a: f64,
+    pub b: f64,
+    pub c: f64,
+    pub d: f64,
+}
+
+pub fn matrix2(a: f64, b: f64, c: f64, d: f64) -> Matrix2 {
+    Matrix2 { a: a, b: b, c: c, d: d }
+}
+
+impl Matrix2 {
+    pub fn add(&self, other: &Matrix2) -> Matrix2 {
+        Matrix2 {
+            a: self.a + other.a,
+            b: self.b + other.b,
+            c: self.c + other.c,
+            d: self.d + other.d,
+        }
+    }
+
+    pub fn mul(&self, other: &Matrix2) -> Matrix2 {
+        Matrix2 {
+            a: self.a * other.a + self.b * other.c,
+            b: self.a * other.b + self.b * other.d,
+            c: self.c * other.a + self.d * other.c,
+            d: self.c * other.b + self.d * other.d,
+        }
+    }
+
+    pub fn determinant(&self) -> f64 {
+        self.a * self.d - self.b * self.c
+    }
+
+    pub fn transpose(&self) -> Matrix2 {
+        Matrix2 { a: self.a, b: self.c, c: self.b, d: self.d }
+    }
+
+    /// Inverse, or `None` for a singular matrix.
+    pub fn inverse(&self) -> Option<Matrix2> {
+        let determinant = self.determinant();
+        if determinant == 0.0 {
+            return Option::None;
+        }
+        Option::Some(Matrix2 {
+            a: self.d / determinant,
+            b: -self.b / determinant,
+            c: -self.c / determinant,
+            d: self.a / determinant,
+        })
     }
 }

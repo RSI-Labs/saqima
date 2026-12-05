@@ -127,3 +127,17 @@ mod tests {
         logger.structured(Level::Info, "hidden", "yes");
     }
 }
+
+pub fn level_name(level: Level) -> &'static str {
+    match level {
+        Level::Trace => "TRACE",
+        Level::Debug => "DEBUG",
+        Level::Info => "INFO",
+        Level::Warn => "WARN",
+        Level::Error => "ERROR",
+    }
+}
+
+pub fn level_rank(level: Level) -> i32 {
+    level.rank()
+}

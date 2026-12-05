@@ -184,3 +184,16 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "hello");
     }
 }
+
+pub fn spawn_process(program: &str, args: &[&str]) -> std::io::Result<std::process::Child> {
+    spawn(program, args)
+}
+
+pub fn sig_int() -> i32 { 2 }
+pub fn sig_term() -> i32 { 15 }
+pub fn sig_kill() -> i32 { 9 }
+pub fn sig_hup() -> i32 { 1 }
+pub fn sig_quit() -> i32 { 3 }
+pub fn sig_usr1() -> i32 { 30 }
+pub fn sig_usr2() -> i32 { 31 }
+pub fn sig_pipe() -> i32 { 13 }

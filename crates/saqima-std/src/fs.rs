@@ -178,3 +178,14 @@ mod tests {
         assert_eq!(path_join("/a/b", "c.txt"), PathBuf::from("/a/b/c.txt"));
     }
 }
+
+pub fn fs_exists_path(path: impl AsRef<Path>) -> bool { fs_exists(path) }
+pub fn fs_remove_path(path: impl AsRef<Path>) -> std::io::Result<()> { fs_remove(path) }
+pub fn fs_list_count(path: impl AsRef<Path>) -> std::io::Result<usize> { Ok(fs_list_dir(path)?.len()) }
+pub fn path_take_components(path: &str, count: usize) -> String {
+    let mut out = std::path::PathBuf::new();
+    for component in std::path::Path::new(path).components().take(count) {
+        out.push(component.as_os_str());
+    }
+    out.to_string_lossy().into_owned()
+}

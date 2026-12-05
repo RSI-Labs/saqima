@@ -18,6 +18,10 @@ pub struct Url {
     pub query: String,
 }
 
+pub fn url_parse(value: &str) -> Option<Url> {
+    Url::parse(value)
+}
+
 impl Url {
     pub fn parse(value: &str) -> Option<Self> {
         let (scheme, rest) = value.split_once("://")?;

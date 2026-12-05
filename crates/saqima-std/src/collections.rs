@@ -94,6 +94,356 @@ impl I32Queue {
     }
 }
 
+/// A growable bitset.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BitSet {
+    words: std::vec::Vec<u64>,
+    bits: usize,
+}
+
+impl BitSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// One past the highest index ever inserted, or 0 when empty.
+    pub fn len(&self) -> usize {
+        self.bits
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bits == 0
+    }
+
+    pub fn insert(&mut self, index: usize) -> bool {
+        if self.contains(index) {
+            return false;
+        }
+        let word_index = index / 64;
+        let bit_index = index % 64;
+        if self.words.len() <= word_index {
+            self.words.resize(word_index + 1, 0);
+        }
+        self.words[word_index] |= 1u64 << bit_index;
+        self.bits = self.bits.max(index + 1);
+        true
+    }
+
+    pub fn contains(&self, index: usize) -> bool {
+        let word_index = index / 64;
+        let bit_index = index % 64;
+        self.words
+            .get(word_index)
+            .is_some_and(|word| word & (1u64 << bit_index) != 0)
+    }
+
+    /// Clear a bit. Returns true when the bit was set.
+    pub fn remove(&mut self, index: usize) -> bool {
+        if !self.contains(index) {
+            return false;
+        }
+        let word_index = index / 64;
+        let bit_index = index % 64;
+        self.words[word_index] &= !(1u64 << bit_index);
+        true
+    }
+
+    pub fn toggle(&mut self, index: usize) -> bool {
+        if self.contains(index) {
+            let _ = self.remove(index);
+            false
+        } else {
+            let _ = self.insert(index);
+            true
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        self.words.iter().map(|word| word.count_ones() as usize).sum()
+    }
+
+    pub fn clear(&mut self) {
+        self.words.clear();
+        self.bits = 0;
+    }
+}
+
+/// A fixed-capacity FIFO ring buffer of `i32` values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RingBufferI32 {
+    values: std::vec::Vec<i32>,
+    head: usize,
+    length: usize,
+    capacity: usize,
+}
+
+impl RingBufferI32 {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            values: std::vec::Vec::new(),
+            head: 0,
+            length: 0,
+            capacity: capacity.max(1),
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn len(&self) -> usize {
+        self.length
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.length == 0
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.length == self.capacity
+    }
+
+    pub fn push(&mut self, value: i32) -> bool {
+        if self.is_full() {
+            return false;
+        }
+        let index = (self.head + self.length) % self.capacity;
+        if self.values.len() <= index {
+            self.values.resize(index + 1, 0);
+        }
+        self.values[index] = value;
+        self.length += 1;
+        true
+    }
+
+    pub fn pop(&mut self) -> i32 {
+        if self.length == 0 {
+            return 0;
+        }
+        let value = self.values[self.head];
+        self.head = (self.head + 1) % self.capacity;
+        self.length -= 1;
+        value
+    }
+
+    pub fn peek(&self) -> i32 {
+        if self.length == 0 {
+            0
+        } else {
+            self.values[self.head]
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.head = 0;
+        self.length = 0;
+    }
+}
+
+/// A least-recently-used cache with `i32` keys and values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LruCacheI32 {
+    keys: std::vec::Vec<i32>,
+    values: std::vec::Vec<i32>,
+    capacity: usize,
+}
+
+impl LruCacheI32 {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            keys: std::vec::Vec::new(),
+            values: std::vec::Vec::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    pub fn contains(&self, key: i32) -> bool {
+        self.keys.contains(&key)
+    }
+
+    pub fn peek(&self, key: i32) -> Option<i32> {
+        self.keys
+            .iter()
+            .position(|candidate| *candidate == key)
+            .map(|index| self.values[index])
+    }
+
+    pub fn get(&mut self, key: i32) -> Option<i32> {
+        let index = self.keys.iter().position(|candidate| *candidate == key)?;
+        let value = self.values[index];
+        self.remove_at(index);
+        self.keys.push(key);
+        self.values.push(value);
+        Some(value)
+    }
+
+    pub fn put(&mut self, key: i32, value: i32) {
+        if let Some(index) = self.keys.iter().position(|candidate| *candidate == key) {
+            self.remove_at(index);
+        }
+        self.append(key, value);
+    }
+
+    pub fn remove(&mut self, key: i32) -> Option<i32> {
+        let index = self.keys.iter().position(|candidate| *candidate == key)?;
+        let value = self.values[index];
+        self.remove_at(index);
+        Some(value)
+    }
+
+    pub fn clear(&mut self) {
+        self.keys.clear();
+        self.values.clear();
+    }
+
+    fn remove_at(&mut self, index: usize) {
+        self.keys.remove(index);
+        self.values.remove(index);
+    }
+
+    fn append(&mut self, key: i32, value: i32) {
+        if self.keys.len() == self.capacity {
+            self.remove_at(0);
+        }
+        self.keys.push(key);
+        self.values.push(value);
+    }
+}
+
+/// A sorted map of `i32` keys and `i32` values.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BTreeMapI32 {
+    keys: std::vec::Vec<i32>,
+    values: std::vec::Vec<i32>,
+}
+
+impl BTreeMapI32 {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    pub fn contains_key(&self, key: i32) -> bool {
+        self.keys.binary_search(&key).is_ok()
+    }
+
+    pub fn get(&self, key: i32) -> Option<i32> {
+        self.keys
+            .binary_search(&key)
+            .ok()
+            .map(|index| self.values[index])
+    }
+
+    /// Insert or replace. Returns true when a new key was added.
+    pub fn insert(&mut self, key: i32, value: i32) -> bool {
+        match self.keys.binary_search(&key) {
+            Ok(index) => {
+                self.values[index] = value;
+                false
+            }
+            Err(index) => {
+                self.keys.insert(index, key);
+                self.values.insert(index, value);
+                true
+            }
+        }
+    }
+
+    pub fn remove(&mut self, key: i32) -> Option<i32> {
+        let index = self.keys.binary_search(&key).ok()?;
+        self.keys.remove(index);
+        Some(self.values.remove(index))
+    }
+
+    pub fn first_key(&self) -> Option<i32> {
+        self.keys.first().copied()
+    }
+
+    pub fn last_key(&self) -> Option<i32> {
+        self.keys.last().copied()
+    }
+
+    pub fn key_at(&self, index: usize) -> Option<i32> {
+        self.keys.get(index).copied()
+    }
+
+    pub fn value_at(&self, index: usize) -> Option<i32> {
+        self.values.get(index).copied()
+    }
+
+    pub fn clear(&mut self) {
+        self.keys.clear();
+        self.values.clear();
+    }
+}
+
+/// A sorted set of `i32` values.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BTreeSetI32 {
+    entries: BTreeMapI32,
+}
+
+impl BTreeSetI32 {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn contains(&self, value: i32) -> bool {
+        self.entries.contains_key(value)
+    }
+
+    pub fn insert(&mut self, value: i32) -> bool {
+        self.entries.insert(value, 1)
+    }
+
+    pub fn remove(&mut self, value: i32) -> bool {
+        self.entries.remove(value).is_some()
+    }
+
+    pub fn first(&self) -> Option<i32> {
+        self.entries.first_key()
+    }
+
+    pub fn last(&self) -> Option<i32> {
+        self.entries.last_key()
+    }
+
+    pub fn value_at(&self, index: usize) -> Option<i32> {
+        self.entries.key_at(index)
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

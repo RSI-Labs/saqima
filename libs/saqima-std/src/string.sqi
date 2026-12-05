@@ -8,6 +8,8 @@
 
 module string;
 
+import core;
+
 #[ffi(C)]
 extern "C" fn saq_std_string_concat(left: String, right: String) -> String;
 #[ffi(C)]
@@ -83,6 +85,10 @@ extern "C" fn saq_std_string_repeat_ref(value: &String, count: i32) -> String;
 extern "C" fn saq_std_string_replace_ref(value: &String, from: &String, to: &String) -> String;
 #[ffi(C)]
 extern "C" fn saq_std_string_parse_i32_ref(value: &String, out: &mut i32) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_string_parse_f64_ref(value: &String, out: &mut f64) -> i32;
+#[ffi(C)]
+extern "C" fn saq_std_string_from_codepoint(codepoint: i32) -> String;
 
 /// Concatenate two owned strings into a new allocation.
 pub fn text_concat(left: String, right: String) -> String {
@@ -263,6 +269,213 @@ pub fn text_from_bool(value: bool) -> String {
 /// Parse an `i32`. Returns false and leaves `out` unchanged on failure.
 pub fn text_parse_i32(value: String, out: &mut i32) -> bool {
     saq_std_string_parse_i32(value, out) == 1
+}
+
+/// Parse an `f64`. Returns false and leaves `out` unchanged on failure.
+pub fn text_parse_f64(value: String, out: &mut f64) -> bool {
+    saq_std_string_parse_f64_ref(&value, out) == 1
+}
+
+/// Parse `"true"` or `"false"` (ASCII case-insensitive).
+pub fn text_parse_bool(value: String) -> Option<bool> {
+    let lower = text_lower(value);
+    let true_text = "true";
+    let false_text = "false";
+    var result: Option<bool> = Option::None;
+    if text_equals_ref(&lower, &true_text) {
+        result = Option::Some(true);
+    } else if text_equals_ref(&lower, &false_text) {
+        result = Option::Some(false);
+    }
+    unsafe { string_free(lower) };
+    result
+}
+
+/// Whether a borrowed string is empty.
+pub fn text_is_empty_ref(value: &String) -> bool {
+    text_len_ref(value) == 0
+}
+
+/// Whether every byte is ASCII.
+pub fn text_is_ascii_ref(value: &String) -> bool {
+    let length = text_len_ref(value);
+    var index = 0;
+    while index < length {
+        if text_byte_at_ref(value, index) > 127 {
+            return false;
+        }
+        index = index + 1;
+    }
+    true
+}
+
+/// ASCII case-insensitive equality.
+pub fn text_equals_ci_ref(value: &String, expected: &String) -> bool {
+    let left = text_lower(text_clone(value));
+    let right = text_lower(text_clone(expected));
+    let equal = text_equals_ref(&left, &right);
+    unsafe { string_free(left) };
+    unsafe { string_free(right) };
+    equal
+}
+
+/// Byte offset of the last occurrence of `needle`, or -1.
+pub fn text_last_find_ref(value: &String, needle: &String) -> i32 {
+    let needle_length = text_len_ref(needle);
+    if needle_length == 0 {
+        return -1;
+    }
+    let limit = text_len_ref(value);
+    var last = -1;
+    var start = 0;
+    while start <= limit {
+        let found = saq_std_string_find_from_ref(value, start, needle);
+        if found < 0 {
+            break;
+        }
+        last = found;
+        start = found + 1;
+    }
+    last
+}
+
+/// Count non-overlapping occurrences of `needle`.
+pub fn text_count_ref(value: &String, needle: &String) -> i32 {
+    let needle_length = text_len_ref(needle);
+    if needle_length == 0 {
+        return 0;
+    }
+    let limit = text_len_ref(value);
+    var total = 0;
+    var start = 0;
+    while start <= limit {
+        let found = saq_std_string_find_from_ref(value, start, needle);
+        if found < 0 {
+            break;
+        }
+        total = total + 1;
+        start = found + needle_length;
+    }
+    total
+}
+
+fn byte_is_space(value: i32) -> bool {
+    value == 32 || value == 9 || value == 10 || value == 13
+}
+
+/// Remove leading ASCII whitespace.
+pub fn text_trim_start_ref(value: &String) -> String {
+    let length = text_len_ref(value);
+    var start = 0;
+    while start < length && byte_is_space(text_byte_at_ref(value, start)) {
+        start = start + 1;
+    }
+    text_slice_ref(value, start, length)
+}
+
+/// Remove trailing ASCII whitespace.
+pub fn text_trim_end_ref(value: &String) -> String {
+    let length = text_len_ref(value);
+    var end = length;
+    while end > 0 && byte_is_space(text_byte_at_ref(value, end - 1)) {
+        end = end - 1;
+    }
+    text_slice_ref(value, 0, end)
+}
+
+/// Pad on the left until the byte length reaches `width`.
+pub fn text_pad_start(value: String, width: i32, pad: String) -> String {
+    let current = text_len_ref(&value);
+    if width <= current {
+        return value;
+    }
+    let pad_length = text_len_ref(&pad);
+    if pad_length == 0 {
+        return value;
+    }
+    let missing = width - current;
+    let repeats = missing / pad_length + 1;
+    let padding = text_repeat(pad, repeats);
+    let clipped = text_slice(padding, 0, missing);
+    text_concat(clipped, value)
+}
+
+/// Pad on the right until the byte length reaches `width`.
+pub fn text_pad_end(value: String, width: i32, pad: String) -> String {
+    let current = text_len_ref(&value);
+    if width <= current {
+        return value;
+    }
+    let pad_length = text_len_ref(&pad);
+    if pad_length == 0 {
+        return value;
+    }
+    let missing = width - current;
+    let repeats = missing / pad_length + 1;
+    let padding = text_repeat(pad, repeats);
+    let clipped = text_slice(padding, 0, missing);
+    text_concat(value, clipped)
+}
+
+/// Decode the UTF-8 code point starting at byte `index`, or -1.
+pub fn text_codepoint_at_ref(value: &String, index: i32) -> i32 {
+    let first = text_byte_at_ref(value, index);
+    if first < 0 {
+        return -1;
+    }
+    if first < 128 {
+        return first;
+    }
+    var extra = 0;
+    var codepoint = 0;
+    if (first & 0xE0) == 0xC0 {
+        extra = 1;
+        codepoint = first & 0x1F;
+    } else if (first & 0xF0) == 0xE0 {
+        extra = 2;
+        codepoint = first & 0x0F;
+    } else if (first & 0xF8) == 0xF0 {
+        extra = 3;
+        codepoint = first & 0x07;
+    } else {
+        return -1;
+    }
+    var offset = 1;
+    while offset <= extra {
+        let next = text_byte_at_ref(value, index + offset);
+        if next < 0 || (next & 0xC0) != 0x80 {
+            return -1;
+        }
+        codepoint = (codepoint << 6) | (next & 0x3F);
+        offset = offset + 1;
+    }
+    codepoint
+}
+
+/// Byte index of the next UTF-8 code point, or -1.
+pub fn text_next_char_index_ref(value: &String, index: i32) -> i32 {
+    let first = text_byte_at_ref(value, index);
+    if first < 0 {
+        return -1;
+    }
+    if first < 128 {
+        return index + 1;
+    }
+    if (first & 0xE0) == 0xC0 {
+        return index + 2;
+    }
+    if (first & 0xF0) == 0xE0 {
+        return index + 3;
+    }
+    if (first & 0xF8) == 0xF0 {
+        return index + 4;
+    }
+    return -1;
+}
+
+/// Encode a Unicode code point as UTF-8.
+pub fn text_from_codepoint(value: i32) -> String {
+    saq_std_string_from_codepoint(value)
 }
 
 /// Write a string to stdout without a trailing newline.

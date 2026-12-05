@@ -82,10 +82,37 @@ fn main() -> i32 {
     let number_ok = sqrt_i32(144) == 12
         && factorial_i32(5) == 120
         && fibonacci_i32(10) == 55;
+    var parsed_f = 0.0;
+    let float_ok = text_parse_f64("3.5", &mut parsed_f) && parsed_f == 3.5;
+    var bool_parsed = 0;
+    match text_parse_bool("TRUE") {
+        Option::Some(value) => {
+            if value { bool_parsed = 1; }
+        },
+        Option::None => {},
+    }
+    let bool_ok = bool_parsed == 1;
+    let pad_ok = str_eq(text_pad_start("7", 3, "0"), "007")
+        && str_eq(text_pad_end("7", 3, "0"), "700");
+    let repeated_text = "abcabc";
+    let needle = "abc";
+    let last_ok = text_last_find_ref(&repeated_text, &needle) == 3
+        && text_count_ref(&repeated_text, &needle) == 2;
+    let spaced_text = "  x ";
+    let mixed_case = "HeLLo";
+    let lower_case = "hello";
+    let trim_start_ok = str_eq(text_trim_start_ref(&spaced_text), "x ");
+    let trim_end_ok = str_eq(text_trim_end_ref(&spaced_text), "  x");
+    let ci_ok = text_equals_ci_ref(&mixed_case, &lower_case);
+    let unicode_text = "é";
+    let codepoint_ok = text_codepoint_at_ref(&unicode_text, 0) == 233
+        && text_next_char_index_ref(&unicode_text, 0) == 2
+        && str_eq(text_from_codepoint(233), "é");
     raw.free();
     if text_ok && utf_ok && parse_ok && bad_parse && trim_ok
         && hex_ok && base64_ok && json_ok && csv_ok
-        && math_ok && number_ok {
+        && math_ok && number_ok && float_ok && bool_ok && pad_ok
+        && last_ok && trim_start_ok && trim_end_ok && ci_ok && codepoint_ok {
         42
     } else {
         1
@@ -216,8 +243,128 @@ fn main() -> i32 {
     }
     let iter_ok = sum == 10;
 
+    let mut bits = bitset_new();
+    let bit3 = bits.insert(3);
+    let bit70 = bits.insert(70);
+    let bit3_again = bits.insert(3);
+    let bits_has3 = bits.contains(3);
+    let bits_has70 = bits.contains(70);
+    let bits_has4 = bits.contains(4);
+    let bits_count = bits.count();
+    let bits_remove = bits.remove(3);
+    let bits_after = !bits.contains(3);
+    let bits_ok = bit3
+        && bit70
+        && !bit3_again
+        && bits_has3
+        && bits_has70
+        && !bits_has4
+        && bits_count == 2
+        && bits_remove
+        && bits_after;
+    bits.free();
+
+    let mut ring = ring_buffer_i32_new(3);
+    let ring_push1 = ring.push(1);
+    let ring_push2 = ring.push(2);
+    let ring_push3 = ring.push(3);
+    let ring_full = ring.is_full();
+    let ring_push4 = ring.push(4);
+    let ring_pop1 = ring.pop();
+    let ring_pop2 = ring.pop();
+    let ring_repush = ring.push(4);
+    let ring_pop3 = ring.pop();
+    let ring_pop4 = ring.pop();
+    let ring_ok = ring_push1
+        && ring_push2
+        && ring_push3
+        && ring_full
+        && !ring_push4
+        && ring_pop1 == 1
+        && ring_pop2 == 2
+        && ring_repush
+        && ring_pop3 == 3
+        && ring_pop4 == 4;
+    ring.free();
+
+    let mut lru = lru_cache_i32_new(2);
+    lru.put(1, 10);
+    lru.put(2, 20);
+    let lru_one = match lru.get(1) {
+        Option::Some(value) => value == 10,
+        Option::None => false,
+    };
+    lru.put(3, 30);
+    let lru_three = match lru.get(3) {
+        Option::Some(value) => value == 30,
+        Option::None => false,
+    };
+    let lru_ok = lru_one
+        && lru_three
+        && lru.contains(1)
+        && !lru.contains(2)
+        && lru.len() == 2;
+    lru.free();
+
+    let mut tree = btree_map_i32_new();
+    let tree_insert5 = tree.insert(5, 50);
+    let tree_insert1 = tree.insert(1, 10);
+    let tree_insert3 = tree.insert(3, 30);
+    let tree_replace = tree.insert(3, 33);
+    let tree_get = match tree.get(3) {
+        Option::Some(value) => value == 33,
+        Option::None => false,
+    };
+    let tree_remove = match tree.remove(3) {
+        Option::Some(value) => value == 33,
+        Option::None => false,
+    };
+    let tree_first = match tree.key_at(0) {
+        Option::Some(value) => value == 1,
+        Option::None => false,
+    };
+    let tree_last = match tree.last_key() {
+        Option::Some(value) => value == 5,
+        Option::None => false,
+    };
+    let tree_ok = tree_insert5
+        && tree_insert1
+        && tree_insert3
+        && !tree_replace
+        && tree_get
+        && tree_remove
+        && tree.len() == 2
+        && tree_first
+        && tree_last;
+    tree.free();
+
+    let mut sorted = btree_set_i32_new();
+    let sorted5 = sorted.insert(5);
+    let sorted1 = sorted.insert(1);
+    let sorted3 = sorted.insert(3);
+    let sorted_first = match sorted.first() {
+        Option::Some(value) => value == 1,
+        Option::None => false,
+    };
+    let sorted_last = match sorted.last() {
+        Option::Some(value) => value == 5,
+        Option::None => false,
+    };
+    let sorted_contains = sorted.contains(3);
+    let sorted_remove = sorted.remove(3);
+    let sorted_ok = sorted5
+        && sorted1
+        && sorted3
+        && sorted_first
+        && sorted_last
+        && sorted_contains
+        && sorted_remove
+        && sorted.len() == 2;
+    sorted.free();
+
     if vector_ok && queue_ok && stack_ok && array_ok
-        && deque_ok && heap_ok && set_ok && iter_ok {
+        && deque_ok && heap_ok && set_ok && iter_ok
+        && bits_ok && ring_ok && lru_ok && tree_ok && sorted_ok {
         42
     } else {
         1
@@ -481,6 +628,69 @@ async fn main() -> i32 {
 
     if executor_ok && mutex_ok && atomic_ok && cancel_ok
         && reset_ok && channel_ok && parallel_ok && thread_ok {
+        42
+    } else {
+        1
+    }
+}
+"#,
+    );
+    run_program(&app, directory.path(), 42);
+}
+
+#[test]
+fn compiled_math_extended_functional() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = build_program(
+        directory.path(),
+        &["core", "math"],
+        r#"
+module app.main;
+
+import core;
+import math;
+
+fn main() -> i32 {
+    let gcd_ok = gcd_i64(24 as i64, 18 as i64) == (6 as i64);
+    let lcm_ok = lcm_i64(4 as i64, 6 as i64) == (12 as i64);
+    let mod_pow_ok = mod_pow_i32(2, 10, 1000) == 24;
+    let sqrt_ok = integer_sqrt_i64(80 as i64) == (8 as i64);
+    let prime_ok = is_prime_i64(97 as i64) && !is_prime_i64(91 as i64);
+    let phi_ok = euler_phi(36) == 12;
+    let binom_ok = binomial_i32(5, 2) == 10;
+    let round_ok = round_f64(2.6) == 3.0 && trunc_f64(-2.6) == -2.0;
+    let float_ok = min_f64(1.0, 2.0) == 1.0 && max_f64(1.0, 2.0) == 2.0
+        && hypot_f64(3.0, 4.0) == 5.0 && exp_f64(0.0) == 1.0;
+
+    var stats = stats_new();
+    stats.add(1.0);
+    stats.add(2.0);
+    stats.add(3.0);
+    stats.add(4.0);
+    let stats_ok = stats.count() == 4 && stats.mean() == 2.5
+        && stats.min() == 1.0 && stats.max() == 4.0;
+
+    let a = rational(1 as i64, 2 as i64);
+    let b = rational(1 as i64, 3 as i64);
+    let sum = a.add(&b);
+    let product = a.mul(&b);
+    let rational_ok = sum.numerator == (5 as i64) && sum.denominator == (6 as i64)
+        && product.numerator == (1 as i64) && product.denominator == (6 as i64);
+
+    let m = matrix2(1.0, 2.0, 3.0, 4.0);
+    let det_ok = m.determinant() == -2.0;
+    var inverse_ok = false;
+    match m.inverse() {
+        Option::Some(inv) => {
+            let id = m.mul(&inv);
+            inverse_ok = id.a > 0.999 && id.a < 1.001 && id.d > 0.999 && id.d < 1.001;
+        },
+        Option::None => {},
+    }
+
+    if gcd_ok && lcm_ok && mod_pow_ok && sqrt_ok && prime_ok && phi_ok
+        && binom_ok && round_ok && float_ok && stats_ok && rational_ok
+        && det_ok && inverse_ok {
         42
     } else {
         1

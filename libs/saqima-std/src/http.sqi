@@ -156,6 +156,11 @@ impl HttpResponse {
         self.status >= 400 || self.status == 0
     }
 
+    /// Return one header value by case-insensitive name.
+    pub fn header(&self, name: String) -> Option<String> {
+        header_value_ci(&self.headers, name)
+    }
+
     pub fn free(self) {
         unsafe { string_free_ref(&self.headers) };
         unsafe { string_free_ref(&self.body) };
@@ -451,6 +456,22 @@ pub async fn http_post(url_text: String, content_type: String, body: String) -> 
     http_request("POST", url_text, content_type_header, body).await
 }
 
+/// Issue a PUT request with a body.
+pub async fn http_put(url_text: String, content_type: String, body: String) -> HttpResponse {
+    let content_type_header = text_concat("Content-Type: ", content_type);
+    http_request("PUT", url_text, content_type_header, body).await
+}
+
+/// Issue a DELETE request.
+pub async fn http_delete(url_text: String) -> HttpResponse {
+    http_request("DELETE", url_text, http_empty_string(), http_empty_string()).await
+}
+
+/// Issue a HEAD request.
+pub async fn http_head(url_text: String) -> HttpResponse {
+    http_request("HEAD", url_text, http_empty_string(), http_empty_string()).await
+}
+
 /// A parsed HTTP request.
 pub struct HttpRequest {
     pub method: String,
@@ -508,42 +529,58 @@ impl HttpServer {
     }
 }
 
+fn http_empty_string() -> String {
+    let empty = "";
+    text_clone(&empty)
+}
+
 async fn read_request(stream: &TcpStream) -> HttpRequest {
     let first = stream.read_line().await;
     if !first.is_line() {
-        return HttpRequest { method: "", path: "", headers: "", body: "" };
+        return HttpRequest {
+            method: http_empty_string(),
+            path: http_empty_string(),
+            headers: http_empty_string(),
+            body: http_empty_string(),
+        };
     }
     let line = first.line;
     let first_space = text_find_ref(&line, " ");
-    var method = "";
-    var path = "";
+    var method = http_empty_string();
+    var path = http_empty_string();
     if first_space > 0 {
+        unsafe { string_free(method) };
         method = text_slice_ref(&line, 0, first_space);
         let second_space = text_find_from(&line, first_space + 1, " ");
         if second_space > 0 {
+            unsafe { string_free(path) };
             path = text_slice_ref(&line, first_space + 1, second_space);
         }
     }
     unsafe { string_free_ref(&line) };
-    var headers = "";
+    var headers = http_empty_string();
     var reading = true;
     while reading {
         let next = stream.read_line().await;
         if next.is_line() {
             let text = next.line;
             if text_len_ref(&text) == 0 {
+                unsafe { string_free(text) };
                 reading = false;
             } else {
                 if text_len_ref(&headers) > 0 {
-                    headers = text_concat(headers, "\n");
+                    let joined = text_concat(headers, "\n");
+                    headers = text_concat(joined, text);
+                } else {
+                    unsafe { string_free(headers) };
+                    headers = text;
                 }
-                headers = text_concat(headers, text);
             }
         } else {
             reading = false;
         }
     }
-    var body = "";
+    var body = http_empty_string();
     let transfer_encoding = header_value_ci(&headers, "Transfer-Encoding");
     match transfer_encoding {
         Option::Some(encoding) => {
@@ -551,6 +588,7 @@ async fn read_request(stream: &TcpStream) -> HttpRequest {
             let chunked = text_contains_ref(&lower, "chunked");
             unsafe { string_free_ref(&lower) };
             if chunked {
+                unsafe { string_free(body) };
                 body = read_chunked_body(stream).await;
             }
         },
@@ -561,6 +599,7 @@ async fn read_request(stream: &TcpStream) -> HttpRequest {
         Option::Some(length_text) => {
             var length = 0;
             if text_parse_i32(length_text, &mut length) && length > 0 {
+                unsafe { string_free(body) };
                 body = read_exact_text(stream, length).await;
             }
         },
@@ -576,7 +615,8 @@ pub struct HttpConnection {
     stream: TcpStream,
 }
 
-fn status_text(status: i32) -> String {
+/// Human-readable status text for common HTTP codes.
+pub fn status_text(status: i32) -> String {
     if status == 200 {
         "OK"
     } else if status == 201 {

@@ -96,6 +96,96 @@ pub fn text_parse_i32(value: &str) -> Option<i32> {
     value.parse().ok()
 }
 
+pub fn text_parse_f64(value: &str) -> Option<f64> {
+    value.parse().ok()
+}
+
+pub fn text_parse_bool(value: &str) -> Option<bool> {
+    if value.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if value.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+pub fn text_is_empty(value: &str) -> bool {
+    value.is_empty()
+}
+
+pub fn text_is_ascii(value: &str) -> bool {
+    value.is_ascii()
+}
+
+pub fn text_equals_ci(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right)
+}
+
+pub fn text_last_find(haystack: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    haystack.rfind(needle)
+}
+
+pub fn text_count(haystack: &str, needle: &str) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    haystack.match_indices(needle).count()
+}
+
+pub fn text_trim_start(value: &str) -> &str {
+    value.trim_start_matches(|character: char| character.is_ascii_whitespace())
+}
+
+pub fn text_trim_end(value: &str) -> &str {
+    value.trim_end_matches(|character: char| character.is_ascii_whitespace())
+}
+
+pub fn text_pad_start(value: &str, width: usize, pad: &str) -> String {
+    if value.len() >= width || pad.is_empty() {
+        return value.to_string();
+    }
+    let missing = width - value.len();
+    let mut prefix = String::new();
+    while prefix.len() < missing {
+        prefix.push_str(pad);
+    }
+    prefix.truncate(missing);
+    prefix.push_str(value);
+    prefix
+}
+
+pub fn text_pad_end(value: &str, width: usize, pad: &str) -> String {
+    if value.len() >= width || pad.is_empty() {
+        return value.to_string();
+    }
+    let missing = width - value.len();
+    let mut output = value.to_string();
+    while output.len() < width {
+        output.push_str(pad);
+    }
+    output.truncate(output.len().min(value.len() + missing));
+    output
+}
+
+pub fn text_codepoint_at(value: &str, index: usize) -> Option<u32> {
+    value.get(index..).and_then(|rest| rest.chars().next()).map(|character| character as u32)
+}
+
+pub fn text_next_char_index(value: &str, index: usize) -> Option<usize> {
+    value
+        .get(index..)
+        .and_then(|rest| rest.chars().next())
+        .map(|character| index + character.len_utf8())
+}
+
+pub fn text_from_codepoint(value: u32) -> Option<String> {
+    char::from_u32(value).map(|character| character.to_string())
+}
+
 /// An owning string with borrowed inspection methods.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Text {

@@ -321,3 +321,9 @@ mod tests {
         assert!(elapsed >= 3_000_000);
     }
 }
+
+pub fn monotonic_ns() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    start.elapsed().as_nanos().min(u64::MAX as u128) as u64
+}

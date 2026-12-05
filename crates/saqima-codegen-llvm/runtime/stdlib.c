@@ -307,6 +307,31 @@ const char *saq_std_string_from_f64(double value) {
     return saq_std_dup(buffer);
 }
 
+const char *saq_std_string_from_codepoint(int32_t codepoint) {
+    char buffer[4];
+    size_t length = 0;
+    uint32_t value = (uint32_t)codepoint;
+    if (codepoint < 0 || codepoint > 0x10FFFF || (codepoint >= 0xD800 && codepoint <= 0xDFFF)) {
+        return saq_std_dup("");
+    }
+    if (value <= 0x7F) {
+        buffer[length++] = (char)value;
+    } else if (value <= 0x7FF) {
+        buffer[length++] = (char)(0xC0 | (value >> 6));
+        buffer[length++] = (char)(0x80 | (value & 0x3F));
+    } else if (value <= 0xFFFF) {
+        buffer[length++] = (char)(0xE0 | (value >> 12));
+        buffer[length++] = (char)(0x80 | ((value >> 6) & 0x3F));
+        buffer[length++] = (char)(0x80 | (value & 0x3F));
+    } else {
+        buffer[length++] = (char)(0xF0 | (value >> 18));
+        buffer[length++] = (char)(0x80 | ((value >> 12) & 0x3F));
+        buffer[length++] = (char)(0x80 | ((value >> 6) & 0x3F));
+        buffer[length++] = (char)(0x80 | (value & 0x3F));
+    }
+    return saq_std_dup_bytes(buffer, length);
+}
+
 int32_t saq_std_string_parse_i32(const char *value, int32_t *out) {
     if (!value || !value[0]) {
         return 0;
@@ -322,6 +347,22 @@ int32_t saq_std_string_parse_i32(const char *value, int32_t *out) {
     }
     if (out) {
         *out = (int32_t)parsed;
+    }
+    return 1;
+}
+
+int32_t saq_std_string_parse_f64(const char *value, double *out) {
+    if (!value || !value[0]) {
+        return 0;
+    }
+    char *end = NULL;
+    errno = 0;
+    double parsed = strtod(value, &end);
+    if (errno != 0 || end == value || (end && *end != '\0')) {
+        return 0;
+    }
+    if (out) {
+        *out = parsed;
     }
     return 1;
 }
@@ -421,6 +462,10 @@ const char *saq_std_string_replace_ref(const char **value_ref, const char **from
 
 int32_t saq_std_string_parse_i32_ref(const char **value_ref, int32_t *out) {
     return saq_std_string_parse_i32(saq_std_ref(value_ref), out);
+}
+
+int32_t saq_std_string_parse_f64_ref(const char **value_ref, double *out) {
+    return saq_std_string_parse_f64(saq_std_ref(value_ref), out);
 }
 
 int32_t saq_std_string_write_stdout(const char *value) {
