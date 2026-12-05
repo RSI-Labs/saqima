@@ -71,11 +71,16 @@ pub fn url_parse(value: String) -> Option<Url> {
         host = text_slice_ref(&value, authority_start, colon);
         let port_text = text_slice_ref(&value, colon + 1, authority_end);
         var parsed = 0;
-        let parsed_ok = text_parse_i32(port_text, &mut parsed);
-        port = if parsed_ok { parsed } else { default_port(&scheme) };
+        if text_len_ref(&port_text) == 0 || !text_parse_i32(port_text, &mut parsed) {
+            return none_url();
+        }
+        port = parsed;
     } else {
         host = text_slice_ref(&value, authority_start, authority_end);
         port = default_port(&scheme);
+    }
+    if text_len_ref(&host) == 0 {
+        return none_url();
     }
     let default_path = "/";
     let default_query = "";

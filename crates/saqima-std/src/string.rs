@@ -48,6 +48,10 @@ pub fn text_starts_with(value: &str, prefix: &str) -> bool {
     value.starts_with(prefix)
 }
 
+pub fn text_starts_with_view(value: &str, prefix: &str) -> bool {
+    value.starts_with(prefix)
+}
+
 pub fn text_ends_with(value: &str, suffix: &str) -> bool {
     value.ends_with(suffix)
 }
@@ -179,6 +183,11 @@ impl Text {
 
     pub fn parse_i32(&self) -> Option<i32> {
         self.value.parse().ok()
+    }
+
+    /// Consume the wrapper and return its owned string.
+    pub fn into_string(self) -> String {
+        self.value
     }
 }
 

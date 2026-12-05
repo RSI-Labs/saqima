@@ -33,7 +33,10 @@ Rust surface lives in `crates/saqima-std/src` and is exercised by
 |---|---|---|
 | `log` | `log.sqi` | levels, timestamped logs, structured `key=value` records |
 | `debug` | `debug.sqi` | backtrace, breakpoint, `Span`, `Stopwatch`, dumps |
-| `cli` | `cli.sqi` | arguments, flags, positionals, prompts, progress, selection |
+| `cli` | `cli.sqi` | arguments, commands, Help/Version/Usage, completion, prompts, progress, selection |
+
+The design boundary and future module taxonomy are in
+[`docs/26-standard-library-design.md`](../../docs/26-standard-library-design.md).
 
 ## Usage
 
@@ -55,6 +58,43 @@ fn main() -> i32 {
     }
 }
 ```
+
+## CLI framework
+
+`cli::dispatch` provides built-in Help, Version, Usage, routing, and
+Bash/Zsh/Fish completion generation. Commands own their metadata and return a
+process exit code:
+
+```saqima
+fn build(args: &Args) -> i32 {
+    if args.has_flag("--verbose") { 0 } else { 1 }
+}
+
+fn main() -> i32 {
+    let build_command = Command::new("build", "Build the project", build);
+    let mut commands: Vec<&Command> = vec_new();
+    let _ = commands.push(&build_command);
+    let args = Args::new();
+    let program = "demo";
+    let version = "1.0.0";
+    let description = "Demo application";
+    let synopsis = "<COMMAND> [OPTIONS]";
+    let code = dispatch(
+        &program,
+        &version,
+        &description,
+        &synopsis,
+        &args,
+        &commands
+    );
+    commands.free();
+    build_command.free();
+    code
+}
+```
+
+Run the complete example with
+[`examples/cli_demo.sqi`](../../examples/cli_demo.sqi).
 
 Project mode resolves module imports from sibling `.sqi` files:
 
@@ -78,3 +118,16 @@ stubs:
 - `crypto::aes_supported()` / `crypto::signature_supported()` return `false`.
 
 See `todo/STDLIB-2026-12-03.md` for the task matrix and verification evidence.
+
+## Functional tests
+
+The standard library has a layered functional suite:
+
+- Rust mirror contracts: `crates/saqima-std/tests/functional_*.rs`
+- compiled Saqima programs: `crates/saqima-driver/tests/stdlib_functional.rs`
+- CLI behavior: `crates/saqima-driver/tests/stdlib_cli.rs`
+- all-module composition: `stdlib_libraries.rs` and `std_modules.rs`
+
+Run the fast gate with `./scripts/check-stdlib-functional.sh`. The complete
+coverage matrix, fixture rules and intentionally out-of-scope tests are in
+[`docs/27-standard-library-test-plan.md`](../../docs/27-standard-library-test-plan.md).

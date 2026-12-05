@@ -1,0 +1,51 @@
+module example.cli_demo;
+
+import collections;
+import cli;
+import string;
+
+fn build_handler(args: &Args) -> i32 {
+    if args.has_flag("--verbose") {
+        42
+    } else {
+        1
+    }
+}
+
+fn run_handler(args: &Args) -> i32 {
+    let output = required_value(args, "--output");
+    match output {
+        Option::Some(value) => {
+            let ok = text_equals(&value, "app");
+            unsafe { string_free(value) };
+            if ok { 42 } else { 1 }
+        },
+        Option::None => 1,
+    }
+}
+
+fn main() -> i32 {
+    let build = Command::new("build", "Build the project", build_handler);
+    let run = Command::new("run", "Run the project", run_handler);
+    let mut commands: Vec<&Command> = vec_new();
+    let _ = commands.push(&build);
+    let _ = commands.push(&run);
+
+    let program = "demo";
+    let version = "1.0.0";
+    let description = "Demo application";
+    let synopsis = "<COMMAND> [OPTIONS]";
+    let args = Args::new();
+    let code = dispatch(
+        &program,
+        &version,
+        &description,
+        &synopsis,
+        &args,
+        &commands
+    );
+    commands.free();
+    build.free();
+    run.free();
+    code
+}

@@ -49,6 +49,8 @@ For the current language contract and recent safety fixes, read
 | [`23-canonical-ir.md`](23-canonical-ir.md) | versioned canonical IR, hashing and printer |
 | [`24-query-database.md`](24-query-database.md) | persistent query keys, SQLite schema and memoization |
 | [`25-language-correctness-audit.md`](25-language-correctness-audit.md) | 2026-12-04 language fixes, regression matrix and remaining gaps |
+| [`26-standard-library-design.md`](26-standard-library-design.md) | standard-library layers, module taxonomy, CLI framework, protocols and tooling APIs |
+| [`27-standard-library-test-plan.md`](27-standard-library-test-plan.md) | functional test layers, module coverage matrix, fixtures, runbook and defect evidence |
 | [`adr/`](adr/) | architecture decision records |
 
 ## Conventions

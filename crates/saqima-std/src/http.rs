@@ -32,12 +32,15 @@ impl Url {
             Some((path, query)) => (path, query),
             None => (path_and_query, ""),
         };
+        let default_port = if scheme == "https" { 443 } else { 80 };
         let (host, port) = match authority.rsplit_once(':') {
-            Some((host, port)) if !host.is_empty() => {
-                let port = port.parse().ok()?;
-                (host, port)
+            Some((host, port)) => {
+                if host.is_empty() || port.is_empty() {
+                    return None;
+                }
+                (host, port.parse().ok()?)
             }
-            _ => (authority, if scheme == "https" { 443 } else { 80 }),
+            None => (authority, default_port),
         };
         if host.is_empty() {
             return None;

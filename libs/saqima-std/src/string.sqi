@@ -156,6 +156,11 @@ pub fn text_starts_with_ref(value: &String, prefix: String) -> bool {
     saq_std_string_starts_with_ref(value, &prefix) == 1
 }
 
+/// Whether a borrowed string starts with a borrowed prefix.
+pub fn text_starts_with_view(value: &String, prefix: &String) -> bool {
+    saq_std_string_starts_with_ref(value, prefix) == 1
+}
+
 /// Whether a borrowed string ends with `suffix`.
 pub fn text_ends_with_ref(value: &String, suffix: String) -> bool {
     saq_std_string_ends_with_ref(value, &suffix) == 1
@@ -359,6 +364,13 @@ impl Text {
 
     pub fn parse_i32(&self, out: &mut i32) -> bool {
         saq_std_string_parse_i32_ref(&self.value, out) == 1
+    }
+
+    /// Consume the wrapper and return its owned string.
+    pub fn into_string(self) -> String {
+        let result = text_clone(&self.value);
+        unsafe { string_free(self.value) };
+        result
     }
 
     /// Release the backing allocation. The value is consumed.

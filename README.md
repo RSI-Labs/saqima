@@ -46,6 +46,9 @@ Rust workspace that proves the architecture end to end:
 - NLL borrow checking with liveness, alias classes and storage lifetimes;
 - static trait bounds, multi-trait `&dyn A + B` dispatch, supertrait upcasting, associated-type/GAT projections, `dyn Trait<Item = ...>` bindings, generic impl dynamic-dispatch targets, trait coherence/overlap checks and the orphan rule;
 - thread-local runtime effect handlers, one-shot and stackful cross-function/module multi-shot (`resume`);
+- an 18-module runtime standard library plus `log`, `debug`, and a
+  `cli` framework with Help/Version/Usage generation, subcommand routing,
+  validation helpers, prompts, progress, and Bash/Zsh/Fish completion;
 - async functions as resumable state machines with `spawn`/`await`/`cancel`, a work-stealing executor, structured scopes and `Send` checks, global shutdown, task/parameter async drop, path-sensitive user-defined `Drop` async destructors for parameters/locals/results with recursive field/generic glue, join/result propagation and cooperative cancellation;
 - canonical `saqfmt` formatting with comment/doc-comment preservation, a stable-rule-ID `saqlint` linter, a parallel `saq test` runner with hermetic result caching, `saqdoc` public-interface docs (JSON/HTML), `saqdbg` DWARF/dSYM LLDB debugging with async-state pretty printers and optional persisted/distributed ThinLTO project builds;
 - versioned canonical IR, per-function hashes and a persistent SQLite query database with per-function dependency body-check skipping, function-granular reuse, project-wide module/function dependency caches, IR-keyed codegen caching and LRU quotas;
@@ -179,6 +182,8 @@ reports are hints, not truth.
 - [`docs/21-language-subset.md`](docs/21-language-subset.md) — exact executable subset
 - [`docs/22-project-compiler.md`](docs/22-project-compiler.md) — multi-module project builds
 - [`docs/25-language-correctness-audit.md`](docs/25-language-correctness-audit.md) — 2026-12 language safety fixes, tests and remaining gaps
+- [`docs/26-standard-library-design.md`](docs/26-standard-library-design.md) — standard-library layers, module taxonomy and CLI framework
+- [`docs/27-standard-library-test-plan.md`](docs/27-standard-library-test-plan.md) — functional test matrix, fixtures and standard-library runbook
 
 ## License
 

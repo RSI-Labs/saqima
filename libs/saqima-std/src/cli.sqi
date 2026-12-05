@@ -5,6 +5,7 @@
 
 module cli;
 
+import collections;
 import core;
 import string;
 
@@ -47,32 +48,56 @@ impl Args {
 
     /// Whether a flag is present (exact match, e.g. `--verbose`).
     pub fn has_flag(&self, flag: String) -> bool {
+        let prefix = flag_prefix(&flag);
         var index = 1;
         var found = false;
         while index < self.count && !found {
             let value = self.get(index);
-            if text_equals_ref(&value, &flag) {
+            if text_equals_ref(&value, &flag) || text_starts_with_view(&value, &prefix) {
                 found = true;
             }
             unsafe { string_free(value) };
             index = index + 1;
         }
+        unsafe { string_free(prefix) };
         found
     }
 
     /// Return the argument following `flag`, or an empty string.
+    ///
+    /// Both `--flag value` and `--flag=value` are accepted.
     pub fn value_of(&self, flag: String) -> String {
+        let prefix = flag_prefix(&flag);
         var index = 1;
-        while index + 1 < self.count {
+        while index < self.count {
             let value = self.get(index);
             if text_equals_ref(&value, &flag) {
+                if index + 1 >= self.count {
+                    unsafe {
+                        string_free(value);
+                        string_free(prefix);
+                    };
+                    return self.get(self.count);
+                }
                 unsafe { string_free(value) };
+                unsafe { string_free(prefix) };
                 return self.get(index + 1);
+            }
+            if text_starts_with_view(&value, &prefix) {
+                let start = text_len_ref(&flag) + 1;
+                let end = text_len_ref(&value);
+                let result = text_slice_ref(&value, start, end);
+                unsafe {
+                    string_free(value);
+                    string_free(prefix);
+                };
+                return result;
             }
             unsafe { string_free(value) };
             index = index + 1;
         }
-        ""
+        unsafe { string_free(prefix) };
+        self.get(self.count)
     }
 
     /// Count arguments that do not start with `-`, excluding the program.
@@ -105,7 +130,7 @@ impl Args {
             unsafe { string_free(value) };
             index = index + 1;
         }
-        ""
+        self.get(self.count)
     }
 
     /// Print a usage line.
@@ -116,6 +141,313 @@ impl Args {
         let line = text_concat(prefix, summary);
         println_str(line);
     }
+}
+
+fn flag_prefix(flag: &String) -> String {
+    var prefix = Text { value: text_clone(flag) };
+    prefix = append_literal(prefix, "=");
+    prefix.into_string()
+}
+
+/// A routable subcommand.
+///
+/// `handler` receives the original argument snapshot. A handler returns the
+/// process exit code, normally `0` for success and `2` for usage errors.
+pub struct Command {
+    pub name: String,
+    pub summary: String,
+    pub handler: fn(&Args) -> i32,
+}
+
+impl Command {
+    /// Build a command descriptor.
+    pub fn new(name: String, summary: String, handler: fn(&Args) -> i32) -> Command {
+        Command {
+            name: text_clone(&name),
+            summary: text_clone(&summary),
+            handler: handler,
+        }
+    }
+
+    /// Release the command metadata. The function pointer is not owned.
+    pub fn free(self) {
+        unsafe {
+            string_free_ref(&self.name);
+            string_free_ref(&self.summary);
+        }
+    }
+}
+
+fn append_text(value: Text, piece: Text) -> Text {
+    let next = value.concat(&piece);
+    value.free();
+    piece.free();
+    next
+}
+
+fn append_literal(value: Text, literal: String) -> Text {
+    append_text(value, Text::new(literal))
+}
+
+fn owned_text(value: &String) -> Text {
+    Text { value: text_clone(value) }
+}
+
+/// Generate `NAME VERSION\n` for `--version`.
+pub fn version_text(program: &String, version: &String) -> String {
+    var output = owned_text(program);
+    output = append_literal(output, " ");
+    output = append_text(output, owned_text(version));
+    output = append_literal(output, "\n");
+    output.into_string()
+}
+
+/// Generate a single usage line.
+pub fn usage_text(program: &String, synopsis: &String) -> String {
+    var output = owned_text(program);
+    output = append_literal(output, " ");
+    output = append_text(output, owned_text(synopsis));
+    output = append_literal(output, "\n");
+    output.into_string()
+}
+
+/// Generate complete help for an application and its subcommands.
+///
+/// The caller owns the result and must release it with `string_free`.
+pub fn help_text(
+    program: &String,
+    version: &String,
+    description: &String,
+    synopsis: &String,
+    commands: &Vec<&Command>
+) -> String {
+    var output = owned_text(program);
+    output = append_literal(output, " ");
+    output = append_text(output, owned_text(version));
+    output = append_literal(output, "\n\n");
+    output = append_text(output, owned_text(description));
+    output = append_literal(output, "\n\nUsage:\n  ");
+    output = append_text(output, owned_text(program));
+    output = append_literal(output, " ");
+    output = append_text(output, owned_text(synopsis));
+    output = append_literal(output, "\n\nCommands:\n");
+    for command in commands {
+        output = append_literal(output, "  ");
+        output = append_text(output, owned_text(&command.name));
+        output = append_literal(output, "  ");
+        output = append_text(output, owned_text(&command.summary));
+        output = append_literal(output, "\n");
+    }
+    output = append_literal(output, "\nOptions:\n");
+    output = append_literal(output, "  -h, --help     Print help\n");
+    output = append_literal(output, "  -V, --version  Print version\n");
+    output.into_string()
+}
+
+/// Print complete help to stdout.
+pub fn show_help(
+    program: &String,
+    version: &String,
+    description: &String,
+    synopsis: &String,
+    commands: &Vec<&Command>
+) {
+    let text = help_text(program, version, description, synopsis, commands);
+    let _ = text_write(text);
+}
+
+/// Return the index of the first argument matching a command name, or `-1`.
+///
+/// Subcommand tokens are matched anywhere after `argv[0]`. Flags that take
+/// values should use `--flag=value` before the subcommand so a value cannot be
+/// mistaken for a command name.
+pub fn command_index(args: &Args, commands: &Vec<&Command>) -> i32 {
+    var argument = 1;
+    while argument < args.len() {
+        let value = args.get(argument);
+        var position = 0;
+        for command in commands {
+            if text_equals_ref(&value, &command.name) {
+                unsafe { string_free(value) };
+                return position;
+            }
+            position = position + 1;
+        }
+        unsafe { string_free(value) };
+        argument = argument + 1;
+    }
+    return -1;
+}
+
+/// Generate a shell completion script for `bash`, `zsh` or `fish`.
+///
+/// Unknown shells return an empty string. The caller owns the result.
+pub fn completion_script(
+    program: &String,
+    shell: &String,
+    commands: &Vec<&Command>
+) -> String {
+    var words = Text::new("");
+    var first = true;
+    for command in commands {
+        if !first {
+            words = append_literal(words, " ");
+        }
+        words = append_text(words, owned_text(&command.name));
+        first = false;
+    }
+    let word_list = words.into_string();
+
+    var output = Text::new("");
+    if text_equals(shell, "bash") {
+        output = append_literal(output, "# bash completion for ");
+        output = append_text(output, owned_text(program));
+        output = append_literal(output, "\ncomplete -W \"");
+        output = append_text(output, Text { value: text_clone(&word_list) });
+        output = append_literal(output, "\" ");
+        output = append_text(output, owned_text(program));
+        output = append_literal(output, "\n");
+    } else if text_equals(shell, "zsh") {
+        output = append_literal(output, "#compdef ");
+        output = append_text(output, owned_text(program));
+        output = append_literal(output, "\n_arguments '1:command:(");
+        output = append_text(output, Text { value: text_clone(&word_list) });
+        output = append_literal(output, ")'\n");
+    } else if text_equals(shell, "fish") {
+        output = append_literal(output, "complete -c ");
+        output = append_text(output, owned_text(program));
+        output = append_literal(output, " -f -a \"");
+        output = append_text(output, Text { value: text_clone(&word_list) });
+        output = append_literal(output, "\"\n");
+    } else {
+        output.free();
+        unsafe { string_free(word_list) };
+        return Text::new("").into_string();
+    }
+    unsafe { string_free(word_list) };
+    output.into_string()
+}
+
+/// Print a command-line error and return exit code `2`.
+pub fn usage_error(message: String) -> i32 {
+    var output = Text::new("error: ");
+    output = append_text(output, Text::new(message));
+    output = append_literal(output, "\n");
+    let _ = text_write_err(output.into_string());
+    return 2;
+}
+
+/// Dispatch built-in help/version flags and route the selected subcommand.
+///
+/// The handler return value is used as the process exit code. Missing or
+/// unknown commands print help to stderr and return `2`.
+pub fn dispatch(
+    program: &String,
+    version: &String,
+    description: &String,
+    synopsis: &String,
+    args: &Args,
+    commands: &Vec<&Command>
+) -> i32 {
+    if args.has_flag("--help") || args.has_flag("-h") {
+        show_help(program, version, description, synopsis, commands);
+        return 0;
+    }
+    if args.has_flag("--version") || args.has_flag("-V") {
+        let _ = text_write(version_text(program, version));
+        return 0;
+    }
+
+    let first = args.positional(0);
+    if text_equals(&first, "help") {
+        show_help(program, version, description, synopsis, commands);
+        unsafe { string_free(first) };
+        return 0;
+    }
+    let wants_completion = args.has_flag("--completion")
+        || text_equals(&first, "completion");
+    if wants_completion {
+        var shell = args.value_of("--shell");
+        if text_len_ref(&shell) == 0 {
+            unsafe { string_free(shell) };
+            shell = args.value_of("--completion");
+        }
+        if text_len_ref(&shell) == 0 {
+            unsafe {
+                string_free(shell);
+                string_free(first);
+            };
+            return usage_error("completion requires --shell bash|zsh|fish");
+        }
+        let script = completion_script(program, &shell, commands);
+        if text_len_ref(&script) == 0 {
+            unsafe {
+                string_free(script);
+                string_free(shell);
+                string_free(first);
+            };
+            return usage_error("unknown completion shell");
+        }
+        let _ = text_write(script);
+        unsafe {
+            string_free(shell);
+            string_free(first);
+        };
+        return 0;
+    }
+    unsafe { string_free(first) };
+
+    let selected = command_index(args, commands);
+    if selected < 0 {
+        let _ = usage_error("missing or unknown command");
+        let help = help_text(program, version, description, synopsis, commands);
+        let _ = text_write_err(help);
+        return 2;
+    }
+
+    var position = 0;
+    for command in commands {
+        if position == selected {
+            let handler = command.handler;
+            return handler(args);
+        }
+        position = position + 1;
+    }
+    return 2;
+}
+
+/// Return the value of a required flag, or `None` when it is absent or empty.
+pub fn required_value(args: &Args, flag: String) -> Option<String> {
+    let value = args.value_of(flag);
+    if text_len_ref(&value) == 0 {
+        unsafe { string_free(value) };
+        return Option::None;
+    }
+    Option::Some(value)
+}
+
+/// Whether `value` exactly matches one of `choices`.
+pub fn one_of(value: &String, choices: &Vec<&String>) -> bool {
+    for choice in choices {
+        if text_equals_ref(value, choice) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Inclusive numeric range check for positional/flag counts.
+pub fn count_between(actual: i32, minimum: i32, maximum: i32) -> bool {
+    actual >= minimum && actual <= maximum
+}
+
+/// Print `message` and return false when `condition` is false.
+pub fn ensure(condition: bool, message: String) -> bool {
+    if condition {
+        return true;
+    }
+    let _ = usage_error(message);
+    false
 }
 
 /// Write a prompt and read one line from stdin.

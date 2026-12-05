@@ -1519,6 +1519,8 @@ GC MUST NOT delete artifacts reachable from valid pinned roots.
 ## 35. Standard Library Organization
 
 The standard library SHOULD be divided into independently compiled modules.
+The implemented v1 boundary, module taxonomy, CLI framework and protocol
+layering are specified in [`docs/26-standard-library-design.md`](../docs/26-standard-library-design.md).
 
 Proposed structure:
 
