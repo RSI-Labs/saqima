@@ -22,7 +22,7 @@ Rust surface lives in `crates/saqima-std/src` and is exercised by
 | `net` | `net.sqi` | TCP, UDP, DNS, IPv4, socket addresses |
 | `http` | `http.sqi` | URL, HTTP/1.1 client/server, WebSocket handshake and frames; explicit TLS status |
 | `encoding` | `encoding.sqi` | bytes, Base64, Hex, JSON, XML, CSV, binary codecs |
-| `compress` | `compress.sqi` | CRC32, Adler32, gzip/zlib stored blocks, TAR, single-entry ZIP; explicit Zstd status |
+| `compress` | `compress.sqi` | CRC32, Adler32, gzip/zlib, Zstandard (libzstd), TAR, single-entry ZIP |
 | `crypto` | `crypto.sqi` | SHA-1/SHA-256, HMAC-SHA256, AES-128-CTR, constant-time compare, random keys |
 | `time` | `time.sqi` | clock, `Duration`, `Date`/`Time`, timezone, `Timer` |
 | `test` | `test.sqi` | checks, `TestSuite`, `Benchmark`, mocks, deterministic `Fuzz` |
@@ -74,7 +74,7 @@ Honest capability gaps are exposed as explicit functions rather than silent
 stubs:
 
 - `http::tls_supported()` returns `false`; `ws://` WebSockets are available;
-- `compress::zstd_supported()` returns `false`;
-- `crypto::signature_supported()` returns `false`; AES-128-CTR is available.
+- `crypto::signature_supported()` returns `false`; AES-128-CTR is available;
+- Zstandard is available through the system `libzstd` backend.
 
 See `todo/STDLIB-2026-12-03.md` for the task matrix and verification evidence.

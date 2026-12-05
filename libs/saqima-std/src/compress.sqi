@@ -10,6 +10,11 @@ module compress;
 import core;
 import encoding;
 
+#[ffi(C)]
+extern "C" fn saq_std_zstd_compress(input: u64, level: i32) -> u64;
+#[ffi(C)]
+extern "C" fn saq_std_zstd_decompress(input: u64) -> u64;
+
 /// CRC-32 (IEEE 802.3), as used by gzip and ZIP.
 pub fn crc32(value: &Bytes) -> u32 {
     var crc = 0xFFFFFFFF as u32;
@@ -258,9 +263,9 @@ fn empty_bytes_option() -> Option<Bytes> {
     empty
 }
 
-/// Zstd is not implemented in this standard-library revision.
+/// Zstandard support through the system libzstd backend.
 pub fn zstd_supported() -> bool {
-    false
+    true
 }
 
 /// Detect the Zstandard frame magic number.
@@ -272,16 +277,27 @@ pub fn zstd_is_zstd(value: &Bytes) -> bool {
         && value.get(3) == 0xFD
 }
 
-/// Placeholder that reports the missing Zstd backend.
-pub fn zstd_compress(value: &Bytes) -> Option<Bytes> {
+fn no_zstd_bytes() -> Option<Bytes> {
     let empty: Option<Bytes> = Option::None;
     empty
 }
 
-/// Placeholder that reports the missing Zstd backend.
+/// Compress bytes with Zstandard (level 3).
+pub fn zstd_compress(value: &Bytes) -> Option<Bytes> {
+    let ptr = saq_std_zstd_compress(value.raw_handle(), 3);
+    if ptr == (0 as u64) {
+        return no_zstd_bytes();
+    }
+    Option::Some(bytes_from_handle(ptr))
+}
+
+/// Decompress a Zstandard frame produced by this backend.
 pub fn zstd_decompress(value: &Bytes) -> Option<Bytes> {
-    let empty: Option<Bytes> = Option::None;
-    empty
+    let ptr = saq_std_zstd_decompress(value.raw_handle());
+    if ptr == (0 as u64) {
+        return no_zstd_bytes();
+    }
+    Option::Some(bytes_from_handle(ptr))
 }
 
 /// Whether single-entry stored ZIP archives are available.

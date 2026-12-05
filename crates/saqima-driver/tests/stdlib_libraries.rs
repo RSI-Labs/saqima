@@ -320,12 +320,22 @@ async fn main() -> i32 {
     let ungz_bytes = ungz.unwrap();
     let ungz_text = ungz_bytes.to_string();
     let zipped = zip_archive_single("x.txt", &compressed);
-    let compress_ok = gzip_is_gzip(&gz) && str_eq(ungz_text, "compress me")
-        && zip_supported() && zip_is_zip(&zipped);
+    let zstd = zstd_compress(&compressed).unwrap();
+    let unzstd = zstd_decompress(&zstd).unwrap();
+    let unzstd_text = unzstd.to_string();
+    let compress_ok = gzip_is_gzip(&gz)
+        && str_eq(ungz_text, "compress me")
+        && zip_supported()
+        && zip_is_zip(&zipped)
+        && zstd_supported()
+        && zstd_is_zstd(&zstd)
+        && str_eq(unzstd_text, "compress me");
     compressed.free();
     gz.free();
     ungz_bytes.free();
     zipped.free();
+    zstd.free();
+    unzstd.free();
 
     let digest_input = bytes_from_string("abc");
     let digest = sha256_hex(&digest_input);

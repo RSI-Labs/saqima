@@ -480,11 +480,22 @@ cannot be expressed in the current language subset live in
 `crates/saqima-codegen-llvm/runtime/stdlib.c` and are registered as
 `saq_std_*` FFI functions.
 
-Capability gaps are explicit: `http::tls_supported`,
-`compress::zstd_supported` and `crypto::signature_supported` return `false`
-rather than pretending to work. `http` implements `ws://` WebSocket
-handshakes and frames; `crypto` implements AES-128-CTR. TLS and public-key
-signatures remain unavailable.
+`cli` now includes a small command framework in addition to raw argument
+access. `Command` owns a name, summary and `fn(&Args) -> i32` handler;
+`dispatch` handles `--help`/`help`, `--version`, `completion --shell
+bash|zsh|fish`, routes the first matching command token, and returns exit code
+2 with help on stderr for a missing or unknown command. `help_text`,
+`version_text`, `usage_text`, `required_value`, `one_of`, `count_between` and
+`ensure` are available to application code. The generated surface and its
+limits are specified in
+[`26-standard-library-design.md`](26-standard-library-design.md); the executable
+example is [`examples/cli_demo.sqi`](../examples/cli_demo.sqi), covered by
+`crates/saqima-driver/tests/stdlib_cli.rs`.
+
+Capability gaps are explicit: `http::tls_supported` and
+`crypto::signature_supported` return `false` rather than pretending to work.
+`http` implements `ws://` WebSocket handshakes and frames; `crypto`
+implements AES-128-CTR; `compress` uses the system `libzstd` backend.
 
 Project-level tests import and exercise each compiled module. Consecutive
 file/TCP line reads keep the four most recent payloads stable; older payloads
