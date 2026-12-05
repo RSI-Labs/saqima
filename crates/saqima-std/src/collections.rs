@@ -159,7 +159,10 @@ impl BitSet {
     }
 
     pub fn count(&self) -> usize {
-        self.words.iter().map(|word| word.count_ones() as usize).sum()
+        self.words
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum()
     }
 
     pub fn clear(&mut self) {
@@ -444,50 +447,6 @@ impl BTreeSetI32 {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn vectors_grow_set_pop_and_clear() {
-        let mut vector = I32Vec::new();
-        assert!(vector.is_empty());
-        for index in 0..40 {
-            vector.push(index * 3);
-        }
-        assert_eq!(vector.len(), 40);
-        assert!(vector.capacity() >= 40);
-        assert_eq!(vector.get(0), Some(0));
-        assert_eq!(vector.get(20), Some(60));
-        assert_eq!(vector.get(39), Some(117));
-        assert!(vector.set(20, 777));
-        assert!(!vector.set(40, 1));
-        assert_eq!(vector.get(20), Some(777));
-        assert_eq!(vector.pop(), Some(117));
-        assert_eq!(vector.len(), 39);
-        vector.clear();
-        assert!(vector.is_empty());
-    }
-
-    #[test]
-    fn queues_preserve_order_across_growth() {
-        let mut queue = I32Queue::new();
-        for value in 0..10 {
-            queue.push(value);
-        }
-        assert_eq!(queue.len(), 10);
-        assert_eq!(queue.front(), Some(0));
-        assert_eq!(queue.pop(), Some(0));
-        assert_eq!(queue.pop(), Some(1));
-        assert_eq!(queue.len(), 8);
-        queue.push(10);
-        assert_eq!(queue.pop(), Some(2));
-        queue.clear();
-        assert!(queue.is_empty());
-        assert_eq!(queue.pop(), None);
-    }
-}
-
 /// A growable vector of arbitrary `T` values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Vec<T> {
@@ -583,45 +542,6 @@ impl<'a, T> IntoIterator for &'a mut Vec<T> {
 
     fn into_iter(self) -> Self::IntoIter {
         self.items.iter_mut()
-    }
-}
-
-#[cfg(test)]
-mod generic_vec_tests {
-    use super::Vec;
-
-    #[test]
-    fn generic_vectors_grow_get_set_pop_and_iterate() {
-        let mut values: Vec<i32> = Vec::new();
-        for value in 0..20 {
-            values.push(value * 2);
-        }
-        assert_eq!(values.len(), 20);
-        assert!(values.capacity() >= 20);
-        assert_eq!(values.get(0), Some(&0));
-        assert_eq!(values.get(19), Some(&38));
-        assert!(values.set(5, 99));
-        assert!(!values.set(20, 1));
-        assert_eq!(values.get(5), Some(&99));
-        assert_eq!(values.pop(), Some(38));
-        let sum: i32 = values.iter().sum();
-        assert_eq!(sum, 431);
-        values.clear();
-        assert!(values.is_empty());
-    }
-
-    #[test]
-    fn generic_vectors_support_borrowed_iteration() {
-        let mut values: Vec<&str> = Vec::new();
-        values.push("a");
-        values.push("b");
-        let mut joined = String::new();
-        for value in &values {
-            joined.push_str(value);
-        }
-        assert_eq!(joined, "ab");
-        let collected: std::vec::Vec<&str> = values.iter().copied().collect();
-        assert_eq!(collected, std::vec!["a", "b"]);
     }
 }
 
@@ -963,6 +883,89 @@ impl HashSetI32 {
 
     pub fn clear(&mut self) {
         self.items.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vectors_grow_set_pop_and_clear() {
+        let mut vector = I32Vec::new();
+        assert!(vector.is_empty());
+        for index in 0..40 {
+            vector.push(index * 3);
+        }
+        assert_eq!(vector.len(), 40);
+        assert!(vector.capacity() >= 40);
+        assert_eq!(vector.get(0), Some(0));
+        assert_eq!(vector.get(20), Some(60));
+        assert_eq!(vector.get(39), Some(117));
+        assert!(vector.set(20, 777));
+        assert!(!vector.set(40, 1));
+        assert_eq!(vector.get(20), Some(777));
+        assert_eq!(vector.pop(), Some(117));
+        assert_eq!(vector.len(), 39);
+        vector.clear();
+        assert!(vector.is_empty());
+    }
+
+    #[test]
+    fn queues_preserve_order_across_growth() {
+        let mut queue = I32Queue::new();
+        for value in 0..10 {
+            queue.push(value);
+        }
+        assert_eq!(queue.len(), 10);
+        assert_eq!(queue.front(), Some(0));
+        assert_eq!(queue.pop(), Some(0));
+        assert_eq!(queue.pop(), Some(1));
+        assert_eq!(queue.len(), 8);
+        queue.push(10);
+        assert_eq!(queue.pop(), Some(2));
+        queue.clear();
+        assert!(queue.is_empty());
+        assert_eq!(queue.pop(), None);
+    }
+}
+
+#[cfg(test)]
+mod generic_vec_tests {
+    use super::Vec;
+
+    #[test]
+    fn generic_vectors_grow_get_set_pop_and_iterate() {
+        let mut values: Vec<i32> = Vec::new();
+        for value in 0..20 {
+            values.push(value * 2);
+        }
+        assert_eq!(values.len(), 20);
+        assert!(values.capacity() >= 20);
+        assert_eq!(values.get(0), Some(&0));
+        assert_eq!(values.get(19), Some(&38));
+        assert!(values.set(5, 99));
+        assert!(!values.set(20, 1));
+        assert_eq!(values.get(5), Some(&99));
+        assert_eq!(values.pop(), Some(38));
+        let sum: i32 = values.iter().sum();
+        assert_eq!(sum, 431);
+        values.clear();
+        assert!(values.is_empty());
+    }
+
+    #[test]
+    fn generic_vectors_support_borrowed_iteration() {
+        let mut values: Vec<&str> = Vec::new();
+        values.push("a");
+        values.push("b");
+        let mut joined = String::new();
+        for value in &values {
+            joined.push_str(value);
+        }
+        assert_eq!(joined, "ab");
+        let collected: std::vec::Vec<&str> = values.iter().copied().collect();
+        assert_eq!(collected, std::vec!["a", "b"]);
     }
 }
 

@@ -172,7 +172,10 @@ pub fn text_pad_end(value: &str, width: usize, pad: &str) -> String {
 }
 
 pub fn text_codepoint_at(value: &str, index: usize) -> Option<u32> {
-    value.get(index..).and_then(|rest| rest.chars().next()).map(|character| character as u32)
+    value
+        .get(index..)
+        .and_then(|rest| rest.chars().next())
+        .map(|character| character as u32)
 }
 
 pub fn text_next_char_index(value: &str, index: usize) -> Option<usize> {

@@ -125,6 +125,30 @@ impl Error {
     }
 }
 
+pub fn swap_i32(left: &mut i32, right: &mut i32) {
+    std::mem::swap(left, right);
+}
+
+pub fn ptr_is_null(ptr: u64) -> bool {
+    ptr == 0
+}
+
+pub fn ptr_add(ptr: u64, offset: i32) -> u64 {
+    if offset >= 0 {
+        ptr + offset as u64
+    } else {
+        ptr - (-offset) as u64
+    }
+}
+
+pub fn ok(value: i32) -> Result<i32, Error> {
+    Ok(value)
+}
+
+pub fn err(code: i32) -> Result<i32, Error> {
+    Err(Error::new(code))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,28 +224,4 @@ mod box_tests {
         let nested: Box<Box<i32>> = Box::new(Box::new(42));
         assert_eq!(**nested, 42);
     }
-}
-
-pub fn swap_i32(left: &mut i32, right: &mut i32) {
-    std::mem::swap(left, right);
-}
-
-pub fn ptr_is_null(ptr: u64) -> bool {
-    ptr == 0
-}
-
-pub fn ptr_add(ptr: u64, offset: i32) -> u64 {
-    if offset >= 0 {
-        ptr + offset as u64
-    } else {
-        ptr - (-offset) as u64
-    }
-}
-
-pub fn ok(value: i32) -> Result<i32, Error> {
-    Ok(value)
-}
-
-pub fn err(code: i32) -> Result<i32, Error> {
-    Err(Error::new(code))
 }

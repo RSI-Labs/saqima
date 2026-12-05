@@ -74,7 +74,19 @@ fn generated_program_runs_under_ubsan_and_asan_where_supported() {
         .arg("-fsanitize=undefined")
         .arg("-fno-omit-frame-pointer")
         .arg("-g")
-        .arg("-O1")
+        .arg("-O1");
+    for directory in [
+        "/opt/homebrew/opt/zstd/include",
+        "/opt/homebrew/opt/openssl@3/include",
+        "/opt/homebrew/include",
+        "/usr/local/include",
+        "/usr/include",
+    ] {
+        if std::path::Path::new(directory).is_dir() {
+            command.arg(format!("-I{directory}"));
+        }
+    }
+    command
         .arg("-x")
         .arg("ir")
         .arg(&ir)
@@ -87,6 +99,22 @@ fn generated_program_runs_under_ubsan_and_asan_where_supported() {
         .arg(&sanitized)
         .arg("-pthread")
         .arg("-Wno-override-module");
+    for directory in [
+        "/opt/homebrew/opt/zstd/lib",
+        "/opt/homebrew/opt/openssl@3/lib",
+        "/opt/homebrew/lib",
+        "/usr/local/lib",
+        "/usr/lib",
+    ] {
+        if std::path::Path::new(directory).is_dir() {
+            command.arg(format!("-L{directory}"));
+        }
+    }
+    command
+        .arg("-lzstd")
+        .arg("-lz")
+        .arg("-lcrypto")
+        .arg("-lcurl");
     if cfg!(target_os = "linux") {
         command.arg("-fsanitize=address,undefined");
     }

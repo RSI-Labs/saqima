@@ -5786,8 +5786,11 @@ sleep 0.05; printf process-error >&2", "", "");
     #[test]
     fn builds_and_runs_std_math_module() {
         let dir = tempfile::tempdir().unwrap();
+        let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libs/saqima-std/src/core.sqi");
         let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../libs/saqima-std/src/math.sqi");
+        std::fs::copy(core, dir.path().join("core.sqi")).unwrap();
         std::fs::copy(library, dir.path().join("math.sqi")).unwrap();
         std::fs::write(
             dir.path().join("main.sqi"),

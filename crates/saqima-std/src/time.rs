@@ -265,6 +265,12 @@ pub fn measure_ns<T>(body: impl FnOnce() -> T) -> (T, i64) {
     )
 }
 
+pub fn monotonic_ns() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    start.elapsed().as_nanos().min(u64::MAX as u128) as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,10 +326,4 @@ mod tests {
         assert_eq!(value, 42);
         assert!(elapsed >= 3_000_000);
     }
-}
-
-pub fn monotonic_ns() -> u64 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let start = START.get_or_init(std::time::Instant::now);
-    start.elapsed().as_nanos().min(u64::MAX as u128) as u64
 }

@@ -1,8 +1,8 @@
 //! Functional contract tests for core values, collections, iterators and text.
 
 use saqima_std::collections::{
-    BTreeMapI32, BTreeSetI32, BitSet, HashSetI32, I32Array, I32Deque, I32Heap, I32Queue,
-    I32Stack, I32Vec, LruCacheI32, Queue, RingBufferI32,
+    BTreeMapI32, BTreeSetI32, BitSet, HashSetI32, I32Array, I32Deque, I32Heap, I32Queue, I32Stack,
+    I32Vec, LruCacheI32, Queue, RingBufferI32,
 };
 use saqima_std::core::{
     clamp_i32, error_message, f64_to_i32, i32_to_bool, i32_to_f64, i32_to_i64, i64_to_i32, max_i32,
@@ -16,16 +16,16 @@ use saqima_std::iter::{
 use saqima_std::math::{
     abs_f64, binomial_i32, clamp, complex, div_floor, euler_phi, exp_f64, factorial_i32,
     fibonacci_i32, gcd, gcd_i64, hypot_f64, integer_sqrt_i64, is_power_of_two, is_prime,
-    is_prime_i64, lcm, lcm_i64, ln_f64, matrix2, max_f64, min_f64, mod_floor, mod_pow_i32,
-    pow_i32, rational, round_f64, sign_i32, sqrt_f64, sqrt_i32, stats_new, trunc_f64, Random,
+    is_prime_i64, lcm, lcm_i64, ln_f64, matrix2, max_f64, min_f64, mod_floor, mod_pow_i32, pow_i32,
+    rational, round_f64, sign_i32, sqrt_f64, sqrt_i32, stats_new, trunc_f64, Random,
 };
 use saqima_std::string::{
-    text_char_count, text_concat, text_contains, text_codepoint_at, text_count, text_ends_with,
+    text_char_count, text_codepoint_at, text_concat, text_contains, text_count, text_ends_with,
     text_equals_ci, text_find, text_from_codepoint, text_from_i32, text_is_ascii, text_is_empty,
     text_is_utf8, text_last_find, text_len, text_lower, text_next_char_index, text_pad_end,
     text_pad_start, text_parse_bool, text_parse_f64, text_parse_i32, text_repeat, text_replace,
-    text_slice, text_starts_with, text_starts_with_view, text_trim, text_trim_end,
-    text_trim_start, text_upper, StringView, Text,
+    text_slice, text_starts_with, text_starts_with_view, text_trim, text_trim_end, text_trim_start,
+    text_upper, StringView, Text,
 };
 
 #[test]
@@ -469,7 +469,6 @@ fn extended_text_helpers_parse_pad_search_and_encode_utf8() {
     assert_eq!(text_from_codepoint(0x110000), None);
 }
 
-
 #[test]
 fn extended_math_helpers_cover_number_theory_stats_rational_and_matrix() {
     assert_eq!(gcd_i64(-24, 18), 6);
@@ -481,7 +480,9 @@ fn extended_math_helpers_cover_number_theory_stats_rational_and_matrix() {
     assert_eq!(euler_phi(36), 12);
     assert_eq!(binomial_i32(5, 2), 10);
     let mut stats = stats_new();
-    for value in [1.0, 2.0, 3.0, 4.0] { stats.add(value); }
+    for value in [1.0, 2.0, 3.0, 4.0] {
+        stats.add(value);
+    }
     assert_eq!(stats.count(), 4);
     assert_eq!(stats.mean(), 2.5);
     assert_eq!(stats.min(), 1.0);

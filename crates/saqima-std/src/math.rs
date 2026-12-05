@@ -235,6 +235,336 @@ impl Complex {
     }
 }
 
+pub fn exp_f64(value: f64) -> f64 {
+    value.exp()
+}
+pub fn ln_f64(value: f64) -> f64 {
+    value.ln()
+}
+pub fn log10_f64(value: f64) -> f64 {
+    value.log10()
+}
+pub fn asin_f64(value: f64) -> f64 {
+    value.asin()
+}
+pub fn acos_f64(value: f64) -> f64 {
+    value.acos()
+}
+pub fn atan_f64(value: f64) -> f64 {
+    value.atan()
+}
+pub fn atan2_f64(y: f64, x: f64) -> f64 {
+    y.atan2(x)
+}
+pub fn hypot_f64(x: f64, y: f64) -> f64 {
+    x.hypot(y)
+}
+pub fn round_f64(value: f64) -> f64 {
+    value.round()
+}
+pub fn trunc_f64(value: f64) -> f64 {
+    value.trunc()
+}
+pub fn min_f64(left: f64, right: f64) -> f64 {
+    left.min(right)
+}
+pub fn max_f64(left: f64, right: f64) -> f64 {
+    left.max(right)
+}
+
+pub fn gcd_i64(mut left: i64, mut right: i64) -> i64 {
+    left = left.abs();
+    right = right.abs();
+    while right != 0 {
+        let remainder = left % right;
+        left = right;
+        right = remainder;
+    }
+    left
+}
+
+pub fn lcm_i64(left: i64, right: i64) -> i64 {
+    if left == 0 || right == 0 {
+        return 0;
+    }
+    let divisor = gcd_i64(left, right);
+    let product = (left / divisor) * right;
+    product.abs()
+}
+
+pub fn mod_pow_i32(base: i32, exponent: i32, modulus: i32) -> i32 {
+    if modulus <= 0 {
+        return 0;
+    }
+    let mut result: i64 = 1 % (modulus as i64);
+    let mut factor = ((base % modulus) as i64 + modulus as i64) % (modulus as i64);
+    let mut power = exponent;
+    let modulus_i64 = modulus as i64;
+    while power > 0 {
+        if power % 2 == 1 {
+            result = (result * factor) % modulus_i64;
+        }
+        factor = (factor * factor) % modulus_i64;
+        power /= 2;
+    }
+    result as i32
+}
+
+pub fn integer_sqrt_i64(value: i64) -> i64 {
+    if value <= 0 {
+        return 0;
+    }
+    let mut low: i64 = 0;
+    let mut high: i64 = value.min(3_037_000_499);
+    while low <= high {
+        let middle = low + (high - low) / 2;
+        let square = middle * middle;
+        if square == value {
+            return middle;
+        }
+        if square < value {
+            low = middle + 1;
+        } else {
+            high = middle - 1;
+        }
+    }
+    high
+}
+
+pub fn is_prime_i64(value: i64) -> bool {
+    if value < 2 {
+        return false;
+    }
+    if value == 2 || value == 3 {
+        return true;
+    }
+    if value % 2 == 0 {
+        return false;
+    }
+    let mut divisor: i64 = 3;
+    while divisor * divisor <= value {
+        if value % divisor == 0 {
+            return false;
+        }
+        divisor += 2;
+    }
+    true
+}
+
+pub fn euler_phi(mut value: i32) -> i32 {
+    if value <= 0 {
+        return 0;
+    }
+    let mut result = value;
+    let mut factor = 2;
+    while factor * factor <= value {
+        if value % factor == 0 {
+            while value % factor == 0 {
+                value /= factor;
+            }
+            result -= result / factor;
+        }
+        factor += 1;
+    }
+    if value > 1 {
+        result -= result / value;
+    }
+    result
+}
+
+pub fn binomial_i32(n: i32, k: i32) -> i32 {
+    if n < 0 || k < 0 || k > n {
+        return 0;
+    }
+    let smaller = k.min(n - k);
+    let mut result: i64 = 1;
+    for index in 1..=smaller {
+        result = result * ((n - smaller + index) as i64) / (index as i64);
+    }
+    result as i32
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Stats {
+    count: i32,
+    sum: f64,
+    sum_squares: f64,
+    minimum: f64,
+    maximum: f64,
+}
+
+pub fn stats_new() -> Stats {
+    Stats::default()
+}
+
+impl Stats {
+    pub fn add(&mut self, value: f64) {
+        if self.count == 0 {
+            self.minimum = value;
+            self.maximum = value;
+        } else {
+            if value < self.minimum {
+                self.minimum = value;
+            }
+            if value > self.maximum {
+                self.maximum = value;
+            }
+        }
+        self.count += 1;
+        self.sum += value;
+        self.sum_squares += value * value;
+    }
+    pub fn count(&self) -> i32 {
+        self.count
+    }
+    pub fn sum(&self) -> f64 {
+        self.sum
+    }
+    pub fn mean(&self) -> f64 {
+        if self.count == 0 {
+            0.0
+        } else {
+            self.sum / self.count as f64
+        }
+    }
+    pub fn variance(&self) -> f64 {
+        if self.count == 0 {
+            return 0.0;
+        }
+        let mean = self.mean();
+        let spread = self.sum_squares / (self.count as f64) - mean * mean;
+        if spread < 0.0 {
+            0.0
+        } else {
+            spread
+        }
+    }
+    pub fn stddev(&self) -> f64 {
+        self.variance().sqrt()
+    }
+    pub fn min(&self) -> f64 {
+        self.minimum
+    }
+    pub fn max(&self) -> f64 {
+        self.maximum
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rational {
+    pub numerator: i64,
+    pub denominator: i64,
+}
+
+pub fn rational(mut numerator: i64, mut denominator: i64) -> Rational {
+    if denominator == 0 {
+        return Rational {
+            numerator,
+            denominator: 1,
+        };
+    }
+    if denominator < 0 {
+        numerator = -numerator;
+        denominator = -denominator;
+    }
+    let divisor = gcd_i64(numerator, denominator);
+    Rational {
+        numerator: numerator / divisor,
+        denominator: denominator / divisor,
+    }
+}
+
+impl Rational {
+    pub fn add(&self, other: &Rational) -> Rational {
+        rational(
+            self.numerator * other.denominator + other.numerator * self.denominator,
+            self.denominator * other.denominator,
+        )
+    }
+    pub fn sub(&self, other: &Rational) -> Rational {
+        rational(
+            self.numerator * other.denominator - other.numerator * self.denominator,
+            self.denominator * other.denominator,
+        )
+    }
+    pub fn mul(&self, other: &Rational) -> Rational {
+        rational(
+            self.numerator * other.numerator,
+            self.denominator * other.denominator,
+        )
+    }
+    pub fn div(&self, other: &Rational) -> Rational {
+        rational(
+            self.numerator * other.denominator,
+            self.denominator * other.numerator,
+        )
+    }
+    pub fn to_f64(&self) -> f64 {
+        self.numerator as f64 / self.denominator as f64
+    }
+    pub fn is_integer(&self) -> bool {
+        self.denominator == 1
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Matrix2 {
+    pub a: f64,
+    pub b: f64,
+    pub c: f64,
+    pub d: f64,
+}
+
+pub fn matrix2(a: f64, b: f64, c: f64, d: f64) -> Matrix2 {
+    Matrix2 { a, b, c, d }
+}
+
+impl Matrix2 {
+    pub fn add(&self, other: &Matrix2) -> Matrix2 {
+        Matrix2 {
+            a: self.a + other.a,
+            b: self.b + other.b,
+            c: self.c + other.c,
+            d: self.d + other.d,
+        }
+    }
+    pub fn mul(&self, other: &Matrix2) -> Matrix2 {
+        Matrix2 {
+            a: self.a * other.a + self.b * other.c,
+            b: self.a * other.b + self.b * other.d,
+            c: self.c * other.a + self.d * other.c,
+            d: self.c * other.b + self.d * other.d,
+        }
+    }
+    pub fn determinant(&self) -> f64 {
+        self.a * self.d - self.b * self.c
+    }
+    pub fn transpose(&self) -> Matrix2 {
+        Matrix2 {
+            a: self.a,
+            b: self.c,
+            c: self.b,
+            d: self.d,
+        }
+    }
+    pub fn inverse(&self) -> Option<Matrix2> {
+        let det = self.determinant();
+        if det == 0.0 {
+            return None;
+        }
+        Some(Matrix2 {
+            a: self.d / det,
+            b: -self.b / det,
+            c: -self.c / det,
+            d: self.a / det,
+        })
+    }
+}
+
+pub fn random_new(seed: u64) -> Random {
+    Random::new(seed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,177 +583,4 @@ mod tests {
         assert_eq!(clamp(-3, 0, 10), 0);
         assert_eq!(clamp(5, 0, 10), 5);
     }
-}
-
-pub fn exp_f64(value: f64) -> f64 { value.exp() }
-pub fn ln_f64(value: f64) -> f64 { value.ln() }
-pub fn log10_f64(value: f64) -> f64 { value.log10() }
-pub fn asin_f64(value: f64) -> f64 { value.asin() }
-pub fn acos_f64(value: f64) -> f64 { value.acos() }
-pub fn atan_f64(value: f64) -> f64 { value.atan() }
-pub fn atan2_f64(y: f64, x: f64) -> f64 { y.atan2(x) }
-pub fn hypot_f64(x: f64, y: f64) -> f64 { x.hypot(y) }
-pub fn round_f64(value: f64) -> f64 { value.round() }
-pub fn trunc_f64(value: f64) -> f64 { value.trunc() }
-pub fn min_f64(left: f64, right: f64) -> f64 { left.min(right) }
-pub fn max_f64(left: f64, right: f64) -> f64 { left.max(right) }
-
-pub fn gcd_i64(mut left: i64, mut right: i64) -> i64 {
-    left = left.abs();
-    right = right.abs();
-    while right != 0 {
-        let remainder = left % right;
-        left = right;
-        right = remainder;
-    }
-    left
-}
-
-pub fn lcm_i64(left: i64, right: i64) -> i64 {
-    if left == 0 || right == 0 { return 0; }
-    let divisor = gcd_i64(left, right);
-    let product = (left / divisor) * right;
-    product.abs()
-}
-
-pub fn mod_pow_i32(base: i32, exponent: i32, modulus: i32) -> i32 {
-    if modulus <= 0 { return 0; }
-    let mut result: i64 = 1 % (modulus as i64);
-    let mut factor = ((base % modulus) as i64 + modulus as i64) % (modulus as i64);
-    let mut power = exponent;
-    let modulus_i64 = modulus as i64;
-    while power > 0 {
-        if power % 2 == 1 { result = (result * factor) % modulus_i64; }
-        factor = (factor * factor) % modulus_i64;
-        power /= 2;
-    }
-    result as i32
-}
-
-pub fn integer_sqrt_i64(value: i64) -> i64 {
-    if value <= 0 { return 0; }
-    let mut low: i64 = 0;
-    let mut high: i64 = value.min(3_037_000_499);
-    while low <= high {
-        let middle = low + (high - low) / 2;
-        let square = middle * middle;
-        if square == value { return middle; }
-        if square < value { low = middle + 1; } else { high = middle - 1; }
-    }
-    high
-}
-
-pub fn is_prime_i64(value: i64) -> bool {
-    if value < 2 { return false; }
-    if value == 2 || value == 3 { return true; }
-    if value % 2 == 0 { return false; }
-    let mut divisor: i64 = 3;
-    while divisor * divisor <= value {
-        if value % divisor == 0 { return false; }
-        divisor += 2;
-    }
-    true
-}
-
-pub fn euler_phi(mut value: i32) -> i32 {
-    if value <= 0 { return 0; }
-    let mut result = value;
-    let mut factor = 2;
-    while factor * factor <= value {
-        if value % factor == 0 {
-            while value % factor == 0 { value /= factor; }
-            result -= result / factor;
-        }
-        factor += 1;
-    }
-    if value > 1 { result -= result / value; }
-    result
-}
-
-pub fn binomial_i32(n: i32, k: i32) -> i32 {
-    if n < 0 || k < 0 || k > n { return 0; }
-    let smaller = k.min(n - k);
-    let mut result: i64 = 1;
-    for index in 1..=smaller {
-        result = result * ((n - smaller + index) as i64) / (index as i64);
-    }
-    result as i32
-}
-
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Stats {
-    count: i32,
-    sum: f64,
-    sum_squares: f64,
-    minimum: f64,
-    maximum: f64,
-}
-
-pub fn stats_new() -> Stats { Stats::default() }
-
-impl Stats {
-    pub fn add(&mut self, value: f64) {
-        if self.count == 0 {
-            self.minimum = value;
-            self.maximum = value;
-        } else {
-            if value < self.minimum { self.minimum = value; }
-            if value > self.maximum { self.maximum = value; }
-        }
-        self.count += 1;
-        self.sum += value;
-        self.sum_squares += value * value;
-    }
-    pub fn count(&self) -> i32 { self.count }
-    pub fn sum(&self) -> f64 { self.sum }
-    pub fn mean(&self) -> f64 { if self.count == 0 { 0.0 } else { self.sum / self.count as f64 } }
-    pub fn variance(&self) -> f64 {
-        if self.count == 0 { return 0.0; }
-        let mean = self.mean();
-        let spread = self.sum_squares / (self.count as f64) - mean * mean;
-        if spread < 0.0 { 0.0 } else { spread }
-    }
-    pub fn stddev(&self) -> f64 { self.variance().sqrt() }
-    pub fn min(&self) -> f64 { self.minimum }
-    pub fn max(&self) -> f64 { self.maximum }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Rational { pub numerator: i64, pub denominator: i64 }
-
-pub fn rational(mut numerator: i64, mut denominator: i64) -> Rational {
-    if denominator == 0 { return Rational { numerator, denominator: 1 }; }
-    if denominator < 0 { numerator = -numerator; denominator = -denominator; }
-    let divisor = gcd_i64(numerator, denominator);
-    Rational { numerator: numerator / divisor, denominator: denominator / divisor }
-}
-
-impl Rational {
-    pub fn add(&self, other: &Rational) -> Rational { rational(self.numerator * other.denominator + other.numerator * self.denominator, self.denominator * other.denominator) }
-    pub fn sub(&self, other: &Rational) -> Rational { rational(self.numerator * other.denominator - other.numerator * self.denominator, self.denominator * other.denominator) }
-    pub fn mul(&self, other: &Rational) -> Rational { rational(self.numerator * other.numerator, self.denominator * other.denominator) }
-    pub fn div(&self, other: &Rational) -> Rational { rational(self.numerator * other.denominator, self.denominator * other.numerator) }
-    pub fn to_f64(&self) -> f64 { self.numerator as f64 / self.denominator as f64 }
-    pub fn is_integer(&self) -> bool { self.denominator == 1 }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Matrix2 { pub a: f64, pub b: f64, pub c: f64, pub d: f64 }
-
-pub fn matrix2(a: f64, b: f64, c: f64, d: f64) -> Matrix2 { Matrix2 { a, b, c, d } }
-
-impl Matrix2 {
-    pub fn add(&self, other: &Matrix2) -> Matrix2 { Matrix2 { a: self.a + other.a, b: self.b + other.b, c: self.c + other.c, d: self.d + other.d } }
-    pub fn mul(&self, other: &Matrix2) -> Matrix2 { Matrix2 { a: self.a * other.a + self.b * other.c, b: self.a * other.b + self.b * other.d, c: self.c * other.a + self.d * other.c, d: self.c * other.b + self.d * other.d } }
-    pub fn determinant(&self) -> f64 { self.a * self.d - self.b * self.c }
-    pub fn transpose(&self) -> Matrix2 { Matrix2 { a: self.a, b: self.c, c: self.b, d: self.d } }
-    pub fn inverse(&self) -> Option<Matrix2> {
-        let det = self.determinant();
-        if det == 0.0 { return None; }
-        Some(Matrix2 { a: self.d / det, b: -self.b / det, c: -self.c / det, d: self.a / det })
-    }
-}
-
-pub fn random_new(seed: u64) -> Random {
-    Random::new(seed)
 }

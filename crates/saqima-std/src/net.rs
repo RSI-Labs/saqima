@@ -259,6 +259,18 @@ pub fn net_supported() -> bool {
     true
 }
 
+pub fn ip_parse(value: &str) -> Option<IpAddr> {
+    IpAddr::parse(value)
+}
+
+pub fn ip_to_string(ip: &IpAddr) -> String {
+    ip.to_string()
+}
+
+pub fn ip_is_private(ip: &IpAddr) -> bool {
+    ip.is_private()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,9 +313,3 @@ mod tests {
         assert!(net_supported());
     }
 }
-
-pub fn ip_parse(value: &str) -> Option<IpAddr> { IpAddr::parse(value) }
-
-pub fn ip_to_string(ip: &IpAddr) -> String { ip.to_string() }
-
-pub fn ip_is_private(ip: &IpAddr) -> bool { ip.is_private() }

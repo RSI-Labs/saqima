@@ -112,6 +112,20 @@ pub fn info_kv(key: &str, value: &str) {
     Logger::new(Level::Info).structured(Level::Info, key, value);
 }
 
+pub fn level_name(level: Level) -> &'static str {
+    match level {
+        Level::Trace => "TRACE",
+        Level::Debug => "DEBUG",
+        Level::Info => "INFO",
+        Level::Warn => "WARN",
+        Level::Error => "ERROR",
+    }
+}
+
+pub fn level_rank(level: Level) -> i32 {
+    level.rank()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,18 +140,4 @@ mod tests {
         logger.warn("visible");
         logger.structured(Level::Info, "hidden", "yes");
     }
-}
-
-pub fn level_name(level: Level) -> &'static str {
-    match level {
-        Level::Trace => "TRACE",
-        Level::Debug => "DEBUG",
-        Level::Info => "INFO",
-        Level::Warn => "WARN",
-        Level::Error => "ERROR",
-    }
-}
-
-pub fn level_rank(level: Level) -> i32 {
-    level.rank()
 }
