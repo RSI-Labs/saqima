@@ -20,10 +20,10 @@ Rust surface lives in `crates/saqima-std/src` and is exercised by
 | `thread` | `thread.sqi` | threads, executor/thread-pool config, channels, parallel helpers |
 | `async` | `async.sqi` | executor view, `Cancellation`, `PollState`, `FutureLike`, task counters |
 | `net` | `net.sqi` | TCP, UDP, DNS, IPv4, socket addresses |
-| `http` | `http.sqi` | URL, HTTP/1.1 client/server, WebSocket handshake and frames; explicit TLS status |
+| `http` | `http.sqi` | URL, HTTP/1.1 client/server, HTTPS client via libcurl, WebSocket handshake and frames |
 | `encoding` | `encoding.sqi` | bytes, Base64, Hex, JSON, XML, CSV, binary codecs |
-| `compress` | `compress.sqi` | CRC32, Adler32, gzip/zlib stored blocks, TAR, single-entry ZIP; explicit Zstd status |
-| `crypto` | `crypto.sqi` | SHA-256, HMAC-SHA256, constant-time compare, random keys |
+| `compress` | `compress.sqi` | CRC32, Adler32, gzip/zlib, Zstandard (libzstd), TAR, single-entry ZIP |
+| `crypto` | `crypto.sqi` | SHA-1/SHA-256, HMAC-SHA256, AES-128-CTR, Ed25519 keys/signatures, constant-time compare, random keys |
 | `time` | `time.sqi` | clock, `Duration`, `Date`/`Time`, timezone, `Timer` |
 | `test` | `test.sqi` | checks, `TestSuite`, `Benchmark`, mocks, deterministic `Fuzz` |
 
@@ -110,12 +110,15 @@ The runtime-backed modules (`io`, `fs`, `os`, `sync`, `thread`, `async`, `net`,
 language modules (`iter`, `string`, `math`, `encoding`, `compress`, `crypto`,
 `test`, and the three tools) are implemented in Saqima itself.
 
-Honest capability gaps are exposed as explicit functions rather than silent
-stubs:
+All advertised backends are available:
 
-- `http::tls_supported()` returns `false`; `ws://` WebSockets are available;
-- `compress::zstd_supported()` returns `false`;
-- `crypto::aes_supported()` / `crypto::signature_supported()` return `false`.
+- HTTPS client through the system `libcurl` (`tls_supported() == true`);
+- `ws://` WebSocket handshakes and frames;
+- AES-128-CTR and Ed25519 key generation/sign/verify;
+- Zstandard through the system `libzstd` backend.
+
+Limitations: the HTTP server is plaintext only (no TLS listener); WebSocket
+support covers `ws://`, not `wss://`.
 
 See `todo/STDLIB-2026-12-03.md` for the task matrix and verification evidence.
 

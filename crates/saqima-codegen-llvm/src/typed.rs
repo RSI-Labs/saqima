@@ -128,6 +128,7 @@ pub fn compile_ir_text_to_executable(
         .arg("-pthread")
         .arg("-Wno-override-module");
     push_pdb_link_flags(&mut command, options, output);
+    push_native_link_flags(&mut command);
     let output_result = command
         .output()
         .map_err(|error| CodegenError::Io(error.to_string()))?;
@@ -173,6 +174,7 @@ pub fn link_llvm_ir(
         .arg("-pthread")
         .arg("-Wno-override-module");
     push_pdb_link_flags(&mut command, options, output);
+    push_native_link_flags(&mut command);
     let output = command
         .output()
         .map_err(|error| CodegenError::Io(error.to_string()))?;
@@ -305,6 +307,7 @@ pub fn link_object_files(
         .push_lto(options)
         .arg("-pthread")
         .arg("-Wno-override-module");
+    push_native_link_flags(&mut command);
     let result = command
         .output()
         .map_err(|error| CodegenError::Io(error.to_string()))?;
@@ -341,6 +344,7 @@ fn compile_runtime_object(
         .arg("-O0")
         .arg("-g0")
         .arg("-Wno-unused-command-line-argument");
+    push_native_include_flags(&mut command);
     if thin_lto {
         command.arg("-flto=thin");
     }
@@ -428,6 +432,38 @@ fn add_windows_unwind_tables(ir: &str) -> String {
 
 fn clang_binary() -> String {
     std::env::var("SAQ_CLANG").unwrap_or_else(|_| "clang".to_string())
+}
+
+fn push_native_include_flags(command: &mut Command) {
+    for directory in [
+        "/opt/homebrew/opt/zstd/include",
+        "/opt/homebrew/opt/openssl@3/include",
+        "/opt/homebrew/include",
+        "/usr/local/include",
+        "/usr/include",
+    ] {
+        if Path::new(directory).is_dir() {
+            command.arg(format!("-I{directory}"));
+        }
+    }
+}
+
+fn push_native_link_flags(command: &mut Command) {
+    push_native_include_flags(command);
+    for directory in [
+        "/opt/homebrew/opt/zstd/lib",
+        "/opt/homebrew/opt/openssl@3/lib",
+        "/opt/homebrew/lib",
+        "/usr/local/lib",
+        "/usr/lib",
+    ] {
+        if Path::new(directory).is_dir() {
+            command.arg(format!("-L{directory}"));
+        }
+    }
+    command.arg("-lzstd");
+    command.arg("-lcrypto");
+    command.arg("-lcurl");
 }
 
 /// Whether a function is a small leaf function that is safe to force-inline.

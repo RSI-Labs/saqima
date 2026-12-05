@@ -100,12 +100,12 @@ fn response_error(message: &str) -> HttpResponse {
 
 /// Issue a GET request. HTTPS returns status 0 with an explanatory body.
 pub fn http_get(url_text: &str) -> HttpResponse {
+    if url_text.starts_with("https://") {
+        return https_get(url_text).unwrap_or_else(|| response_error("TLS request failed"));
+    }
     let Some(url) = Url::parse(url_text) else {
         return response_error("invalid URL");
     };
-    if url.is_https() {
-        return response_error("TLS is not supported in this standard-library revision");
-    }
     let stream = match std::net::TcpStream::connect((url.host.as_str(), url.port)) {
         Ok(stream) => stream,
         Err(_) => return response_error("connection failed"),
@@ -240,12 +240,21 @@ fn status_text(status: i32) -> &'static str {
     }
 }
 
+/// HTTPS is available through the `ureq` TLS backend.
 pub fn tls_supported() -> bool {
-    false
+    true
 }
 
-pub fn https_get(_url: &str) -> Option<HttpResponse> {
-    None
+/// Issue an HTTPS GET through `ureq`.
+pub fn https_get(url: &str) -> Option<HttpResponse> {
+    let response = ureq::get(url).call().ok()?;
+    let status = response.status() as i32;
+    let body = response.into_string().ok()?;
+    Some(HttpResponse {
+        status,
+        headers: String::new(),
+        body,
+    })
 }
 
 fn header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
@@ -521,7 +530,7 @@ mod tests {
         assert!(response.is_success());
         assert_eq!(response.status, 200);
         assert_eq!(response.body, "pong");
-        assert!(!tls_supported());
+        assert!(tls_supported());
         assert!(websocket_supported());
         assert!(http_supported());
     }

@@ -53,6 +53,11 @@ pub fn bytes_from_string(value: String) -> Bytes {
     buffer
 }
 
+/// Adopt an opaque runtime byte-buffer handle.
+pub fn bytes_from_handle(raw: u64) -> Bytes {
+    Bytes { ptr: raw }
+}
+
 /// Create a one-byte buffer.
 pub fn bytes_from_byte(value: i32) -> Bytes {
     let buffer = bytes_new(4);
