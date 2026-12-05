@@ -167,9 +167,169 @@ fn response_error(message: String) -> HttpResponse {
     HttpResponse { status: 0, headers: text_clone(&empty), body: text_clone(&message) }
 }
 
-/// Issue a GET request. HTTPS uses the libcurl TLS backend.
-pub async fn http_get(url_text: String) -> HttpResponse {
+fn none_string_option() -> Option<String> {
+    let empty: Option<String> = Option::None;
+    empty
+}
+
+/// Parse a decimal HTTP status code from the response line.
+fn parse_status_line(text: String) -> i32 {
+    let first_space = text_find_ref(&text, " ");
+    if first_space <= 0 {
+        unsafe { string_free_ref(&text) };
+        return 0;
+    }
+    let rest = text_slice_ref(&text, first_space + 1, text_len_ref(&text));
+    let second_space = text_find_ref(&rest, " ");
+    let code_text = if second_space < 0 {
+        text_clone(&rest)
+    } else {
+        text_slice_ref(&rest, 0, second_space)
+    };
+    var status = 0;
+    let code_for_parse = text_clone(&code_text);
+    if text_parse_i32(code_for_parse, &mut status) {
+        // parsed
+    }
+    unsafe { string_free_ref(&code_text) };
+    unsafe { string_free_ref(&rest) };
+    unsafe { string_free_ref(&text) };
+    status
+}
+
+/// Case-insensitive lookup in a newline-separated header block.
+fn header_value_ci(headers: &String, name: String) -> Option<String> {
+    let lower_headers = text_lower(text_clone(headers));
+    let lower_name = text_lower(name);
+    let name_length = text_len_ref(&lower_name);
+    let needle = text_clone(&lower_name);
+    let start = text_find_ref(&lower_headers, needle);
+    if start < 0 {
+        unsafe { string_free_ref(&lower_headers) };
+        unsafe { string_free_ref(&lower_name) };
+        return none_string_option();
+    }
+    let value_start = start + name_length + 1;
+    let newline = text_find_from(&lower_headers, value_start, "\n");
+    let value_end = if newline < 0 { text_len_ref(headers) } else { newline };
+    let raw = text_slice_ref(headers, value_start, value_end);
+    let value = text_trim(raw);
+    unsafe { string_free_ref(&lower_headers) };
+    unsafe { string_free_ref(&lower_name) };
+    Option::Some(value)
+}
+
+fn parse_hex_i32(value: String) -> i32 {
+    let length = text_len_ref(&value);
+    var result = 0;
+    var index = 0;
+    while index < length {
+        let byte = text_byte_at_ref(&value, index);
+        var digit = 0;
+        if byte >= 48 && byte <= 57 {
+            digit = byte - 48;
+        } else if byte >= 65 && byte <= 70 {
+            digit = byte - 65 + 10;
+        } else if byte >= 97 && byte <= 102 {
+            digit = byte - 97 + 10;
+        } else {
+            return -1;
+        }
+        result = result * 16 + digit;
+        index = index + 1;
+    }
+    result
+}
+
+async fn read_exact_text(stream: &TcpStream, count: i32) -> String {
+    if count <= 0 {
+        return "";
+    }
+    let data = stream.read_exact_bytes(count).await;
+    match data {
+        Option::Some(bytes) => {
+            let text = bytes.to_string();
+            bytes.free();
+            text
+        },
+        Option::None => "",
+    }
+}
+
+async fn read_to_close(stream: &TcpStream) -> String {
+    var body = "";
+    var done = false;
+    while !done {
+        let chunk = bytes_new(4096);
+        let read = stream.read_bytes_into(&chunk).await;
+        if read <= 0 {
+            done = true;
+        } else {
+            let text = chunk.to_string();
+            body = text_concat(body, text);
+        }
+        chunk.free();
+    }
+    body
+}
+
+async fn read_chunked_body(stream: &TcpStream) -> String {
+    var body = "";
+    var done = false;
+    while !done {
+        let line = stream.read_line().await;
+        if !line.is_line() {
+            return body;
+        }
+        let size_text = line.line;
+        let semicolon = text_find_ref(&size_text, ";");
+        let digits = if semicolon < 0 {
+            text_clone(&size_text)
+        } else {
+            text_slice_ref(&size_text, 0, semicolon)
+        };
+        let trimmed = text_trim(digits);
+        let size = parse_hex_i32(text_clone(&trimmed));
+        unsafe { string_free_ref(&trimmed) };
+        unsafe { string_free_ref(&size_text) };
+        if size < 0 {
+            return body;
+        }
+        if size == 0 {
+            var trailers = true;
+            while trailers {
+                let trailer = stream.read_line().await;
+                if !trailer.is_line() || text_len_ref(&trailer.line) == 0 {
+                    trailers = false;
+                }
+                if trailer.is_line() {
+                    unsafe { string_free_ref(&trailer.line) };
+                }
+            }
+            done = true;
+        } else {
+            let chunk = read_exact_text(stream, size).await;
+            body = text_concat(body, chunk);
+            let separator = stream.read_line().await;
+            if separator.is_line() {
+                unsafe { string_free_ref(&separator.line) };
+            }
+        }
+    }
+    body
+}
+
+/// Issue an HTTP/1.1 request with optional newline-separated extra headers.
+pub async fn http_request(
+    method: String,
+    url_text: String,
+    extra_headers: String,
+    request_body: String
+) -> HttpResponse {
     if text_starts_with_ref(&url_text, "https://") {
+        if !text_equals(&method, "GET") {
+            return response_error("HTTPS backend currently supports GET only");
+        }
         let secure = https_get(url_text).await;
         return match secure {
             Option::Some(response) => response,
@@ -189,16 +349,33 @@ pub async fn http_get(url_text: String) -> HttpResponse {
         return response;
     }
     let target = url.target();
-    let get = "GET ";
-    let request_start = text_concat(get, target);
-    let version = " HTTP/1.1";
-    let request_line = text_concat(request_start, version);
+    let method_prefix = text_concat(method, " ");
+    let request_start = text_concat(method_prefix, target);
+    let request_line = text_concat(request_start, " HTTP/1.1");
     let _ = stream.write_line(request_line).await;
     let host_prefix = "Host: ";
     let host_line = text_concat_ref(&host_prefix, &url.host);
     let _ = stream.write_line(host_line).await;
     let _ = stream.write_line("Connection: close").await;
-    let _ = stream.write_line("").await;
+    let body_length = text_len_ref(&request_body);
+    if body_length > 0 {
+        let length_prefix = "Content-Length: ";
+        let length_value = text_from_i32(body_length);
+        let length_line = text_concat(length_prefix, length_value);
+        let _ = stream.write_line(length_line).await;
+        if text_len_ref(&extra_headers) > 0 {
+            let _ = stream.write_line(extra_headers).await;
+        }
+        let _ = stream.write_line("").await;
+        let body_bytes = bytes_from_string(request_body);
+        let _ = stream.write_bytes(&body_bytes).await;
+        body_bytes.free();
+    } else {
+        if text_len_ref(&extra_headers) > 0 {
+            let _ = stream.write_line(extra_headers).await;
+        }
+        let _ = stream.write_line("").await;
+    }
 
     let status_line = stream.read_line().await;
     if !status_line.is_line() {
@@ -206,25 +383,7 @@ pub async fn http_get(url_text: String) -> HttpResponse {
         url.free();
         return response_error("no response");
     }
-    let status_text = status_line.line;
-    let first_space = text_find_ref(&status_text, " ");
-    var status = 0;
-    if first_space > 0 {
-        let rest = text_slice_ref(&status_text, first_space + 1, text_len_ref(&status_text));
-        let second_space = text_find_ref(&rest, " ");
-        let code_text = if second_space < 0 {
-            rest
-        } else {
-            let code = text_slice_ref(&rest, 0, second_space);
-            unsafe { string_free_ref(&rest) };
-            code
-        };
-        var parsed_code = 0;
-        if text_parse_i32(code_text, &mut parsed_code) {
-            status = parsed_code;
-        }
-    }
-    unsafe { string_free_ref(&status_text) };
+    let status = parse_status_line(status_line.line);
 
     var headers = "";
     var reading_headers = true;
@@ -246,23 +405,50 @@ pub async fn http_get(url_text: String) -> HttpResponse {
     }
 
     var body = "";
-    var reading_body = true;
-    while reading_body {
-        let line = stream.read_line().await;
-        if line.is_line() {
-            let text = line.line;
-            if text_len_ref(&body) > 0 {
-                body = text_concat(body, "\n");
+    let transfer_encoding = header_value_ci(&headers, "Transfer-Encoding");
+    let content_length = header_value_ci(&headers, "Content-Length");
+    match transfer_encoding {
+        Option::Some(encoding) => {
+            let lower = text_lower(encoding);
+            let chunked = text_contains_ref(&lower, "chunked");
+            unsafe { string_free_ref(&lower) };
+            if chunked {
+                body = read_chunked_body(&stream).await;
+            } else {
+                body = read_to_close(&stream).await;
             }
-            body = text_concat(body, text);
-        } else {
-            reading_body = false;
-        }
+        },
+        Option::None => {},
+    }
+    match content_length {
+        Option::Some(length_text) => {
+            var length = 0;
+            if text_parse_i32(length_text, &mut length) && length > 0 {
+                let existing = text_len_ref(&body);
+                let rest = read_exact_text(&stream, length - existing).await;
+                body = text_concat(body, rest);
+            }
+        },
+        Option::None => {
+            if text_len_ref(&body) == 0 {
+                body = read_to_close(&stream).await;
+            }
+        },
     }
     stream.free();
     url.free();
-    let trimmed = text_trim(body);
-    HttpResponse { status: status, headers: headers, body: trimmed }
+    HttpResponse { status: status, headers: headers, body: body }
+}
+
+/// Issue a GET request. HTTPS uses the libcurl TLS backend.
+pub async fn http_get(url_text: String) -> HttpResponse {
+    http_request("GET", url_text, "", "").await
+}
+
+/// Issue a POST request with a body.
+pub async fn http_post(url_text: String, content_type: String, body: String) -> HttpResponse {
+    let content_type_header = text_concat("Content-Type: ", content_type);
+    http_request("POST", url_text, content_type_header, body).await
 }
 
 /// A parsed HTTP request.
@@ -270,9 +456,14 @@ pub struct HttpRequest {
     pub method: String,
     pub path: String,
     pub headers: String,
+    pub body: String,
 }
 
 impl HttpRequest {
+    pub fn header(&self, name: String) -> Option<String> {
+        header_value_ci(&self.headers, name)
+    }
+
     pub fn free(self) {
         let mut this = self;
         this.free_ref();
@@ -282,6 +473,7 @@ impl HttpRequest {
         unsafe { string_free_ref(&self.method) };
         unsafe { string_free_ref(&self.path) };
         unsafe { string_free_ref(&self.headers) };
+        unsafe { string_free_ref(&self.body) };
     }
 }
 
@@ -319,7 +511,7 @@ impl HttpServer {
 async fn read_request(stream: &TcpStream) -> HttpRequest {
     let first = stream.read_line().await;
     if !first.is_line() {
-        return HttpRequest { method: "", path: "", headers: "" };
+        return HttpRequest { method: "", path: "", headers: "", body: "" };
     }
     let line = first.line;
     let first_space = text_find_ref(&line, " ");
@@ -351,7 +543,30 @@ async fn read_request(stream: &TcpStream) -> HttpRequest {
             reading = false;
         }
     }
-    HttpRequest { method: method, path: path, headers: headers }
+    var body = "";
+    let transfer_encoding = header_value_ci(&headers, "Transfer-Encoding");
+    match transfer_encoding {
+        Option::Some(encoding) => {
+            let lower = text_lower(encoding);
+            let chunked = text_contains_ref(&lower, "chunked");
+            unsafe { string_free_ref(&lower) };
+            if chunked {
+                body = read_chunked_body(stream).await;
+            }
+        },
+        Option::None => {},
+    }
+    let content_length = header_value_ci(&headers, "Content-Length");
+    match content_length {
+        Option::Some(length_text) => {
+            var length = 0;
+            if text_parse_i32(length_text, &mut length) && length > 0 {
+                body = read_exact_text(stream, length).await;
+            }
+        },
+        Option::None => {},
+    }
+    HttpRequest { method: method, path: path, headers: headers, body: body }
 }
 
 /// An accepted HTTP connection.
@@ -396,7 +611,33 @@ impl HttpConnection {
         ok = ok && self.stream.write_line(length_line).await;
         ok = ok && self.stream.write_line("Connection: close").await;
         ok = ok && self.stream.write_line("").await;
-        ok = ok && self.stream.write_line(body).await;
+        let body_bytes = bytes_from_string(body);
+        ok = ok && self.stream.write_bytes(&body_bytes).await;
+        body_bytes.free();
+        self.free();
+        ok
+    }
+
+    /// Write a response with a binary body.
+    pub async fn respond_bytes(self, status: i32, content_type: String, body: Bytes) -> bool {
+        let reason = status_text(status);
+        let status_line = text_concat("HTTP/1.1 ", text_from_i32(status));
+        let full_status = text_concat(text_concat(status_line, " "), reason);
+        let mut ok = self.stream.write_line(full_status).await;
+        ok = ok
+            && self
+                .stream
+                .write_line(text_concat("Content-Type: ", content_type))
+                .await;
+        ok = ok
+            && self
+                .stream
+                .write_line(text_concat("Content-Length: ", text_from_i32(body.len())))
+                .await;
+        ok = ok && self.stream.write_line("Connection: close").await;
+        ok = ok && self.stream.write_line("").await;
+        ok = ok && self.stream.write_bytes(&body).await;
+        body.free();
         self.free();
         ok
     }

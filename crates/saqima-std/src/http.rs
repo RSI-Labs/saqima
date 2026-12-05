@@ -98,28 +98,69 @@ fn response_error(message: &str) -> HttpResponse {
     }
 }
 
-/// Issue a GET request. HTTPS returns status 0 with an explanatory body.
-pub fn http_get(url_text: &str) -> HttpResponse {
+fn read_chunked_body<R: BufRead>(reader: &mut R) -> std::io::Result<String> {
+    let mut output = Vec::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let size_text = line.trim().split(';').next().unwrap_or("");
+        let size = usize::from_str_radix(size_text, 16).unwrap_or(0);
+        if size == 0 {
+            loop {
+                let mut trailer = String::new();
+                if reader.read_line(&mut trailer)? == 0 || trailer == "\r\n" || trailer == "\n" {
+                    break;
+                }
+            }
+            break;
+        }
+        let mut chunk = vec![0u8; size];
+        reader.read_exact(&mut chunk)?;
+        output.extend_from_slice(&chunk);
+        let mut separator = [0u8; 2];
+        reader.read_exact(&mut separator)?;
+    }
+    Ok(String::from_utf8_lossy(&output).into_owned())
+}
+
+/// Issue an HTTP/1.1 request with optional newline-separated extra headers.
+pub fn http_request(
+    method: &str,
+    url_text: &str,
+    extra_headers: &str,
+    request_body: &str,
+) -> HttpResponse {
     if url_text.starts_with("https://") {
-        return https_get(url_text).unwrap_or_else(|| response_error("TLS request failed"));
+        return https_request(method, url_text, extra_headers, request_body)
+            .unwrap_or_else(|| response_error("TLS request failed"));
     }
     let Some(url) = Url::parse(url_text) else {
         return response_error("invalid URL");
     };
-    let stream = match std::net::TcpStream::connect((url.host.as_str(), url.port)) {
+    let mut stream = match std::net::TcpStream::connect((url.host.as_str(), url.port)) {
         Ok(stream) => stream,
         Err(_) => return response_error("connection failed"),
     };
-    let mut writer = match stream.try_clone() {
-        Ok(writer) => writer,
-        Err(_) => return response_error("connection failed"),
-    };
-    let request = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+    let mut request = format!(
+        "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+        method,
         url.target(),
         url.host
     );
-    if writer.write_all(request.as_bytes()).is_err() || writer.flush().is_err() {
+    for header in extra_headers.lines().filter(|line| !line.is_empty()) {
+        request.push_str(header);
+        request.push_str("\r\n");
+    }
+    if !request_body.is_empty() {
+        request.push_str(&format!("Content-Length: {}\r\n", request_body.len()));
+    }
+    request.push_str("\r\n");
+    if stream.write_all(request.as_bytes()).is_err()
+        || stream.write_all(request_body.as_bytes()).is_err()
+        || stream.flush().is_err()
+    {
         return response_error("write failed");
     }
     let mut reader = BufReader::new(stream);
@@ -141,15 +182,45 @@ pub fn http_get(url_text: &str) -> HttpResponse {
         headers.push_str(line.trim_end());
         headers.push('\n');
     }
-    let mut body = String::new();
-    if reader.read_to_string(&mut body).is_err() {
-        return response_error("body read failed");
-    }
+    let body = if header_value(&headers, "Transfer-Encoding")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
+    {
+        read_chunked_body(&mut reader).unwrap_or_default()
+    } else if let Some(length) =
+        header_value(&headers, "Content-Length").and_then(|value| value.parse::<usize>().ok())
+    {
+        let mut body = vec![0u8; length];
+        if reader.read_exact(&mut body).is_err() {
+            return response_error("body read failed");
+        }
+        String::from_utf8_lossy(&body).into_owned()
+    } else {
+        let mut body = String::new();
+        if reader.read_to_string(&mut body).is_err() {
+            return response_error("body read failed");
+        }
+        body
+    };
     HttpResponse {
         status,
         headers,
-        body: body.trim_end().to_string(),
+        body,
     }
+}
+
+/// Issue a GET request. HTTPS uses the `ureq` TLS backend.
+pub fn http_get(url_text: &str) -> HttpResponse {
+    http_request("GET", url_text, "", "")
+}
+
+/// Issue a POST request with a body.
+pub fn http_post(url_text: &str, content_type: &str, body: &str) -> HttpResponse {
+    http_request(
+        "POST",
+        url_text,
+        &format!("Content-Type: {content_type}"),
+        body,
+    )
 }
 
 /// A parsed HTTP request.
@@ -158,6 +229,13 @@ pub struct HttpRequest {
     pub method: String,
     pub path: String,
     pub headers: String,
+    pub body: String,
+}
+
+impl HttpRequest {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        header_value(&self.headers, name)
+    }
 }
 
 /// A listening HTTP server.
@@ -195,11 +273,24 @@ impl HttpServer {
             headers.push_str(line.trim_end());
             headers.push('\n');
         }
+        let body = if header_value(&headers, "Transfer-Encoding")
+            .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
+        {
+            read_chunked_body(&mut reader)?
+        } else {
+            let length = header_value(&headers, "Content-Length")
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut body = vec![0u8; length];
+            reader.read_exact(&mut body)?;
+            String::from_utf8_lossy(&body).into_owned()
+        };
         Ok(HttpConnection {
             request: HttpRequest {
                 method,
                 path,
                 headers,
+                body,
             },
             stream,
         })
@@ -215,15 +306,15 @@ pub struct HttpConnection {
 
 impl HttpConnection {
     pub fn respond(&mut self, status: i32, content_type: &str, body: &str) -> std::io::Result<()> {
-        let response = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}\n",
+        let head = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             status,
             status_text(status),
             content_type,
             body.len(),
-            body
         );
-        self.stream.write_all(response.as_bytes())?;
+        self.stream.write_all(head.as_bytes())?;
+        self.stream.write_all(body.as_bytes())?;
         self.stream.flush()
     }
 }
@@ -245,16 +336,47 @@ pub fn tls_supported() -> bool {
     true
 }
 
-/// Issue an HTTPS GET through `ureq`.
-pub fn https_get(url: &str) -> Option<HttpResponse> {
-    let response = ureq::get(url).call().ok()?;
+/// Issue an HTTPS request through `ureq`.
+pub fn https_request(
+    method: &str,
+    url: &str,
+    extra_headers: &str,
+    body: &str,
+) -> Option<HttpResponse> {
+    let mut request = ureq::request(method, url);
+    for header in extra_headers.lines().filter(|line| !line.is_empty()) {
+        if let Some((name, value)) = header.split_once(':') {
+            request = request.set(name.trim(), value.trim());
+        }
+    }
+    let result = if body.is_empty() {
+        request.call()
+    } else {
+        request.send_string(body)
+    };
+    let response = match result {
+        Ok(response) => response,
+        Err(ureq::Error::Status(_, response)) => response,
+        Err(ureq::Error::Transport(_)) => return None,
+    };
     let status = response.status() as i32;
+    let mut headers = String::new();
+    for name in response.headers_names() {
+        for value in response.all(&name) {
+            headers.push_str(&format!("{name}: {value}\n"));
+        }
+    }
     let body = response.into_string().ok()?;
     Some(HttpResponse {
         status,
-        headers: String::new(),
+        headers,
         body,
     })
+}
+
+/// Issue an HTTPS GET through `ureq`.
+pub fn https_get(url: &str) -> Option<HttpResponse> {
+    https_request("GET", url, "", "")
 }
 
 fn header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
@@ -533,6 +655,32 @@ mod tests {
         assert!(tls_supported());
         assert!(websocket_supported());
         assert!(http_supported());
+    }
+
+    #[test]
+    fn post_body_is_forwarded_and_response_body_is_exact() {
+        let server = server_bind("127.0.0.1", 0).unwrap();
+        let port = server.port();
+        let handle = std::thread::spawn(move || {
+            let mut connection = server.accept().unwrap();
+            assert_eq!(connection.request.method, "POST");
+            assert_eq!(connection.request.body, "request body");
+            assert_eq!(
+                connection.request.header("Content-Type"),
+                Some("text/plain")
+            );
+            connection
+                .respond(201, "text/plain", " leading and trailing ")
+                .unwrap();
+        });
+        let response = http_post(
+            &url_build("127.0.0.1", port, "/submit"),
+            "text/plain",
+            "request body",
+        );
+        handle.join().unwrap();
+        assert_eq!(response.status, 201);
+        assert_eq!(response.body, " leading and trailing ");
     }
 
     #[test]

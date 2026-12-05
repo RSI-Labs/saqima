@@ -42,6 +42,7 @@ rust-version = "1.85"
 anyhow = "1.0"
 axum = "0.8"
 blake3 = "1.8"
+flate2 = "1.1"
 clap = { version = "4.6", features = ["derive", "env"] }
 http-body-util = "0.1"
 libc = "0.2"

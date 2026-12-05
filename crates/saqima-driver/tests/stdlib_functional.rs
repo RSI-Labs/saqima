@@ -282,13 +282,53 @@ fn main() -> i32 {
     let inflated_text = inflated.to_string();
     let zlib_ok = str_eq(inflated_text, "abc");
 
+    let external_gzip =
+        hex_decode("1f8b0800000000000003cb48cdc9c9070086a6103605000000").unwrap();
+    let external_gzip_out = gzip_decompress(&external_gzip).unwrap();
+    let external_gzip_text = external_gzip_out.to_string();
+    let external_zlib = hex_decode("789ccb48cdc9c90700062c0215").unwrap();
+    let external_zlib_out = zlib_decompress(&external_zlib).unwrap();
+    let external_zlib_text = external_zlib_out.to_string();
+    let external_ok = str_eq(external_gzip_text, "hello")
+        && str_eq(external_zlib_text, "hello");
+
     let zip = zip_archive_single("x.txt", &raw);
+    let compressed_zip = zip_archive_single_compressed("x.txt", &raw);
     let tar = tar_archive_single("x.txt", &raw);
+    let zip_archive = zip_open(&zip).unwrap();
+    let compressed_archive = zip_open(&compressed_zip).unwrap();
+    let zip_name = zip_archive.entry_name(0).unwrap();
+    let zip_data = zip_archive.entry_data(0).unwrap();
+    let zip_text = zip_data.to_string();
+    let compressed_name = compressed_archive.entry_name(0).unwrap();
+    let compressed_data = compressed_archive.entry_data(0).unwrap();
+    let compressed_text = compressed_data.to_string();
+    let tar_archive = tar_open(&tar).unwrap();
+    let tar_name = tar_archive.entry_name(0).unwrap();
+    let tar_data = tar_archive.entry_data(0).unwrap();
+    let tar_text = tar_data.to_string();
+    let expected_name = "x.txt";
+    let expected_data = "abc";
+    let archive_read_ok = zip_archive.entry_count() == 1
+        && compressed_archive.entry_count() == 1
+        && tar_archive.entry_count() == 1
+        && text_equals_ref(&zip_name, &expected_name)
+        && text_equals_ref(&compressed_name, &expected_name)
+        && text_equals_ref(&tar_name, &expected_name)
+        && text_equals_ref(&zip_text, &expected_data)
+        && text_equals_ref(&compressed_text, &expected_data)
+        && text_equals_ref(&tar_text, &expected_data)
+        && compressed_archive.entry_is_deflated(0);
+    let zstd = zstd_compress(&raw).unwrap();
+    let zstd_roundtrip = zstd_decompress(&zstd).unwrap();
+    let zstd_text = zstd_roundtrip.to_string();
     let archive_ok = zip_supported()
         && zip_is_zip(&zip)
         && tar_is_tar(&tar)
-        && !zstd_supported();
-    let crypto_flags = !aes_supported() && !signature_supported();
+        && zstd_supported()
+        && zstd_is_zstd(&zstd)
+        && str_eq(zstd_text, "abc");
+    let crypto_flags = aes_supported() && signature_supported();
 
     raw.free();
     key.free();
@@ -298,11 +338,31 @@ fn main() -> i32 {
     unzipped.free();
     zlib.free();
     inflated.free();
+    external_gzip.free();
+    external_gzip_out.free();
+    external_zlib.free();
+    external_zlib_out.free();
+    zstd.free();
+    zstd_roundtrip.free();
     zip.free();
+    compressed_zip.free();
     tar.free();
+    zip_archive.free();
+    compressed_archive.free();
+    tar_archive.free();
+    zip_data.free();
+    compressed_data.free();
+    tar_data.free();
+    unsafe { string_free(zip_name) };
+    unsafe { string_free(compressed_name) };
+    unsafe { string_free(tar_name) };
+    unsafe { string_free(zip_text) };
+    unsafe { string_free(compressed_text) };
+    unsafe { string_free(tar_text) };
 
     if sha_ok && sha1_ok && crc_ok && hmac_ok && random_ok
-        && gzip_ok && zlib_ok && archive_ok && crypto_flags {
+        && gzip_ok && zlib_ok && external_ok && archive_ok
+        && archive_read_ok && crypto_flags {
         42
     } else {
         1
@@ -432,6 +492,67 @@ async fn main() -> i32 {
 }
 
 #[test]
+fn compiled_http_request_response_functional() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = build_program(
+        directory.path(),
+        &[
+            "core",
+            "collections",
+            "string",
+            "encoding",
+            "crypto",
+            "time",
+            "net",
+            "http",
+        ],
+        r#"
+module app.main;
+
+import core;
+import string;
+import http;
+
+async fn client(port: i32) -> i32 {
+    let url = url_build("127.0.0.1", port, "/submit");
+    let response = http_post(url, "text/plain", "hello body").await;
+    let expected = " padded ";
+    let ok = response.status == 201 && text_equals_ref(&response.body, &expected);
+    response.free();
+    if ok { 1 } else { 0 }
+}
+
+async fn main() -> i32 {
+    let server = server_bind("127.0.0.1", 0);
+    let port = server.port();
+    let task = spawn(client(port));
+    let connection = server.accept().await;
+    let method_ok = text_equals(&connection.request.method, "POST");
+    let body_ok = text_equals(&connection.request.body, "hello body");
+    let content_type = connection.request.header("Content-Type");
+    var header_ok = false;
+    match content_type {
+        Option::Some(value) => {
+            header_ok = text_equals(&value, "text/plain");
+            unsafe { string_free(value) };
+        },
+        Option::None => {},
+    }
+    let responded = connection.respond(201, "text/plain", " padded ").await;
+    server.free();
+    let client_ok = await task;
+    if method_ok && body_ok && header_ok && responded && client_ok == 1 {
+        42
+    } else {
+        1
+    }
+}
+"#,
+    );
+    run_program(&app, directory.path(), 42);
+}
+
+#[test]
 fn compiled_capability_and_error_paths_functional() {
     let directory = tempfile::tempdir().unwrap();
     let app = build_program(
@@ -485,17 +606,13 @@ fn main() -> i32 {
         Option::None => false,
     };
 
-    let https = http_get("https://example.com/");
-    let tls_ok = https.status == 0
-        && !tls_supported()
-        && text_contains_ref(&https.body, "TLS");
-    https.free();
+    let tls_ok = tls_supported();
 
     let capabilities = http_supported()
         && websocket_supported()
-        && !zstd_supported()
-        && !aes_supported()
-        && !signature_supported();
+        && zstd_supported()
+        && aes_supported()
+        && signature_supported();
 
     let bad_base64 = match base64_decode("***") {
         Option::Some(bytes) => {

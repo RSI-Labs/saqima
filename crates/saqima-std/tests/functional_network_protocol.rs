@@ -175,12 +175,12 @@ fn http_errors_are_http_statuses_not_panics() {
     assert!(!response.is_success());
     assert_eq!(response.body, "missing");
 
-    let https = http_get("https://example.com/");
+    let https = http_get("https://127.0.0.1:1/");
     assert_eq!(https.status, 0);
     assert!(https.is_error());
     assert!(https.body.contains("TLS"));
-    assert!(!tls_supported());
-    assert!(saqima_std::http::https_get("https://example.com/").is_none());
+    assert!(tls_supported());
+    assert!(saqima_std::http::https_get("https://127.0.0.1:1/").is_none());
 }
 
 #[test]

@@ -7,8 +7,8 @@ use saqima_std::compress::{
 };
 use saqima_std::crypto::{
     aes_decrypt, aes_encrypt, aes_supported, constant_time_eq, hmac_sha256, hmac_sha256_hex,
-    key_from_hex, random_bytes, random_key_hex, sha1_hex, sha256_hex, signature_supported,
-    verify_hmac,
+    key_from_hex, random_bytes, random_key_hex, sha1_hex, sha256_hex, sign, signature_keypair,
+    signature_supported, verify, verify_hmac,
 };
 use saqima_std::encoding::{
     base64_decode, base64_encode, bytes_push_u16_be, bytes_push_u16_le, bytes_push_u32_be,
@@ -189,14 +189,26 @@ fn random_keys_are_full_length_and_hex_decodable() {
 }
 
 #[test]
-fn unsupported_crypto_capabilities_fail_explicitly() {
-    assert!(!aes_supported());
-    assert!(!signature_supported());
+fn supported_crypto_capabilities_round_trip_and_reject_bad_inputs() {
+    assert!(aes_supported());
+    assert!(signature_supported());
     let key = Bytes::from_string("0123456789abcdef");
     let iv = Bytes::from_string("0123456789abcdef");
     let plaintext = Bytes::from_string("secret");
-    assert!(aes_encrypt(&key, &iv, &plaintext).is_none());
-    assert!(aes_decrypt(&key, &iv, &plaintext).is_none());
+    let ciphertext = aes_encrypt(&key, &iv, &plaintext).unwrap();
+    assert_ne!(ciphertext, plaintext);
+    assert_eq!(aes_decrypt(&key, &iv, &ciphertext).unwrap(), plaintext);
+    assert!(aes_encrypt(&Bytes::from_string("short"), &iv, &plaintext).is_none());
+    assert!(aes_decrypt(&key, &Bytes::from_string("short"), &ciphertext).is_none());
+
+    let pair = signature_keypair().unwrap();
+    let signature = sign(&pair.private, &plaintext).unwrap();
+    assert!(verify(&pair.public, &plaintext, &signature));
+    assert!(!verify(
+        &pair.public,
+        &Bytes::from_string("tampered"),
+        &signature
+    ));
 }
 
 #[test]
@@ -217,9 +229,18 @@ fn gzip_and_zlib_round_trip_empty_short_and_multi_block_payloads() {
         assert!(gzip_is_gzip(&gzip));
         assert_eq!(gzip_decompress(&gzip).unwrap(), raw);
         assert_eq!(zlib_decompress(&zlib).unwrap(), raw);
-        assert!(gzip.len() > raw.len());
-        assert!(zlib.len() > raw.len());
+        if payload.len() > 1024 {
+            assert!(gzip.len() < raw.len());
+            assert!(zlib.len() < raw.len());
+        }
     }
+
+    // Standard streams produced by gzip(1) and Python's zlib.compress.
+    let gzip_hello = hex_decode("1f8b0800000000000003cb48cdc9c9070086a6103605000000").unwrap();
+    let zlib_hello = hex_decode("789ccb48cdc9c90700062c0215").unwrap();
+    let expected = Bytes::from_string("hello");
+    assert_eq!(gzip_decompress(&gzip_hello).unwrap(), expected);
+    assert_eq!(zlib_decompress(&zlib_hello).unwrap(), expected);
 }
 
 #[test]
@@ -228,10 +249,11 @@ fn malformed_compression_inputs_return_none() {
     assert!(gzip_decompress(&Bytes::new(0)).is_none());
     assert!(zlib_decompress(&Bytes::from_string("garbage")).is_none());
     assert!(zlib_decompress(&Bytes::new(0)).is_none());
-    assert!(zstd_compress(&Bytes::from_string("x")).is_none());
     assert!(zstd_decompress(&Bytes::from_string("x")).is_none());
-    assert!(!zstd_supported());
-    assert!(zstd_is_zstd(&Bytes::from_slice(&[0x28, 0xB5, 0x2F, 0xFD])));
+    assert!(zstd_supported());
+    let zstd = zstd_compress(&Bytes::from_string("x")).unwrap();
+    assert!(zstd_is_zstd(&zstd));
+    assert_eq!(zstd_decompress(&zstd).unwrap(), Bytes::from_string("x"));
     assert!(zip_supported());
 }
 

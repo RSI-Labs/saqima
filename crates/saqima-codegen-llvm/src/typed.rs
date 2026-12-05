@@ -462,6 +462,7 @@ fn push_native_link_flags(command: &mut Command) {
         }
     }
     command.arg("-lzstd");
+    command.arg("-lz");
     command.arg("-lcrypto");
     command.arg("-lcurl");
 }

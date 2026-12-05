@@ -37,6 +37,7 @@
 #include <unistd.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
+#include <zlib.h>
 #include <zstd.h>
 
 #if defined(__APPLE__)
@@ -1174,6 +1175,202 @@ uint64_t saq_std_zstd_decompress(uint64_t input_handle) {
         return 0;
     }
     uint64_t output = saq_std_copy_into_byte_buf(destination, decompressed);
+    free(destination);
+    return output;
+}
+
+/* ------------------------------------------------------------------------- */
+/* DEFLATE (zlib/gzip, system zlib)                                           */
+/* ------------------------------------------------------------------------- */
+
+uint64_t saq_std_zlib_compress(uint64_t input_handle, int32_t level, int32_t gzip) {
+    int32_t length = 0;
+    unsigned char *source = saq_std_copy_byte_buf(input_handle, &length);
+    if (!source) {
+        return 0;
+    }
+    z_stream stream;
+    memset(&stream, 0, sizeof(stream));
+    int window_bits = gzip ? (15 + 16) : 15;
+    if (deflateInit2(&stream, level, Z_DEFLATED, window_bits, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+        free(source);
+        return 0;
+    }
+    uLong bound = deflateBound(&stream, (uLong)length);
+    if (bound == 0 || bound > (uLong)INT32_MAX) {
+        deflateEnd(&stream);
+        free(source);
+        return 0;
+    }
+    unsigned char *destination = (unsigned char *)malloc((size_t)bound);
+    if (!destination) {
+        deflateEnd(&stream);
+        free(source);
+        return 0;
+    }
+    stream.next_in = source;
+    stream.avail_in = (uInt)length;
+    stream.next_out = destination;
+    stream.avail_out = (uInt)bound;
+    int result = deflate(&stream, Z_FINISH);
+    size_t compressed = (size_t)stream.total_out;
+    deflateEnd(&stream);
+    free(source);
+    if (result != Z_STREAM_END) {
+        free(destination);
+        return 0;
+    }
+    uint64_t output = saq_std_copy_into_byte_buf(destination, compressed);
+    free(destination);
+    return output;
+}
+
+uint64_t saq_std_zlib_decompress(uint64_t input_handle) {
+    int32_t length = 0;
+    unsigned char *source = saq_std_copy_byte_buf(input_handle, &length);
+    if (!source) {
+        return 0;
+    }
+    z_stream stream;
+    memset(&stream, 0, sizeof(stream));
+    /* 15 + 32 auto-detects zlib and gzip wrappers. */
+    if (inflateInit2(&stream, 15 + 32) != Z_OK) {
+        free(source);
+        return 0;
+    }
+    size_t capacity = length > 0 ? (size_t)length * 4 + 1024 : 1024;
+    if (capacity > (size_t)INT32_MAX) {
+        capacity = (size_t)INT32_MAX;
+    }
+    unsigned char *destination = (unsigned char *)malloc(capacity);
+    if (!destination) {
+        inflateEnd(&stream);
+        free(source);
+        return 0;
+    }
+    stream.next_in = source;
+    stream.avail_in = (uInt)length;
+    size_t produced = 0;
+    int finished = 0;
+    while (!finished) {
+        if (produced == capacity) {
+            if (capacity >= (size_t)INT32_MAX) {
+                break;
+            }
+            size_t next = capacity * 2;
+            if (next > (size_t)INT32_MAX) {
+                next = (size_t)INT32_MAX;
+            }
+            unsigned char *grown = (unsigned char *)realloc(destination, next);
+            if (!grown) {
+                break;
+            }
+            destination = grown;
+            capacity = next;
+        }
+        stream.next_out = destination + produced;
+        stream.avail_out = (uInt)(capacity - produced);
+        int result = inflate(&stream, Z_NO_FLUSH);
+        produced = capacity - (size_t)stream.avail_out;
+        if (result == Z_STREAM_END) {
+            finished = 1;
+        } else if (result != Z_OK && result != Z_BUF_ERROR) {
+            break;
+        } else if (stream.avail_in == 0 && stream.avail_out != 0) {
+            /* Truncated stream: no more input and no progress. */
+            break;
+        }
+    }
+    inflateEnd(&stream);
+    free(source);
+    if (!finished) {
+        free(destination);
+        return 0;
+    }
+    uint64_t output = saq_std_copy_into_byte_buf(destination, produced);
+    free(destination);
+    return output;
+}
+
+uint64_t saq_std_deflate_raw(uint64_t input_handle, int32_t level) {
+    int32_t length = 0;
+    unsigned char *source = saq_std_copy_byte_buf(input_handle, &length);
+    if (!source) {
+        return 0;
+    }
+    z_stream stream;
+    memset(&stream, 0, sizeof(stream));
+    if (deflateInit2(&stream, level, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+        free(source);
+        return 0;
+    }
+    uLong bound = deflateBound(&stream, (uLong)length);
+    if (bound == 0 || bound > (uLong)INT32_MAX) {
+        deflateEnd(&stream);
+        free(source);
+        return 0;
+    }
+    unsigned char *destination = (unsigned char *)malloc((size_t)bound);
+    if (!destination) {
+        deflateEnd(&stream);
+        free(source);
+        return 0;
+    }
+    stream.next_in = source;
+    stream.avail_in = (uInt)length;
+    stream.next_out = destination;
+    stream.avail_out = (uInt)bound;
+    int result = deflate(&stream, Z_FINISH);
+    size_t compressed = (size_t)stream.total_out;
+    deflateEnd(&stream);
+    free(source);
+    if (result != Z_STREAM_END) {
+        free(destination);
+        return 0;
+    }
+    uint64_t output = saq_std_copy_into_byte_buf(destination, compressed);
+    free(destination);
+    return output;
+}
+
+uint64_t saq_std_inflate_raw(uint64_t input_handle, int32_t expected_size) {
+    int32_t length = 0;
+    unsigned char *source = saq_std_copy_byte_buf(input_handle, &length);
+    if (!source) {
+        return 0;
+    }
+    z_stream stream;
+    memset(&stream, 0, sizeof(stream));
+    if (inflateInit2(&stream, -15) != Z_OK) {
+        free(source);
+        return 0;
+    }
+    size_t capacity = expected_size > 0 ? (size_t)expected_size : (size_t)length * 8 + 1024;
+    if (capacity == 0) {
+        capacity = 1;
+    }
+    if (capacity > (size_t)INT32_MAX) {
+        capacity = (size_t)INT32_MAX;
+    }
+    unsigned char *destination = (unsigned char *)malloc(capacity);
+    if (!destination) {
+        inflateEnd(&stream);
+        free(source);
+        return 0;
+    }
+    stream.next_in = source;
+    stream.avail_in = (uInt)length;
+    stream.next_out = destination;
+    stream.avail_out = (uInt)capacity;
+    int result = inflate(&stream, Z_FINISH);
+    size_t produced = capacity - (size_t)stream.avail_out;
+    inflateEnd(&stream);
+    free(source);
+    if (result != Z_STREAM_END) {
+        free(destination);
+        return 0;
+    }
+    uint64_t output = saq_std_copy_into_byte_buf(destination, produced);
     free(destination);
     return output;
 }
