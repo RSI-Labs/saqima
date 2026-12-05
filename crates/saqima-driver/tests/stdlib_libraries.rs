@@ -329,7 +329,26 @@ async fn main() -> i32 {
 
     let digest_input = bytes_from_string("abc");
     let digest = sha256_hex(&digest_input);
-    let crypto_ok = str_eq(digest, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    let aes_key = hex_decode("000102030405060708090a0b0c0d0e0f").unwrap();
+    let aes_block = hex_decode("00112233445566778899aabbccddeeff").unwrap();
+    let aes_encrypted = aes_encrypt_block(&aes_key, &aes_block).unwrap();
+    let aes_hex = hex_encode(&aes_encrypted);
+    let aes_nonce = hex_decode("000102030405060708090a0b0c0d0e0f").unwrap();
+    let aes_plaintext = bytes_from_string("hello aes");
+    let aes_ciphertext = aes_encrypt(&aes_key, &aes_nonce, &aes_plaintext).unwrap();
+    let aes_decrypted = aes_decrypt(&aes_key, &aes_nonce, &aes_ciphertext).unwrap();
+    let aes_text = aes_decrypted.to_string();
+    let crypto_ok = str_eq(digest, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        && aes_supported()
+        && str_eq(aes_hex, "69c4e0d86a7b0430d8cdb78070b4c55a")
+        && str_eq(aes_text, "hello aes");
+    aes_key.free();
+    aes_block.free();
+    aes_encrypted.free();
+    aes_nonce.free();
+    aes_plaintext.free();
+    aes_ciphertext.free();
+    aes_decrypted.free();
 
     let date = date_from_days(0);
     let duration = Duration::from_secs(2);
