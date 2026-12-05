@@ -13,6 +13,9 @@ import string;
 import time;
 import net;
 
+#[ffi(C)]
+extern "C" fn saq_std_https_request(url: String, status: &mut i32) -> String;
+
 /// A parsed HTTP URL.
 pub struct Url {
     pub scheme: String,
@@ -159,19 +162,20 @@ fn response_error(message: String) -> HttpResponse {
     HttpResponse { status: 0, headers: text_clone(&empty), body: text_clone(&message) }
 }
 
-/// Issue a GET request. HTTPS URLs return status 0 with an explanatory body.
+/// Issue a GET request. HTTPS uses the libcurl TLS backend.
 pub async fn http_get(url_text: String) -> HttpResponse {
+    if text_starts_with_ref(&url_text, "https://") {
+        let secure = https_get(url_text).await;
+        return match secure {
+            Option::Some(response) => response,
+            Option::None => response_error("TLS request failed"),
+        };
+    }
     let parsed = url_parse(url_text);
     if parsed.is_none() {
         return response_error("invalid URL");
     }
     let url = parsed.unwrap();
-    if url.is_https() {
-        let message = "TLS is not supported in this standard-library revision";
-        let response = response_error(message);
-        url.free();
-        return response;
-    }
     let host_name = text_clone(&url.host);
     let stream = tcp_connect(host_name, url.port).await;
     if !stream.is_valid() {
@@ -399,15 +403,30 @@ impl HttpConnection {
     }
 }
 
-/// TLS is not implemented in this revision.
-pub fn tls_supported() -> bool {
-    false
-}
-
-/// HTTPS requests are rejected with an explicit error.
-pub async fn https_get(url: String) -> Option<HttpResponse> {
+fn no_http_response() -> Option<HttpResponse> {
     let empty: Option<HttpResponse> = Option::None;
     empty
+}
+
+/// HTTPS is available through the libcurl backend.
+pub fn tls_supported() -> bool {
+    true
+}
+
+/// Issue an HTTPS GET through libcurl.
+pub async fn https_get(url: String) -> Option<HttpResponse> {
+    var status = 0;
+    let body = saq_std_https_request(url, &mut status);
+    if status <= 0 {
+        unsafe { string_free(body) };
+        return no_http_response();
+    }
+    let empty = "";
+    Option::Some(HttpResponse {
+        status: status,
+        headers: text_clone(&empty),
+        body: body,
+    })
 }
 
 /// Find one header value in a newline-separated header block.

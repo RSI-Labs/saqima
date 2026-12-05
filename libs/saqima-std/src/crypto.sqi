@@ -604,7 +604,61 @@ pub fn aes_supported() -> bool {
     true
 }
 
-/// Public-key signatures are not implemented in this revision.
+#[ffi(C)]
+extern "C" fn saq_std_ed25519_keypair(public_out: &mut u64) -> u64;
+#[ffi(C)]
+extern "C" fn saq_std_ed25519_sign(private_key: u64, message: u64) -> u64;
+#[ffi(C)]
+extern "C" fn saq_std_ed25519_verify(public_key: u64, message: u64, signature: u64) -> i32;
+
+/// An Ed25519 key pair.
+#[non_copy]
+pub struct KeyPair {
+    pub private: Bytes,
+    pub public: Bytes,
+}
+
+impl KeyPair {
+    pub fn free(self) {
+        let mut this = self;
+        this.private.free_ref();
+        this.public.free_ref();
+    }
+}
+
+/// Generate a fresh Ed25519 key pair.
+pub fn signature_keypair() -> Option<KeyPair> {
+    var public = 0 as u64;
+    let private = saq_std_ed25519_keypair(&mut public);
+    if private == (0 as u64) || public == (0 as u64) {
+        return no_keypair();
+    }
+    Option::Some(KeyPair {
+        private: bytes_from_handle(private),
+        public: bytes_from_handle(public),
+    })
+}
+
+fn no_keypair() -> Option<KeyPair> {
+    let empty: Option<KeyPair> = Option::None;
+    empty
+}
+
+/// Sign a message with an Ed25519 private key.
+pub fn sign(private_key: &Bytes, message: &Bytes) -> Option<Bytes> {
+    let signature = saq_std_ed25519_sign(private_key.raw_handle(), message.raw_handle());
+    if signature == (0 as u64) {
+        return no_bytes();
+    }
+    Option::Some(bytes_from_handle(signature))
+}
+
+/// Verify an Ed25519 signature.
+pub fn verify(public_key: &Bytes, message: &Bytes, signature: &Bytes) -> bool {
+    saq_std_ed25519_verify(public_key.raw_handle(), message.raw_handle(), signature.raw_handle()) == 1
+}
+
+/// Public-key Ed25519 signatures are available.
 pub fn signature_supported() -> bool {
-    false
+    true
 }

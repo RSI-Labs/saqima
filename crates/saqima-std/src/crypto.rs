@@ -3,6 +3,7 @@
 
 use crate::encoding::{hex_decode, hex_encode, Bytes};
 use ring::rand::{SecureRandom, SystemRandom};
+use ring::signature::{Ed25519KeyPair, KeyPair as RingKeyPair, UnparsedPublicKey, ED25519};
 
 /// SHA-256 digest bytes.
 pub fn sha256(value: &Bytes) -> Bytes {
@@ -241,9 +242,40 @@ pub fn aes_supported() -> bool {
     true
 }
 
-/// Public-key signatures are not implemented in this revision.
+/// An Ed25519 key pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyPair {
+    pub private: Bytes,
+    pub public: Bytes,
+}
+
+/// Generate a fresh Ed25519 key pair.
+pub fn signature_keypair() -> Option<KeyPair> {
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).ok()?;
+    let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).ok()?;
+    Some(KeyPair {
+        private: Bytes::from_slice(pkcs8.as_ref()),
+        public: Bytes::from_slice(key.public_key().as_ref()),
+    })
+}
+
+/// Sign a message with an Ed25519 private key.
+pub fn sign(private_key: &Bytes, message: &Bytes) -> Option<Bytes> {
+    let key = Ed25519KeyPair::from_pkcs8(private_key.as_slice()).ok()?;
+    Some(Bytes::from_slice(key.sign(message.as_slice()).as_ref()))
+}
+
+/// Verify an Ed25519 signature.
+pub fn verify(public_key: &Bytes, message: &Bytes, signature: &Bytes) -> bool {
+    UnparsedPublicKey::new(&ED25519, public_key.as_slice())
+        .verify(message.as_slice(), signature.as_slice())
+        .is_ok()
+}
+
+/// Public-key Ed25519 signatures are available.
 pub fn signature_supported() -> bool {
-    false
+    true
 }
 
 #[cfg(test)]
@@ -277,7 +309,7 @@ mod tests {
         assert!(verify_hmac(&key, &message, &tag));
         assert!(!constant_time_eq(&tag, &Bytes::from_string("short")));
         assert!(aes_supported());
-        assert!(!signature_supported());
+        assert!(signature_supported());
     }
 
     #[test]
@@ -292,6 +324,19 @@ mod tests {
         let ciphertext = aes_encrypt(&key, &nonce, &plaintext).unwrap();
         let decrypted = aes_decrypt(&key, &nonce, &ciphertext).unwrap();
         assert_eq!(decrypted, plaintext);
+    }
+
+    #[test]
+    fn ed25519_signatures_roundtrip_and_reject_tampering() {
+        let pair = signature_keypair().unwrap();
+        let message = Bytes::from_string("sign me");
+        let signature = sign(&pair.private, &message).unwrap();
+        assert!(verify(&pair.public, &message, &signature));
+        assert!(!verify(
+            &pair.public,
+            &Bytes::from_string("other"),
+            &signature
+        ));
     }
 
     #[test]

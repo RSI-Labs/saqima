@@ -305,6 +305,7 @@ async fn main() -> i32 {
     ws_server.free();
     let ws_client_ok = await ws_task;
     let websocket_ok = websocket_supported() && ws_ok && ws_client_ok == 1;
+    let tls_ok = tls_supported();
 
     let raw = bytes_from_string("hello");
     let b64 = base64_encode(&raw);
@@ -348,10 +349,18 @@ async fn main() -> i32 {
     let aes_ciphertext = aes_encrypt(&aes_key, &aes_nonce, &aes_plaintext).unwrap();
     let aes_decrypted = aes_decrypt(&aes_key, &aes_nonce, &aes_ciphertext).unwrap();
     let aes_text = aes_decrypted.to_string();
+    let signing_pair = signature_keypair().unwrap();
+    let signed_message = bytes_from_string("sign me");
+    let signature = sign(&signing_pair.private, &signed_message).unwrap();
+    let tampered_message = bytes_from_string("other");
+    let signature_ok = signature_supported()
+        && verify(&signing_pair.public, &signed_message, &signature)
+        && !verify(&signing_pair.public, &tampered_message, &signature);
     let crypto_ok = str_eq(digest, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         && aes_supported()
         && str_eq(aes_hex, "69c4e0d86a7b0430d8cdb78070b4c55a")
-        && str_eq(aes_text, "hello aes");
+        && str_eq(aes_text, "hello aes")
+        && signature_ok;
     aes_key.free();
     aes_block.free();
     aes_encrypted.free();
@@ -359,6 +368,10 @@ async fn main() -> i32 {
     aes_plaintext.free();
     aes_ciphertext.free();
     aes_decrypted.free();
+    signing_pair.free();
+    signed_message.free();
+    signature.free();
+    tampered_message.free();
 
     let date = date_from_days(0);
     let duration = Duration::from_secs(2);
@@ -382,8 +395,8 @@ async fn main() -> i32 {
     unsafe { string_free(report) };
     if stack_ok && heap_ok && set_ok && iter_ok && string_ok && math_ok
         && io_ok && fs_ok && env_ok && sync_ok && thread_ok && async_ok
-        && net_ok && http_ok && websocket_ok && encoding_ok && compress_ok && crypto_ok
-        && time_ok && tools_ok
+        && net_ok && http_ok && websocket_ok && tls_ok && encoding_ok
+        && compress_ok && crypto_ok && time_ok && tools_ok
     {
         42
     } else {

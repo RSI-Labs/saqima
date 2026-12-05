@@ -1248,6 +1248,7 @@ dependencies = [
  "saqima-runtime",
  "serde_json",
  "tempfile",
+ "ureq",
 ]
 
 [[package]]

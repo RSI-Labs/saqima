@@ -18,6 +18,7 @@
 #endif
 
 #include <arpa/inet.h>
+#include <curl/curl.h>
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
@@ -34,6 +35,8 @@
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+#include <openssl/evp.h>
+#include <openssl/rand.h>
 #include <zstd.h>
 
 #if defined(__APPLE__)
@@ -1173,6 +1176,178 @@ uint64_t saq_std_zstd_decompress(uint64_t input_handle) {
     uint64_t output = saq_std_copy_into_byte_buf(destination, decompressed);
     free(destination);
     return output;
+}
+
+/* ------------------------------------------------------------------------- */
+/* HTTPS through libcurl                                                      */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    char *data;
+    size_t length;
+} saq_std_curl_buffer;
+
+static size_t saq_std_curl_write(char *data, size_t size, size_t count, void *user) {
+    saq_std_curl_buffer *buffer = (saq_std_curl_buffer *)user;
+    size_t bytes = size * count;
+    char *resized = (char *)realloc(buffer->data, buffer->length + bytes + 1);
+    if (!resized) {
+        return 0;
+    }
+    buffer->data = resized;
+    memcpy(buffer->data + buffer->length, data, bytes);
+    buffer->length += bytes;
+    buffer->data[buffer->length] = '\0';
+    return bytes;
+}
+
+const char *saq_std_https_request(const char *url, int32_t *status_out) {
+    CURL *curl = curl_easy_init();
+    if (!curl) {
+        if (status_out) {
+            *status_out = 0;
+        }
+        return saq_std_dup("");
+    }
+    saq_std_curl_buffer buffer;
+    buffer.data = NULL;
+    buffer.length = 0;
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, saq_std_curl_write);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buffer);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "saqima-std/0.1");
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+    CURLcode result = curl_easy_perform(curl);
+    long status = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    curl_easy_cleanup(curl);
+    if (status_out) {
+        *status_out = (int32_t)status;
+    }
+    if (result != CURLE_OK) {
+        free(buffer.data);
+        return saq_std_dup("");
+    }
+    char *copy = saq_std_dup_bytes(buffer.data ? buffer.data : "", buffer.length);
+    free(buffer.data);
+    return copy;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Ed25519 signatures (OpenSSL libcrypto)                                     */
+/* ------------------------------------------------------------------------- */
+
+uint64_t saq_std_ed25519_keypair(uint64_t *public_out) {
+    unsigned char seed[32];
+    if (RAND_bytes(seed, (int)sizeof(seed)) != 1) {
+        return 0;
+    }
+    EVP_PKEY *key = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, seed, sizeof(seed));
+    if (!key) {
+        return 0;
+    }
+    unsigned char public_key[32];
+    size_t public_length = sizeof(public_key);
+    if (EVP_PKEY_get_raw_public_key(key, public_key, &public_length) != 1) {
+        EVP_PKEY_free(key);
+        return 0;
+    }
+    EVP_PKEY_free(key);
+    uint64_t private_handle = saq_std_copy_into_byte_buf(seed, sizeof(seed));
+    uint64_t public_handle = saq_std_copy_into_byte_buf(public_key, public_length);
+    if (!private_handle || !public_handle) {
+        if (private_handle) {
+            saq_byte_buf_free(private_handle);
+        }
+        if (public_handle) {
+            saq_byte_buf_free(public_handle);
+        }
+        return 0;
+    }
+    if (public_out) {
+        *public_out = public_handle;
+    }
+    return private_handle;
+}
+
+uint64_t saq_std_ed25519_sign(uint64_t private_handle, uint64_t message_handle) {
+    int32_t private_length = 0;
+    int32_t message_length = 0;
+    unsigned char *private_key = saq_std_copy_byte_buf(private_handle, &private_length);
+    unsigned char *message = saq_std_copy_byte_buf(message_handle, &message_length);
+    if (!private_key || !message) {
+        free(private_key);
+        free(message);
+        return 0;
+    }
+    EVP_PKEY *key = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, private_key,
+                                                 (size_t)private_length);
+    if (!key) {
+        free(private_key);
+        free(message);
+        return 0;
+    }
+    EVP_MD_CTX *context = EVP_MD_CTX_new();
+    unsigned char signature[64];
+    size_t signature_length = sizeof(signature);
+    int32_t ok = 0;
+    if (context && EVP_DigestSignInit(context, NULL, NULL, NULL, key) == 1) {
+        if (EVP_DigestSign(context, signature, &signature_length, message,
+                           (size_t)message_length) == 1) {
+            ok = 1;
+        }
+    }
+    if (context) {
+        EVP_MD_CTX_free(context);
+    }
+    EVP_PKEY_free(key);
+    free(private_key);
+    free(message);
+    if (!ok) {
+        return 0;
+    }
+    return saq_std_copy_into_byte_buf(signature, signature_length);
+}
+
+int32_t saq_std_ed25519_verify(uint64_t public_handle, uint64_t message_handle,
+                               uint64_t signature_handle) {
+    int32_t public_length = 0;
+    int32_t message_length = 0;
+    int32_t signature_length = 0;
+    unsigned char *public_key = saq_std_copy_byte_buf(public_handle, &public_length);
+    unsigned char *message = saq_std_copy_byte_buf(message_handle, &message_length);
+    unsigned char *signature = saq_std_copy_byte_buf(signature_handle, &signature_length);
+    if (!public_key || !message || !signature) {
+        free(public_key);
+        free(message);
+        free(signature);
+        return 0;
+    }
+    EVP_PKEY *key = EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, NULL, public_key,
+                                                (size_t)public_length);
+    if (!key) {
+        free(public_key);
+        free(message);
+        free(signature);
+        return 0;
+    }
+    EVP_MD_CTX *context = EVP_MD_CTX_new();
+    int32_t ok = 0;
+    if (context && EVP_DigestVerifyInit(context, NULL, NULL, NULL, key) == 1) {
+        if (EVP_DigestVerify(context, signature, (size_t)signature_length, message,
+                             (size_t)message_length) == 1) {
+            ok = 1;
+        }
+    }
+    if (context) {
+        EVP_MD_CTX_free(context);
+    }
+    EVP_PKEY_free(key);
+    free(public_key);
+    free(message);
+    free(signature);
+    return ok;
 }
 
 /* ------------------------------------------------------------------------- */

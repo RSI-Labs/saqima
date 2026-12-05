@@ -492,10 +492,11 @@ limits are specified in
 example is [`examples/cli_demo.sqi`](../examples/cli_demo.sqi), covered by
 `crates/saqima-driver/tests/stdlib_cli.rs`.
 
-Capability gaps are explicit: `http::tls_supported` and
-`crypto::signature_supported` return `false` rather than pretending to work.
-`http` implements `ws://` WebSocket handshakes and frames; `crypto`
-implements AES-128-CTR; `compress` uses the system `libzstd` backend.
+The advertised network and crypto backends are available: `http` implements
+an HTTPS client through the system `libcurl`, `ws://` WebSocket handshakes and
+frames, `crypto` implements AES-128-CTR and Ed25519 keys/signatures, and
+`compress` uses the system `libzstd` backend. The HTTP server is plaintext only
+(no TLS listener); WebSockets cover `ws://`, not `wss://`.
 
 Project-level tests import and exercise each compiled module. Consecutive
 file/TCP line reads keep the four most recent payloads stable; older payloads
