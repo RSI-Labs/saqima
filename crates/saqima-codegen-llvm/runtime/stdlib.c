@@ -34,6 +34,7 @@
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+#include <zstd.h>
 
 #if defined(__APPLE__)
 #include <crt_externs.h>
@@ -48,6 +49,10 @@ extern void *saq_alloc(int64_t size);
 extern void saq_dealloc(void *pointer);
 extern int32_t saq_byte_buf_len(uint64_t handle);
 extern int32_t saq_byte_buf_get(uint64_t handle, int32_t index);
+extern int32_t saq_byte_buf_set(uint64_t handle, int32_t index, int32_t value);
+extern int32_t saq_byte_buf_resize(uint64_t handle, int32_t length);
+extern void saq_byte_buf_free(uint64_t handle);
+extern uint64_t saq_byte_buf_new(int32_t capacity);
 
 static char *saq_std_dup(const char *value) {
     const char *source = value ? value : "";
@@ -1077,6 +1082,97 @@ int64_t saq_std_days_from_civil(int32_t year, int32_t month, int32_t day) {
     int32_t doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
     int32_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     return (int64_t)era * 146097 + (int64_t)doe - 719468;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Zstandard (libzstd)                                                        */
+/* ------------------------------------------------------------------------- */
+
+static unsigned char *saq_std_copy_byte_buf(uint64_t handle, int32_t *length_out) {
+    int32_t length = saq_byte_buf_len(handle);
+    if (length < 0) {
+        length = 0;
+    }
+    unsigned char *copy = (unsigned char *)malloc((size_t)length + 1);
+    if (!copy) {
+        return NULL;
+    }
+    for (int32_t index = 0; index < length; index++) {
+        copy[index] = (unsigned char)(saq_byte_buf_get(handle, index) & 0xFF);
+    }
+    if (length_out) {
+        *length_out = length;
+    }
+    return copy;
+}
+
+static uint64_t saq_std_copy_into_byte_buf(const unsigned char *data, size_t length) {
+    if (length > (size_t)INT32_MAX) {
+        return 0;
+    }
+    uint64_t handle = saq_byte_buf_new((int32_t)length);
+    if (!handle) {
+        return 0;
+    }
+    if (!saq_byte_buf_resize(handle, (int32_t)length)) {
+        saq_byte_buf_free(handle);
+        return 0;
+    }
+    for (size_t index = 0; index < length; index++) {
+        saq_byte_buf_set(handle, (int32_t)index, data[index]);
+    }
+    return handle;
+}
+
+uint64_t saq_std_zstd_compress(uint64_t input_handle, int32_t level) {
+    int32_t length = 0;
+    unsigned char *source = saq_std_copy_byte_buf(input_handle, &length);
+    if (!source) {
+        return 0;
+    }
+    size_t bound = ZSTD_compressBound((size_t)length);
+    unsigned char *destination = (unsigned char *)malloc(bound ? bound : 1);
+    if (!destination) {
+        free(source);
+        return 0;
+    }
+    size_t compressed = ZSTD_compress(destination, bound, source, (size_t)length, (int)level);
+    free(source);
+    if (ZSTD_isError(compressed)) {
+        free(destination);
+        return 0;
+    }
+    uint64_t output = saq_std_copy_into_byte_buf(destination, compressed);
+    free(destination);
+    return output;
+}
+
+uint64_t saq_std_zstd_decompress(uint64_t input_handle) {
+    int32_t length = 0;
+    unsigned char *source = saq_std_copy_byte_buf(input_handle, &length);
+    if (!source) {
+        return 0;
+    }
+    unsigned long long content = ZSTD_getFrameContentSize(source, (size_t)length);
+    if (content == ZSTD_CONTENTSIZE_UNKNOWN || content == ZSTD_CONTENTSIZE_ERROR ||
+        content > (unsigned long long)INT32_MAX) {
+        content = (unsigned long long)length * 8 + 1024;
+    }
+    size_t capacity = content > 0 ? (size_t)content : (size_t)length + 1024;
+    unsigned char *destination = (unsigned char *)malloc(capacity ? capacity : 1);
+    if (!destination) {
+        free(source);
+        return 0;
+    }
+    size_t decompressed = ZSTD_decompress(destination, capacity, source, (size_t)length);
+    free(source);
+    if (ZSTD_isError(decompressed)) {
+        free(destination);
+        return 0;
+    }
+    uint64_t output = saq_std_copy_into_byte_buf(destination, decompressed);
+    free(destination);
+    return output;
 }
 
 /* ------------------------------------------------------------------------- */

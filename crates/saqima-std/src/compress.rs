@@ -121,20 +121,80 @@ pub fn zlib_decompress(value: &Bytes) -> Option<Bytes> {
     Some(output)
 }
 
+const ZSTD_CONTENTSIZE_UNKNOWN: u64 = u64::MAX - 1;
+const ZSTD_CONTENTSIZE_ERROR: u64 = u64::MAX;
+
+#[link(name = "zstd")]
+extern "C" {
+    fn ZSTD_compressBound(src_size: usize) -> usize;
+    fn ZSTD_compress(
+        destination: *mut std::ffi::c_void,
+        destination_capacity: usize,
+        source: *const std::ffi::c_void,
+        source_size: usize,
+        level: i32,
+    ) -> usize;
+    fn ZSTD_decompress(
+        destination: *mut std::ffi::c_void,
+        destination_capacity: usize,
+        source: *const std::ffi::c_void,
+        source_size: usize,
+    ) -> usize;
+    fn ZSTD_isError(code: usize) -> u32;
+    fn ZSTD_getFrameContentSize(source: *const std::ffi::c_void, source_size: usize) -> u64;
+}
+
+/// Zstandard support through the system libzstd backend.
 pub fn zstd_supported() -> bool {
-    false
+    true
 }
 
 pub fn zstd_is_zstd(value: &Bytes) -> bool {
     value.as_slice().starts_with(&[0x28, 0xB5, 0x2F, 0xFD])
 }
 
-pub fn zstd_compress(_value: &Bytes) -> Option<Bytes> {
-    None
+/// Compress bytes with Zstandard (level 3).
+pub fn zstd_compress(value: &Bytes) -> Option<Bytes> {
+    let bound = unsafe { ZSTD_compressBound(value.len()) };
+    let mut output = vec![0u8; bound.max(1)];
+    let written = unsafe {
+        ZSTD_compress(
+            output.as_mut_ptr().cast(),
+            output.len(),
+            value.as_slice().as_ptr().cast(),
+            value.len(),
+            3,
+        )
+    };
+    if unsafe { ZSTD_isError(written) } != 0 {
+        return None;
+    }
+    output.truncate(written);
+    Some(Bytes::from_slice(&output))
 }
 
-pub fn zstd_decompress(_value: &Bytes) -> Option<Bytes> {
-    None
+/// Decompress a Zstandard frame produced by a single-shot encoder.
+pub fn zstd_decompress(value: &Bytes) -> Option<Bytes> {
+    let size = unsafe { ZSTD_getFrameContentSize(value.as_slice().as_ptr().cast(), value.len()) };
+    if size == ZSTD_CONTENTSIZE_UNKNOWN
+        || size == ZSTD_CONTENTSIZE_ERROR
+        || size > usize::MAX as u64
+    {
+        return None;
+    }
+    let mut output = vec![0u8; size as usize];
+    let written = unsafe {
+        ZSTD_decompress(
+            output.as_mut_ptr().cast(),
+            output.len(),
+            value.as_slice().as_ptr().cast(),
+            value.len(),
+        )
+    };
+    if unsafe { ZSTD_isError(written) } != 0 || written != output.len() {
+        return None;
+    }
+    Some(Bytes::from_slice(&output))
 }
 
 pub fn zip_supported() -> bool {
@@ -247,10 +307,15 @@ mod tests {
         assert_eq!(zlib_decompress(&zlib).unwrap(), raw);
         assert!(crc32(&raw) != 0);
         assert!(adler32(&raw) != 0);
-        assert!(!zstd_supported());
+        assert!(zstd_supported());
         assert!(zip_supported());
         assert!(!zstd_is_zstd(&raw));
         assert!(!zip_is_zip(&raw));
+
+        let zstd_input = Bytes::from_string(&"abcdefghijklmnop".repeat(64));
+        let zstd = zstd_compress(&zstd_input).unwrap();
+        assert!(zstd_is_zstd(&zstd));
+        assert_eq!(zstd_decompress(&zstd).unwrap(), zstd_input);
 
         let tar = tar_archive_single("hello.txt", &raw);
         assert!(tar_is_tar(&tar));
